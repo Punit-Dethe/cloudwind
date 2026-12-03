@@ -1,0 +1,219 @@
+//! The [`ItemStore`] contract, queries, counts and change events.
+
+use std::{collections::BTreeMap, sync::mpsc::Receiver};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::Result,
+    model::{Category, CategoryId, Item, ItemId, Lane, NewItem, Payload},
+    retention::RetentionPolicy,
+};
+
+/// What a tab / search shows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Query {
+    /// Every item in a lane, categorized or not.
+    Lane(Lane),
+    Category(CategoryId),
+    Favorites,
+    All,
+    /// Case-insensitive substring search (stores may use smarter matching, e.g. FTS5).
+    Search(String),
+}
+
+impl Query {
+    /// Reference semantics of a query for a single item. The SQLite store may implement
+    /// `Search` differently (FTS5), but every other variant must match this exactly.
+    pub fn matches(&self, item: &Item) -> bool {
+        match self {
+            Query::Lane(l) => item.lane == *l,
+            Query::Category(c) => item.category.as_ref() == Some(c),
+            Query::Favorites => item.favorite,
+            Query::All => true,
+            Query::Search(needle) => search_matches(item, needle),
+        }
+    }
+}
+
+/// Case-insensitive substring match over the item's text, URL, hex, file name, link title,
+/// source-app name and origin device. An empty / whitespace-only needle matches everything.
+pub(crate) fn search_matches(item: &Item, needle: &str) -> bool {
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let hit = |s: &str| s.to_lowercase().contains(&needle);
+    let payload_hit = match &item.payload {
+        Payload::Text(s) | Payload::Url(s) | Payload::Hex(s) => hit(s),
+        Payload::File { name, .. } => hit(name),
+    };
+    payload_hit
+        || item
+            .link_meta
+            .as_ref()
+            .and_then(|m| m.title.as_deref())
+            .is_some_and(hit)
+        || item.origin.app.as_ref().is_some_and(|a| hit(&a.name))
+        || hit(&item.origin.device)
+}
+
+/// Badge counts for the tab chips.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    /// Every item.
+    pub all: u32,
+    /// Items in the Quick Send lane (categorized included, same as [`Query::Lane`]).
+    pub quick_send: u32,
+    /// Items in the Clipboard lane ("History"; categorized included, same as [`Query::Lane`]).
+    pub clipboard: u32,
+    pub favorites: u32,
+    /// Items per category. Every known category has an entry, possibly 0.
+    pub by_category: BTreeMap<CategoryId, u32>,
+}
+
+impl Counts {
+    /// Reference computation over a set of items and the known categories.
+    pub fn compute<'a>(items: impl IntoIterator<Item = &'a Item>, categories: &[Category]) -> Self {
+        let mut c = Counts {
+            by_category: categories.iter().map(|cat| (cat.id.clone(), 0)).collect(),
+            ..Default::default()
+        };
+        for it in items {
+            c.all += 1;
+            match it.lane {
+                Lane::QuickSend => c.quick_send += 1,
+                Lane::Clipboard => c.clipboard += 1,
+            }
+            if it.favorite {
+                c.favorites += 1;
+            }
+            if let Some(cat) = &it.category {
+                *c.by_category.entry(cat.clone()).or_insert(0) += 1;
+            }
+        }
+        c
+    }
+
+    pub fn lane(&self, lane: Lane) -> u32 {
+        match lane {
+            Lane::QuickSend => self.quick_send,
+            Lane::Clipboard => self.clipboard,
+        }
+    }
+
+    pub fn category(&self, id: &CategoryId) -> u32 {
+        self.by_category.get(id).copied().unwrap_or(0)
+    }
+}
+
+/// Change notifications delivered to every [`ItemStore::subscribe`] receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShelfEvent {
+    Added(ItemId),
+    Removed(ItemId),
+    Changed(ItemId),
+    /// Badge counts or the category list changed.
+    CountsChanged,
+    /// The device list changed (emitted by the `ShelfApi` implementation, not the store).
+    DevicesChanged,
+}
+
+/// Persistent item index the shelf UI reads. Implemented by the SQLite store (WP-F) and by
+/// `fake::FakeStore`.
+///
+/// Contract notes for implementors:
+/// - `list` returns newest first (`created_at` descending, then id descending).
+/// - `insert` de-duplicates with [`crate::is_duplicate`]; on a duplicate it returns the existing
+///   item unchanged and emits no event.
+/// - `insert` / `set_category` with an unknown category fail with `ShelfError::CategoryNotFound`.
+/// - Unknown item ids fail with `ShelfError::ItemNotFound`.
+/// - `sweep` removes exactly [`crate::items_to_expire`] and returns how many it removed.
+/// - Mutations emit `Added` / `Removed` / `Changed` for the item, then `CountsChanged`.
+///   Receivers that were dropped are silently forgotten.
+pub trait ItemStore: Send + Sync {
+    fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item>;
+    fn counts(&self) -> Counts;
+    fn get(&self, id: &ItemId) -> Option<Item>;
+    fn insert(&self, item: NewItem) -> Result<Item>;
+    fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()>;
+    fn set_favorite(&self, id: &ItemId, fav: bool) -> Result<()>;
+    fn delete(&self, id: &ItemId) -> Result<()>;
+    /// Categories sorted by `position`, then name.
+    fn categories(&self) -> Vec<Category>;
+    /// Insert or replace (by id) a category.
+    fn upsert_category(&self, c: Category) -> Result<()>;
+    fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize;
+    fn subscribe(&self) -> Receiver<ShelfEvent>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{LinkMeta, NewItem, Origin, SourceApp};
+
+    fn item(id: &str, lane: Lane, text: &str) -> Item {
+        Item::from_new(
+            ItemId(id.into()),
+            NewItem::from_text(lane, text, Origin::pc(None), 1),
+        )
+    }
+
+    #[test]
+    fn counts_compute() {
+        let cats = vec![
+            Category {
+                id: "p".into(),
+                name: "Prompts".into(),
+                position: 0,
+            },
+            Category {
+                id: "e".into(),
+                name: "Empty".into(),
+                position: 1,
+            },
+        ];
+        let mut a = item("a", Lane::Clipboard, "a");
+        a.favorite = true;
+        let mut b = item("b", Lane::Clipboard, "b");
+        b.category = Some("p".into());
+        let mut c = item("c", Lane::QuickSend, "c");
+        c.category = Some("p".into());
+        c.favorite = true;
+        let d = item("d", Lane::QuickSend, "d");
+        let counts = Counts::compute([&a, &b, &c, &d], &cats);
+        assert_eq!(counts.all, 4);
+        assert_eq!(counts.lane(Lane::Clipboard), 2);
+        assert_eq!(counts.lane(Lane::QuickSend), 2);
+        assert_eq!(counts.favorites, 2);
+        assert_eq!(counts.category(&"p".into()), 2);
+        assert_eq!(counts.category(&"e".into()), 0);
+        assert!(counts.by_category.contains_key(&CategoryId("e".into())));
+        assert_eq!(Counts::compute([], &[]), Counts::default());
+    }
+
+    #[test]
+    fn query_matches() {
+        let mut it = item("a", Lane::Clipboard, "Hello World");
+        it.origin.app = Some(SourceApp {
+            name: "Notepad".into(),
+            icon_png: None,
+        });
+        assert!(Query::All.matches(&it));
+        assert!(Query::Lane(Lane::Clipboard).matches(&it));
+        assert!(!Query::Lane(Lane::QuickSend).matches(&it));
+        assert!(!Query::Favorites.matches(&it));
+        assert!(Query::Search("world".into()).matches(&it));
+        assert!(Query::Search("  NOTEPAD ".into()).matches(&it));
+        assert!(Query::Search("".into()).matches(&it));
+        assert!(!Query::Search("xyz".into()).matches(&it));
+        let mut link = item("l", Lane::QuickSend, "https://rust-lang.org");
+        link.link_meta = Some(LinkMeta {
+            title: Some("Rust Programming Language".into()),
+            ..Default::default()
+        });
+        assert!(Query::Search("programming".into()).matches(&link));
+        assert!(Query::Search("rust-lang".into()).matches(&link));
+    }
+}

@@ -37,3 +37,20 @@ You need: the Windows PC on your home Wi-Fi (or wired), and the Android phone (A
 - The Windows build is cross-compiled and was not run on Windows before you (it builds cleanly; the same code passes all tests on Linux).
 - Finding the PC uses an encrypted hint relayed through your Worker, so the first direct sync needs internet on both. Local-only discovery (mDNS) isn't built yet.
 - Photos edited after backup are kept on the phone (not offered for deletion) and backed up again; they arrive on the PC as a second file.
+
+## Developer checks (run before merging any change)
+From the repository root:
+
+| Command | What it proves |
+| --- | --- |
+| `cargo test --workspace` | All unit tests, including the shelf crates (`cloudwind-shelf-core`, `cloudwind-platform`, `cloudwind-shelf-ui`). |
+| `cargo build -p cloudwind-agent --no-default-features` | The agent still builds without the shelf. |
+| `cargo build -p cloudwind-agent --features shelf` | The agent builds with the shelf crates (Slint) linked in. |
+| `cargo clippy --workspace --all-targets` | No new lints (the older agent code has some known warnings). |
+| `cargo check --target x86_64-unknown-linux-gnu -p cloudwind-shelf-core -p cloudwind-platform` | The OS-free core and the non-Windows platform stubs compile for Linux (needs `rustup target add x86_64-unknown-linux-gnu`). |
+
+Notes:
+- `cloudwind-shelf-ui` cannot be cross-checked for Linux from Windows: Slint's font stack needs the Linux `fontconfig`
+  headers (`yeslogic-fontconfig-sys` build script fails). Check it on a Linux machine with `libfontconfig1-dev` instead.
+- The shelf fakes (`FakeStore`, `FakeShelfApi`) live behind the `fake` feature of `cloudwind-shelf-core`:
+  `cargo test -p cloudwind-shelf-core` enables them automatically.

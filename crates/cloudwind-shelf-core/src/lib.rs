@@ -1,0 +1,51 @@
+//! Cloudwind shelf core: the UI-agnostic, OS-agnostic heart of the shelf.
+//!
+//! This crate holds the contracts every other shelf work package codes against
+//! (see `docs/SHELF_PLAN.md`, section 4.2):
+//!
+//! - the item model ([`Item`], [`Kind`], [`Lane`], [`Payload`], [`Category`], ...),
+//! - the [`ItemStore`] trait (implemented by the SQLite store in WP-F and by [`fake::FakeStore`]),
+//! - the [`ShelfApi`] trait (what the UI needs from the agent),
+//! - pure helpers: [`detect_kind`], [`normalize_hex`], retention math ([`items_to_expire`]) and
+//!   de-duplication ([`is_duplicate`]).
+//!
+//! Errors: the crate uses its own small [`ShelfError`] enum (via `thiserror`) and the alias
+//! [`Result`]. `ShelfError::Other` wraps an `anyhow::Error`, so implementations in the agent can
+//! use `?` on `anyhow` results, and callers can `?` a `ShelfError` into `anyhow::Result`.
+//!
+//! Time is always Unix seconds (`u64`), matching `cloudwind-agent`'s `drops.rs`.
+
+mod api;
+mod dedupe;
+mod error;
+mod kind;
+mod model;
+mod retention;
+mod store;
+
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+
+pub use api::{
+    Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
+    TrustedDevice, DEFAULT_HOTKEY,
+};
+pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, DEDUPE_WINDOW_SECS};
+pub use error::{Result, ShelfError};
+pub use kind::{detect_kind, kind_for_file, normalize_hex};
+pub use model::{
+    Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload, SourceApp,
+};
+pub use retention::{
+    clipboard_survivors, is_exempt, items_to_expire, quick_send_expires_at, RetentionPolicy,
+    DEFAULT_CLIPBOARD_MAX_AGE_SECS, DEFAULT_CLIPBOARD_MAX_ITEMS, DEFAULT_QUICK_SEND_TTL_SECS,
+};
+pub use store::{Counts, ItemStore, Query, ShelfEvent};
+
+/// Current time as Unix seconds (saturating to 0 if the clock is before 1970).
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

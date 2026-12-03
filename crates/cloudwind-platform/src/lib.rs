@@ -1,0 +1,377 @@
+//! Cloudwind shelf OS bindings (SHELF_PLAN 4.2).
+//!
+//! The public API is the same on every OS. On Windows the calls go to `src/windows/` (stubs that
+//! return [`PlatformError::NotImplemented`] until WP-S1 fills them in); elsewhere they go to
+//! `src/stub.rs` and return [`PlatformError::Unsupported`].
+//!
+//! Pure, OS-free decision logic lives in [`geometry`] and [`hotkey`] so it can be unit-tested
+//! anywhere.
+//!
+//! Design notes:
+//! - `SourceApp` comes from `cloudwind-shelf-core` (re-exported here). Shelf-core is UI/OS-free and
+//!   light, so depending on it avoids a duplicate `AppInfo` type and a mapping step in the agent.
+//! - [`DropSink`] is `Send + Sync` (the plan sketch said `Send`) because it is shared as
+//!   `Arc<dyn DropSink>`, and an `Arc` is only `Send` when its contents are `Send + Sync`.
+//! - Guards ([`DropGuard`], [`HotZone`], [`HotkeyGuard`], [`ClipGuard`]) unregister on drop.
+//! - The Windows module is declared as `win` (file `src/windows/mod.rs`) so it never shadows the
+//!   `windows` crate if WP-S1 chooses to use it.
+
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
+use thiserror::Error;
+
+pub use cloudwind_shelf_core::SourceApp;
+
+pub mod geometry;
+pub mod hotkey;
+
+pub use geometry::{hot_zone_rect, monitor_for_point, top_center_rect, Edge, Point, Rect, Size};
+pub use hotkey::{parse_hotkey, HotkeySpec, Modifiers};
+
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod win;
+#[cfg(windows)]
+use win as imp;
+
+#[cfg(not(windows))]
+mod stub;
+#[cfg(not(windows))]
+use stub as imp;
+
+/// Errors from the platform layer.
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    /// This OS has no implementation of the feature (e.g. the shelf on Linux/macOS for now).
+    #[error("{0} is not supported on this platform")]
+    Unsupported(&'static str),
+    /// Planned for this OS but not written yet.
+    #[error("{0} is not implemented yet")]
+    NotImplemented(&'static str),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    /// An OS call failed (`code` is e.g. an HRESULT or `GetLastError()` value).
+    #[error("{op} failed (os error {code:#x})")]
+    Os { op: &'static str, code: i64 },
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = PlatformError> = std::result::Result<T, E>;
+
+/// The native handle of the shelf window (from Slint's winit accessor or any
+/// `raw-window-handle` 0.6 provider). Not `Send`: use it on the UI thread.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ShelfWindowHandle(RawWindowHandle);
+
+impl ShelfWindowHandle {
+    pub fn new(raw: RawWindowHandle) -> Self {
+        Self(raw)
+    }
+
+    pub fn from_window<W: HasWindowHandle + ?Sized>(w: &W) -> Result<Self, HandleError> {
+        Ok(Self(w.window_handle()?.as_raw()))
+    }
+
+    pub fn raw(&self) -> RawWindowHandle {
+        self.0
+    }
+
+    /// The Win32 `HWND` as an integer, if this is a Win32 handle.
+    pub fn hwnd(&self) -> Option<isize> {
+        match self.0 {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for ShelfWindowHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ShelfWindowHandle").field(&self.0).finish()
+    }
+}
+
+/// OS-level backdrop material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backdrop {
+    None,
+    /// Acrylic (Windows 10 1803+/11); falls back to `Blur` or `None` where unavailable.
+    #[default]
+    Acrylic,
+    /// Mica (Windows 11).
+    Mica,
+    /// Plain DWM blur-behind.
+    Blur,
+}
+
+/// How [`apply_shelf_window_style`] styles the shelf window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StyleOpts {
+    /// Never take keyboard focus (`WS_EX_NOACTIVATE`).
+    pub no_activate: bool,
+    /// No taskbar / Alt-Tab entry (`WS_EX_TOOLWINDOW`).
+    pub tool_window: bool,
+    pub always_on_top: bool,
+    pub backdrop: Backdrop,
+    /// OS rounded corners (Windows 11 `DWMWA_WINDOW_CORNER_PREFERENCE`).
+    pub rounded_corners: bool,
+}
+
+impl Default for StyleOpts {
+    fn default() -> Self {
+        Self {
+            no_activate: true,
+            tool_window: true,
+            always_on_top: true,
+            backdrop: Backdrop::Acrylic,
+            rounded_corners: true,
+        }
+    }
+}
+
+/// Which monitor [`place_top_center`] uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorChoice {
+    /// The primary monitor (hotkey).
+    #[default]
+    Primary,
+    /// The monitor under the mouse cursor (drag mode).
+    UnderCursor,
+    /// The monitor containing this physical screen point.
+    ContainingPoint(Point),
+}
+
+/// An RGBA8 image (row-major, no padding).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Image {
+    /// Checks that `rgba.len() == width * height * 4`.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
+        let want = width as usize * height as usize * 4;
+        if rgba.len() != want {
+            return Err(PlatformError::InvalidArgument(format!(
+                "image buffer is {} bytes, expected {want} for {width}x{height}",
+                rgba.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Image({}x{})", self.width, self.height)
+    }
+}
+
+/// What a drag-out carries (SHELF_PLAN 2.2 table: files as a file list, everything else as text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DragPayload {
+    Files(Vec<PathBuf>),
+    Text(String),
+}
+
+/// Result of a drag-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragOutcome {
+    Copied,
+    Moved,
+    Linked,
+    /// Dropped nowhere or cancelled with Esc.
+    Cancelled,
+}
+
+/// What is being dragged in. Built without reading large data eagerly: on enter/over it may only
+/// list `formats` and file paths; text and URL are filled in at least on drop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncomingDrag {
+    pub files: Vec<PathBuf>,
+    pub text: Option<String>,
+    pub url: Option<String>,
+    /// A bitmap format (CF_DIB / PNG) is available.
+    pub has_image: bool,
+    /// Clipboard format names offered by the source, for diagnostics.
+    pub formats: Vec<String>,
+}
+
+impl IncomingDrag {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.text.is_none() && self.url.is_none() && !self.has_image
+    }
+}
+
+/// Receives drag-in events for a window registered with [`register_drop_target`]. Positions are
+/// window-relative physical pixels. Called on the UI thread.
+pub trait DropSink: Send + Sync {
+    fn on_enter(&self, p: IncomingDrag);
+    fn on_over(&self, pos: Point);
+    fn on_leave(&self);
+    fn on_drop(&self, p: IncomingDrag, pos: Point);
+}
+
+/// Keeps a drop target registered; revokes it on drop.
+#[must_use = "the drop target is revoked when the guard is dropped"]
+pub struct DropGuard {
+    _inner: imp::DropGuardInner,
+}
+
+/// A thin always-present drop-target strip at a screen edge; destroyed on drop.
+#[must_use = "the hot zone is destroyed when dropped"]
+pub struct HotZone {
+    _inner: imp::HotZoneInner,
+}
+
+/// Keeps a global hotkey registered; unregisters on drop.
+#[must_use = "the hotkey is unregistered when the guard is dropped"]
+pub struct HotkeyGuard {
+    _inner: imp::HotkeyGuardInner,
+}
+
+/// Keeps the clipboard listener alive; stops it on drop.
+#[must_use = "the clipboard watcher stops when the guard is dropped"]
+pub struct ClipGuard {
+    _inner: imp::ClipGuardInner,
+}
+
+/// One clipboard change, as captured by [`watch_clipboard`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardSnapshot {
+    /// OS clipboard sequence number (monotonic per session).
+    pub sequence: u32,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub files: Vec<PathBuf>,
+    pub image: Option<Image>,
+    /// The foreground app when the change happened.
+    pub source: Option<SourceApp>,
+    /// The producer asked not to be recorded (e.g. Windows
+    /// `ExcludeClipboardContentFromMonitorProcessing` or `CanIncludeInClipboardHistory = 0`).
+    /// Capture code must drop such snapshots; the content fields are left empty.
+    pub excluded: bool,
+}
+
+/// Style the shelf window: no activation, tool window, topmost, OS backdrop, rounded corners.
+pub fn apply_shelf_window_style(h: &ShelfWindowHandle, opts: StyleOpts) -> Result<()> {
+    imp::apply_shelf_window_style(h, opts)
+}
+
+/// Move/resize the window to the top-center of the chosen monitor's work area (DPI-aware;
+/// `size` is in logical pixels). See [`top_center_rect`].
+pub fn place_top_center(h: &ShelfWindowHandle, size: Size, monitor: MonitorChoice) -> Result<()> {
+    imp::place_top_center(h, size, monitor)
+}
+
+/// Start a native drag-out from the shelf window. Blocks until the drop completes or is cancelled.
+pub fn start_drag(
+    h: &ShelfWindowHandle,
+    p: DragPayload,
+    preview: Option<Image>,
+) -> Result<DragOutcome> {
+    imp::start_drag(h, p, preview)
+}
+
+/// Register the window as an OS drop target.
+pub fn register_drop_target(h: &ShelfWindowHandle, sink: Arc<dyn DropSink>) -> Result<DropGuard> {
+    imp::register_drop_target(h, sink).map(|i| DropGuard { _inner: i })
+}
+
+/// Create the hot-zone strip; `on_drag_enter` fires when a drag enters it.
+pub fn create_hot_zone(
+    edge: Edge,
+    thickness_px: u32,
+    on_drag_enter: Box<dyn Fn() + Send>,
+) -> Result<HotZone> {
+    imp::create_hot_zone(edge, thickness_px, on_drag_enter).map(|i| HotZone { _inner: i })
+}
+
+/// Register a global hotkey such as `"Ctrl+Shift+V"` (see [`parse_hotkey`]).
+pub fn register_global_hotkey(spec: &str, cb: Box<dyn Fn() + Send>) -> Result<HotkeyGuard> {
+    let spec = parse_hotkey(spec)?;
+    imp::register_global_hotkey(&spec, cb).map(|i| HotkeyGuard { _inner: i })
+}
+
+/// OS thumbnail for a file (images and video first frames), at most `max` pixels on the long side.
+pub fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
+    if max == 0 {
+        return Err(PlatformError::InvalidArgument(
+            "thumbnail size must be > 0".into(),
+        ));
+    }
+    imp::shell_thumbnail(path, max)
+}
+
+/// Call `cb` on every clipboard change until the guard is dropped.
+pub fn watch_clipboard(cb: Box<dyn Fn(ClipboardSnapshot) + Send>) -> Result<ClipGuard> {
+    imp::watch_clipboard(cb).map(|i| ClipGuard { _inner: i })
+}
+
+/// The app that currently has the foreground window, for "source app" on clips.
+pub fn foreground_app() -> Option<SourceApp> {
+    imp::foreground_app()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroIsize;
+
+    #[test]
+    fn image_size_checked() {
+        assert!(Image::new(2, 2, vec![0; 16]).is_ok());
+        assert!(matches!(
+            Image::new(2, 2, vec![0; 15]),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            format!("{:?}", Image::new(1, 1, vec![0; 4]).unwrap()),
+            "Image(1x1)"
+        );
+    }
+
+    #[test]
+    fn window_handle_hwnd() {
+        let raw = RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(
+            NonZeroIsize::new(42).unwrap(),
+        ));
+        let h = ShelfWindowHandle::new(raw);
+        assert_eq!(h.hwnd(), Some(42));
+        assert_eq!(h.raw(), raw);
+    }
+
+    #[test]
+    fn defaults() {
+        let s = StyleOpts::default();
+        assert!(s.no_activate && s.tool_window && s.always_on_top && s.rounded_corners);
+        assert_eq!(MonitorChoice::default(), MonitorChoice::Primary);
+        assert!(IncomingDrag::default().is_empty());
+    }
+
+    #[test]
+    fn unimplemented_calls_error_cleanly() {
+        let raw = RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(
+            NonZeroIsize::new(1).unwrap(),
+        ));
+        let h = ShelfWindowHandle::new(raw);
+        assert!(apply_shelf_window_style(&h, StyleOpts::default()).is_err());
+        assert!(register_global_hotkey("not a hotkey", Box::new(|| {})).is_err());
+        assert!(matches!(
+            shell_thumbnail(Path::new("x"), 0),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+    }
+}

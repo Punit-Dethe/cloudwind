@@ -1,0 +1,17 @@
+// Placeholder shelf window (WP-A). WP-E replaces this with the real design.
+
+export component ShelfWindow inherits Window {
+    in property <int> item-count: 0;
+    title: "Cloudwind Shelf";
+    preferred-width: 800px;
+    preferred-height: 240px;
+    background: #101010;
+
+    Text {
+        text: "Cloudwind shelf: " + root.item-count + " items";
+        color: #f0f0f0;
+        font-size: 16px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

@@ -1,0 +1,1126 @@
+//! In-memory fakes for UI work and tests (cargo feature `fake`).
+//!
+//! - [`FakeStore`]: a thread-safe in-memory [`ItemStore`] with a real `subscribe()` channel. It is
+//!   also the reference implementation of the store contract (the SQLite store must behave the same).
+//! - [`FakeShelfApi`]: a [`ShelfApi`] with ~30 sample items covering every [`Kind`] and both lanes,
+//!   4 categories (Prompts, Colors, Assets, Inspirations) and 2 devices. File payloads point at
+//!   paths that do not exist; the UI must cope with that (it shows placeholders).
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc, Mutex, MutexGuard,
+    },
+};
+
+use crate::{
+    api::{
+        Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
+        TrustedDevice,
+    },
+    dedupe::find_duplicate,
+    error::{Result, ShelfError},
+    model::{Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, SourceApp},
+    retention::{items_to_expire, quick_send_expires_at, RetentionPolicy},
+    store::{Counts, ItemStore, Query, ShelfEvent},
+};
+
+#[derive(Default)]
+struct State {
+    items: Vec<Item>,
+    categories: Vec<Category>,
+    subscribers: Vec<Sender<ShelfEvent>>,
+    next_id: u64,
+}
+
+impl State {
+    fn emit(&mut self, ev: ShelfEvent) {
+        self.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+    }
+
+    fn find_mut(&mut self, id: &ItemId) -> Result<&mut Item> {
+        self.items
+            .iter_mut()
+            .find(|it| &it.id == id)
+            .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))
+    }
+
+    fn check_category(&self, c: &Option<CategoryId>) -> Result<()> {
+        match c {
+            Some(c) if !self.categories.iter().any(|k| &k.id == c) => {
+                Err(ShelfError::CategoryNotFound(c.0.clone()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Thread-safe in-memory [`ItemStore`].
+#[derive(Default)]
+pub struct FakeStore {
+    state: Mutex<State>,
+}
+
+impl FakeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A panic in another test thread must not poison every later call.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Number of stored items.
+    pub fn len(&self) -> usize {
+        self.lock().items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Replace an item's link preview (no `ItemStore` method exists for this yet; WP-J adds one).
+    pub fn set_link_meta(&self, id: &ItemId, meta: Option<LinkMeta>) -> Result<()> {
+        let mut st = self.lock();
+        st.find_mut(id)?.link_meta = meta;
+        st.emit(ShelfEvent::Changed(id.clone()));
+        Ok(())
+    }
+}
+
+fn sort_newest_first(v: &mut [Item]) {
+    v.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
+
+impl ItemStore for FakeStore {
+    fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item> {
+        let st = self.lock();
+        let mut v: Vec<Item> = st
+            .items
+            .iter()
+            .filter(|it| q.matches(it))
+            .cloned()
+            .collect();
+        sort_newest_first(&mut v);
+        v.into_iter().skip(offset).take(limit).collect()
+    }
+
+    fn counts(&self) -> Counts {
+        let st = self.lock();
+        Counts::compute(&st.items, &st.categories)
+    }
+
+    fn get(&self, id: &ItemId) -> Option<Item> {
+        self.lock().items.iter().find(|it| &it.id == id).cloned()
+    }
+
+    fn insert(&self, item: NewItem) -> Result<Item> {
+        let mut st = self.lock();
+        st.check_category(&item.category)?;
+        if let Some(dup) = find_duplicate(&item, &st.items) {
+            return Ok(dup.clone());
+        }
+        st.next_id += 1;
+        let id = ItemId(format!("fake-{:04}", st.next_id));
+        let stored = Item::from_new(id.clone(), item);
+        st.items.push(stored.clone());
+        st.emit(ShelfEvent::Added(id));
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(stored)
+    }
+
+    fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()> {
+        let mut st = self.lock();
+        st.check_category(&c)?;
+        st.find_mut(id)?.category = c;
+        st.emit(ShelfEvent::Changed(id.clone()));
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
+    fn set_favorite(&self, id: &ItemId, fav: bool) -> Result<()> {
+        let mut st = self.lock();
+        st.find_mut(id)?.favorite = fav;
+        st.emit(ShelfEvent::Changed(id.clone()));
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
+    fn delete(&self, id: &ItemId) -> Result<()> {
+        let mut st = self.lock();
+        let before = st.items.len();
+        st.items.retain(|it| &it.id != id);
+        if st.items.len() == before {
+            return Err(ShelfError::ItemNotFound(id.0.clone()));
+        }
+        st.emit(ShelfEvent::Removed(id.clone()));
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
+    fn categories(&self) -> Vec<Category> {
+        let mut v = self.lock().categories.clone();
+        v.sort_by(|a, b| {
+            a.position
+                .cmp(&b.position)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        v
+    }
+
+    fn upsert_category(&self, c: Category) -> Result<()> {
+        if c.name.trim().is_empty() {
+            return Err(ShelfError::InvalidInput("category name is empty".into()));
+        }
+        let mut st = self.lock();
+        match st.categories.iter_mut().find(|k| k.id == c.id) {
+            Some(k) => *k = c,
+            None => st.categories.push(c),
+        }
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
+    fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize {
+        let mut st = self.lock();
+        let gone = items_to_expire(&st.items, now, policy);
+        if gone.is_empty() {
+            return 0;
+        }
+        st.items.retain(|it| !gone.contains(&it.id));
+        for id in &gone {
+            st.emit(ShelfEvent::Removed(id.clone()));
+        }
+        st.emit(ShelfEvent::CountsChanged);
+        gone.len()
+    }
+
+    fn subscribe(&self) -> Receiver<ShelfEvent> {
+        let (tx, rx) = channel();
+        self.lock().subscribers.push(tx);
+        rx
+    }
+}
+
+/// A call recorded by [`FakeShelfApi`] for the side-effect methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeCall {
+    Open(ItemId),
+    Reveal(ItemId),
+    CopyToClipboard(ItemId),
+    Send(DeviceId, Vec<ItemId>),
+}
+
+struct FakeSend {
+    bytes_total: u64,
+    items_total: u32,
+    /// Advances by one on every `send_progress` call: 0..=4 (4 = done).
+    step: u64,
+}
+
+/// [`ShelfApi`] backed by a [`FakeStore`] full of sample data.
+pub struct FakeShelfApi {
+    store: Arc<FakeStore>,
+    devices: Mutex<Vec<Device>>,
+    settings: Mutex<ShelfSettings>,
+    sends: Mutex<HashMap<String, FakeSend>>,
+    calls: Mutex<Vec<FakeCall>>,
+}
+
+impl Default for FakeShelfApi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeShelfApi {
+    /// Sample data relative to the current time.
+    pub fn new() -> Self {
+        Self::with_now(crate::now_secs())
+    }
+
+    /// Sample data relative to `now` (deterministic, for screenshots and tests).
+    pub fn with_now(now: u64) -> Self {
+        let store = Arc::new(FakeStore::new());
+        seed(&store, now);
+        Self::with_store(store, sample_devices())
+    }
+
+    /// Wrap an existing store (e.g. an empty one for empty-state screenshots).
+    pub fn with_store(store: Arc<FakeStore>, devices: Vec<Device>) -> Self {
+        let settings = ShelfSettings {
+            trusted_devices: devices
+                .iter()
+                .filter(|d| d.trusted)
+                .map(|d| TrustedDevice {
+                    id: d.id.clone(),
+                    alias: d.alias.clone(),
+                })
+                .collect(),
+            ..ShelfSettings::default()
+        };
+        Self {
+            store,
+            devices: Mutex::new(devices),
+            settings: Mutex::new(settings),
+            sends: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The concrete store (for test setup).
+    pub fn fake_store(&self) -> Arc<FakeStore> {
+        self.store.clone()
+    }
+
+    /// Side-effect calls made so far.
+    pub fn calls(&self) -> Vec<FakeCall> {
+        lock(&self.calls).clone()
+    }
+
+    pub fn set_settings(&self, s: ShelfSettings) {
+        *lock(&self.settings) = s;
+    }
+
+    /// Replace the device list. Subscribers of the store are not notified (the real agent emits
+    /// `DevicesChanged` through its own channel).
+    pub fn set_devices(&self, d: Vec<Device>) {
+        *lock(&self.devices) = d;
+    }
+
+    fn record(&self, c: FakeCall) {
+        lock(&self.calls).push(c);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl ShelfApi for FakeShelfApi {
+    fn store(&self) -> Arc<dyn ItemStore> {
+        self.store.clone()
+    }
+
+    fn devices(&self) -> Vec<Device> {
+        lock(&self.devices).clone()
+    }
+
+    fn send_to_device(&self, dev: &DeviceId, items: &[ItemId]) -> Result<SendHandle> {
+        if !lock(&self.devices).iter().any(|d| &d.id == dev && d.online) {
+            return Err(ShelfError::DeviceNotFound(dev.0.clone()));
+        }
+        if items.is_empty() {
+            return Err(ShelfError::InvalidInput("nothing to send".into()));
+        }
+        let mut bytes_total = 0;
+        for id in items {
+            let it = self
+                .store
+                .get(id)
+                .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
+            bytes_total += it.payload.size();
+        }
+        self.record(FakeCall::Send(dev.clone(), items.to_vec()));
+        let mut sends = lock(&self.sends);
+        let h = SendHandle(format!("send-{}", sends.len() + 1));
+        sends.insert(
+            h.0.clone(),
+            FakeSend {
+                bytes_total,
+                items_total: items.len() as u32,
+                step: 0,
+            },
+        );
+        Ok(h)
+    }
+
+    fn send_progress(&self, h: &SendHandle) -> SendProgress {
+        let mut sends = lock(&self.sends);
+        let Some(s) = sends.get_mut(&h.0) else {
+            return SendProgress {
+                state: SendState::Failed("unknown transfer".into()),
+                bytes_sent: 0,
+                bytes_total: 0,
+                items_done: 0,
+                items_total: 0,
+            };
+        };
+        let step = s.step.min(4);
+        s.step += 1;
+        let state = match step {
+            0 => SendState::AwaitingAccept,
+            1..=3 => SendState::Sending,
+            _ => SendState::Done,
+        };
+        let frac = |n: u64| n * step / 4;
+        SendProgress {
+            state,
+            bytes_sent: frac(s.bytes_total),
+            bytes_total: s.bytes_total,
+            items_done: frac(s.items_total as u64) as u32,
+            items_total: s.items_total,
+        }
+    }
+
+    fn settings(&self) -> ShelfSettings {
+        lock(&self.settings).clone()
+    }
+
+    fn open(&self, id: &ItemId) {
+        self.record(FakeCall::Open(id.clone()));
+    }
+
+    fn reveal(&self, id: &ItemId) {
+        self.record(FakeCall::Reveal(id.clone()));
+    }
+
+    fn copy_to_clipboard(&self, id: &ItemId) {
+        self.record(FakeCall::CopyToClipboard(id.clone()));
+    }
+}
+
+/// The two sample devices: an online, trusted phone and an offline laptop.
+pub fn sample_devices() -> Vec<Device> {
+    vec![
+        Device {
+            id: DeviceId("fp-pixel-8".into()),
+            alias: "Pixel 8".into(),
+            device_type: DeviceType::Mobile,
+            model: Some("Google Pixel 8".into()),
+            online: true,
+            trusted: true,
+        },
+        Device {
+            id: DeviceId("fp-work-laptop".into()),
+            alias: "Work Laptop".into(),
+            device_type: DeviceType::Desktop,
+            model: Some("ThinkPad X1".into()),
+            online: false,
+            trusted: false,
+        },
+    ]
+}
+
+/// Ids of the sample categories.
+pub const CAT_PROMPTS: &str = "cat-prompts";
+pub const CAT_COLORS: &str = "cat-colors";
+pub const CAT_ASSETS: &str = "cat-assets";
+pub const CAT_INSPIRATIONS: &str = "cat-inspirations";
+
+fn app(name: &str) -> Option<SourceApp> {
+    Some(SourceApp {
+        name: name.into(),
+        icon_png: None,
+    })
+}
+
+fn sample_dir() -> PathBuf {
+    PathBuf::from(if cfg!(windows) {
+        r"C:\CloudwindFake"
+    } else {
+        "/nonexistent/cloudwind-fake"
+    })
+}
+
+/// Fill `store` with the sample categories and ~30 items relative to `now`.
+pub fn seed(store: &FakeStore, now: u64) {
+    for (i, (id, name)) in [
+        (CAT_PROMPTS, "Prompts"),
+        (CAT_COLORS, "Colors"),
+        (CAT_ASSETS, "Assets"),
+        (CAT_INSPIRATIONS, "Inspirations"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .upsert_category(Category {
+                id: id.into(),
+                name: name.into(),
+                position: i as u32,
+            })
+            .expect("seed category");
+    }
+
+    let policy = RetentionPolicy::default();
+    let min = 60;
+    let hour = 3600;
+    let day = 86_400;
+    let dir = sample_dir();
+    let phone = || Origin::device("Pixel 8");
+    let quick = |at: u64| Some(quick_send_expires_at(at, &policy));
+    let cat = |c: &str| Some(CategoryId(c.into()));
+
+    // (offset seconds ago, item, link title) — offsets are distinct so dedupe never triggers.
+    let mut samples: Vec<(NewItem, Option<&str>)> = Vec::new();
+    let mut file = |ago: u64, lane: Lane, name: &str, size: u64, mime: &str, origin: Origin| {
+        let at = now - ago;
+        let n = NewItem::from_file(lane, dir.join(name), size, mime, None, origin, at);
+        let n = if lane == Lane::QuickSend {
+            n.expiring_at(quick(at))
+        } else {
+            n
+        };
+        samples.push((n, None));
+    };
+    // Quick Send lane: files from the phone.
+    file(
+        2 * min,
+        Lane::QuickSend,
+        "IMG_20261203_101500.jpg",
+        3_670_016,
+        "image/jpeg",
+        phone(),
+    );
+    file(
+        23 * min,
+        Lane::QuickSend,
+        "PXL_20261203_093012.mp4",
+        48_234_496,
+        "video/mp4",
+        phone(),
+    );
+    file(
+        hour,
+        Lane::QuickSend,
+        "Boarding pass.pdf",
+        182_400,
+        "application/pdf",
+        phone(),
+    );
+    file(
+        3 * hour,
+        Lane::QuickSend,
+        "Screenshot_20261203.png",
+        912_384,
+        "image/png",
+        phone(),
+    );
+    file(
+        5 * hour,
+        Lane::QuickSend,
+        "Recording 14.m4a",
+        2_301_000,
+        "audio/mp4",
+        phone(),
+    );
+    file(
+        20 * hour,
+        Lane::QuickSend,
+        "notes-export.zip",
+        15_728_640,
+        "application/zip",
+        phone(),
+    );
+    // Clipboard lane: images / files copied on the PC.
+    file(
+        9 * min,
+        Lane::Clipboard,
+        "clip-2026-12-03-1014.png",
+        524_288,
+        "image/png",
+        Origin::pc(app("Snipping Tool")),
+    );
+    file(
+        2 * day,
+        Lane::Clipboard,
+        "moodboard-ref.webp",
+        1_048_576,
+        "image/webp",
+        Origin::pc(app("Firefox")),
+    );
+    file(
+        3 * day,
+        Lane::Clipboard,
+        "Q4 report.xlsx",
+        88_064,
+        "",
+        Origin::pc(app("File Explorer")),
+    );
+    file(
+        4 * day,
+        Lane::Clipboard,
+        "demo.mov",
+        104_857_600,
+        "",
+        Origin::pc(app("File Explorer")),
+    );
+
+    let mut text = |ago: u64, lane: Lane, s: &str, origin: Origin, title: Option<&'static str>| {
+        let at = now - ago;
+        let n = NewItem::from_text(lane, s, origin, at);
+        let n = if lane == Lane::QuickSend {
+            n.expiring_at(quick(at))
+        } else {
+            n
+        };
+        samples.push((n, title));
+    };
+    // Quick Send lane: text / link / color from the phone.
+    text(
+        7 * min,
+        Lane::QuickSend,
+        "Wi-Fi password for the guest network is on the fridge",
+        phone(),
+        None,
+    );
+    text(
+        40 * min,
+        Lane::QuickSend,
+        "https://www.rust-lang.org/learn",
+        phone(),
+        Some("Learn Rust"),
+    );
+    text(2 * hour, Lane::QuickSend, "#FF6B35", phone(), None);
+    // Clipboard lane: text.
+    text(
+        min,
+        Lane::Clipboard,
+        "cargo test --workspace",
+        Origin::pc(app("Windows Terminal")),
+        None,
+    );
+    text(
+        15 * min,
+        Lane::Clipboard,
+        "Meeting moved to Thursday 3pm, same room.",
+        Origin::pc(app("Outlook")),
+        None,
+    );
+    text(50 * min, Lane::Clipboard, "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris.", Origin::pc(app("Notepad")), None);
+    text(
+        4 * hour,
+        Lane::Clipboard,
+        "fn main() {\n    println!(\"hello\");\n}",
+        Origin::pc(app("Visual Studio Code")),
+        None,
+    );
+    text(
+        day,
+        Lane::Clipboard,
+        "Thanks! I'll take a look tomorrow morning.",
+        Origin::pc(app("Slack")),
+        None,
+    );
+    // Clipboard lane: links.
+    text(
+        30 * min,
+        Lane::Clipboard,
+        "https://slint.dev/docs",
+        Origin::pc(app("Microsoft Edge")),
+        Some("Slint Documentation"),
+    );
+    text(
+        6 * hour,
+        Lane::Clipboard,
+        "https://github.com/localsend/protocol",
+        Origin::pc(app("Firefox")),
+        Some("localsend/protocol"),
+    );
+    text(
+        2 * day,
+        Lane::Clipboard,
+        "https://en.wikipedia.org/wiki/Cloud",
+        Origin::pc(app("Firefox")),
+        None,
+    );
+    // Clipboard lane: colors.
+    text(
+        12 * min,
+        Lane::Clipboard,
+        "#0080ff",
+        Origin::pc(app("Figma")),
+        None,
+    );
+    text(
+        3 * hour,
+        Lane::Clipboard,
+        "#1E1E1E",
+        Origin::pc(app("Figma")),
+        None,
+    );
+    text(
+        8 * hour,
+        Lane::Clipboard,
+        "#22C55E80",
+        Origin::pc(app("Figma")),
+        None,
+    );
+    // Categorized / favorite items (permanent).
+    samples.push((
+        NewItem::from_text(
+            Lane::Clipboard,
+            "You are a senior Rust reviewer. Point out bugs first, style last.",
+            Origin::pc(app("Notepad")),
+            now - 5 * day,
+        )
+        .in_category(cat(CAT_PROMPTS))
+        .favorited(true),
+        None,
+    ));
+    samples.push((
+        NewItem::from_text(
+            Lane::Clipboard,
+            "Summarize the following text in three bullet points:",
+            Origin::pc(app("Notepad")),
+            now - 6 * day,
+        )
+        .in_category(cat(CAT_PROMPTS)),
+        None,
+    ));
+    samples.push((
+        NewItem::from_text(
+            Lane::Clipboard,
+            "#7C3AED",
+            Origin::pc(app("Figma")),
+            now - 7 * day,
+        )
+        .in_category(cat(CAT_COLORS)),
+        None,
+    ));
+    samples.push((
+        NewItem::from_text(
+            Lane::Clipboard,
+            "#F5F5F4",
+            Origin::pc(app("Figma")),
+            now - 8 * day,
+        )
+        .in_category(cat(CAT_COLORS)),
+        None,
+    ));
+    samples.push((
+        NewItem::from_file(
+            Lane::QuickSend,
+            dir.join("logo-dark.svg"),
+            4_096,
+            "image/svg+xml",
+            None,
+            phone(),
+            now - 9 * day,
+        )
+        .in_category(cat(CAT_ASSETS)),
+        None,
+    ));
+    samples.push((
+        NewItem::from_file(
+            Lane::Clipboard,
+            dir.join("hero-banner.png"),
+            2_097_152,
+            "image/png",
+            None,
+            Origin::pc(app("Photoshop")),
+            now - 10 * day,
+        )
+        .in_category(cat(CAT_ASSETS)),
+        None,
+    ));
+    samples.push((
+        NewItem::from_text(
+            Lane::Clipboard,
+            "https://www.awwwards.com/",
+            Origin::pc(app("Microsoft Edge")),
+            now - 11 * day,
+        )
+        .in_category(cat(CAT_INSPIRATIONS))
+        .favorited(true),
+        Some("Awwwards - Website Awards"),
+    ));
+    samples.push((
+        NewItem::from_file(
+            Lane::Clipboard,
+            dir.join("inspo-landscape.jpg"),
+            3_145_728,
+            "image/jpeg",
+            None,
+            Origin::pc(app("Pinterest")),
+            now - 12 * day,
+        )
+        .in_category(cat(CAT_INSPIRATIONS)),
+        None,
+    ));
+    samples.push((
+        NewItem::from_text(
+            Lane::QuickSend,
+            "Address: 221B Baker Street, London",
+            phone(),
+            now - 13 * day,
+        )
+        .favorited(true),
+        None,
+    ));
+
+    for (n, title) in samples {
+        let item = store.insert(n).expect("seed item");
+        if let Some(t) = title {
+            let meta = LinkMeta {
+                title: Some(t.into()),
+                image: None,
+                fetched_at: now,
+            };
+            store
+                .set_link_meta(&item.id, Some(meta))
+                .expect("seed link meta");
+        }
+    }
+    debug_assert!(Kind::ALL
+        .iter()
+        .all(|k| store.lock().items.iter().any(|it| it.kind == *k)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::TryRecvError;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn drain(rx: &Receiver<ShelfEvent>) -> Vec<ShelfEvent> {
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn sample_data_covers_everything() {
+        let api = FakeShelfApi::with_now(NOW);
+        let store = api.store();
+        let all = store.list(&Query::All, usize::MAX, 0);
+        assert!((28..=40).contains(&all.len()), "{}", all.len());
+        for k in Kind::ALL {
+            assert!(all.iter().any(|it| it.kind == k), "missing {k:?}");
+        }
+        for lane in [Lane::QuickSend, Lane::Clipboard] {
+            assert!(
+                all.iter().filter(|it| it.lane == lane).count() >= 5,
+                "{lane:?}"
+            );
+        }
+        let names: Vec<String> = store.categories().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["Prompts", "Colors", "Assets", "Inspirations"]);
+        let counts = store.counts();
+        assert_eq!(counts.all as usize, all.len());
+        assert!(counts.favorites >= 3);
+        assert!(counts.by_category.values().all(|n| *n >= 2));
+        assert_eq!(api.devices().len(), 2);
+        assert_eq!(api.settings().trusted_devices.len(), 1);
+        // Nothing in the sample set is already expired.
+        assert_eq!(store.sweep(NOW, &RetentionPolicy::default()), 0);
+        // Link titles were attached.
+        assert!(all
+            .iter()
+            .any(|it| it.link_meta.as_ref().is_some_and(|m| m.title.is_some())));
+    }
+
+    #[test]
+    fn insert_list_get_query_search() {
+        let s = FakeStore::new();
+        s.upsert_category(Category {
+            id: "p".into(),
+            name: "Prompts".into(),
+            position: 0,
+        })
+        .unwrap();
+        let a = s
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "alpha text",
+                Origin::pc(None),
+                10,
+            ))
+            .unwrap();
+        let b = s
+            .insert(NewItem::from_text(
+                Lane::QuickSend,
+                "#abc",
+                Origin::device("Pixel"),
+                20,
+            ))
+            .unwrap();
+        let c = s
+            .insert(
+                NewItem::from_text(Lane::Clipboard, "beta", Origin::pc(None), 30)
+                    .in_category(Some("p".into())),
+            )
+            .unwrap();
+        assert_eq!(s.get(&a.id), Some(a.clone()));
+        assert_eq!(s.get(&ItemId("nope".into())), None);
+        let ids = |q: Query, limit, off| {
+            s.list(&q, limit, off)
+                .into_iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(Query::All, 10, 0),
+            vec![c.id.clone(), b.id.clone(), a.id.clone()]
+        );
+        assert_eq!(ids(Query::All, 1, 1), vec![b.id.clone()]);
+        assert_eq!(ids(Query::All, 10, 5), Vec::<ItemId>::new());
+        assert_eq!(
+            ids(Query::Lane(Lane::Clipboard), 10, 0),
+            vec![c.id.clone(), a.id.clone()]
+        );
+        assert_eq!(ids(Query::Category("p".into()), 10, 0), vec![c.id.clone()]);
+        assert_eq!(
+            ids(Query::Search("ALPHA".into()), 10, 0),
+            vec![a.id.clone()]
+        );
+        assert_eq!(
+            ids(Query::Search("#aabbcc".into()), 10, 0),
+            vec![b.id.clone()]
+        );
+        assert_eq!(
+            ids(Query::Search("pixel".into()), 10, 0),
+            vec![b.id.clone()]
+        );
+        s.set_favorite(&a.id, true).unwrap();
+        assert_eq!(ids(Query::Favorites, 10, 0), vec![a.id.clone()]);
+        let counts = s.counts();
+        assert_eq!(
+            (
+                counts.all,
+                counts.clipboard,
+                counts.quick_send,
+                counts.favorites
+            ),
+            (3, 2, 1, 1)
+        );
+        assert_eq!(counts.category(&"p".into()), 1);
+    }
+
+    #[test]
+    fn errors() {
+        let s = FakeStore::new();
+        let a = s
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "x",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+        let missing = ItemId("missing".into());
+        assert!(matches!(
+            s.delete(&missing),
+            Err(ShelfError::ItemNotFound(_))
+        ));
+        assert!(matches!(
+            s.set_favorite(&missing, true),
+            Err(ShelfError::ItemNotFound(_))
+        ));
+        assert!(matches!(
+            s.set_category(&a.id, Some("nope".into())),
+            Err(ShelfError::CategoryNotFound(_))
+        ));
+        assert!(matches!(
+            s.insert(
+                NewItem::from_text(Lane::Clipboard, "y", Origin::pc(None), 1)
+                    .in_category(Some("nope".into()))
+            ),
+            Err(ShelfError::CategoryNotFound(_))
+        ));
+        assert!(matches!(
+            s.upsert_category(Category {
+                id: "c".into(),
+                name: " ".into(),
+                position: 0
+            }),
+            Err(ShelfError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn dedupe_on_insert() {
+        let s = FakeStore::new();
+        let rx = s.subscribe();
+        let a = s
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "same",
+                Origin::pc(None),
+                100,
+            ))
+            .unwrap();
+        drain(&rx);
+        let again = s
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "same",
+                Origin::pc(None),
+                102,
+            ))
+            .unwrap();
+        assert_eq!(again.id, a.id);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        let later = s
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "same",
+                Origin::pc(None),
+                103,
+            ))
+            .unwrap();
+        assert_ne!(later.id, a.id);
+        assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn subscribe_events() {
+        let s = FakeStore::new();
+        let rx = s.subscribe();
+        let rx2 = s.subscribe();
+        s.upsert_category(Category {
+            id: "p".into(),
+            name: "P".into(),
+            position: 0,
+        })
+        .unwrap();
+        let a = s
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "x",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+        s.set_favorite(&a.id, true).unwrap();
+        s.set_category(&a.id, Some("p".into())).unwrap();
+        s.delete(&a.id).unwrap();
+        let expected = vec![
+            ShelfEvent::CountsChanged,
+            ShelfEvent::Added(a.id.clone()),
+            ShelfEvent::CountsChanged,
+            ShelfEvent::Changed(a.id.clone()),
+            ShelfEvent::CountsChanged,
+            ShelfEvent::Changed(a.id.clone()),
+            ShelfEvent::CountsChanged,
+            ShelfEvent::Removed(a.id.clone()),
+            ShelfEvent::CountsChanged,
+        ];
+        assert_eq!(drain(&rx), expected);
+        drop(rx2); // a dropped receiver is forgotten, not an error
+        s.insert(NewItem::from_text(
+            Lane::Clipboard,
+            "y",
+            Origin::pc(None),
+            1,
+        ))
+        .unwrap();
+        assert_eq!(drain(&rx).len(), 2);
+        assert_eq!(s.lock().subscribers.len(), 1);
+    }
+
+    #[test]
+    fn subscribe_across_threads() {
+        let s = Arc::new(FakeStore::new());
+        let rx = s.subscribe();
+        let s2 = s.clone();
+        std::thread::spawn(move || {
+            s2.insert(NewItem::from_text(
+                Lane::Clipboard,
+                "t",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(rx.recv().unwrap(), ShelfEvent::Added(_)));
+    }
+
+    #[test]
+    fn sweep_uses_retention_rules() {
+        let s = FakeStore::new();
+        let p = RetentionPolicy {
+            clipboard_max_items: 2,
+            ..RetentionPolicy::default()
+        };
+        let q = s
+            .insert(
+                NewItem::from_text(Lane::QuickSend, "q", Origin::device("p"), 0)
+                    .expiring_at(Some(50)),
+            )
+            .unwrap();
+        for i in 0..3 {
+            s.insert(NewItem::from_text(
+                Lane::Clipboard,
+                format!("c{i}"),
+                Origin::pc(None),
+                10 + i * 10,
+            ))
+            .unwrap();
+        }
+        let fav = s
+            .insert(NewItem::from_text(Lane::Clipboard, "fav", Origin::pc(None), 0).favorited(true))
+            .unwrap();
+        let rx = s.subscribe();
+        assert_eq!(s.sweep(100, &p), 2); // expired quick send + the oldest clipboard item
+        assert!(s.get(&q.id).is_none());
+        assert!(s.get(&fav.id).is_some());
+        assert_eq!(s.len(), 3);
+        let ev = drain(&rx);
+        assert_eq!(ev.len(), 3);
+        assert_eq!(ev.last(), Some(&ShelfEvent::CountsChanged));
+        assert_eq!(s.sweep(100, &p), 0);
+        assert!(drain(&rx).is_empty());
+    }
+
+    #[test]
+    fn api_send_and_calls() {
+        let api = FakeShelfApi::with_now(NOW);
+        let items: Vec<ItemId> = api
+            .store()
+            .list(&Query::All, 2, 0)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let phone = DeviceId("fp-pixel-8".into());
+        assert!(matches!(
+            api.send_to_device(&DeviceId("fp-work-laptop".into()), &items),
+            Err(ShelfError::DeviceNotFound(_))
+        ));
+        assert!(matches!(
+            api.send_to_device(&phone, &[]),
+            Err(ShelfError::InvalidInput(_))
+        ));
+        let h = api.send_to_device(&phone, &items).unwrap();
+        let states: Vec<SendState> = (0..6).map(|_| api.send_progress(&h).state).collect();
+        assert_eq!(states[0], SendState::AwaitingAccept);
+        assert_eq!(states[2], SendState::Sending);
+        assert_eq!(states[5], SendState::Done);
+        let p = api.send_progress(&h);
+        assert_eq!((p.bytes_sent, p.items_done), (p.bytes_total, 2));
+        assert!(matches!(
+            api.send_progress(&SendHandle("x".into())).state,
+            SendState::Failed(_)
+        ));
+        api.open(&items[0]);
+        api.reveal(&items[0]);
+        api.copy_to_clipboard(&items[1]);
+        assert_eq!(
+            api.calls(),
+            vec![
+                FakeCall::Send(phone, items.clone()),
+                FakeCall::Open(items[0].clone()),
+                FakeCall::Reveal(items[0].clone()),
+                FakeCall::CopyToClipboard(items[1].clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn api_is_object_safe_and_shareable() {
+        let api: Arc<dyn ShelfApi> = Arc::new(FakeShelfApi::with_now(NOW));
+        let a2 = api.clone();
+        std::thread::spawn(move || assert!(a2.store().counts().all > 0))
+            .join()
+            .unwrap();
+    }
+}

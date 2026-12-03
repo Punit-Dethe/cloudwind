@@ -1,0 +1,31 @@
+[package]
+name = "cloudwind-shelf-ui"
+description = "Cloudwind shelf UI (Slint)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Slint is used under its Royalty-Free license (show `AboutSlint` in the About screen or the Slint
+# badge on the download page). Our own source stays MIT OR Apache-2.0. See docs/SHELF_PLAN.md 3.
+
+[dependencies]
+cloudwind-shelf-core = { path = "../cloudwind-shelf-core" }
+cloudwind-platform = { path = "../cloudwind-platform" }
+anyhow = "1"
+# Renderer choice is provisional: the WP-S1 spike measures software / FemtoVG / Skia and picks
+# one. Until then: winit backend + FemtoVG (GPU, OpenGL) + the software renderer (CPU fallback,
+# also used for headless screenshots). No accessibility / system-tray features (the tray stays
+# on tray-icon for now).
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[dev-dependencies]
+cloudwind-shelf-core = { path = "../cloudwind-shelf-core", features = ["fake"] }

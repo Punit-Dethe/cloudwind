@@ -1,0 +1,16 @@
+[package]
+name = "cloudwind-platform"
+description = "Cloudwind shelf OS bindings: window styling, placement, drag and drop, hot zone, hotkey, thumbnails, clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Only for `SourceApp` (re-exported); shelf-core has no UI or OS code, so no cycle and no weight.
+cloudwind-shelf-core = { path = "../cloudwind-shelf-core" }
+raw-window-handle = "0.6"
+thiserror = "2"
+
+# WP-S1 adds the Win32 bindings it needs here, e.g.
+# [target.'cfg(windows)'.dependencies]
+# windows-sys = { version = "0.61", features = [...] }

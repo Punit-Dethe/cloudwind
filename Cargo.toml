@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/cloudwind-core", "crates/cloudwind-agent"]
+members = [
+    "crates/cloudwind-core",
+    "crates/cloudwind-agent",
+    "crates/cloudwind-shelf-core",
+    "crates/cloudwind-platform",
+    "crates/cloudwind-shelf-ui",
+]
 
 [workspace.package]
 version = "0.1.1"

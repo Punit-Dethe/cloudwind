@@ -1,0 +1,420 @@
+//! The shelf item model.
+
+use std::{fmt, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::kind::{detect_kind, kind_for_file, normalize_hex};
+
+/// What an item is. The card design and the drag-out format follow from this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Image,
+    Video,
+    File,
+    Text,
+    Link,
+    Color,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] = [
+        Kind::Image,
+        Kind::Video,
+        Kind::File,
+        Kind::Text,
+        Kind::Link,
+        Kind::Color,
+    ];
+
+    /// Kinds whose payload is a file on disk (dragged out as a file list).
+    pub fn is_file_backed(self) -> bool {
+        matches!(self, Kind::Image | Kind::Video | Kind::File)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Image => "image",
+            Kind::Video => "video",
+            Kind::File => "file",
+            Kind::Text => "text",
+            Kind::Link => "link",
+            Kind::Color => "color",
+        }
+    }
+}
+
+/// Which life cycle an item follows (see SHELF_PLAN 2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    /// Sent from the phone or another device. Expires by `expires_at` (the Quick Send TTL).
+    QuickSend,
+    /// Copied on this PC ("History"). Keeps the newest N items younger than the max age.
+    Clipboard,
+}
+
+impl Lane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lane::QuickSend => "quick_send",
+            Lane::Clipboard => "clipboard",
+        }
+    }
+}
+
+/// Opaque item identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ItemId(pub String);
+
+/// Opaque category identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CategoryId(pub String);
+
+macro_rules! string_id {
+    ($t:ty) => {
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl From<&str> for $t {
+            fn from(s: &str) -> Self {
+                Self(s.to_owned())
+            }
+        }
+        impl From<String> for $t {
+            fn from(s: String) -> Self {
+                Self(s)
+            }
+        }
+        impl $t {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    };
+}
+string_id!(ItemId);
+string_id!(CategoryId);
+
+/// The content of an item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "lowercase")]
+pub enum Payload {
+    /// A file on disk: [`Kind::Image`], [`Kind::Video`] or [`Kind::File`].
+    File {
+        path: PathBuf,
+        name: String,
+        size: u64,
+        mime: String,
+        /// Lowercase hex SHA-256 when known (used for de-duplication).
+        sha256: Option<String>,
+    },
+    /// [`Kind::Text`].
+    Text(String),
+    /// [`Kind::Link`].
+    Url(String),
+    /// [`Kind::Color`], normalised `#RRGGBB` or `#RRGGBBAA` (uppercase).
+    Hex(String),
+}
+
+impl Payload {
+    /// The string a text-like payload is dragged out / copied as. `None` for files.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Payload::Text(s) | Payload::Url(s) | Payload::Hex(s) => Some(s),
+            Payload::File { .. } => None,
+        }
+    }
+
+    /// File name for file payloads.
+    pub fn file_name(&self) -> Option<&str> {
+        match self {
+            Payload::File { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Size in bytes: the file size, or the UTF-8 length of text payloads.
+    pub fn size(&self) -> u64 {
+        match self {
+            Payload::File { size, .. } => *size,
+            Payload::Text(s) | Payload::Url(s) | Payload::Hex(s) => s.len() as u64,
+        }
+    }
+}
+
+/// The app an item was copied from (clipboard lane).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceApp {
+    pub name: String,
+    /// Small PNG icon (typically 32x32), if one was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png: Option<Vec<u8>>,
+}
+
+/// Where an item came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// `"pc"` for this machine, otherwise the peer's alias (e.g. `"Pixel 8"`).
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<SourceApp>,
+}
+
+impl Origin {
+    pub const THIS_PC: &'static str = "pc";
+
+    /// An item created on this PC, optionally from a known app.
+    pub fn pc(app: Option<SourceApp>) -> Self {
+        Self {
+            device: Self::THIS_PC.to_owned(),
+            app,
+        }
+    }
+
+    /// An item received from a peer device.
+    pub fn device(alias: impl Into<String>) -> Self {
+        Self {
+            device: alias.into(),
+            app: None,
+        }
+    }
+}
+
+/// Link preview data. Only present if the user opted in to link previews (WP-J).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LinkMeta {
+    pub title: Option<String>,
+    /// Cached preview image (`og:image`) on disk.
+    pub image: Option<PathBuf>,
+    /// When the metadata was fetched (Unix seconds).
+    pub fetched_at: u64,
+}
+
+/// A stored shelf item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: ItemId,
+    pub kind: Kind,
+    pub lane: Lane,
+    pub payload: Payload,
+    pub origin: Origin,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// Unix seconds; `None` = permanent.
+    pub expires_at: Option<u64>,
+    pub favorite: bool,
+    pub category: Option<CategoryId>,
+    /// Cached thumbnail file, if any.
+    pub thumb: Option<PathBuf>,
+    /// Title + preview image, only if the user opted in.
+    pub link_meta: Option<LinkMeta>,
+}
+
+impl Item {
+    /// Build a stored item from a [`NewItem`] and an id chosen by the store.
+    pub fn from_new(id: ItemId, n: NewItem) -> Self {
+        Self {
+            id,
+            kind: n.kind,
+            lane: n.lane,
+            payload: n.payload,
+            origin: n.origin,
+            created_at: n.created_at,
+            expires_at: n.expires_at,
+            favorite: n.favorite,
+            category: n.category,
+            thumb: n.thumb,
+            link_meta: None,
+        }
+    }
+
+    /// Favorites and categorized items never expire (SHELF_PLAN 2.2).
+    pub fn is_exempt(&self) -> bool {
+        crate::retention::is_exempt(self)
+    }
+
+    /// When this item will actually expire by TTL: `None` if permanent or exempt.
+    /// (Clipboard items can additionally be evicted by the 500 / 15-day rule.)
+    pub fn effective_expires_at(&self) -> Option<u64> {
+        if self.is_exempt() {
+            None
+        } else {
+            self.expires_at
+        }
+    }
+}
+
+/// What a producer hands to [`crate::ItemStore::insert`]. The store assigns the id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewItem {
+    pub kind: Kind,
+    pub lane: Lane,
+    pub payload: Payload,
+    pub origin: Origin,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub category: Option<CategoryId>,
+    #[serde(default)]
+    pub thumb: Option<PathBuf>,
+}
+
+impl NewItem {
+    /// A text-like item: runs [`detect_kind`] and stores a Link as [`Payload::Url`] (trimmed),
+    /// a Color as normalised [`Payload::Hex`], and anything else as [`Payload::Text`] (verbatim).
+    pub fn from_text(lane: Lane, text: impl Into<String>, origin: Origin, created_at: u64) -> Self {
+        let text = text.into();
+        let kind = detect_kind(&text);
+        let payload = match kind {
+            Kind::Link => Payload::Url(text.trim().to_owned()),
+            Kind::Color => Payload::Hex(normalize_hex(&text).expect("detect_kind said Color")),
+            _ => Payload::Text(text),
+        };
+        Self {
+            kind,
+            lane,
+            payload,
+            origin,
+            created_at,
+            expires_at: None,
+            favorite: false,
+            category: None,
+            thumb: None,
+        }
+    }
+
+    /// A file-backed item; the kind (image/video/file) comes from the MIME type and extension.
+    pub fn from_file(
+        lane: Lane,
+        path: impl Into<PathBuf>,
+        size: u64,
+        mime: impl Into<String>,
+        sha256: Option<String>,
+        origin: Origin,
+        created_at: u64,
+    ) -> Self {
+        let path = path.into();
+        let mime = mime.into();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let kind = kind_for_file(&mime, &name);
+        Self {
+            kind,
+            lane,
+            payload: Payload::File {
+                path,
+                name,
+                size,
+                mime,
+                sha256,
+            },
+            origin,
+            created_at,
+            expires_at: None,
+            favorite: false,
+            category: None,
+            thumb: None,
+        }
+    }
+
+    /// Set `expires_at` (builder style).
+    pub fn expiring_at(mut self, at: Option<u64>) -> Self {
+        self.expires_at = at;
+        self
+    }
+
+    /// Put the item into a category on insert (builder style).
+    pub fn in_category(mut self, c: Option<CategoryId>) -> Self {
+        self.category = c;
+        self
+    }
+
+    /// Mark as favorite (builder style).
+    pub fn favorited(mut self, fav: bool) -> Self {
+        self.favorite = fav;
+        self
+    }
+}
+
+/// A user-created category (e.g. Prompts, Colors). Items in a category are permanent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Category {
+    pub id: CategoryId,
+    pub name: String,
+    /// Sort order of the tab chips (ascending).
+    pub position: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_text_maps_payloads() {
+        let o = Origin::pc(None);
+        let l = NewItem::from_text(Lane::Clipboard, "  https://example.com/a  ", o.clone(), 1);
+        assert_eq!(l.kind, Kind::Link);
+        assert_eq!(l.payload, Payload::Url("https://example.com/a".into()));
+        let c = NewItem::from_text(Lane::Clipboard, " #0080ff ", o.clone(), 1);
+        assert_eq!(c.kind, Kind::Color);
+        assert_eq!(c.payload, Payload::Hex("#0080FF".into()));
+        let t = NewItem::from_text(Lane::Clipboard, "  hello  ", o, 1);
+        assert_eq!(t.payload, Payload::Text("  hello  ".into()));
+    }
+
+    #[test]
+    fn from_file_detects_kind_and_name() {
+        let n = NewItem::from_file(
+            Lane::QuickSend,
+            "/tmp/x/IMG_1.JPG",
+            10,
+            "image/jpeg",
+            None,
+            Origin::device("Pixel"),
+            1,
+        );
+        assert_eq!(n.kind, Kind::Image);
+        assert_eq!(n.payload.file_name(), Some("IMG_1.JPG"));
+        assert_eq!(n.payload.size(), 10);
+        assert!(Kind::Image.is_file_backed() && !Kind::Text.is_file_backed());
+    }
+
+    #[test]
+    fn serde_roundtrip() {
+        let mut item = Item::from_new(
+            ItemId("a".into()),
+            NewItem::from_text(Lane::Clipboard, "#fff", Origin::pc(None), 5)
+                .in_category(Some("c".into())),
+        );
+        item.link_meta = Some(LinkMeta::default());
+        let s = serde_json::to_string(&item).unwrap();
+        assert!(s.contains("\"lane\":\"clipboard\""));
+        assert!(s.contains("\"kind\":\"color\""));
+        assert!(
+            s.contains(r##""payload":{"type":"hex","value":"#FFFFFF"}"##),
+            "{s}"
+        );
+        let f = Payload::File {
+            path: "a".into(),
+            name: "a".into(),
+            size: 1,
+            mime: "x".into(),
+            sha256: None,
+        };
+        let fs = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<Payload>(&fs).unwrap(), f);
+        let back: Item = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, item);
+        assert!(item.is_exempt());
+    }
+}

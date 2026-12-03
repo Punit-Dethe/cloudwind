@@ -1,0 +1,196 @@
+//! [`ShelfApi`]: what the shelf UI needs from the rest of the agent. Implemented by the agent
+//! (WP-M) and by `fake::FakeShelfApi` for UI work.
+
+use std::{fmt, sync::Arc};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{error::Result, model::ItemId, retention::RetentionPolicy, store::ItemStore};
+
+/// Default global hotkey (SHELF_PLAN 11.2).
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
+
+/// Identifies a send target. For LocalSend peers this is the certificate fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceId(pub String);
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Device type, mirroring LocalSend's `deviceType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceType {
+    Mobile,
+    #[default]
+    Desktop,
+    Web,
+    Headless,
+    Server,
+}
+
+/// A paired or discovered send target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: DeviceId,
+    /// Display name (LocalSend alias), e.g. "Pixel 8".
+    pub alias: String,
+    pub device_type: DeviceType,
+    /// Model string if known, e.g. "Google Pixel 8".
+    pub model: Option<String>,
+    /// Currently reachable on the network.
+    pub online: bool,
+    /// In the user's trusted list (auto-accepts in both directions).
+    pub trusted: bool,
+}
+
+/// Handle to one outgoing transfer started by [`ShelfApi::send_to_device`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SendHandle(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+pub enum SendState {
+    /// Queued, not yet contacted the peer.
+    Pending,
+    /// Waiting for the receiver to accept.
+    AwaitingAccept,
+    Sending,
+    Done,
+    /// The receiver declined.
+    Rejected,
+    Cancelled,
+    Failed(String),
+}
+
+impl SendState {
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self,
+            SendState::Done | SendState::Rejected | SendState::Cancelled | SendState::Failed(_)
+        )
+    }
+}
+
+/// Progress of one outgoing transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendProgress {
+    pub state: SendState,
+    pub bytes_sent: u64,
+    pub bytes_total: u64,
+    pub items_done: u32,
+    pub items_total: u32,
+}
+
+impl SendProgress {
+    /// 0.0 ..= 1.0 (1.0 when there is nothing to send).
+    pub fn fraction(&self) -> f32 {
+        if self.bytes_total == 0 {
+            1.0
+        } else {
+            (self.bytes_sent as f64 / self.bytes_total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// A device the user trusts (stored by fingerprint).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    pub id: DeviceId,
+    pub alias: String,
+}
+
+/// Shelf settings, persisted in the agent's existing config (SHELF_PLAN 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShelfSettings {
+    /// Master switch for the shelf.
+    pub enabled: bool,
+    /// Global hotkey spec, e.g. `"Ctrl+Shift+V"` (parsed by the platform crate).
+    pub hotkey: String,
+    /// Open the shelf by hovering / dragging to the top-center screen edge.
+    pub hot_zone_enabled: bool,
+    /// Reveal the shelf when an item arrives from another device.
+    pub auto_reveal: bool,
+    /// Capture the PC clipboard into the Clipboard lane. Off until the user opts in (privacy).
+    pub clipboard_capture: bool,
+    pub retention: RetentionPolicy,
+    /// Fetch link titles / preview images (outbound requests; opt-in only).
+    pub link_preview_opt_in: bool,
+    pub trusted_devices: Vec<TrustedDevice>,
+}
+
+impl Default for ShelfSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: DEFAULT_HOTKEY.to_owned(),
+            hot_zone_enabled: true,
+            auto_reveal: true,
+            clipboard_capture: false,
+            retention: RetentionPolicy::default(),
+            link_preview_opt_in: false,
+            trusted_devices: Vec::new(),
+        }
+    }
+}
+
+/// Everything the UI needs from the agent. The UI never talks to the OS or the network directly
+/// except through this trait and the platform crate.
+pub trait ShelfApi: Send + Sync {
+    fn store(&self) -> Arc<dyn ItemStore>;
+    /// Paired / discovered send targets.
+    fn devices(&self) -> Vec<Device>;
+    fn send_to_device(&self, dev: &DeviceId, items: &[ItemId]) -> Result<SendHandle>;
+    fn send_progress(&self, h: &SendHandle) -> SendProgress;
+    fn settings(&self) -> ShelfSettings;
+    /// Open the item with its default app (files) or browser (links).
+    fn open(&self, id: &ItemId);
+    /// Show the item's file in Explorer.
+    fn reveal(&self, id: &ItemId);
+    /// Text / URL / hex as text; files as a file list (CF_HDROP on Windows).
+    fn copy_to_clipboard(&self, id: &ItemId);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_and_partial_deserialize() {
+        let s = ShelfSettings::default();
+        assert!(s.enabled && s.hot_zone_enabled && s.auto_reveal);
+        assert!(!s.clipboard_capture && !s.link_preview_opt_in);
+        assert_eq!(s.hotkey, "Ctrl+Shift+V");
+        assert_eq!(s.retention.clipboard_max_items, 500);
+        let p: ShelfSettings = serde_json::from_str(
+            r#"{"hotkey":"Alt+Space","retention":{"clipboard_max_items":10}}"#,
+        )
+        .unwrap();
+        assert_eq!(p.hotkey, "Alt+Space");
+        assert_eq!(p.retention.clipboard_max_items, 10);
+        assert_eq!(p.retention.clipboard_max_age_secs, 15 * 86_400);
+        assert!(p.enabled);
+    }
+
+    #[test]
+    fn progress_fraction() {
+        let mut p = SendProgress {
+            state: SendState::Sending,
+            bytes_sent: 5,
+            bytes_total: 10,
+            items_done: 0,
+            items_total: 1,
+        };
+        assert_eq!(p.fraction(), 0.5);
+        p.bytes_total = 0;
+        assert_eq!(p.fraction(), 1.0);
+        assert!(SendState::Failed("x".into()).is_finished());
+        assert!(!SendState::Sending.is_finished());
+    }
+}

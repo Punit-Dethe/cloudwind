@@ -1,0 +1,77 @@
+//! Non-Windows stubs: everything compiles, every OS feature reports `Unsupported`.
+//! macOS (WP-N) will get its own module alongside this one.
+
+// The guard types are never constructed here.
+#![allow(dead_code)]
+
+use std::{path::Path, sync::Arc};
+
+use crate::{
+    ClipboardSnapshot, DragOutcome, DragPayload, DropSink, Edge, HotkeySpec, Image, MonitorChoice,
+    PlatformError, Result, ShelfWindowHandle, Size, SourceApp, StyleOpts,
+};
+
+pub(crate) struct DropGuardInner;
+pub(crate) struct HotZoneInner;
+pub(crate) struct HotkeyGuardInner;
+pub(crate) struct ClipGuardInner;
+
+fn unsupported<T>(what: &'static str) -> Result<T> {
+    Err(PlatformError::Unsupported(what))
+}
+
+pub(crate) fn apply_shelf_window_style(_h: &ShelfWindowHandle, _opts: StyleOpts) -> Result<()> {
+    unsupported("apply_shelf_window_style")
+}
+
+pub(crate) fn place_top_center(
+    _h: &ShelfWindowHandle,
+    _size: Size,
+    _monitor: MonitorChoice,
+) -> Result<()> {
+    unsupported("place_top_center")
+}
+
+pub(crate) fn start_drag(
+    _h: &ShelfWindowHandle,
+    _p: DragPayload,
+    _preview: Option<Image>,
+) -> Result<DragOutcome> {
+    unsupported("start_drag")
+}
+
+pub(crate) fn register_drop_target(
+    _h: &ShelfWindowHandle,
+    _sink: Arc<dyn DropSink>,
+) -> Result<DropGuardInner> {
+    unsupported("register_drop_target")
+}
+
+pub(crate) fn create_hot_zone(
+    _edge: Edge,
+    _thickness_px: u32,
+    _cb: Box<dyn Fn() + Send>,
+) -> Result<HotZoneInner> {
+    unsupported("create_hot_zone")
+}
+
+pub(crate) fn register_global_hotkey(
+    _spec: &HotkeySpec,
+    _cb: Box<dyn Fn() + Send>,
+) -> Result<HotkeyGuardInner> {
+    unsupported("register_global_hotkey")
+}
+
+pub(crate) fn shell_thumbnail(_path: &Path, _max: u32) -> Result<Image> {
+    unsupported("shell_thumbnail")
+}
+
+pub(crate) fn watch_clipboard(
+    _cb: Box<dyn Fn(ClipboardSnapshot) + Send>,
+) -> Result<ClipGuardInner> {
+    unsupported("watch_clipboard")
+}
+
+pub(crate) fn foreground_app() -> Option<SourceApp> {
+    None
+}
