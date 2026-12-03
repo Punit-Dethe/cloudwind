@@ -11,7 +11,12 @@ use rustls::{
     SignatureScheme,
 };
 use sha2::{Digest, Sha256};
-use std::{fs, io, io::Write, path::Path, sync::Arc};
+use std::{
+    fs, io,
+    io::Write,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 pub(crate) struct Identity {
     pub cert: CertificateDer<'static>,
@@ -66,6 +71,20 @@ impl Identity {
             .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedCertificate(expected)))
+            .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())?;
+        Ok(Arc::new(config))
+    }
+
+    /// Client config for probing an unknown host: accepts any server certificate and records
+    /// its fingerprint in `seen`, so the caller can bind the response to the presented key.
+    pub fn capturing_client_config(
+        &self,
+        seen: Arc<Mutex<Option<String>>>,
+    ) -> Result<Arc<ClientConfig>> {
+        let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(CapturedCertificate(seen)))
             .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())?;
         Ok(Arc::new(config))
     }
@@ -163,6 +182,26 @@ impl ServerCertVerifier for PinnedCertificate {
                 CertificateError::ApplicationVerificationFailure,
             ))
         }
+    }
+
+    handshake_signatures!();
+}
+
+#[derive(Debug)]
+struct CapturedCertificate(Arc<Mutex<Option<String>>>);
+
+impl ServerCertVerifier for CapturedCertificate {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, Error> {
+        ParsedCertificate::try_from(cert)?;
+        *self.0.lock().unwrap_or_else(|err| err.into_inner()) = Some(fingerprint(cert));
+        Ok(ServerCertVerified::assertion())
     }
 
     handshake_signatures!();
