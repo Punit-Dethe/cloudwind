@@ -25,6 +25,8 @@ mod store;
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(feature = "linkmeta")]
+pub mod linkmeta;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
