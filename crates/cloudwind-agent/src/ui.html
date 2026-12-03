@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Cloudwind</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 20' fill='none' stroke='%230A84FF' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.5 16.5H17a4 4 0 0 0 .7-7.93A5.5 5.5 0 0 0 7 6.8a4.2 4.2 0 0 0-.5 9.7Z'/%3E%3Cpath d='M2.5 12.2h6.8'/%3E%3C/svg%3E">
   <style>
     :root {
       --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, system-ui, sans-serif;
@@ -15,23 +16,32 @@
       --bg: #F2F2F7;
       --sidebar: #EBEBF0;
       --card: #FFFFFF;
+      --card-sub: #F7F7FA;
       --fill: rgba(120, 120, 128, 0.11);
       --fill-2: rgba(120, 120, 128, 0.19);
-      --hair: rgba(60, 60, 67, 0.13);
+      --hair: rgba(60, 60, 67, 0.14);
       --ink: #000000;
-      --ink-2: rgba(60, 60, 67, 0.62);
-      --ink-3: rgba(60, 60, 67, 0.34);
+      --ink-2: rgba(60, 60, 67, 0.72);
+      --ink-3: rgba(60, 60, 67, 0.54);
       --blue: #007AFF;
+      --blue-text: #0066D6;
       --blue-tint: rgba(0, 122, 255, 0.12);
       --green: #34C759;
-      --green-text: #248A3D;
-      --green-tint: rgba(52, 199, 89, 0.13);
+      --green-text: #1B7A32;
+      --green-tint: rgba(52, 199, 89, 0.14);
       --orange: #FF9500;
-      --orange-text: #B25000;
-      --orange-tint: rgba(255, 149, 0, 0.13);
+      --orange-text: #A84B00;
+      --orange-tint: rgba(255, 149, 0, 0.14);
       --red: #FF3B30;
-      --red-tint: rgba(255, 59, 48, 0.11);
+      --red-text: #C8231A;
+      --red-tint: rgba(255, 59, 48, 0.12);
       --slate: #8E8E93;
+      --transit-bg: rgba(0, 122, 255, 0.055);
+      --transit-border: rgba(0, 122, 255, 0.34);
+      --pc-bg: rgba(52, 199, 89, 0.055);
+      --pc-border: rgba(52, 199, 89, 0.28);
+      --chart-grid: rgba(60, 60, 67, 0.11);
+      --chart-hover: rgba(0, 122, 255, 0.08);
       --track: rgba(120, 120, 128, 0.16);
       --switch-off: rgba(120, 120, 128, 0.18);
       --seg-bg: rgba(120, 120, 128, 0.12);
@@ -48,23 +58,32 @@
         --bg: #000000;
         --sidebar: #111113;
         --card: #1C1C1E;
+        --card-sub: #242426;
         --fill: rgba(120, 120, 128, 0.22);
         --fill-2: rgba(120, 120, 128, 0.34);
         --hair: rgba(84, 84, 88, 0.46);
         --ink: #FFFFFF;
-        --ink-2: rgba(235, 235, 245, 0.60);
-        --ink-3: rgba(235, 235, 245, 0.30);
+        --ink-2: rgba(235, 235, 245, 0.68);
+        --ink-3: rgba(235, 235, 245, 0.50);
         --blue: #0A84FF;
+        --blue-text: #409CFF;
         --blue-tint: rgba(10, 132, 255, 0.18);
         --green: #30D158;
-        --green-text: #30D158;
+        --green-text: #32D74B;
         --green-tint: rgba(48, 209, 88, 0.16);
         --orange: #FF9F0A;
-        --orange-text: #FF9F0A;
-        --orange-tint: rgba(255, 159, 10, 0.16);
+        --orange-text: #FFB340;
+        --orange-tint: rgba(255, 159, 10, 0.17);
         --red: #FF453A;
-        --red-tint: rgba(255, 69, 58, 0.16);
+        --red-text: #FF6961;
+        --red-tint: rgba(255, 69, 58, 0.17);
         --slate: #636366;
+        --transit-bg: rgba(10, 132, 255, 0.08);
+        --transit-border: rgba(10, 132, 255, 0.38);
+        --pc-bg: rgba(48, 209, 88, 0.075);
+        --pc-border: rgba(48, 209, 88, 0.30);
+        --chart-grid: rgba(235, 235, 245, 0.09);
+        --chart-hover: rgba(10, 132, 255, 0.14);
         --track: rgba(120, 120, 128, 0.28);
         --switch-off: rgba(120, 120, 128, 0.32);
         --seg-bg: rgba(120, 120, 128, 0.22);
@@ -81,23 +100,32 @@
       --bg: #000000;
       --sidebar: #111113;
       --card: #1C1C1E;
+      --card-sub: #242426;
       --fill: rgba(120, 120, 128, 0.22);
       --fill-2: rgba(120, 120, 128, 0.34);
       --hair: rgba(84, 84, 88, 0.46);
       --ink: #FFFFFF;
-      --ink-2: rgba(235, 235, 245, 0.60);
-      --ink-3: rgba(235, 235, 245, 0.30);
+      --ink-2: rgba(235, 235, 245, 0.68);
+      --ink-3: rgba(235, 235, 245, 0.50);
       --blue: #0A84FF;
+      --blue-text: #409CFF;
       --blue-tint: rgba(10, 132, 255, 0.18);
       --green: #30D158;
-      --green-text: #30D158;
+      --green-text: #32D74B;
       --green-tint: rgba(48, 209, 88, 0.16);
       --orange: #FF9F0A;
-      --orange-text: #FF9F0A;
-      --orange-tint: rgba(255, 159, 10, 0.16);
+      --orange-text: #FFB340;
+      --orange-tint: rgba(255, 159, 10, 0.17);
       --red: #FF453A;
-      --red-tint: rgba(255, 69, 58, 0.16);
+      --red-text: #FF6961;
+      --red-tint: rgba(255, 69, 58, 0.17);
       --slate: #636366;
+      --transit-bg: rgba(10, 132, 255, 0.08);
+      --transit-border: rgba(10, 132, 255, 0.38);
+      --pc-bg: rgba(48, 209, 88, 0.075);
+      --pc-border: rgba(48, 209, 88, 0.30);
+      --chart-grid: rgba(235, 235, 245, 0.09);
+      --chart-hover: rgba(10, 132, 255, 0.14);
       --track: rgba(120, 120, 128, 0.28);
       --switch-off: rgba(120, 120, 128, 0.32);
       --seg-bg: rgba(120, 120, 128, 0.22);
@@ -355,38 +383,44 @@
     }
     .banner.show { display: block; }
     .banner.warn { background: var(--orange-tint); color: var(--orange-text); }
-    .banner.err { background: var(--red-tint); color: var(--red); }
+    .banner.err { background: var(--red-tint); color: var(--red-text); }
 
-    /* ---------- Desktop Overview Hero Strip ---------- */
-    .hero-card {
+    /* ---------- Redesigned Overview: Pipeline Hero + Left to Sync ---------- */
+    .pipeline-hero {
       background: var(--card);
       border-radius: 20px;
-      padding: 24px 28px;
+      padding: 22px 24px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      transition: background-color 0.28s var(--spring);
+    }
+    .hero-top {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 28px;
+      gap: 20px;
       flex-wrap: wrap;
     }
     .hero-left {
       display: flex;
       align-items: center;
-      gap: 24px;
+      gap: 18px;
       min-width: 0;
     }
-    /* No-background Precision Ring (arcs sit directly on surface, zero grey track!) */
+    /* No-background Precision Ring (arcs sit directly on surface, zero grey track) */
     .ring {
       position: relative;
-      width: 114px;
-      height: 114px;
+      width: 82px;
+      height: 82px;
       flex-shrink: 0;
     }
     .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
     .ring .arc {
       fill: none;
-      stroke-width: 12;
+      stroke-width: 10;
       stroke-linecap: round;
-      transition: stroke-dasharray 0.8s var(--spring), stroke-dashoffset 0.8s var(--spring), opacity 0.3s;
+      transition: stroke-dasharray 0.7s var(--spring), stroke-dashoffset 0.7s var(--spring), opacity 0.3s;
     }
     .arc.pc { stroke: var(--green); }
     .arc.cloud { stroke: var(--blue); }
@@ -400,93 +434,444 @@
     }
     .ring-pct {
       font-family: var(--round);
-      font-size: 28px;
-      font-weight: 600;
+      font-size: 20px;
+      font-weight: 700;
       letter-spacing: -0.03em;
       font-variant-numeric: tabular-nums;
       line-height: 1;
       display: flex;
       align-items: flex-start;
     }
-    .ring-pct small { font-size: 13px; color: var(--ink-2); margin: 2px 0 0 1px; }
-    .ring-sub { margin-top: 3px; font-size: 11px; color: var(--ink-2); font-weight: 500; }
+    .ring-pct small { font-size: 11px; color: var(--ink-2); margin: 1px 0 0 1px; }
+    .ring-sub { margin-top: 2px; font-size: 9px; color: var(--ink-2); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
 
+    .hero-copy { min-width: 0; }
+    .eyebrow {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-2);
+      margin-bottom: 3px;
+    }
+    .hero-title-row {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
     .hero-title {
       font-family: var(--round);
-      font-size: 32px;
+      font-size: 30px;
       font-weight: 700;
       letter-spacing: -0.03em;
-      line-height: 1.1;
+      line-height: 1.08;
       font-variant-numeric: tabular-nums;
     }
-    .hero-sub {
-      margin-top: 7px;
-      font-size: 14.5px;
-      color: var(--ink-2);
-    }
-
-    /* 3 Desktop KPI Metrics inside Hero Right */
-    .hero-kpis {
-      display: flex;
-      align-items: stretch;
-      gap: 0;
-    }
-    .kpi {
-      padding: 4px 22px;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      gap: 4px;
-      position: relative;
-    }
-    .kpi:last-child { padding-right: 4px; }
-    .kpi + .kpi::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 6px;
-      bottom: 6px;
-      width: 0.5px;
-      background: var(--hair);
-    }
-    .kpi-label {
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--ink-2);
+    .sync-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-    }
-    .kpi-num {
-      font-family: var(--round);
-      font-size: 24px;
-      font-weight: 600;
-      letter-spacing: -0.025em;
-      font-variant-numeric: tabular-nums;
-      line-height: 1.1;
-    }
-    .kpi-sub {
-      font-size: 12px;
-      color: var(--ink-3);
-      font-variant-numeric: tabular-nums;
-    }
-    .swatch {
-      width: 10px;
-      height: 4px;
+      height: 24px;
+      padding: 0 10px;
       border-radius: 99px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--green-tint);
+      color: var(--green-text);
+      white-space: nowrap;
+    }
+    .sync-pill.transit { background: var(--blue-tint); color: var(--blue-text); }
+    .sync-pill.warn { background: var(--orange-tint); color: var(--orange-text); }
+    .hero-sub {
+      margin-top: 5px;
+      font-size: 13.5px;
+      color: var(--ink-2);
+      line-height: 1.38;
+    }
+
+    .hero-meta-pills {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .route-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 99px;
+      background: var(--card-sub);
+      border: 0.5px solid var(--hair);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      max-width: 100%;
+    }
+    .route-chip .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      flex-shrink: 0;
+    }
+    .route-chip .dot.syncing { background: var(--blue); animation: pulse 1.1s ease-in-out infinite; }
+    .route-chip .dot.warn { background: var(--orange); }
+    .hero-session-meta {
+      font-size: 12px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 3-Stage Transfer Pipeline (Phone -> Cloud In Transit -> This PC) */
+    .pipeline-track {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1.18fr) 28px minmax(0, 1fr);
+      gap: 6px;
+      align-items: stretch;
+      padding-top: 16px;
+      border-top: 0.5px solid var(--hair);
+    }
+    .stage {
+      background: var(--card-sub);
+      border: 0.5px solid var(--hair);
+      border-radius: 14px;
+      padding: 14px 15px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+      transition: background-color 0.25s var(--spring), border-color 0.25s var(--spring);
+    }
+    .stage.cloud {
+      background: var(--transit-bg);
+      border: 1px dashed var(--transit-border);
+    }
+    .stage.pc {
+      background: var(--pc-bg);
+      border: 1px solid var(--pc-border);
+    }
+    .stage-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .stage-id {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .stage-ic {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      background: var(--fill);
+      color: var(--ink);
+      flex-shrink: 0;
+    }
+    .stage.cloud .stage-ic { background: var(--blue-tint); color: var(--blue-text); }
+    .stage.pc .stage-ic { background: var(--green-tint); color: var(--green-text); }
+    .stage-name {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    .stage-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: var(--fill);
+      color: var(--ink-2);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .stage-tag.transit { background: var(--blue-tint); color: var(--blue-text); }
+    .stage-tag.verified { background: var(--green-tint); color: var(--green-text); }
+    .stage-tag.warn { background: var(--orange-tint); color: var(--orange-text); }
+
+    .stage-metric {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .stage-num {
+      font-family: var(--round);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+    .stage-unit {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-2);
+    }
+    .stage-foot {
+      margin-top: auto;
+      font-size: 12px;
+      color: var(--ink-2);
+      line-height: 1.38;
+      font-variant-numeric: tabular-nums;
+    }
+    .stage-clarify {
+      font-size: 11.5px;
+      color: var(--blue-text);
+      font-weight: 500;
+      line-height: 1.35;
+    }
+    .stage-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-top: 2px;
+    }
+    .stage-bar-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .split-track {
+      height: 6px;
+      border-radius: 99px;
+      background: var(--track);
+      overflow: hidden;
+      display: flex;
+    }
+    .split-seg {
+      height: 100%;
+      transition: width 0.55s var(--spring);
+    }
+    .split-seg.direct { background: var(--green); }
+    .split-seg.cloud { background: var(--blue); }
+
+    .pipe-conn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink-3);
+      position: relative;
+    }
+    .pipe-conn svg { width: 22px; height: 22px; transition: transform 0.2s; }
+    .pipe-conn.active { color: var(--blue-text); }
+    .pipe-conn.active .flow-dot { animation: flowX 1.6s ease-in-out infinite; }
+    @keyframes flowX {
+      0% { opacity: 0.15; transform: translateX(-4px); }
+      50% { opacity: 1; transform: translateX(0); }
+      100% { opacity: 0.15; transform: translateX(4px); }
+    }
+
+    .pipe-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 9px 12px;
+      border-radius: 11px;
+      background: var(--card-sub);
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .pipe-note-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .pipe-note-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      flex-shrink: 0;
+    }
+    .pipe-note strong { color: var(--ink); font-weight: 600; }
+    .swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 3px;
       display: inline-block;
       flex-shrink: 0;
     }
 
-    /* ---------- Desktop Status Row (Cloud Inbox + Home Network side-by-side) ---------- */
-    .status-grid {
+    /* ---------- Middle Analytical Row (Throughput SVG + Network/Folders) ---------- */
+    .mid-grid {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: minmax(0, 1.32fr) minmax(0, 0.92fr);
       gap: 20px;
       align-items: stretch;
     }
-    .status-grid > .group { height: 100%; }
-    .status-grid > .group > .card { flex: 1; }
+    .mid-grid > .group { height: 100%; }
+    .mid-grid > .group > .card { flex: 1; display: flex; flex-direction: column; }
+
+    .chart-card {
+      padding: 16px 18px 14px;
+      gap: 14px;
+      justify-content: flex-start;
+    }
+    .mid-grid .row-val { max-width: 66%; }
+    .chart-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .chart-legend {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .chart-legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .chart-legend strong { color: var(--ink); font-weight: 600; }
+    .chart-readout {
+      font-size: 12px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+      background: var(--card-sub);
+      border: 0.5px solid var(--hair);
+      border-radius: 8px;
+      padding: 3px 9px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .chart-svg-wrap {
+      width: 100%;
+      flex: 1;
+      display: flex;
+      align-items: flex-end;
+      position: relative;
+    }
+    .chart-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      overflow: visible;
+    }
+    .chart-col { cursor: pointer; outline: none; }
+    .chart-col .col-hit { fill: transparent; transition: fill 0.14s; }
+    .chart-col:hover .col-hit,
+    .chart-col:focus-visible .col-hit,
+    .chart-col.sel .col-hit { fill: var(--chart-hover); }
+    .chart-col:focus-visible .col-hit { stroke: var(--blue); stroke-width: 1.5; }
+    .chart-axis-lbl {
+      font-family: var(--font);
+      font-size: 11px;
+      fill: var(--ink-3);
+      font-variant-numeric: tabular-nums;
+    }
+    .chart-empty-lbl {
+      font-family: var(--font);
+      font-size: 12.5px;
+      fill: var(--ink-2);
+    }
+
+    /* ---------- Quick Send / Shelf Section on Overview ---------- */
+    .shelf-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 16px;
+      border-bottom: 0.5px solid var(--hair);
+      background: var(--card-sub);
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .shelf-bar-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .shelf-link {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--blue-text);
+      padding: 3px 6px;
+      border-radius: 7px;
+      transition: background-color 0.15s;
+    }
+    .shelf-link:hover { background: var(--blue-tint); }
+    .shelf-pill-count {
+      text-transform: none;
+      letter-spacing: 0;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-2);
+    }
+    .drop-name-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .ext-badge {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      padding: 1.5px 5px;
+      border-radius: 5px;
+      background: var(--fill);
+      color: var(--ink-2);
+      flex-shrink: 0;
+    }
+    .drop-glyph.saved { background: var(--blue-tint); color: var(--blue-text); }
+    .drop-mode-pill {
+      display: inline-flex;
+      align-items: center;
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--orange-tint);
+      color: var(--orange-text);
+      margin-right: 4px;
+    }
+    .drop-mode-pill.saved { background: var(--green-tint); color: var(--green-text); }
+    .shelf-more {
+      width: 100%;
+      height: 44px;
+      border-top: 0.5px solid var(--hair);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--blue-text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background-color 0.15s;
+    }
+    .shelf-more:hover { background: var(--fill); }
+
     .stack { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
 
     /* ---------- Apple Grouped Inset Cards & Rows ---------- */
@@ -1019,11 +1404,9 @@
 
     /* ---------- Responsive Collapse for Narrow Windows ---------- */
     @media (max-width: 980px) {
-      .status-grid { grid-template-columns: 1fr; }
+      .mid-grid { grid-template-columns: 1fr; }
       .main { padding: 24px 24px 48px; }
-      .hero-kpis { width: 100%; border-top: 0.5px solid var(--hair); padding-top: 16px; justify-content: space-between; }
-      .kpi { padding: 0 12px 0 0; }
-      .kpi + .kpi { padding-left: 16px; }
+      .hero-meta-pills { align-items: flex-start; }
     }
     @media (max-width: 780px) {
       .shell { grid-template-columns: 1fr; }
@@ -1032,15 +1415,83 @@
         height: auto;
         border-right: 0;
         border-bottom: 0.5px solid var(--hair);
-        padding: 16px;
-        gap: 14px;
+        padding: 14px 14px 12px;
+        gap: 10px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        grid-template-areas:
+          "brand foot"
+          "nav nav"
+          "bottom bottom";
+        align-items: center;
       }
-      .side-nav { flex-direction: row; }
-      .side-bottom { margin-top: 0; gap: 10px; }
-      .side-actions { flex-direction: row; flex-wrap: wrap; }
-      .side-btn { width: auto; flex: 1; justify-content: center; }
+      .brand-block { grid-area: brand; padding: 0; gap: 4px; }
+      .side-foot { grid-area: foot; padding: 0; }
+      #side-ver { display: none; }
+      .side-nav {
+        grid-area: nav;
+        flex-direction: row;
+        background: var(--seg-bg);
+        padding: 3px;
+        border-radius: 11px;
+        gap: 2px;
+      }
+      .side-item {
+        height: 34px;
+        justify-content: center;
+        padding: 0 8px;
+        font-size: 13.5px;
+        gap: 6px;
+        border-radius: 8.5px;
+      }
+      .side-item svg { width: 15px; height: 15px; }
+      .side-item.on { background: var(--card); color: var(--ink); box-shadow: var(--seg-shadow); }
+      .side-badge { margin-left: 2px; min-width: 18px; height: 18px; font-size: 11px; }
+      .side-bottom { grid-area: bottom; margin-top: 0; gap: 0; }
+      .side-section-label { display: none; }
+      .side-actions { flex-direction: row; gap: 6px; }
+      .side-btn { flex: 1; height: 34px; padding: 0 10px; font-size: 12.5px; justify-content: center; gap: 6px; }
       .side-summary { display: none; }
       .toast { left: 50%; }
+      .pipeline-track {
+        grid-template-columns: 1fr;
+        gap: 4px;
+      }
+      .pipe-conn { height: 22px; }
+      .pipe-conn svg { transform: rotate(90deg); }
+    }
+    @media (max-width: 560px) {
+      .main { padding: 18px 14px 48px; }
+      .page-title { font-size: 26px; }
+      .pipeline-hero { padding: 16px; border-radius: 16px; gap: 14px; }
+      .hero-left { gap: 14px; }
+      .ring { width: 72px; height: 72px; }
+      .ring-pct { font-size: 18px; }
+      .ring-sub { font-size: 8.5px; }
+      .hero-title { font-size: 24px; }
+      .stage-num { font-size: 24px; }
+      .sec-head { padding: 0 6px; flex-wrap: wrap; gap: 6px; }
+      .drop-item {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+        padding: 12px 14px;
+      }
+      .drop-item + .drop-item::before { left: 14px; }
+      .drop-actions {
+        justify-content: flex-end;
+        padding-top: 2px;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .drop-actions .act-btn { height: 32px; padding: 0 12px; }
+      .drop-actions .act-btn.save { flex: 1; max-width: 120px; }
+      .drop-actions .act-btn.del { width: 32px; padding: 0; }
+      .row { padding: 0 14px; font-size: 14px; }
+      .row-val { font-size: 13.5px; max-width: 56%; }
+      .chart-card { padding: 14px 12px 12px; }
+      .shelf-bar { padding: 10px 14px; }
+      .side-btn span { white-space: nowrap; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1123,82 +1574,169 @@
         <div id="banner-warn" class="banner warn"></div>
         <div id="banner-err" class="banner err"></div>
 
-        <!-- Wide Desktop Hero Bento Strip -->
-        <div class="hero-card">
-          <div class="hero-left">
-            <div class="ring" aria-hidden="true">
-              <svg viewBox="0 0 120 120">
-                <circle class="arc pc" id="arc-pc" cx="60" cy="60" r="50" pathLength="100" stroke-dasharray="100 0"/>
-                <circle class="arc cloud" id="arc-cloud" cx="60" cy="60" r="50" pathLength="100" stroke-dasharray="0 100"/>
-              </svg>
-              <div class="ring-center">
-                <div class="ring-pct"><span id="ring-pct">100</span><small>%</small></div>
-                <div class="ring-sub" id="ring-sub">All safe</div>
+        <!-- Transfer Pipeline Hero + Left to Sync -->
+        <div class="pipeline-hero" id="pipeline-card">
+          <div class="hero-top">
+            <div class="hero-left">
+              <div class="ring" aria-hidden="true">
+                <svg viewBox="0 0 120 120">
+                  <circle class="arc pc" id="arc-pc" cx="60" cy="60" r="50" pathLength="100" stroke-dasharray="100 0"/>
+                  <circle class="arc cloud" id="arc-cloud" cx="60" cy="60" r="50" pathLength="100" stroke-dasharray="0 100"/>
+                </svg>
+                <div class="ring-center">
+                  <div class="ring-pct"><span id="ring-pct">100</span><small>%</small></div>
+                  <div class="ring-sub" id="ring-sub">Synced</div>
+                </div>
+              </div>
+              <div class="hero-copy">
+                <div class="eyebrow">Left to Sync</div>
+                <div class="hero-title-row">
+                  <div class="hero-title" id="left-to-sync-title">—</div>
+                  <span class="sync-pill" id="left-to-sync-pill">Checking…</span>
+                </div>
+                <p class="hero-sub" id="hero-sub">Waiting for status…</p>
               </div>
             </div>
-            <div>
-              <div class="hero-title" id="stored-count">—</div>
-              <p class="hero-sub" id="hero-sub">Waiting for status…</p>
+
+            <div class="hero-meta-pills">
+              <div class="route-chip" id="route-chip">
+                <span class="dot" id="route-dot"></span>
+                <span class="trunc" id="route-text">Listening on Wi-Fi</span>
+              </div>
+              <span class="hero-session-meta" id="hero-session-meta">0 transfers this session</span>
             </div>
           </div>
 
-          <div class="hero-kpis">
-            <div class="kpi">
-              <span class="kpi-label"><span class="swatch" style="background:var(--green)"></span>Direct</span>
-              <span class="kpi-num" id="kpi-direct">0</span>
-              <span class="kpi-sub">this session</span>
+          <!-- 3-Stage Pipeline: Phone -> Cloud (In transit, NOT storage) -> This PC -->
+          <div class="pipeline-track" aria-label="Transfer pipeline from Phone through Cloud waiting room to This PC">
+            <div class="stage phone">
+              <div class="stage-head">
+                <span class="stage-id">
+                  <span class="stage-ic" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18h3"/></svg>
+                  </span>
+                  <span class="stage-name">Phone</span>
+                </span>
+                <span class="stage-tag" id="pipe-phone-tag">Ready</span>
+              </div>
+              <div class="stage-metric">
+                <span class="stage-num" id="pipe-phone-count">0</span>
+                <span class="stage-unit">sent this session</span>
+              </div>
+              <div class="stage-bar">
+                <div class="split-track">
+                  <div class="split-seg direct" id="phone-bar-direct" style="width:0%"></div>
+                  <div class="split-seg cloud" id="phone-bar-cloud" style="width:0%"></div>
+                </div>
+                <div class="stage-bar-row">
+                  <span id="pipe-phone-direct-lbl">0 direct</span>
+                  <span id="pipe-phone-cloud-lbl">0 cloud</span>
+                </div>
+              </div>
+              <div class="stage-foot" id="pipe-phone-meta">Prefers direct Wi-Fi whenever home.</div>
             </div>
-            <div class="kpi">
-              <span class="kpi-label"><span class="swatch" style="background:var(--blue)"></span>Cloud</span>
-              <span class="kpi-num" id="kpi-cloud">0</span>
-              <span class="kpi-sub">this session</span>
+
+            <div class="pipe-conn" id="pipe-conn-1" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 12h14"/>
+                <path d="m14 7 5 5-5 5"/>
+                <circle class="flow-dot" cx="9" cy="12" r="2" fill="currentColor" stroke="none"/>
+              </svg>
             </div>
-            <div class="kpi">
-              <span class="kpi-label">Inbox</span>
-              <span class="kpi-num" id="kpi-pending">—</span>
-              <span class="kpi-sub" id="kpi-usage">checking…</span>
+
+            <div class="stage cloud">
+              <div class="stage-head">
+                <span class="stage-id">
+                  <span class="stage-ic" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M17.5 18.5H7a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10a4.25 4.25 0 0 1-.5 8.5Z"/></svg>
+                  </span>
+                  <span class="stage-name">Cloud</span>
+                </span>
+                <span class="stage-tag transit">In transit · Not storage</span>
+              </div>
+              <div class="stage-metric">
+                <span class="stage-num" id="pipe-cloud-count">—</span>
+                <span class="stage-unit" id="pipe-cloud-unit">waiting for PC</span>
+              </div>
+              <div class="stage-bar">
+                <div class="cap-track"><div class="cap-fill" id="inbox-bar"></div></div>
+                <div class="stage-bar-row">
+                  <span id="inbox-usage">—</span>
+                  <span id="pipe-cloud-pending-bytes">Waiting room</span>
+                </div>
+              </div>
+              <div class="stage-clarify">Encrypted waiting room — auto-clears once your PC verifies each file.</div>
             </div>
+
+            <div class="pipe-conn" id="pipe-conn-2" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 12h14"/>
+                <path d="m14 7 5 5-5 5"/>
+                <circle class="flow-dot" cx="9" cy="12" r="2" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
+
+            <div class="stage pc">
+              <div class="stage-head">
+                <span class="stage-id">
+                  <span class="stage-ic" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2.2"/><path d="M8.5 20h7M12 16v4"/></svg>
+                  </span>
+                  <span class="stage-name">This PC</span>
+                </span>
+                <span class="stage-tag verified">Verified</span>
+              </div>
+              <div class="stage-metric">
+                <span class="stage-num" id="stored-count">—</span>
+                <span class="stage-unit" id="stored-unit">files stored</span>
+              </div>
+              <div class="stage-bar">
+                <div class="split-track">
+                  <div class="split-seg direct" id="pc-bar-verified" style="width:100%"></div>
+                </div>
+                <div class="stage-bar-row">
+                  <span id="pipe-pc-pct">100% verified</span>
+                  <span id="pipe-pc-retry">0 retrying</span>
+                </div>
+              </div>
+              <div class="stage-foot" id="pipe-pc-meta">0 on Quick Send shelf</div>
+            </div>
+          </div>
+
+          <div class="pipe-note">
+            <span class="pipe-note-left">
+              <span class="pipe-note-dot" aria-hidden="true"></span>
+              <span>At home on Wi-Fi, <strong>Direct</strong> transfers go straight from Phone to PC and skip the cloud.</span>
+            </span>
+            <span class="mono" id="pipe-phone-seen">Phone seen: —</span>
           </div>
         </div>
 
-        <!-- Same Row: Cloud Inbox + Home Network & Library -->
-        <div class="status-grid">
+        <!-- Middle Row: Throughput Chart (Inline SVG) + Destinations & Network -->
+        <div class="mid-grid">
           <div class="group">
-            <div class="sec-head"><span>Cloud Inbox</span></div>
-            <div class="card">
-              <div class="row">
-                <span class="row-label">Waiting for PC</span>
-                <span class="row-val"><strong id="pending-count">—</strong></span>
+            <div class="sec-head">
+              <span>Throughput Over Time</span>
+              <span class="shelf-pill-count" id="tp-window-label">Last 1h · 0 transfers</span>
+            </div>
+            <div class="card chart-card">
+              <div class="chart-top">
+                <div class="chart-legend" aria-label="Transfer channels">
+                  <span><span class="swatch" style="background:var(--green)"></span>Direct <strong id="tp-direct-n">0</strong></span>
+                  <span><span class="swatch" style="background:var(--blue)"></span>Cloud <strong id="tp-cloud-n">0</strong></span>
+                  <span><span class="swatch" style="background:var(--orange)"></span>Shelf <strong id="tp-drops-n">0</strong></span>
+                </div>
+                <div class="chart-readout" id="tp-readout" aria-live="polite">Idle</div>
               </div>
-              <div class="row">
-                <span class="row-label">Inbox Storage</span>
-                <span class="row-val" id="inbox-usage">—</span>
-              </div>
-              <div class="cap-wrap">
-                <div class="cap-track"><div class="cap-fill" id="inbox-bar"></div></div>
-              </div>
-              <div class="row">
-                <span class="row-label">Last Check</span>
-                <span class="row-val" id="last-check">—</span>
-              </div>
-              <div class="row">
-                <span class="row-label">Worker</span>
-                <span class="row-val mono"><span class="trunc" id="worker-host">—</span></span>
+              <div class="chart-svg-wrap" id="tp-chart-wrap">
+                <svg class="chart-svg" id="tp-svg" viewBox="0 0 480 204" role="img" aria-label="Transfer throughput over time"></svg>
               </div>
             </div>
           </div>
 
           <div class="group">
-            <div class="sec-head"><span>Home Network &amp; Library</span></div>
+            <div class="sec-head"><span>Destinations &amp; Network</span></div>
             <div class="card">
-              <div class="row">
-                <span class="row-label">Phone Activity</span>
-                <span class="row-val"><strong id="phone-seen">—</strong></span>
-              </div>
-              <div class="row">
-                <span class="row-label">Direct Address</span>
-                <span class="row-val mono"><span class="trunc" id="lan-addr">—</span></span>
-              </div>
               <button class="row" id="row-open-lib" type="button">
                 <span class="row-label">Photo Library</span>
                 <span class="row-val mono"><span class="trunc" id="lib-path">—</span>
@@ -1212,9 +1750,45 @@
                 </span>
               </button>
               <div class="row">
+                <span class="row-label">Direct Address</span>
+                <span class="row-val mono"><span class="trunc" id="lan-addr">—</span></span>
+              </div>
+              <div class="row">
+                <span class="row-label">Cloud Worker</span>
+                <span class="row-val mono"><span class="trunc" id="worker-host">—</span></span>
+              </div>
+              <div class="row">
+                <span class="row-label">Last Check</span>
+                <span class="row-val" id="last-check">—</span>
+              </div>
+              <div class="row">
                 <span class="row-label">Retrying</span>
                 <span class="row-val" id="backed-off">0</span>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Send / Shelf Section (Recent items from /api/drops) -->
+        <div class="group" id="overview-shelf-group">
+          <div class="sec-head">
+            <span>Quick Send &amp; Shelf <span class="shelf-pill-count" id="shelf-count-pill"></span></span>
+            <div class="act-filters" id="shelf-filters" role="group" aria-label="Filter Quick Send and Shelf items">
+              <button class="act-pill on" data-shelf-filter="all" type="button">All</button>
+              <button class="act-pill" data-shelf-filter="quick" type="button">Temporary</button>
+              <button class="act-pill" data-shelf-filter="saved" type="button">Saved</button>
+            </div>
+          </div>
+          <div class="card" id="overview-shelf-card">
+            <div class="shelf-bar">
+              <span id="overview-ttl-note">Temporary Quick Send items auto-clear after 24h unless saved.</span>
+              <div class="shelf-bar-right">
+                <button class="shelf-link" id="btn-overview-open-recv" type="button">Open Folder</button>
+                <button class="shelf-link" id="btn-overview-all-recv" type="button">Manage All</button>
+              </div>
+            </div>
+            <div id="overview-shelf-list">
+              <div class="empty"><b>Shelf is Empty</b>Share a file, photo, or snippet from your phone via Quick Send or Save to PC.</div>
             </div>
           </div>
         </div>
@@ -1223,10 +1797,11 @@
         <div class="group">
           <div class="sec-head">
             <span>Recent Activity</span>
-            <div class="act-filters" id="act-filters">
+            <div class="act-filters" id="act-filters" role="group" aria-label="Filter recent activity">
               <button class="act-pill on" data-filter="all" type="button">All</button>
               <button class="act-pill" data-filter="direct" type="button">Direct</button>
               <button class="act-pill" data-filter="cloud" type="button">Cloud</button>
+              <button class="act-pill" data-filter="shelf" type="button">Shelf</button>
             </div>
           </div>
           <div class="card has-tiles" id="activity-list">
@@ -1562,8 +2137,11 @@
     const TTLS = [3600, 21600, 43200, 86400, 259200, 604800];
     let toastTimer = null;
     let actFilter = "all";
+    let shelfFilter = "all";
+    let showAllActivity = false;
     let activeTab = "overview";
     let lastStatus = null;
+    let lastDrops = null;
 
     const INFO_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9.2"/><circle cx="12" cy="8.2" r="1.2" fill="currentColor" stroke="none"/><path d="M12 11.4v5.1"/></svg>`;
     const SUN_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="4" fill="currentColor"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>`;
@@ -1666,27 +2244,41 @@
         document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
         $("view-" + target).classList.add("active");
         if (target === "settings") loadSettings();
-        if (target === "received") loadDrops();
+        if (target === "received" || target === "overview") loadDrops();
       });
     });
 
-    /* ---------- Activity Filters ---------- */
+    /* ---------- Activity & Shelf Filters ---------- */
     $("act-filters").addEventListener("click", e => {
       const btn = e.target.closest("[data-filter]");
       if (!btn) return;
       actFilter = btn.dataset.filter;
+      showAllActivity = false;
       $("act-filters").querySelectorAll(".act-pill").forEach(p => p.classList.toggle("on", p === btn));
       if (lastStatus) renderActivity(lastStatus);
     });
 
+    $("shelf-filters").addEventListener("click", e => {
+      const btn = e.target.closest("[data-shelf-filter]");
+      if (!btn) return;
+      shelfFilter = btn.dataset.shelfFilter;
+      $("shelf-filters").querySelectorAll(".act-pill").forEach(p => p.classList.toggle("on", p === btn));
+      if (lastDrops) renderOverviewShelf(lastDrops);
+    });
+
     /* ---------- Settings ⓘ Info Toggles & Collapsible Rows ---------- */
+    function toggleInfoBtn(infoBtn) {
+      const target = $(infoBtn.dataset.info);
+      if (!target) return;
+      const open = target.classList.toggle("open");
+      infoBtn.classList.toggle("on", open);
+    }
+
     document.addEventListener("click", e => {
       const infoBtn = e.target.closest("[data-info]");
       if (infoBtn) {
         e.stopPropagation();
-        const target = $(infoBtn.dataset.info);
-        const open = target.classList.toggle("open");
-        infoBtn.classList.toggle("on", open);
+        toggleInfoBtn(infoBtn);
         return;
       }
       const toggleBtn = e.target.closest("[data-toggle]");
@@ -1695,6 +2287,16 @@
         const drop = wrap.querySelector('[id^="drop-"]');
         const open = drop.classList.toggle("open");
         wrap.classList.toggle("is-open", open);
+      }
+    });
+
+    document.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const infoBtn = e.target.closest("span.info-btn[data-info]");
+      if (infoBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleInfoBtn(infoBtn);
       }
     });
 
@@ -1715,7 +2317,7 @@
       }
       const pct = pending === 0 ? 100 : Math.min(99, Math.floor((stored / total) * 100));
       $("ring-pct").textContent = String(pct);
-      $("ring-sub").textContent = pending === 0 ? "All safe" : `${pending} waiting`;
+      $("ring-sub").textContent = pending === 0 ? "Synced" : "Active";
 
       if (pending === 0 || stored === 0) {
         pcEl.style.opacity = stored > 0 ? 1 : 0;
@@ -1744,9 +2346,200 @@
       clEl.style.strokeDashoffset = `${-(pcShare + capU + gap / 2)}`;
     }
 
+    function fmtWindowLabel(secs) {
+      if (secs <= 3600) return "Last 1h";
+      return `Last ${Math.round(secs / 3600)}h`;
+    }
+
+    function fmtBucketSpan(secs) {
+      if (secs < 3600) return `${Math.round(secs / 60)}m`;
+      return `${Math.round(secs / 3600)}h`;
+    }
+
+    function fmtRelTick(offsetFromNowSecs) {
+      if (offsetFromNowSecs <= 0) return "Now";
+      if (offsetFromNowSecs < 3600) return `-${Math.round(offsetFromNowSecs / 60)}m`;
+      const h = offsetFromNowSecs / 3600;
+      return Number.isInteger(h) ? `-${h}h` : `-${h.toFixed(1)}h`;
+    }
+
+    function deriveThroughputFallback(recent, now) {
+      const transfers = (recent || []).filter(ev => ["direct", "cloud", "quick", "saved"].includes(ev.kind));
+      const oldest = transfers.reduce((min, ev) => Math.min(min, Math.min(ev.at || now, now)), now);
+      const span = transfers.length ? Math.max(0, now - oldest) : 0;
+      let windowSecs = 3600, bucketSecs = 300;
+      if (span > 12 * 3600) { windowSecs = 24 * 3600; bucketSecs = 7200; }
+      else if (span > 6 * 3600) { windowSecs = 12 * 3600; bucketSecs = 3600; }
+      else if (span > 3600) { windowSecs = 6 * 3600; bucketSecs = 1800; }
+
+      const start = Math.max(0, now - windowSecs);
+      const buckets = Array.from({ length: 12 }, (_, i) => ({
+        start: start + i * bucketSecs,
+        end: start + (i + 1) * bucketSecs,
+        direct: 0, cloud: 0, drops: 0, total: 0,
+      }));
+      let totalT = 0, directT = 0, cloudT = 0, dropT = 0;
+      for (const ev of transfers) {
+        const ts = Math.min(ev.at || now, now);
+        if (ts < start) continue;
+        const idx = Math.min(11, Math.floor((ts - start) / bucketSecs));
+        const b = buckets[idx];
+        if (ev.kind === "direct") { b.direct++; directT++; }
+        else if (ev.kind === "cloud") { b.cloud++; cloudT++; }
+        else { b.drops++; dropT++; }
+        b.total++;
+        totalT++;
+      }
+      const peak = buckets.reduce((m, b) => Math.max(m, b.total), 0);
+      return {
+        window_secs: windowSecs,
+        bucket_secs: bucketSecs,
+        total_transfers: totalT,
+        direct_transfers: directT,
+        cloud_transfers: cloudT,
+        drop_transfers: dropT,
+        peak_bucket: peak,
+        buckets,
+      };
+    }
+
+    function renderThroughput(d) {
+      const svg = $("tp-svg");
+      const readout = $("tp-readout");
+      const now = d.now || Math.floor(Date.now() / 1000);
+      const tp = (d.throughput && Array.isArray(d.throughput.buckets) && d.throughput.buckets.length)
+        ? d.throughput
+        : deriveThroughputFallback(d.recent, now);
+
+      const totalT = Number(tp.total_transfers || 0);
+      const directT = Number(tp.direct_transfers || 0);
+      const cloudT = Number(tp.cloud_transfers || 0);
+      const dropT = Number(tp.drop_transfers || 0);
+      const peak = Number(tp.peak_bucket || 0);
+      const buckets = tp.buckets;
+      const n = buckets.length;
+      const winLabel = fmtWindowLabel(tp.window_secs || 3600);
+      const bSpan = fmtBucketSpan(tp.bucket_secs || 300);
+
+      $("tp-window-label").textContent = `${winLabel} · ${totalT} transfer${totalT === 1 ? "" : "s"}`;
+      $("tp-direct-n").textContent = String(directT);
+      $("tp-cloud-n").textContent = String(cloudT);
+      $("tp-drops-n").textContent = String(dropT);
+
+      const defaultReadout = peak > 0 ? `Peak ${peak} / ${bSpan}` : `Quiet (${winLabel.toLowerCase()})`;
+      readout.textContent = defaultReadout;
+      readout.dataset.defaultText = defaultReadout;
+
+      const W = 480, H = 204;
+      const padL = 28, padR = 8, padT = 16, padB = 26;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const baseY = padT + plotH;
+
+      const rawMax = Math.max(2, peak);
+      const yMax = Math.ceil(rawMax / 2) * 2;
+      const yMid = Math.round(yMax / 2);
+
+      let parts = [];
+
+      // Subtle horizontal gridlines + Y ticks
+      [0, yMid, yMax].forEach((val, idx) => {
+        const y = baseY - (val / yMax) * plotH;
+        const dash = idx === 0 ? "" : ' stroke-dasharray="3 3"';
+        parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--chart-grid)" stroke-width="1"${dash}/>`);
+        parts.push(`<text class="chart-axis-lbl" x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end">${val}</text>`);
+      });
+
+      const slotW = plotW / n;
+      const barW = Math.min(24, Math.max(12, slotW * 0.58));
+
+      if (totalT === 0) {
+        parts.push(`<text class="chart-empty-lbl" x="${(padL + plotW / 2).toFixed(1)}" y="${(padT + plotH / 2 - 4).toFixed(1)}" text-anchor="middle">No transfers in ${esc(winLabel.toLowerCase())} yet</text>`);
+        parts.push(`<text class="chart-axis-lbl" x="${(padL + plotW / 2).toFixed(1)}" y="${(padT + plotH / 2 + 15).toFixed(1)}" text-anchor="middle">Direct Wi-Fi, cloud, and shelf items plot here automatically</text>`);
+      } else {
+        buckets.forEach((b, i) => {
+          const cx = padL + (i + 0.5) * slotW;
+          const bx = cx - barW / 2;
+          const total = Number(b.total || 0);
+          const direct = Number(b.direct || 0);
+          const cloud = Number(b.cloud || 0);
+          const drops = Number(b.drops || 0);
+          const totalH = total > 0 ? Math.max(6, (total / yMax) * plotH) : 0;
+
+          const startOff = Math.max(0, now - b.start);
+          const endOff = Math.max(0, now - b.end);
+          const rangeText = `${fmtRelTick(startOff)}–${fmtRelTick(endOff)}`;
+          const breakdown = [];
+          if (direct) breakdown.push(`${direct} direct`);
+          if (cloud) breakdown.push(`${cloud} cloud`);
+          if (drops) breakdown.push(`${drops} shelf`);
+          const summaryText = breakdown.length ? `${rangeText} · ${breakdown.join(", ")}` : `${rangeText} · No transfers`;
+
+          let segs = "";
+          if (total > 0) {
+            let curY = baseY;
+            const stack = [
+              { count: direct, fill: "var(--green)" },
+              { count: cloud, fill: "var(--blue)" },
+              { count: drops, fill: "var(--orange)" },
+            ].filter(s => s.count > 0);
+
+            const gap = stack.length > 1 ? 2 : 0;
+            const availH = Math.max(5, totalH - gap * (stack.length - 1));
+            stack.forEach((seg, si) => {
+              const segH = Math.max(4, (seg.count / total) * availH);
+              const y = curY - segH;
+              const rx = si === stack.length - 1 ? 4 : 2.5;
+              segs += `<rect x="${bx.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${segH.toFixed(1)}" rx="${rx}" fill="${seg.fill}"/>`;
+              curY = y - gap;
+            });
+          } else {
+            segs = `<rect x="${bx.toFixed(1)}" y="${(baseY - 2.5).toFixed(1)}" width="${barW.toFixed(1)}" height="2.5" rx="1.25" fill="var(--chart-grid)"/>`;
+          }
+
+          parts.push(`
+            <g class="chart-col" tabindex="0" role="button" aria-label="${esc(summaryText)}" data-readout="${esc(summaryText)}">
+              <rect class="col-hit" x="${(padL + i * slotW + 1).toFixed(1)}" y="${padT - 4}" width="${(slotW - 2).toFixed(1)}" height="${plotH + 8}" rx="7"/>
+              ${segs}
+            </g>`);
+        });
+      }
+
+      // X-axis time ticks at 0%, 25%, 50%, 75%, 100%
+      const tickFracs = [0, 0.25, 0.5, 0.75, 1];
+      const winSecs = tp.window_secs || 3600;
+      tickFracs.forEach((f, idx) => {
+        const x = padL + f * plotW;
+        const anchor = idx === 0 ? "start" : idx === tickFracs.length - 1 ? "end" : "middle";
+        const lbl = fmtRelTick(Math.round((1 - f) * winSecs));
+        parts.push(`<text class="chart-axis-lbl" x="${x.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}">${lbl}</text>`);
+      });
+
+      svg.innerHTML = parts.join("");
+    }
+
+    $("tp-svg").addEventListener("pointerover", e => {
+      const col = e.target.closest(".chart-col");
+      if (col && col.dataset.readout) $("tp-readout").textContent = col.dataset.readout;
+    });
+    $("tp-svg").addEventListener("pointerleave", () => {
+      $("tp-readout").textContent = $("tp-readout").dataset.defaultText || "Idle";
+    });
+    $("tp-svg").addEventListener("focusin", e => {
+      const col = e.target.closest(".chart-col");
+      if (col && col.dataset.readout) $("tp-readout").textContent = col.dataset.readout;
+    });
+    $("tp-svg").addEventListener("focusout", () => {
+      $("tp-readout").textContent = $("tp-readout").dataset.defaultText || "Idle";
+    });
+
     function renderActivity(d) {
       const list = $("activity-list");
-      const items = (d.recent || []).filter(ev => actFilter === "all" || ev.kind === actFilter);
+      const items = (d.recent || []).filter(ev => {
+        if (actFilter === "all") return true;
+        if (actFilter === "shelf") return ev.kind === "quick" || ev.kind === "saved";
+        return ev.kind === actFilter;
+      });
       if (!items.length) {
         const msg = actFilter === "all"
           ? "Take a photo on your phone and it will appear here in real time."
@@ -1754,7 +2547,9 @@
         list.innerHTML = `<div class="empty"><b>No Activity</b>${esc(msg)}</div>`;
         return;
       }
-      list.innerHTML = items.map(ev => {
+      const limit = showAllActivity ? items.length : 8;
+      const visible = items.slice(0, limit);
+      const rowsHtml = visible.map(ev => {
         const icon = ACT_ICONS[ev.kind] || ACT_ICONS.info;
         const msg = String(ev.message || "");
         const slash = msg.lastIndexOf("/");
@@ -1767,18 +2562,45 @@
             <span class="row-val">${fmtAgo(ev.at, d.now)}</span>
           </div>`;
       }).join("");
+      const moreHtml = items.length > 8
+        ? `<button class="shelf-more" id="btn-toggle-activity" type="button">${showAllActivity ? "Show fewer events" : `Show all ${items.length} recent events`}</button>`
+        : "";
+      list.innerHTML = rowsHtml + moreHtml;
     }
 
-    /* ---------- Received / Drops ---------- */
-    const TEMP_ICON = `<span class="drop-glyph temp"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.7"/></svg></span>`;
-    const FILE_ICON = `<span class="drop-glyph"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.5A2 2 0 0 0 5.5 5.5v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8.5Z"/><path d="M14 3.5V8.5h4.5"/></svg></span>`;
+    $("activity-list").addEventListener("click", e => {
+      if (e.target.closest("#btn-toggle-activity")) {
+        showAllActivity = !showAllActivity;
+        if (lastStatus) renderActivity(lastStatus);
+      }
+    });
+
+    /* ---------- Received / Quick Send Shelf ---------- */
+    const TEMP_ICON = `<span class="drop-glyph temp" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.7"/></svg></span>`;
+    const FILE_ICON = `<span class="drop-glyph saved" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.5A2 2 0 0 0 5.5 5.5v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8.5Z"/><path d="M14 3.5V8.5h4.5"/></svg></span>`;
     const CLOSE_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>`;
+
+    function extLabel(name) {
+      const s = String(name || "");
+      const dot = s.lastIndexOf(".");
+      if (dot <= 0 || dot >= s.length - 1) return "";
+      const ext = s.slice(dot + 1).replace(/[^a-zA-Z0-9]/g, "").slice(0, 4).toUpperCase();
+      return ext ? `<span class="ext-badge">${esc(ext)}</span>` : "";
+    }
+
+    function fmtSource(src) {
+      if (src === "direct") return "Direct Wi-Fi";
+      if (src === "cloud") return "Via cloud";
+      return src ? String(src) : "";
+    }
 
     async function loadDrops() {
       try {
         const res = await fetch("/api/drops", { cache: "no-store" });
         if (!res.ok) return;
-        renderDrops(await res.json());
+        const data = await res.json();
+        lastDrops = data;
+        renderDrops(data);
       } catch {}
     }
 
@@ -1788,34 +2610,99 @@
       badge.classList.toggle("show", (count || 0) > 0);
     }
 
+    function renderShelfRow(it, d, showModePill) {
+      const isQuick = it.mode === "quick";
+      const srcStr = fmtSource(it.source);
+      if (isQuick) {
+        const rem = Number(it.remaining_secs ?? 0);
+        const remClass = rem < 7200 ? ' class="soon"' : "";
+        const pill = showModePill ? `<span class="drop-mode-pill">Quick Send</span>` : "";
+        return `
+          <div class="drop-item" data-id="${esc(it.id)}">
+            <div class="drop-info">
+              ${TEMP_ICON}
+              <div class="drop-text">
+                <div class="drop-name-row">
+                  <button class="drop-name" data-drop-act="open" data-id="${esc(it.id)}" type="button" title="${esc(it.name)}">${esc(it.name)}</button>
+                  ${extLabel(it.name)}
+                </div>
+                <div class="drop-meta">${pill}${fmtBytes(it.size)}${srcStr ? ` · ${esc(srcStr)}` : ""} · <span${remClass}>${esc(fmtRemaining(rem))}</span></div>
+              </div>
+            </div>
+            <div class="drop-actions">
+              <button class="act-btn save" data-drop-act="save" data-id="${esc(it.id)}" type="button">Save</button>
+              <button class="act-btn" data-drop-act="open" data-id="${esc(it.id)}" type="button">Open</button>
+              <button class="act-btn" data-drop-act="reveal" data-id="${esc(it.id)}" type="button">Reveal</button>
+              <button class="act-btn del" data-drop-act="delete" data-id="${esc(it.id)}" type="button" aria-label="Delete ${esc(it.name)}" title="Delete">${CLOSE_ICON}</button>
+            </div>
+          </div>`;
+      }
+      const pill = showModePill ? `<span class="drop-mode-pill saved">Saved</span>` : "";
+      return `
+        <div class="drop-item" data-id="${esc(it.id)}">
+          <div class="drop-info">
+            ${FILE_ICON}
+            <div class="drop-text">
+              <div class="drop-name-row">
+                <button class="drop-name" data-drop-act="open" data-id="${esc(it.id)}" type="button" title="${esc(it.name)}">${esc(it.name)}</button>
+                ${extLabel(it.name)}
+              </div>
+              <div class="drop-meta">${pill}${fmtBytes(it.size)}${srcStr ? ` · ${esc(srcStr)}` : ""} · ${fmtAgo(it.saved_at || it.received_at, d.now)}</div>
+            </div>
+          </div>
+          <div class="drop-actions">
+            <button class="act-btn" data-drop-act="open" data-id="${esc(it.id)}" type="button">Open</button>
+            <button class="act-btn" data-drop-act="reveal" data-id="${esc(it.id)}" type="button">Reveal</button>
+          </div>
+        </div>`;
+    }
+
+    function renderOverviewShelf(d) {
+      const quick = d.quick || [];
+      const saved = d.saved || [];
+      const ttlStr = fmtTtl(d.quick_send_ttl_secs || 86400);
+      $("overview-ttl-note").textContent = `Temporary Quick Send items auto-clear after ${ttlStr} unless saved.`;
+
+      const counts = [];
+      if (quick.length) counts.push(`${quick.length} temporary`);
+      if (saved.length) counts.push(`${saved.length} saved`);
+      $("shelf-count-pill").textContent = counts.length ? `· ${counts.join(", ")}` : "";
+
+      let items = [];
+      if (shelfFilter === "quick") items = quick;
+      else if (shelfFilter === "saved") items = saved;
+      else items = [...quick, ...saved];
+
+      const list = $("overview-shelf-list");
+      if (!items.length) {
+        const msg = shelfFilter === "quick"
+          ? "No temporary Quick Send items right now."
+          : shelfFilter === "saved"
+            ? "No permanently saved items yet."
+            : "Share a photo, link, or file from your phone via Quick Send or Save to PC.";
+        list.innerHTML = `<div class="empty"><b>Shelf is Empty</b>${esc(msg)}</div>`;
+        return;
+      }
+
+      const visible = items.slice(0, 6);
+      const moreHtml = items.length > 6
+        ? `<button class="shelf-more" id="btn-shelf-view-all" type="button">View all ${items.length} items in Received →</button>`
+        : "";
+      list.innerHTML = visible.map(it => renderShelfRow(it, d, shelfFilter === "all")).join("") + moreHtml;
+    }
+
     function renderDrops(d) {
+      lastDrops = d;
       $("quick-ttl-hint").textContent = `Clears after ${fmtTtl(d.quick_send_ttl_secs || 86400)}`;
       updateQuickBadge((d.quick || []).length);
+      renderOverviewShelf(d);
 
       const qList = $("quick-list");
       const quick = d.quick || [];
       if (!quick.length) {
         qList.innerHTML = `<div class="empty"><b>No temporary files</b>Quick Send files appear here.</div>`;
       } else {
-        qList.innerHTML = quick.map(it => {
-          const rem = Number(it.remaining_secs ?? 0);
-          const remClass = rem < 7200 ? ' class="soon"' : "";
-          return `
-            <div class="drop-item" data-id="${esc(it.id)}">
-              <div class="drop-info">
-                ${TEMP_ICON}
-                <div class="drop-text">
-                  <button class="drop-name" data-drop-act="open" data-id="${esc(it.id)}" type="button" title="${esc(it.name)}">${esc(it.name)}</button>
-                  <div class="drop-meta">${fmtBytes(it.size)} · <span${remClass}>${esc(fmtRemaining(rem))}</span></div>
-                </div>
-              </div>
-              <div class="drop-actions">
-                <button class="act-btn" data-drop-act="open" data-id="${esc(it.id)}" type="button">Open</button>
-                <button class="act-btn save" data-drop-act="save" data-id="${esc(it.id)}" type="button">Save</button>
-                <button class="act-btn del" data-drop-act="delete" data-id="${esc(it.id)}" type="button" aria-label="Delete" title="Delete">${CLOSE_ICON}</button>
-              </div>
-            </div>`;
-        }).join("");
+        qList.innerHTML = quick.map(it => renderShelfRow(it, d, false)).join("");
       }
 
       const sList = $("saved-list");
@@ -1823,20 +2710,7 @@
       if (!saved.length) {
         sList.innerHTML = `<div class="empty"><b>No saved files</b>Files saved from your phone appear here.</div>`;
       } else {
-        sList.innerHTML = saved.map(it => `
-          <div class="drop-item" data-id="${esc(it.id)}">
-            <div class="drop-info">
-              ${FILE_ICON}
-              <div class="drop-text">
-                <button class="drop-name" data-drop-act="open" data-id="${esc(it.id)}" type="button" title="${esc(it.name)}">${esc(it.name)}</button>
-                <div class="drop-meta">${fmtBytes(it.size)} · ${fmtAgo(it.saved_at || it.received_at, d.now)}</div>
-              </div>
-            </div>
-            <div class="drop-actions">
-              <button class="act-btn" data-drop-act="open" data-id="${esc(it.id)}" type="button">Open</button>
-              <button class="act-btn" data-drop-act="reveal" data-id="${esc(it.id)}" type="button">Folder</button>
-            </div>
-          </div>`).join("");
+        sList.innerHTML = saved.map(it => renderShelfRow(it, d, false)).join("");
       }
     }
 
@@ -1900,6 +2774,20 @@
       handleDropAction(btn.dataset.dropAct, btn.dataset.id);
     });
 
+    $("overview-shelf-card").addEventListener("click", e => {
+      if (e.target.closest("#btn-shelf-view-all")) {
+        document.querySelector('.side-item[data-tab="received"]')?.click();
+        return;
+      }
+      const btn = e.target.closest("[data-drop-act]");
+      if (!btn) return;
+      handleDropAction(btn.dataset.dropAct, btn.dataset.id);
+    });
+
+    $("btn-overview-all-recv").addEventListener("click", () => {
+      document.querySelector('.side-item[data-tab="received"]')?.click();
+    });
+
     $("quick-ttl-hint").addEventListener("click", () => {
       document.querySelector('.side-item[data-tab="settings"]')?.click();
       const wrap = $("wrap-ttl");
@@ -1927,18 +2815,30 @@
     function render(d) {
       const dot = $("status-dot");
       const text = $("status-text");
+      const routeDot = $("route-dot");
+      const routeText = $("route-text");
+      const lanText = d.lan_ips && d.lan_ips.length ? `${d.lan_ips[0]}:${d.lan_port}` : `:${d.lan_port}`;
+
       if (d.syncing) {
         dot.className = "status-dot syncing";
         text.textContent = "Syncing from cloud…";
+        routeDot.className = "dot syncing";
+        routeText.textContent = "Pulling from cloud waiting room…";
       } else if (d.last_sync_error) {
         dot.className = "status-dot err";
         text.textContent = "Cloud check failed";
+        routeDot.className = "dot warn";
+        routeText.textContent = "Cloud unreachable · LAN ready";
       } else if (d.health && d.health.phone_stalled) {
         dot.className = "status-dot warn";
         text.textContent = "Phone quiet > 48h";
+        routeDot.className = "dot warn";
+        routeText.textContent = "Phone quiet > 48h";
       } else {
         dot.className = "status-dot";
         text.textContent = "Listening on Wi-Fi";
+        routeDot.className = "dot";
+        routeText.textContent = `Direct Wi-Fi · ${lanText}`;
       }
 
       const syncBtn = $("btn-sync");
@@ -1966,23 +2866,120 @@
         err.className = "banner err";
       }
 
-      const pendingN = d.health ? Number(d.health.pending_count || 0) : 0;
-      drawHeroRing(d.total_stored || 0, pendingN);
+      // Pipeline & Left-to-Sync values (use additive API fields with backward-compatible fallback)
+      const pipe = d.pipeline || {};
+      const storedN = Number(pipe.pc_stored ?? d.total_stored ?? 0);
+      const directN = Number(pipe.phone_direct ?? d.session_direct ?? 0);
+      const cloudN = Number(pipe.phone_cloud ?? d.session_cloud ?? 0);
+      const sentN = Number(pipe.phone_session_sent ?? (directN + cloudN));
+      const quickN = Number(pipe.pc_quick_send ?? d.quick_send_count ?? 0);
+      const retryN = Number(pipe.retrying ?? d.backed_off ?? 0);
+      const hasHealth = !!d.health;
+      const pendingN = hasHealth ? Number(pipe.cloud_in_transit ?? d.health.pending_count ?? 0) : 0;
+      const pendingBytes = hasHealth ? Number(pipe.cloud_in_transit_bytes ?? d.health.pending_bytes ?? 0) : 0;
+      const leftN = Number(d.left_to_sync ?? pipe.left_to_sync ?? (hasHealth ? Math.max(pendingN, retryN) : retryN));
+      const leftBytes = Number(d.left_to_sync_bytes ?? pipe.left_to_sync_bytes ?? pendingBytes);
 
-      $("stored-count").textContent = `${d.total_stored.toLocaleString()} file${d.total_stored === 1 ? "" : "s"}`;
-      $("side-stored").textContent = d.total_stored.toLocaleString();
-      updateQuickBadge(d.quick_send_count || 0);
-      $("kpi-direct").textContent = String(d.session_direct);
-      $("kpi-cloud").textContent = String(d.session_cloud);
+      drawHeroRing(storedN, leftN);
+
+      // Left to sync headline & pill
+      const leftTitle = $("left-to-sync-title");
+      const leftPill = $("left-to-sync-pill");
+      if (!hasHealth && d.worker_url && leftN === 0) {
+        leftTitle.textContent = "Checking…";
+        leftPill.textContent = "Connecting";
+        leftPill.className = "sync-pill transit";
+      } else if (leftN === 0) {
+        leftTitle.textContent = "0 files";
+        leftPill.textContent = "All caught up";
+        leftPill.className = "sync-pill";
+      } else {
+        leftTitle.textContent = `${leftN.toLocaleString()} file${leftN === 1 ? "" : "s"}`;
+        leftPill.textContent = leftBytes > 0 ? `${fmtBytes(leftBytes)} in transit` : `${leftN} pending`;
+        leftPill.className = retryN > 0 ? "sync-pill warn" : "sync-pill transit";
+      }
 
       const seenText = d.health && d.health.phone_last_seen
-        ? `Home network · Phone seen ${fmtAgo(d.health.phone_last_seen, d.now)}`
-        : "Listening for direct transfers on your home network";
-      $("hero-sub").textContent = d.syncing ? "Checking encrypted cloud inbox…" : seenText;
+        ? `Phone last checked in ${fmtAgo(d.health.phone_last_seen, d.now)}`
+        : "Listening for direct transfers on your home Wi-Fi";
+      if (d.syncing) {
+        $("hero-sub").textContent = "Pulling encrypted items from cloud waiting room…";
+      } else if (leftN > 0) {
+        const retryNote = retryN > 0 ? ` · ${retryN} retrying` : "";
+        $("hero-sub").textContent = `${leftN.toLocaleString()} waiting for this PC${retryNote} · ${seenText}`;
+      } else {
+        $("hero-sub").textContent = `Everything verified on this PC · ${seenText}`;
+      }
 
+      $("hero-session-meta").textContent = `${sentN.toLocaleString()} transfer${sentN === 1 ? "" : "s"} this session (${directN} direct · ${cloudN} cloud)`;
+
+      // Stage 1: Phone
+      $("pipe-phone-count").textContent = sentN.toLocaleString();
+      $("pipe-phone-direct-lbl").textContent = `${directN.toLocaleString()} direct`;
+      $("pipe-phone-cloud-lbl").textContent = `${cloudN.toLocaleString()} via cloud`;
+      const phoneDirectPct = sentN > 0 ? (directN / sentN) * 100 : 0;
+      const phoneCloudPct = sentN > 0 ? (cloudN / sentN) * 100 : 0;
+      $("phone-bar-direct").style.width = phoneDirectPct.toFixed(1) + "%";
+      $("phone-bar-cloud").style.width = phoneCloudPct.toFixed(1) + "%";
+      $("pipe-phone-meta").textContent = sentN > 0
+        ? `${Math.round(phoneDirectPct)}% went straight over home Wi-Fi.`
+        : "Prefers direct Wi-Fi whenever home.";
+      const phoneTag = $("pipe-phone-tag");
+      if (d.health && d.health.phone_stalled) {
+        phoneTag.textContent = "Quiet > 48h";
+        phoneTag.className = "stage-tag warn";
+      } else if (d.health && d.health.phone_last_seen && (d.now - d.health.phone_last_seen) < 900) {
+        phoneTag.textContent = "Active";
+        phoneTag.className = "stage-tag verified";
+      } else {
+        phoneTag.textContent = "Ready";
+        phoneTag.className = "stage-tag";
+      }
+      $("pipe-phone-seen").textContent = d.health && d.health.phone_last_seen
+        ? `Phone seen ${fmtAgo(d.health.phone_last_seen, d.now)}`
+        : "Phone: listening";
+
+      // Stage 2: Cloud (In transit, NOT storage)
+      const activeFlow = !!d.syncing || pendingN > 0;
+      $("pipe-conn-1").classList.toggle("active", activeFlow);
+      $("pipe-conn-2").classList.toggle("active", activeFlow);
+
+      if (d.health) {
+        const h = d.health;
+        $("pipe-cloud-count").textContent = pendingN.toLocaleString();
+        $("pipe-cloud-unit").textContent = pendingN === 0 ? "in transit (empty)" : `waiting for PC`;
+        $("side-pending").textContent = String(pendingN);
+        $("inbox-usage").textContent = `${fmtBytes(h.inbox_bytes)} / ${fmtBytes(h.cap_bytes)}`;
+        $("pipe-cloud-pending-bytes").textContent = pendingN > 0 ? `${fmtBytes(pendingBytes)} queued` : "Cleared";
+        const pct = h.cap_bytes > 0 ? Math.min(100, (h.inbox_bytes / h.cap_bytes) * 100) : 0;
+        const bar = $("inbox-bar");
+        bar.style.width = pct.toFixed(1) + "%";
+        bar.className = "cap-fill" + (pct >= 90 ? " full" : pct >= 60 ? " high" : "");
+      } else {
+        $("pipe-cloud-count").textContent = d.worker_url ? "—" : "0";
+        $("pipe-cloud-unit").textContent = d.worker_url ? "checking…" : "local mode";
+        $("side-pending").textContent = d.worker_url ? "—" : "0";
+        $("inbox-usage").textContent = d.worker_url ? "Checking…" : "Local folder";
+        $("pipe-cloud-pending-bytes").textContent = d.worker_url ? "Connecting" : "Offline";
+        $("inbox-bar").style.width = "0%";
+      }
+
+      // Stage 3: This PC (Verified permanent library)
+      $("stored-count").textContent = storedN.toLocaleString();
+      $("stored-unit").textContent = `file${storedN === 1 ? "" : "s"} stored`;
+      const totalPipeline = storedN + leftN;
+      const verifiedPct = totalPipeline > 0 ? (leftN === 0 ? 100 : Math.min(99.9, (storedN / totalPipeline) * 100)) : 100;
+      $("pc-bar-verified").style.width = verifiedPct.toFixed(1) + "%";
+      $("pipe-pc-pct").textContent = verifiedPct === 100 ? "100% verified" : `${verifiedPct.toFixed(1)}% verified`;
+      $("pipe-pc-retry").textContent = `${retryN} retrying`;
+      $("pipe-pc-meta").textContent = `${quickN} item${quickN === 1 ? "" : "s"} on Quick Send shelf · SHA-256 checked`;
+
+      // Sidebar summary & Destinations card
+      $("side-stored").textContent = storedN.toLocaleString();
+      updateQuickBadge(quickN);
       $("lib-path").textContent = d.library;
       $("files-path").textContent = d.files_dir || "—";
-      $("backed-off").textContent = String(d.backed_off);
+      $("backed-off").textContent = String(retryN);
       $("last-check").textContent = d.last_check_at ? fmtAgo(d.last_check_at, d.now) : "Starting…";
       try {
         $("worker-host").textContent = d.worker_url ? new URL(d.worker_url).host : "Local folder";
@@ -1990,34 +2987,12 @@
         $("worker-host").textContent = d.worker_url || "Local folder";
       }
 
-      if (d.health) {
-        const h = d.health;
-        const waitStr = h.pending_count === 0 ? "All caught up" : `${h.pending_count} waiting`;
-        $("pending-count").textContent = waitStr;
-        $("kpi-pending").textContent = String(h.pending_count);
-        $("side-pending").textContent = h.pending_count === 0 ? "0" : String(h.pending_count);
-        $("inbox-usage").textContent = `${fmtBytes(h.inbox_bytes)} / ${fmtBytes(h.cap_bytes)}`;
-        $("kpi-usage").textContent = `${fmtBytes(h.inbox_bytes)} used`;
-        const pct = h.cap_bytes > 0 ? Math.min(100, (h.inbox_bytes / h.cap_bytes) * 100) : 0;
-        const bar = $("inbox-bar");
-        bar.style.width = pct.toFixed(1) + "%";
-        bar.className = "cap-fill" + (pct >= 90 ? " full" : pct >= 60 ? " high" : "");
-        $("phone-seen").textContent = h.phone_last_seen ? fmtAgo(h.phone_last_seen, d.now) : "Not yet";
-      } else {
-        $("pending-count").textContent = d.worker_url ? "—" : "Local mode";
-        $("kpi-pending").textContent = "—";
-        $("side-pending").textContent = "—";
-        $("inbox-usage").textContent = d.worker_url ? "Checking…" : "Local folder";
-        $("kpi-usage").textContent = d.worker_url ? "checking…" : "local mode";
-        $("phone-seen").textContent = "Ready";
-      }
-
-      const lanText = d.lan_ips.length ? `${d.lan_ips[0]}:${d.lan_port}` : `:${d.lan_port}`;
       $("lan-addr").textContent = lanText;
       $("side-lan").textContent = lanText;
-      $("cert-fp").textContent = d.cert_fingerprint.slice(0, 16) + "…";
+      $("cert-fp").textContent = (d.cert_fingerprint || "").slice(0, 16) + "…";
       $("uptime").textContent = "Started " + fmtAgo(d.started_at, d.now);
 
+      renderThroughput(d);
       renderActivity(d);
     }
 
@@ -2167,6 +3142,7 @@
       body: JSON.stringify({ temp: !!temp }),
     });
     $("btn-open-recv").addEventListener("click", () => openRecv(false));
+    $("btn-overview-open-recv").addEventListener("click", () => openRecv(false));
 
     $("btn-pair").addEventListener("click", async () => {
       const dlg = $("pair-dialog");
@@ -2202,17 +3178,18 @@
     function startPolling() {
       if (timer) return;
       refresh();
+      loadDrops();
       loadSettings();
       timer = setInterval(() => {
         if (document.hidden) return;
         refresh();
-        if (activeTab === "received") loadDrops();
+        if (activeTab === "received" || activeTab === "overview") loadDrops();
       }, 3000);
     }
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         refresh();
-        if (activeTab === "received") loadDrops();
+        if (activeTab === "received" || activeTab === "overview") loadDrops();
       }
     });
     startPolling();
