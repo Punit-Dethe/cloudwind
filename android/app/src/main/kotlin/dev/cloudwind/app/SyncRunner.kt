@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.MediaStore
+import dev.cloudwind.core.CloudInboxClient
 import dev.cloudwind.core.Conditions
 import dev.cloudwind.core.Crypto
 import dev.cloudwind.core.Decision
@@ -81,7 +82,7 @@ class SyncRunner(private val context: Context) {
         isStopped: () -> Boolean = { false },
     ): Outcome {
         val pairing = store.loadPairing() ?: return Outcome.NotPaired
-        val client = WorkerClient(pairing.url, pairing.token)
+        val client = pairing.createClient()
         val resolver = context.contentResolver
         val deadline = SystemClock.elapsedRealtime() + budgetMs
         val shouldStop = { isStopped() || SystemClock.elapsedRealtime() > deadline }
@@ -226,7 +227,7 @@ class SyncRunner(private val context: Context) {
     // ============================== direct route ==============================
 
     /** Find the PC: last address that worked, then the encrypted address hint the PC publishes to the cloud. */
-    private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
+    private fun findPc(pairing: dev.cloudwind.core.Pairing, client: CloudInboxClient, internet: Boolean): LanClient? {
         val fp = pairing.lanFingerprint ?: return null
         val token = dev.cloudwind.core.lanAuthToken(pairing.key)
         val candidates = mutableListOf<String>()
@@ -285,7 +286,7 @@ class SyncRunner(private val context: Context) {
     }
 
     private fun directPhase(
-        lan: LanClient, client: WorkerClient, pass: Pass, gates: dev.cloudwind.core.Gates,
+        lan: LanClient, client: CloudInboxClient, pass: Pass, gates: dev.cloudwind.core.Gates,
         settlingIds: Set<Long>, onProgress: (Int, Int, String) -> Unit, shouldStop: () -> Boolean,
     ) {
         val rows = db.unsynced().filter { !(it.state == "pending" && it.mediaId in settlingIds) }
@@ -474,7 +475,7 @@ class SyncRunner(private val context: Context) {
         }
     }
 
-    private fun uploadOne(client: WorkerClient, key: ByteArray, p: Photo, shouldStop: () -> Boolean) {
+    private fun uploadOne(client: CloudInboxClient, key: ByteArray, p: Photo, shouldStop: () -> Boolean) {
         val staged = stagedFile(p)
         val recorded = db.stageSize(p.mediaId)
         val reusable = recorded != null && staged.exists() && staged.length() == recorded
@@ -516,8 +517,8 @@ class SyncRunner(private val context: Context) {
         }
     }
 
-    /** Pull "synced" confirmations from the Worker and update local rows. */
-    private fun refreshStatus(client: WorkerClient) {
+    /** Pull "synced" confirmations from the cloud inbox and update local rows. */
+    private fun refreshStatus(client: CloudInboxClient) {
         val since = db.oldestUploadedAt() ?: return
         var cursor = since
         repeat(50) {

@@ -296,6 +296,32 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         writableDatabase.execSQL("UPDATE photos SET state='uploaded', uploaded_at=?, error=NULL WHERE media_id=? AND state='pending'", arrayOf(at, mediaId))
     }
 
+    /**
+     * When switching cloud providers on the same PC (same library key), keep all already-synced
+     * records and history intact, but clear stale multipart resume tokens and move any unconfirmed
+     * cloud-uploaded rows back to `pending` so they deliver via LAN or the new cloud bucket.
+     */
+    fun resetCloudInFlight(newId: () -> String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE photos SET resume=NULL, stage_size=NULL, error=NULL WHERE state='pending'")
+            val uploadedIds = mutableListOf<Long>()
+            db.rawQuery("SELECT media_id FROM photos WHERE state='uploaded'", null).use { c ->
+                while (c.moveToNext()) uploadedIds += c.getLong(0)
+            }
+            for (id in uploadedIds) {
+                db.execSQL(
+                    "UPDATE photos SET state='pending', object_id=?, uploaded_at=NULL, resume=NULL, stage_size=NULL, error=NULL WHERE media_id=?",
+                    arrayOf(newId(), id),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     /** Rows still waiting on the PC (not yet confirmed): newest first, for building a direct-transfer plan. */
     fun unsynced(): List<Photo> =
         readableDatabase.rawQuery("SELECT $cols FROM photos WHERE state IN ('pending','uploaded') ORDER BY media_id DESC", null).use { c ->

@@ -1,10 +1,12 @@
 mod autostart;
+mod cloud;
 mod drops;
 mod inbox;
 mod install;
 mod lan;
 mod remote;
 mod runtime;
+mod s3;
 mod state;
 mod sync;
 mod tray;
@@ -22,8 +24,10 @@ use clap::{Parser, Subcommand};
 use cloudwind_core::{encrypt, LibraryKey};
 use serde::{Deserialize, Serialize};
 
+use cloud::{CloudClient, CloudSummary, DynamicCloud};
 use inbox::{DirInbox, Inbox};
 use remote::RemoteInbox;
+use s3::{S3Cfg, S3Inbox};
 
 #[derive(Parser)]
 #[command(name = "cloudwind", version, about = "Cloudwind PC agent")]
@@ -54,6 +58,27 @@ enum Cmd {
         /// Token the phone uses (goes into the pairing code).
         #[arg(long, env = "CLOUDWIND_PHONE_TOKEN", hide_env_values = true)]
         phone_token: Option<String>,
+        /// S3-compatible endpoint URL (e.g. https://s3.us-east-1.amazonaws.com, https://<acct>.r2.cloudflarestorage.com, http://192.168.1.50:9000).
+        #[arg(long, conflicts_with_all = ["worker_url", "inbox"])]
+        s3_endpoint: Option<String>,
+        /// S3 region (e.g. us-east-1 or auto for Cloudflare R2).
+        #[arg(long, default_value = "us-east-1")]
+        s3_region: String,
+        /// S3 bucket name.
+        #[arg(long)]
+        s3_bucket: Option<String>,
+        /// S3 access key ID.
+        #[arg(long, env = "CLOUDWIND_S3_ACCESS_KEY", hide_env_values = true)]
+        s3_access_key: Option<String>,
+        /// S3 secret access key.
+        #[arg(long, env = "CLOUDWIND_S3_SECRET_KEY", hide_env_values = true)]
+        s3_secret_key: Option<String>,
+        /// Optional key prefix inside the S3 bucket (e.g. cloudwind/).
+        #[arg(long)]
+        s3_prefix: Option<String>,
+        /// Use virtual-hosted-style URLs (bucket.endpoint) instead of path-style (endpoint/bucket).
+        #[arg(long)]
+        s3_virtual_hosted: bool,
     },
     /// Pull new photos from the inbox into the library.
     Sync,
@@ -106,52 +131,81 @@ enum Cmd {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Config {
-    key: String,
-    library: PathBuf,
+pub(crate) struct Config {
+    pub(crate) key: String,
+    pub(crate) library: PathBuf,
     /// Local-folder inbox (testing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    inbox: Option<PathBuf>,
+    pub(crate) inbox: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    worker: Option<WorkerCfg>,
+    pub(crate) worker: Option<WorkerCfg>,
+    /// Any S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Wasabi, Spaces, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) s3: Option<S3Cfg>,
     /// Port for the direct (LAN) receiver; also what the pairing QR advertises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    lan_port: Option<u16>,
+    pub(crate) lan_port: Option<u16>,
     /// Seconds between cloud checks (defaults to 60).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sync_interval_secs: Option<u64>,
+    pub(crate) sync_interval_secs: Option<u64>,
     /// Local web dashboard port on 127.0.0.1 (defaults to 47616).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ui_port: Option<u16>,
+    pub(crate) ui_port: Option<u16>,
     /// Place incoming photos into 1-level subfolders (Camera, WhatsApp, etc.). Defaults to true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    organize_by_folder: Option<bool>,
+    pub(crate) organize_by_folder: Option<bool>,
     /// Folder where non-media Files Backup lands (documents, audio, etc.). Defaults to `<Documents>/Cloudwind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    files_dir: Option<PathBuf>,
-    /// Folder where "Save to PC" files land (and its `Temp` subfolder holds Quick Send files).
-    /// Defaults to `<Downloads>/Cloudwind`.
+    pub(crate) files_dir: Option<PathBuf>,
+    /// Folder where "Save to PC" files land. Defaults to `<Downloads>/Cloudwind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    receive_dir: Option<PathBuf>,
+    pub(crate) receive_dir: Option<PathBuf>,
+    /// Optional custom folder where temporary Quick Send files land (defaults to `<receive_dir>/Temp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) temp_dir: Option<PathBuf>,
     /// How long Quick Send temporary files are kept before auto-deletion (seconds, default 24h).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    quick_send_ttl_secs: Option<u64>,
+    pub(crate) quick_send_ttl_secs: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct WorkerCfg {
-    url: String,
-    agent_token: String,
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct WorkerCfg {
+    pub(crate) url: String,
+    pub(crate) agent_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    phone_token: Option<String>,
+    pub(crate) phone_token: Option<String>,
+}
+
+fn open_cloud_client(cfg: &Config) -> Result<Option<CloudClient>> {
+    if let Some(s) = &cfg.s3 {
+        return Ok(Some(CloudClient::S3(Arc::new(S3Inbox::new(s.clone())?))));
+    }
+    if let Some(w) = &cfg.worker {
+        return Ok(Some(CloudClient::Worker(Arc::new(RemoteInbox::new(&w.url, &w.agent_token)))));
+    }
+    Ok(None)
+}
+
+fn cloud_summary_for(cfg: &Config) -> CloudSummary {
+    if let Some(s) = &cfg.s3 {
+        CloudSummary::s3(s)
+    } else if let Some(w) = &cfg.worker {
+        CloudSummary::cloudflare(&w.url, !w.agent_token.is_empty(), w.phone_token.is_some())
+    } else if let Some(d) = &cfg.inbox {
+        CloudSummary::local(d)
+    } else {
+        CloudSummary::none()
+    }
 }
 
 fn open_inbox(cfg: &Config) -> Result<Box<dyn Inbox>> {
-    match (&cfg.worker, &cfg.inbox) {
-        (Some(w), _) => Ok(Box::new(RemoteInbox::new(&w.url, &w.agent_token))),
-        (None, Some(d)) => Ok(Box::new(DirInbox { root: d.clone() })),
-        _ => bail!("config has no inbox"),
+    if let Some(c) = open_cloud_client(cfg)? {
+        return Ok(Box::new(c));
     }
+    if let Some(d) = &cfg.inbox {
+        return Ok(Box::new(DirInbox { root: d.clone() }));
+    }
+    bail!("config has no cloud inbox configured")
 }
 
 fn default_config_path() -> Result<PathBuf> {
@@ -166,22 +220,46 @@ fn config_path(cli: &Cli) -> Result<PathBuf> {
     default_config_path()
 }
 
-fn load(path: &Path) -> Result<(Config, LibraryKey)> {
+pub(crate) fn load_config_only(path: &Path) -> Result<Config> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("no config at {path:?}; run `cloudwind init` first"))?;
     // Notepad and Windows PowerShell often save UTF-8 with a byte-order mark, which serde_json rejects.
     let cfg: Config = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .with_context(|| format!("could not read {path:?}"))?;
+    Ok(cfg)
+}
+
+fn load(path: &Path) -> Result<(Config, LibraryKey)> {
+    let cfg = load_config_only(path)?;
     let key = LibraryKey::from_base64(&cfg.key)?;
     Ok((cfg, key))
 }
 
+fn write_config_atomic(path: &Path, cfg: &Config) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(cfg)?;
+    fs::write(&tmp, &data)?;
+    #[cfg(windows)]
+    {
+        // On Windows `fs::rename` fails if the destination exists; write directly after validating tmp.
+        fs::write(path, &data)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, path)?;
+    }
+    Ok(())
+}
+
 /// Atomically persist mutable settings back into `config.json`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_config_file(
     path: &Path,
     library: Option<&Path>,
     files_dir: Option<&Path>,
     receive_dir: Option<&Path>,
+    temp_dir: Option<Option<&Path>>,
     quick_send_ttl_secs: Option<u64>,
     sync_interval_secs: Option<u64>,
     ui_port: Option<u16>,
@@ -197,6 +275,9 @@ pub(crate) fn update_config_file(
     if let Some(recv) = receive_dir {
         cfg.receive_dir = Some(recv.to_path_buf());
     }
+    if let Some(t) = temp_dir {
+        cfg.temp_dir = t.map(Path::to_path_buf);
+    }
     if let Some(ttl) = quick_send_ttl_secs {
         cfg.quick_send_ttl_secs = Some(ttl);
     }
@@ -209,20 +290,20 @@ pub(crate) fn update_config_file(
     if let Some(org) = organize_by_folder {
         cfg.organize_by_folder = Some(org);
     }
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(&cfg)?;
-    fs::write(&tmp, &data)?;
-    #[cfg(windows)]
-    {
-        // On Windows `fs::rename` fails if the destination exists; write directly after validating tmp.
-        fs::write(path, &data)?;
-        let _ = fs::remove_file(&tmp);
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(&tmp, path)?;
-    }
-    Ok(())
+    write_config_atomic(path, &cfg)
+}
+
+/// Atomically persist updated cloud provider config (`worker` or `s3`, or neither) into `config.json`,
+/// preserving the library key and all other settings untouched.
+pub(crate) fn update_config_cloud(
+    path: &Path,
+    worker: Option<WorkerCfg>,
+    s3: Option<S3Cfg>,
+) -> Result<()> {
+    let (mut cfg, _) = load(path)?;
+    cfg.worker = worker;
+    cfg.s3 = s3;
+    write_config_atomic(path, &cfg)
 }
 
 fn state_dir(config: &Path) -> Result<PathBuf> {
@@ -252,19 +333,63 @@ fn lan_hint(key: &LibraryKey, port: u16) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(ct))
 }
 
-fn pairing_code(cfg: &Config, identity: &lan::Identity) -> Option<String> {
-    let w = cfg.worker.as_ref()?;
+pub(crate) fn pairing_code_for_worker(
+    key_b64: &str,
+    fingerprint: &str,
+    lan_port: u16,
+    w: &WorkerCfg,
+) -> Option<String> {
     let token = w.phone_token.as_ref()?;
     let payload = serde_json::json!({
         "v": 1,
-        "key": cfg.key,
-        "fp": identity.fingerprint,
-        "port": cfg.lan_port.unwrap_or(lan::DEFAULT_PORT),
+        "key": key_b64,
+        "fp": fingerprint,
+        "port": lan_port,
         "url": &w.url,
         "token": token,
     });
     use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     Some(format!("cloudwind://pair/{}", URL_SAFE_NO_PAD.encode(payload.to_string())))
+}
+
+pub(crate) fn pairing_code_for_s3(
+    key_b64: &str,
+    fingerprint: &str,
+    lan_port: u16,
+    s: &S3Cfg,
+) -> String {
+    let mut s3_obj = serde_json::Map::new();
+    s3_obj.insert("endpoint".into(), serde_json::Value::String(s.endpoint.clone()));
+    s3_obj.insert("region".into(), serde_json::Value::String(s.region.clone()));
+    s3_obj.insert("bucket".into(), serde_json::Value::String(s.bucket.clone()));
+    s3_obj.insert("ak".into(), serde_json::Value::String(s.access_key_id.clone()));
+    s3_obj.insert("sk".into(), serde_json::Value::String(s.secret_access_key.clone()));
+    if let Some(ref p) = s.prefix {
+        if !p.trim().is_empty() {
+            s3_obj.insert("prefix".into(), serde_json::Value::String(p.clone()));
+        }
+    }
+    s3_obj.insert("path_style".into(), serde_json::Value::Bool(s.path_style));
+    s3_obj.insert("cap_bytes".into(), serde_json::Value::Number(s.effective_cap_bytes().into()));
+    let payload = serde_json::json!({
+        "v": 2,
+        "type": "s3",
+        "key": key_b64,
+        "fp": fingerprint,
+        "port": lan_port,
+        "s3": s3_obj,
+    });
+    use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    format!("cloudwind://pair/{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
+}
+
+fn pairing_code(cfg: &Config, identity: &lan::Identity) -> Option<String> {
+    let port = cfg.lan_port.unwrap_or(lan::DEFAULT_PORT);
+    if let Some(s) = &cfg.s3 {
+        return Some(pairing_code_for_s3(&cfg.key, &identity.fingerprint, port, s));
+    }
+    let w = cfg.worker.as_ref()?;
+    pairing_code_for_worker(&cfg.key, &identity.fingerprint, port, w)
 }
 
 /// Holds a named Windows mutex so double-clicking the app while it's already running
@@ -344,13 +469,18 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let drop_store = Arc::new(drops::DropStore::load(&state_dir)?);
     let files_dir = cfg.files_dir.clone().unwrap_or_else(sync::default_files_dir);
     let receive_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
+    let custom_temp_dir = cfg.temp_dir.clone();
+    let effective_temp_dir = custom_temp_dir
+        .clone()
+        .unwrap_or_else(|| drops::temp_dir_for(&receive_dir));
     let quick_ttl = cfg.quick_send_ttl_secs.unwrap_or(drops::DEFAULT_QUICK_TTL_SECS);
     // Clean up any expired Quick Send files on startup.
     let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = drop_store.sweep_expired(quick_ttl, now_s);
+    let _ = drop_store.sweep_expired(&receive_dir, &effective_temp_dir, quick_ttl, now_s);
     let identity = lan::load_or_create_identity(&state_dir)?;
-    let remote: Option<Arc<RemoteInbox>> = cfg.worker.as_ref().map(|w| Arc::new(RemoteInbox::new(&w.url, &w.agent_token)));
-    let link: Option<Arc<dyn lan::CloudLink>> = remote.clone().map(|r| r as Arc<dyn lan::CloudLink>);
+    let initial_cloud = open_cloud_client(&cfg)?;
+    let dynamic_cloud = Arc::new(DynamicCloud::new(initial_cloud));
+    let link: Option<Arc<dyn lan::CloudLink>> = Some(dynamic_cloud.clone() as Arc<dyn lan::CloudLink>);
 
     let port = opts.port.or(cfg.lan_port).unwrap_or(lan::DEFAULT_PORT);
     let (lan_server, addr) = lan::start(&identity, opts.bind, port)?;
@@ -373,19 +503,24 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     };
     std::io::stdout().flush()?;
 
+    let initial_pair = pairing_code(&cfg, &identity);
+    let initial_summary = cloud_summary_for(&cfg);
     let rt = Arc::new(runtime::Runtime::new(
         Some(opts.config_path),
         cfg.library.clone(),
         files_dir.clone(),
         receive_dir.clone(),
+        custom_temp_dir,
         quick_ttl,
         addr.port(),
         ui_port,
         interval,
         cfg.organize_by_folder.unwrap_or(true),
         identity.fingerprint.clone(),
-        cfg.worker.as_ref().map(|w| w.url.clone()),
-        pairing_code(&cfg, &identity),
+        cfg.key.clone(),
+        dynamic_cloud,
+        initial_summary,
+        initial_pair,
         ui_url.clone(),
     ));
     rt.record_info(format!("Listening on port {}", addr.port()));
@@ -394,7 +529,8 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
             .with_runtime(rt.clone())
             .with_files_dir(files_dir.clone())
-            .with_drops(drop_store.clone(), receive_dir.clone()),
+            .with_drops(drop_store.clone(), receive_dir.clone())
+            .with_temp_dir(effective_temp_dir),
     );
     let lan_srv_thread = lan_server.clone();
     std::thread::Builder::new()
@@ -417,12 +553,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         runtime::open_target(&ui_url);
     }
 
-    // Reuse the single RemoteInbox/ureq::Agent instead of building a second TLS root store + pool.
-    let inbox: Box<dyn Inbox> = match (&remote, &cfg.inbox) {
-        (Some(r), _) => Box::new(r.clone()),
-        (None, Some(d)) => Box::new(DirInbox { root: d.clone() }),
-        _ => bail!("config has no inbox"),
-    };
+    let local_inbox: Option<DirInbox> = cfg.inbox.clone().map(|root| DirInbox { root });
     let rt_sync = rt.clone();
     let st_sync = state.clone();
     let dr_sync = drop_store.clone();
@@ -431,81 +562,125 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         .name("sync-loop".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            let mut last_s3_hint: Option<(Vec<String>, u64)> = None;
             loop {
                 rt_sync.set_syncing(true);
                 let lib = rt_sync.library_path();
                 let files_root = rt_sync.files_dir();
                 let recv = rt_sync.receive_dir();
+                let temp = rt_sync.temp_dir();
                 let organize = rt_sync.organize_by_folder();
                 let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                let swept = dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s);
+                let swept = dr_sync.sweep_expired(&recv, &temp, rt_sync.quick_send_ttl_secs(), now_s);
                 if swept > 0 {
                     rt_sync.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));
                 }
-                match sync::run_with_routes(
-                    inbox.as_ref(),
-                    &key,
-                    &lib,
-                    Some(&files_root),
-                    &st_sync,
-                    organize,
-                    Some((&dr_sync, &recv)),
-                ) {
-                    Ok(r) => {
-                        rt_sync.set_sync_error(None);
-                        for p in &r.synced {
-                            println!("synced {}", p.display());
-                            let label = p
-                                .strip_prefix(&lib)
-                                .ok()
-                                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|| {
-                                    p.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| p.display().to_string())
-                                });
-                            rt_sync.record_cloud(&label);
+                let active_cloud = rt_sync.cloud_client();
+                let sync_res = if let Some(ref client) = active_cloud {
+                    Some(sync::run_with_routes(
+                        client,
+                        &key,
+                        &lib,
+                        Some(&files_root),
+                        &st_sync,
+                        organize,
+                        Some((&dr_sync, &recv, &temp)),
+                    ))
+                } else if let Some(ref local) = local_inbox {
+                    Some(sync::run_with_routes(
+                        local,
+                        &key,
+                        &lib,
+                        Some(&files_root),
+                        &st_sync,
+                        organize,
+                        Some((&dr_sync, &recv, &temp)),
+                    ))
+                } else {
+                    None
+                };
+
+                if let Some(res) = sync_res {
+                    match res {
+                        Ok(r) => {
+                            rt_sync.set_sync_error(None);
+                            for p in &r.synced {
+                                println!("synced {}", p.display());
+                                let label = p
+                                    .strip_prefix(&lib)
+                                    .ok()
+                                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                                    .unwrap_or_else(|| {
+                                        p.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| p.display().to_string())
+                                    });
+                                rt_sync.record_cloud(&label);
+                            }
+                            for p in &r.synced_files {
+                                println!("synced file {}", p.display());
+                                let label = p
+                                    .strip_prefix(&files_root)
+                                    .ok()
+                                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                                    .unwrap_or_else(|| {
+                                        p.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| p.display().to_string())
+                                    });
+                                rt_sync.record_cloud(&label);
+                            }
+                            for d in &r.drops {
+                                println!("received {} (cloud, {})", d.path.display(), d.mode.as_str());
+                                rt_sync.record_drop(&d.name, d.mode == drops::DropMode::Quick, false);
+                            }
+                            for (id, e) in &r.failed {
+                                eprintln!("FAILED {id}: {e}");
+                                rt_sync.record_error(format!("{id}: {e}"));
+                            }
                         }
-                        for p in &r.synced_files {
-                            println!("synced file {}", p.display());
-                            let label = p
-                                .strip_prefix(&files_root)
-                                .ok()
-                                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|| {
-                                    p.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| p.display().to_string())
-                                });
-                            rt_sync.record_cloud(&label);
-                        }
-                        for d in &r.drops {
-                            println!("received {} (cloud, {})", d.path.display(), d.mode.as_str());
-                            rt_sync.record_drop(&d.name, d.mode == drops::DropMode::Quick, false);
-                        }
-                        for (id, e) in &r.failed {
-                            eprintln!("FAILED {id}: {e}");
-                            rt_sync.record_error(format!("{id}: {e}"));
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        eprintln!("cloud check failed: {msg}");
-                        rt_sync.set_sync_error(Some(msg));
-                    }
-                }
-                if let Some(r) = &remote {
-                    if let Ok(h) = r.health() {
-                        rt_sync.set_health(h);
-                    }
-                    match lan_hint(&key, lan_port).and_then(|h| r.put_lan_hint(&h)) {
-                        Ok(()) => rt_sync.set_hint_error(None),
                         Err(e) => {
                             let msg = format!("{e:#}");
-                            eprintln!("could not announce address: {msg}");
-                            rt_sync.set_hint_error(Some(msg));
+                            eprintln!("cloud check failed: {msg}");
+                            rt_sync.set_sync_error(Some(msg));
                         }
                     }
+                }
+                if let Some(client) = &active_cloud {
+                    let _ = client.maybe_maintain();
+                    if let Ok(h) = client.health() {
+                        rt_sync.set_health(h);
+                    }
+                    let should_publish_hint = if client.is_s3() {
+                        let cur_addrs = local_addrs();
+                        match &last_s3_hint {
+                            Some((prev_addrs, prev_at))
+                                if *prev_addrs == cur_addrs && now_s.saturating_sub(*prev_at) < 300 =>
+                            {
+                                false
+                            }
+                            _ => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if should_publish_hint {
+                        match lan_hint(&key, lan_port).and_then(|h| client.put_lan_hint(&h)) {
+                            Ok(()) => {
+                                rt_sync.set_hint_error(None);
+                                if client.is_s3() {
+                                    last_s3_hint = Some((local_addrs(), now_s));
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                eprintln!("could not announce address: {msg}");
+                                rt_sync.set_hint_error(Some(msg));
+                            }
+                        }
+                    }
+                } else {
+                    last_s3_hint = None;
                 }
                 rt_sync.set_syncing(false);
                 runtime::trim_memory();
@@ -573,7 +748,20 @@ pub fn run_cli() -> Result<()> {
         open: false,
     });
     match cmd {
-        Cmd::Init { library, inbox, worker_url, agent_token, phone_token } => {
+        Cmd::Init {
+            library,
+            inbox,
+            worker_url,
+            agent_token,
+            phone_token,
+            s3_endpoint,
+            s3_region,
+            s3_bucket,
+            s3_access_key,
+            s3_secret_key,
+            s3_prefix,
+            s3_virtual_hosted,
+        } => {
             if path.exists() {
                 bail!("{path:?} already exists; refusing to overwrite the key");
             }
@@ -586,20 +774,39 @@ pub fn run_cli() -> Result<()> {
                 }),
                 _ => None,
             };
-            if worker.is_none() && inbox.is_none() {
-                bail!("give --worker-url (with an agent token) or --inbox");
+            let s3 = if let Some(endpoint) = s3_endpoint {
+                let cfg = S3Cfg {
+                    endpoint: endpoint.trim().trim_end_matches('/').to_string(),
+                    region: s3_region.trim().to_string(),
+                    bucket: s3_bucket.context("--s3-bucket is required with --s3-endpoint")?,
+                    access_key_id: s3_access_key.context("--s3-access-key (or CLOUDWIND_S3_ACCESS_KEY) is required with --s3-endpoint")?,
+                    secret_access_key: s3_secret_key.context("--s3-secret-key (or CLOUDWIND_S3_SECRET_KEY) is required with --s3-endpoint")?,
+                    prefix: s3_prefix.map(|s| s.trim().trim_matches('/').to_string()).filter(|s| !s.is_empty()),
+                    path_style: !s3_virtual_hosted,
+                    cap_bytes: None,
+                    grace_days: None,
+                };
+                cfg.validate()?;
+                Some(cfg)
+            } else {
+                None
+            };
+            if worker.is_none() && s3.is_none() && inbox.is_none() {
+                bail!("give --worker-url (with an agent token), --s3-endpoint (with bucket and keys), or --inbox");
             }
             let cfg = Config {
                 key: key.to_base64(),
                 library,
                 inbox,
                 worker,
+                s3,
                 lan_port: None,
                 sync_interval_secs: None,
                 ui_port: None,
                 organize_by_folder: Some(true),
                 files_dir: None,
                 receive_dir: None,
+                temp_dir: None,
                 quick_send_ttl_secs: None,
             };
             fs::create_dir_all(path.parent().unwrap())?;
@@ -642,6 +849,7 @@ pub fn run_cli() -> Result<()> {
             let drop_store = drops::DropStore::load(&st_dir)?;
             let files_dir = cfg.files_dir.clone().unwrap_or_else(sync::default_files_dir);
             let recv_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
+            let temp_dir = cfg.temp_dir.clone().unwrap_or_else(|| drops::temp_dir_for(&recv_dir));
             let r = sync::run_with_routes(
                 open_inbox(&cfg)?.as_ref(),
                 &key,
@@ -649,7 +857,7 @@ pub fn run_cli() -> Result<()> {
                 Some(&files_dir),
                 &st,
                 cfg.organize_by_folder.unwrap_or(true),
-                Some((&drop_store, &recv_dir)),
+                Some((&drop_store, &recv_dir, &temp_dir)),
             )?;
             for p in &r.synced {
                 println!("synced {}", p.display());
@@ -667,8 +875,9 @@ pub fn run_cli() -> Result<()> {
                 "{} synced, {} files, {} received, {} duplicate(s) skipped, {} waiting to retry, {} failed",
                 r.synced.len(), r.synced_files.len(), r.drops.len(), r.duplicates, r.backed_off, r.failed.len()
             );
-            if let Some(w) = &cfg.worker {
-                if let Ok(h) = RemoteInbox::new(&w.url, &w.agent_token).health() {
+            if let Some(c) = open_cloud_client(&cfg)? {
+                let _ = c.maybe_maintain();
+                if let Ok(h) = c.health() {
                     if phone_stalled(&h) {
                         eprintln!("warning: {}", describe_phone(&h).0);
                     }
@@ -700,8 +909,9 @@ pub fn run_cli() -> Result<()> {
         }
         Cmd::Status => {
             let (cfg, _) = load(&path)?;
-            let w = cfg.worker.context("status needs a Worker inbox (run init with --worker-url)")?;
-            let h = RemoteInbox::new(&w.url, &w.agent_token).health()?;
+            let c = open_cloud_client(&cfg)?
+                .context("status needs a cloud inbox (Cloudflare Worker or S3 bucket)")?;
+            let h = c.health()?;
             for line in report_lines(&h) {
                 println!("{line}");
             }
@@ -717,13 +927,17 @@ pub fn run_cli() -> Result<()> {
             let tmp = std::env::temp_dir().join(format!(".cloudwind-up-{}", inbox::random_id()));
             let enc = encrypt(&key, &name, modified, || fs::File::open(&file), std::io::BufWriter::new(fs::File::create(&tmp)?));
             let id = inbox::random_id();
-            let res = enc.map_err(anyhow::Error::from).and_then(|_| match (&cfg.worker, &cfg.inbox) {
-                (Some(w), _) => {
+            let res = enc.map_err(anyhow::Error::from).and_then(|_| {
+                if let Some(s) = &cfg.s3 {
+                    S3Inbox::new(s.clone())?.upload(&id, &tmp)
+                } else if let Some(w) = &cfg.worker {
                     let t = w.phone_token.as_deref().context("no phone_token in config (needed to simulate the phone)")?;
                     RemoteInbox::new(&w.url, t).upload(&id, &tmp)
+                } else if let Some(d) = &cfg.inbox {
+                    DirInbox { root: d.clone() }.put(&fs::read(&tmp)?).map(|_| ())
+                } else {
+                    bail!("config has no inbox")
                 }
-                (None, Some(d)) => DirInbox { root: d.clone() }.put(&fs::read(&tmp)?).map(|_| ()),
-                _ => bail!("config has no inbox"),
             });
             let _ = fs::remove_file(&tmp);
             res?;
@@ -812,5 +1026,38 @@ mod tests {
         assert!(describe_phone(&health(None, 5)).0.contains("not contacted"));
         let stalled = describe_phone(&health(Some(0), 3 * 86_400));
         assert!(stalled.1 && stalled.0.contains("3 days ago") && stalled.0.contains("battery"));
+    }
+
+    #[test]
+    fn legacy_cloudflare_config_loads_and_generates_v1_pairing_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        let key = LibraryKey::generate();
+        let cfg_path = d.path().join("config.json");
+        // Exact pre-S3 config.json shape written by existing Cloudwind v0.1.1 installs.
+        let legacy_json = serde_json::json!({
+            "key": key.to_base64(),
+            "library": d.path().join("Photos"),
+            "worker": {
+                "url": "https://cloudwind.example.workers.dev",
+                "agent_token": "agent-tok",
+                "phone_token": "phone-tok"
+            }
+        });
+        fs::write(&cfg_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let (cfg, loaded_key) = load(&cfg_path).unwrap();
+        assert_eq!(loaded_key.to_base64(), key.to_base64());
+        assert!(cfg.worker.is_some());
+        assert!(cfg.s3.is_none());
+        assert!(cfg.temp_dir.is_none());
+
+        let id = lan::load_or_create_identity(&d.path().join("state")).unwrap();
+        let code = pairing_code(&cfg, &id).unwrap();
+        let raw = code.strip_prefix("cloudwind://pair/").unwrap();
+        use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let decoded: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(raw).unwrap()).unwrap();
+        assert_eq!(decoded["v"], 1);
+        assert_eq!(decoded["url"], "https://cloudwind.example.workers.dev");
+        assert_eq!(decoded["token"], "phone-tok");
     }
 }

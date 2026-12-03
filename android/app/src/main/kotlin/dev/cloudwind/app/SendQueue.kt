@@ -15,6 +15,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import dev.cloudwind.core.CloudInboxClient
 import dev.cloudwind.core.Crypto
 import dev.cloudwind.core.HttpError
 import dev.cloudwind.core.LanClient
@@ -369,7 +370,7 @@ class SendRunner(private val context: Context) {
         val jobs = queue.list().let { all -> if (onlyIds == null) all else all.filter { it.id in onlyIds } }
         if (jobs.isEmpty()) return Result.Sent(0, 0, 0)
 
-        val client = WorkerClient(pairing.url, pairing.token)
+        val client = pairing.createClient()
         val internet = Device.conditions(context, false).internet
         var lan: LanClient? = if (settings.directEnabled && Device.onLocalNetwork(context)) {
             findPc(pairing, client, internet)
@@ -490,7 +491,7 @@ class SendRunner(private val context: Context) {
         }
     }
 
-    private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
+    private fun findPc(pairing: dev.cloudwind.core.Pairing, client: CloudInboxClient, internet: Boolean): LanClient? {
         val fp = pairing.lanFingerprint ?: return null
         val token = dev.cloudwind.core.lanAuthToken(pairing.key)
         val candidates = mutableListOf<String>()

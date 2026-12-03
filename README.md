@@ -37,7 +37,7 @@ Desktop web UI
   photo, a file name or a date.
 - **Fast and free at home.** On the same Wi-Fi, photos go directly to the PC: any size, no cloud limits, and nothing
   leaves the house.
-- **Costs nothing to run.** The inbox runs on Cloudflare's free plan, and Cloudwind keeps itself under the free limits.
+- **Costs nothing to run — bring your own cloud.** Works with your existing Cloudflare Worker + R2 free-tier setup, or any **S3-compatible bucket** (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Wasabi, DigitalOcean Spaces, Garage, etc.). Existing Cloudflare configs keep working untouched, and you can switch providers anytime in desktop Settings.
 - **Safe "Free up space".** The phone only offers to delete photos your PC has checked byte for byte, and deleted photos
   go to the phone's trash, where you can restore them for 30 days.
 
@@ -65,7 +65,7 @@ Desktop web UI
 
 - An **Android phone** running Android 11 or newer. (No iPhone app; iOS limits background work too much.)
 - A **PC** that's on sometimes: Windows (ready-made downloads in [Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest)), Linux or macOS (build from source).
-- A free **Cloudflare account** for the cloud inbox.
+- A **cloud inbox**: either a free **Cloudflare account** (Worker + R2 + D1) or **any S3-compatible bucket** (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Wasabi, DigitalOcean Spaces, etc.).
 
 ## Setup
 
@@ -152,7 +152,7 @@ are on your PC. It also shows what is being held back and why ("waiting for Wi-F
 
 - Open your **Photo Library**, **Files Backup** folder, or **Received** folder from Overview, Settings, or the system tray.
 - Manage **Received** files: open or reveal permanent **Saved** files, or **Open**, **Save** (promote to permanent), or delete temporary **Quick Send** files before they expire.
-- Configure your **Photo Library**, **Files Backup** folder, **Received Folder**, and **Keep Temporary Files** auto-delete timer (`1h` to `7d`, default `24h`).
+- Configure your **Photo Library**, **Files Backup** folder, **Received Folder**, **Temporary Folder** (for Quick Send, defaults to `Received\Temp`), **Keep Temporary Files** auto-delete timer (`1h` to `7d`, default `24h`), and **Cloud Inbox Provider** (keep Cloudflare Worker or switch to any S3-compatible bucket).
 
 ## Using it with a photo app
 

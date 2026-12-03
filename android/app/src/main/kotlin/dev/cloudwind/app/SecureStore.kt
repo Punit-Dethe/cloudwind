@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import dev.cloudwind.core.Pairing
+import dev.cloudwind.core.S3Config
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -12,8 +13,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Keeps the library key and Worker token encrypted with a hardware-backed Android
- * Keystore key. The raw key never touches disk unencrypted and is never logged.
+ * Keeps the library key and cloud credentials (Cloudflare Worker token or S3 access keys)
+ * encrypted with a hardware-backed Android Keystore key. The raw key never touches disk
+ * unencrypted and is never logged.
+ *
+ * Backwards compatible: existing installs that stored `key` + `url` + `token` without a
+ * `backend` key continue loading seamlessly as Cloudflare Worker pairings with zero reset.
  */
 class SecureStore(context: Context) {
     private val sp = context.applicationContext.getSharedPreferences("cloudwind_secure", Context.MODE_PRIVATE)
@@ -52,23 +57,50 @@ class SecureStore(context: Context) {
 
     fun savePairing(p: Pairing) {
         put("key", p.key)
-        put("url", p.url.toByteArray())
-        put("token", p.token.toByteArray())
-        p.lanFingerprint?.let { put("lan_fp", it.toByteArray()) } ?: sp.edit().remove("lan_fp").apply()
-        p.lanPort?.let { put("lan_port", it.toString().toByteArray()) } ?: sp.edit().remove("lan_port").apply()
+        if (p.s3 != null) {
+            put("backend", "s3".toByteArray(Charsets.UTF_8))
+            put("s3_config", p.s3!!.toJson().toByteArray(Charsets.UTF_8))
+            sp.edit().remove("url").remove("token").apply()
+        } else {
+            put("backend", "worker".toByteArray(Charsets.UTF_8))
+            put("url", p.url.toByteArray(Charsets.UTF_8))
+            put("token", p.token.toByteArray(Charsets.UTF_8))
+            sp.edit().remove("s3_config").apply()
+        }
+        p.lanFingerprint?.let { put("lan_fp", it.toByteArray(Charsets.UTF_8)) } ?: sp.edit().remove("lan_fp").apply()
+        p.lanPort?.let { put("lan_port", it.toString().toByteArray(Charsets.UTF_8)) } ?: sp.edit().remove("lan_port").apply()
     }
 
     /** Fast check (no Keystore RPC) for whether pairing credentials exist on disk. */
-    fun hasPairing(): Boolean = sp.contains("key") && sp.contains("url") && sp.contains("token")
+    fun hasPairing(): Boolean =
+        sp.contains("key") && ((sp.contains("url") && sp.contains("token")) || sp.contains("s3_config"))
 
     fun loadPairing(): Pairing? {
         val key = get("key") ?: return null
+        val lanFp = get("lan_fp")?.toString(Charsets.UTF_8)
+        val lanPort = get("lan_port")?.toString(Charsets.UTF_8)?.toIntOrNull()
+        val backend = get("backend")?.toString(Charsets.UTF_8)
+
+        if (backend == "s3" || (backend == null && sp.contains("s3_config"))) {
+            val raw = get("s3_config")?.toString(Charsets.UTF_8) ?: return null
+            val s3 = S3Config.fromJson(raw)?.takeIf { it.isValid() } ?: return null
+            return Pairing(
+                key = key,
+                lanFingerprint = lanFp,
+                lanPort = lanPort,
+                s3 = s3,
+            )
+        }
+
+        // Default / legacy Cloudflare Worker pairing (no `backend` key on pre-S3 installs).
         val url = get("url")?.toString(Charsets.UTF_8) ?: return null
         val token = get("token")?.toString(Charsets.UTF_8) ?: return null
         return Pairing(
-            key, url, token,
-            lanFingerprint = get("lan_fp")?.toString(Charsets.UTF_8),
-            lanPort = get("lan_port")?.toString(Charsets.UTF_8)?.toIntOrNull(),
+            key = key,
+            url = url,
+            token = token,
+            lanFingerprint = lanFp,
+            lanPort = lanPort,
         )
     }
 

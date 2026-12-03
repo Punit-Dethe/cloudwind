@@ -73,7 +73,7 @@ class HttpError(
 }
 
 /** Phone-side client for the Cloudwind Worker. Uses only java.net so it runs anywhere. */
-class WorkerClient(baseUrl: String, private val token: String) {
+class WorkerClient(baseUrl: String, private val token: String) : CloudInboxClient {
     private val base = baseUrl.trimEnd('/')
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -133,7 +133,7 @@ class WorkerClient(baseUrl: String, private val token: String) {
     }
 
     /** Checks the URL and token without uploading anything. */
-    fun checkAccess(): Boolean = try {
+    override fun checkAccess(): Boolean = try {
         val c = open("GET", "/v1/status?since=${Long.MAX_VALUE / 2}")
         c.responseCode == 200
     } catch (e: IOException) {
@@ -149,12 +149,12 @@ class WorkerClient(baseUrl: String, private val token: String) {
      * value back as `resume` to continue. `shouldStop` is checked between parts and, if true,
      * throws [UploadInterrupted] with progress already saved.
      */
-    fun upload(
+    override fun upload(
         id: String,
         file: File,
-        resume: ResumeState? = null,
-        onState: (ResumeState?) -> Unit = {},
-        shouldStop: () -> Boolean = { false },
+        resume: ResumeState?,
+        onState: (ResumeState?) -> Unit,
+        shouldStop: () -> Boolean,
     ) {
         require(ID.matches(id)) { "bad id" }
         val size = file.length()
@@ -216,12 +216,12 @@ class WorkerClient(baseUrl: String, private val token: String) {
     }
 
     /** Cancel a multipart upload (e.g. the file is going direct to the PC instead). Frees its reserved space. */
-    fun abortUpload(id: String, uploadId: String) {
+    override fun abortUpload(id: String, uploadId: String) {
         body(open("DELETE", "/v1/objects/$id/multipart/$uploadId"), setOf(200))
     }
 
     /** The PC's encrypted address announcement, or null if it hasn't published one. */
-    fun lanHint(): String? = try {
+    override fun lanHint(): String? = try {
         val text = body(open("GET", "/v1/lan"), setOf(200))
         ((json.parseToJsonElement(text) as JsonObject)["payload"] as? JsonPrimitive)?.content
     } catch (e: HttpError) {
@@ -229,9 +229,9 @@ class WorkerClient(baseUrl: String, private val token: String) {
     }
 
     /** Current inbox limits and free space, without listing objects. */
-    fun limits(): Limits = status(since = Long.MAX_VALUE / 2).limits
+    override fun limits(): Limits = status(since = Long.MAX_VALUE / 2).limits
 
-    fun status(since: Long = 0): StatusResponse {
+    override fun status(since: Long): StatusResponse {
         val c = open("GET", "/v1/status?since=$since")
         return json.decodeFromString(StatusResponse.serializer(), body(c, setOf(200)))
     }

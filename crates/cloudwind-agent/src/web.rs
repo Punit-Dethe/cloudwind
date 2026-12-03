@@ -13,7 +13,8 @@ use std::{
 use anyhow::{anyhow, Result};
 
 use crate::{
-    drops::{temp_dir_for, DropStore},
+    cloud::CloudConfigReq,
+    drops::DropStore,
     runtime::{open_target, reveal_in_folder, Runtime, SettingsPatch},
     state::State,
 };
@@ -143,13 +144,15 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             write_response(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes());
         }
         ("GET", "/api/status") => {
-            let quick_n = drops.quick_count(runtime.quick_send_ttl_secs());
+            let recv = runtime.receive_dir();
+            let temp = runtime.temp_dir();
+            let quick_n = drops.quick_count(&recv, &temp, runtime.quick_send_ttl_secs());
             let snap = runtime.snapshot(state.seen_count(), state.failure_count(), quick_n, crate::local_addrs());
             let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
         }
         ("GET", "/api/drops") => {
-            let snap = drops.snapshot(&runtime.receive_dir(), runtime.quick_send_ttl_secs());
+            let snap = drops.snapshot(&runtime.receive_dir(), &runtime.temp_dir(), runtime.quick_send_ttl_secs());
             let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
         }
@@ -163,10 +166,11 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 return;
             };
             let recv = runtime.receive_dir();
+            let temp = runtime.temp_dir();
             match drops.promote(&req.id, &recv) {
                 Ok(item) => {
                     runtime.record_info(format!("Saved {} to Received folder", item.name));
-                    let snap = drops.snapshot(&recv, runtime.quick_send_ttl_secs());
+                    let snap = drops.snapshot(&recv, &temp, runtime.quick_send_ttl_secs());
                     let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
                 }
@@ -185,9 +189,11 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
             };
-            match drops.delete_quick(&req.id) {
+            let recv = runtime.receive_dir();
+            let temp = runtime.temp_dir();
+            match drops.delete_quick(&req.id, &recv, &temp) {
                 Ok(_) => {
-                    let snap = drops.snapshot(&runtime.receive_dir(), runtime.quick_send_ttl_secs());
+                    let snap = drops.snapshot(&recv, &temp, runtime.quick_send_ttl_secs());
                     let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
                     write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
                 }
@@ -244,13 +250,74 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             }
             let req: OpenReceivedReq = serde_json::from_slice(&body).unwrap_or_default();
             let dir = if req.temp {
-                temp_dir_for(&runtime.receive_dir())
+                runtime.temp_dir()
             } else {
                 runtime.receive_dir()
             };
             let _ = std::fs::create_dir_all(&dir);
             open_target(&dir.display().to_string());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
+        }
+        ("POST", "/api/cloud/test") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let req: CloudConfigReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(_) => {
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                    return;
+                }
+            };
+            match runtime.test_cloud(req) {
+                Ok(()) => {
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/cloud") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let req: CloudConfigReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(_) => {
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                    return;
+                }
+            };
+            match runtime.save_cloud(req) {
+                Ok(snap) => {
+                    let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/cloud/remove") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            match runtime.remove_cloud() {
+                Ok(snap) => {
+                    let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
         }
         ("GET", "/api/settings") => {
             let snap = runtime.settings_snapshot();
@@ -281,7 +348,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             }
         }
         ("GET", "/api/pair") => {
-            let Some(code) = &runtime.pairing_code else {
+            let Some(code) = runtime.pairing_code() else {
                 write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"no_pairing_code"}"#);
                 return;
             };
@@ -356,19 +423,25 @@ mod tests {
         let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
         state.claim("a".repeat(64).as_str()).unwrap();
         let recv = d.path().join("Downloads").join("Cloudwind");
+        let temp = crate::drops::temp_dir_for(&recv);
         let files_dir = d.path().join("Documents").join("Cloudwind");
+        let cloud = Arc::new(crate::cloud::DynamicCloud::new(None));
+        let key_b64 = cloudwind_core::LibraryKey::generate().to_base64();
         let rt = Arc::new(Runtime::new(
             None,
             d.path().join("photos"),
             files_dir.clone(),
             recv.clone(),
+            None,
             86_400,
             47615,
             47616,
             60,
             true,
             "deadbeef".repeat(8),
-            Some("https://cloudwind.example.workers.dev".into()),
+            key_b64,
+            cloud,
+            crate::cloud::CloudSummary::cloudflare("https://cloudwind.example.workers.dev", true, true),
             Some("cloudwind://pair/testpayload".into()),
             "http://127.0.0.1:0".into(),
         ));
@@ -378,7 +451,7 @@ mod tests {
         let tmp = d.path().join("q.tmp");
         std::fs::write(&tmp, b"quick bytes").unwrap();
         let q_item = drops
-            .place(&recv, &tmp, "invoice.pdf", crate::drops::DropMode::Quick, "direct", None, "11")
+            .place(&recv, &temp, &tmp, "invoice.pdf", crate::drops::DropMode::Quick, "direct", None, "11")
             .unwrap();
 
         let server = start(0).unwrap();
@@ -428,8 +501,59 @@ mod tests {
         assert_eq!(rt.interval_secs(), 120);
         assert_eq!(rt.quick_send_ttl_secs(), 43_200);
 
+        // Custom temp_dir: set -> verify -> reject colliding with receive_dir -> reset to default.
+        let custom_temp = d.path().join("MyQuickTemp");
+        let with_temp: serde_json::Value = ureq::post(&format!("{base}/api/settings"))
+            .send_json(serde_json::json!({ "temp_dir": custom_temp.display().to_string() }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(with_temp["temp_dir"], custom_temp.display().to_string());
+        assert_eq!(with_temp["temp_dir_custom"], true);
+        assert_eq!(rt.temp_dir(), custom_temp);
+
+        let collide = ureq::post(&format!("{base}/api/settings"))
+            .send_json(serde_json::json!({ "temp_dir": recv.display().to_string() }));
+        assert!(matches!(collide, Err(ureq::Error::Status(400, _))));
+
+        let reset_temp: serde_json::Value = ureq::post(&format!("{base}/api/settings"))
+            .send_json(serde_json::json!({ "temp_dir": "" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(reset_temp["temp_dir"], recv.join("Temp").display().to_string());
+        assert_eq!(reset_temp["temp_dir_custom"], false);
+
+        // Cloud switching: remove Cloudflare -> configure S3 -> verify dynamic v2 pairing code.
+        let removed: serde_json::Value = ureq::post(&format!("{base}/api/cloud/remove"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(removed["cloud"]["kind"], "none");
+        let no_pair = ureq::get(&format!("{base}/api/pair")).call();
+        assert!(matches!(no_pair, Err(ureq::Error::Status(404, _))));
+
+        let switched: serde_json::Value = ureq::post(&format!("{base}/api/cloud"))
+            .send_json(serde_json::json!({
+                "kind": "s3",
+                "endpoint": "https://s3.us-east-1.amazonaws.com",
+                "region": "us-east-1",
+                "bucket": "my-cw-bucket",
+                "access_key_id": "AKIA123",
+                "secret_access_key": "SECRET456",
+                "prefix": "inbox",
+                "path_style": true
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(switched["cloud"]["kind"], "s3");
+        assert_eq!(switched["cloud"]["s3_bucket"], "my-cw-bucket");
+        assert_eq!(switched["cloud"]["has_s3_secret"], true);
+
         let pair: serde_json::Value = ureq::get(&format!("{base}/api/pair")).call().unwrap().into_json().unwrap();
-        assert_eq!(pair["code"], "cloudwind://pair/testpayload");
+        assert!(pair["code"].as_str().unwrap().starts_with("cloudwind://pair/"));
         assert!(pair["svg"].as_str().unwrap().contains("<svg"));
 
         let sync_resp = ureq::post(&format!("{base}/api/sync")).call().unwrap();

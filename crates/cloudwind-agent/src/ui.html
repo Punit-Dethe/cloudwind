@@ -776,6 +776,105 @@
     }
     .tinted-btn:active:not(:disabled) { transform: scale(0.96); }
     .tinted-btn:disabled { opacity: 0.55; cursor: default; }
+    .tinted-btn.calm { background: var(--fill); color: var(--ink); font-weight: 500; }
+    .tinted-btn.danger { background: var(--red-tint); color: var(--red); }
+
+    /* ---------- Cloud Provider Settings Form ---------- */
+    .cloud-panel {
+      position: relative;
+      padding: 14px 16px 16px 58px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .cloud-panel::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      right: 0;
+      left: 58px;
+      height: 0.5px;
+      background: var(--hair);
+    }
+    .cloud-active-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--bg);
+      font-size: 13px;
+    }
+    .cloud-active-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .cloud-active-meta strong { font-weight: 600; color: var(--ink); }
+    .cloud-active-meta span { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cloud-active-btns { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .preset-chip {
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 99px;
+      font-size: 12.5px;
+      font-weight: 500;
+      background: var(--fill);
+      color: var(--ink-2);
+      transition: background-color 0.15s, color 0.15s;
+    }
+    .preset-chip:hover { background: var(--fill-2); color: var(--ink); }
+    .preset-chip.on { background: var(--blue-tint); color: var(--blue); font-weight: 600; }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .form-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .form-field.full { grid-column: 1 / -1; }
+    .form-field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-2);
+    }
+    .form-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--ink-2);
+      cursor: pointer;
+      user-select: none;
+      padding-top: 4px;
+    }
+    .form-check input { width: 16px; height: 16px; accent-color: var(--blue); cursor: pointer; }
+    .cloud-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding-top: 2px;
+    }
+    .cloud-msg {
+      font-size: 12.5px;
+      line-height: 1.4;
+      padding: 8px 11px;
+      border-radius: 10px;
+      display: none;
+    }
+    .cloud-msg.show { display: block; }
+    .cloud-msg.ok { background: var(--green-tint); color: var(--green-text); }
+    .cloud-msg.err { background: var(--red-tint); color: var(--red); }
+    .cloud-msg.info { background: var(--blue-tint); color: var(--blue); }
+    @media (max-width: 680px) {
+      .cloud-panel { padding-left: 16px; }
+      .cloud-panel::before { left: 16px; }
+      .form-grid { grid-template-columns: 1fr; }
+    }
 
     /* ---------- Received / Quick Send Rows ---------- */
     .quiet-btn {
@@ -1182,7 +1281,7 @@
                 <span class="row-val" id="last-check">—</span>
               </div>
               <div class="row">
-                <span class="row-label">Worker</span>
+                <span class="row-label">Provider</span>
                 <span class="row-val mono"><span class="trunc" id="worker-host">—</span></span>
               </div>
             </div>
@@ -1248,7 +1347,10 @@
         <div class="group">
           <div class="sec-head">
             <span>Temporary</span>
-            <button class="sec-link" id="quick-ttl-hint" type="button" title="Change auto-delete timer">24h</button>
+            <div style="display:inline-flex;align-items:center;gap:12px;">
+              <button class="sec-link" id="btn-open-temp" type="button" title="Open temporary folder">Open Folder</button>
+              <button class="sec-link" id="quick-ttl-hint" type="button" title="Change auto-delete timer">24h</button>
+            </div>
           </div>
           <div class="card" id="quick-list">
             <div class="empty"><b>No temporary files</b>Quick Send files appear here.</div>
@@ -1426,6 +1528,124 @@
           </div>
 
           <div class="group">
+            <div class="sec-head"><span>Cloud Storage</span></div>
+            <div class="card has-tiles">
+              <div class="row-wrap" id="wrap-cloud">
+                <button class="row" type="button" data-toggle="wrap-cloud">
+                  <div class="row-left">
+                    <span class="tile blue" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M17.5 19H7a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a4.25 4.25 0 0 1-.5 8.5Z"/></svg>
+                    </span>
+                    <span class="row-label">Cloud Inbox Provider</span>
+                    <span class="info-btn" data-info="info-cloud" role="button" tabindex="0" aria-label="About Cloud Inbox Provider"></span>
+                  </div>
+                  <span class="row-val">
+                    <span class="trunc" id="cloud-label">—</span>
+                    <svg class="chev" width="8" height="14" viewBox="0 0 9 15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m1.5 1.5 6 6-6 6"/></svg>
+                  </span>
+                </button>
+                <div class="acc" id="info-cloud"><div>
+                  <p class="info-note">Encrypted waiting room used when your PC is off or you're away from home. Keep your existing Cloudflare Worker as-is, or remove it and connect any S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Wasabi, DigitalOcean Spaces, etc.).</p>
+                </div></div>
+                <div class="acc" id="drop-cloud"><div>
+                  <div class="cloud-panel">
+                    <div class="cloud-active-bar" id="cloud-active-bar">
+                      <div class="cloud-active-meta">
+                        <strong id="cloud-active-title">Not configured</strong>
+                        <span class="mono" id="cloud-active-host">Direct Wi-Fi only</span>
+                      </div>
+                      <div class="cloud-active-btns" id="cloud-remove-wrap" style="display:none;">
+                        <button class="tinted-btn danger" id="btn-cloud-remove" type="button">Remove</button>
+                        <button class="tinted-btn danger" id="btn-cloud-remove-confirm" type="button" style="display:none;">Confirm Remove</button>
+                        <button class="tinted-btn calm" id="btn-cloud-remove-cancel" type="button" style="display:none;">Cancel</button>
+                      </div>
+                    </div>
+
+                    <div class="seg-bar" id="cloud-kind-seg" style="--sn:2;--si:0;" role="radiogroup" aria-label="Cloud provider type">
+                      <div class="seg-thumb" aria-hidden="true"></div>
+                      <button class="seg-opt on" type="button" data-cloud-kind="s3">S3-Compatible Bucket</button>
+                      <button class="seg-opt" type="button" data-cloud-kind="cloudflare">Cloudflare Worker</button>
+                    </div>
+
+                    <div id="cloud-form-s3" style="display:flex;flex-direction:column;gap:10px;">
+                      <div class="preset-row" id="s3-presets" aria-label="S3 provider presets">
+                        <button class="preset-chip" type="button" data-preset="aws">AWS S3</button>
+                        <button class="preset-chip" type="button" data-preset="r2">Cloudflare R2</button>
+                        <button class="preset-chip" type="button" data-preset="b2">Backblaze B2</button>
+                        <button class="preset-chip" type="button" data-preset="minio">MinIO</button>
+                        <button class="preset-chip" type="button" data-preset="wasabi">Wasabi</button>
+                        <button class="preset-chip" type="button" data-preset="do">DO Spaces</button>
+                        <button class="preset-chip" type="button" data-preset="custom">Custom S3</button>
+                      </div>
+                      <div class="form-grid">
+                        <div class="form-field full">
+                          <label for="s3-endpoint">Endpoint URL</label>
+                          <input type="text" class="field mono" id="s3-endpoint" placeholder="https://s3.us-east-1.amazonaws.com">
+                        </div>
+                        <div class="form-field">
+                          <label for="s3-bucket">Bucket Name</label>
+                          <input type="text" class="field mono" id="s3-bucket" placeholder="cloudwind-inbox">
+                        </div>
+                        <div class="form-field">
+                          <label for="s3-region">Region</label>
+                          <input type="text" class="field mono" id="s3-region" placeholder="us-east-1 (or auto)">
+                        </div>
+                        <div class="form-field">
+                          <label for="s3-ak">Access Key ID</label>
+                          <input type="text" class="field mono" id="s3-ak" placeholder="AKIA…">
+                        </div>
+                        <div class="form-field">
+                          <label for="s3-sk">Secret Access Key</label>
+                          <input type="password" class="field mono" id="s3-sk" placeholder="Secret access key">
+                        </div>
+                        <div class="form-field">
+                          <label for="s3-prefix">Key Prefix (optional)</label>
+                          <input type="text" class="field mono" id="s3-prefix" placeholder="cloudwind">
+                        </div>
+                        <div class="form-field">
+                          <label for="s3-cap-gb">Inbox Cap (GB)</label>
+                          <input type="number" class="field mono" id="s3-cap-gb" min="1" max="1024" value="8">
+                        </div>
+                      </div>
+                      <label class="form-check">
+                        <input type="checkbox" id="s3-path-style" checked>
+                        <span>Use path-style URLs (recommended for MinIO, R2, Backblaze B2, and custom S3)</span>
+                      </label>
+                    </div>
+
+                    <div id="cloud-form-cf" style="display:none;flex-direction:column;gap:10px;">
+                      <div class="form-grid">
+                        <div class="form-field full">
+                          <label for="cf-url">Worker URL</label>
+                          <input type="text" class="field mono" id="cf-url" placeholder="https://cloudwind.you.workers.dev">
+                        </div>
+                        <div class="form-field">
+                          <label for="cf-agent-token">Agent Token (PC)</label>
+                          <input type="password" class="field mono" id="cf-agent-token" placeholder="PC agent token">
+                        </div>
+                        <div class="form-field">
+                          <label for="cf-phone-token">Phone Token</label>
+                          <input type="password" class="field mono" id="cf-phone-token" placeholder="Phone pairing token">
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="cloud-msg" id="cloud-msg"></div>
+
+                    <div class="cloud-actions">
+                      <button class="tinted-btn calm" id="btn-cloud-test" type="button">Test Connection</button>
+                      <div style="display:inline-flex;gap:8px;align-items:center;">
+                        <button class="tinted-btn calm" id="btn-cloud-pair-after" type="button" style="display:none;">Show Pair QR</button>
+                        <button class="tinted-btn" id="btn-cloud-save" type="button">Save Provider</button>
+                      </div>
+                    </div>
+                  </div>
+                </div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="group">
             <div class="sec-head"><span>Send to PC</span></div>
             <div class="card has-tiles">
               <div class="row-wrap" id="wrap-receive">
@@ -1443,12 +1663,38 @@
                   </span>
                 </button>
                 <div class="acc" id="info-receive"><div>
-                  <p class="info-note">Where shared files land. Temporary Quick Send files go in its <code>Temp</code> subfolder.</p>
+                  <p class="info-note">Where permanent Save to PC files land.</p>
                 </div></div>
                 <div class="acc" id="drop-receive"><div>
                   <div class="drop-row">
                     <input type="text" class="field mono" id="set-receive" placeholder="C:\Users\You\Downloads\Cloudwind">
                     <button class="tinted-btn" id="btn-save-receive" type="button">Save</button>
+                  </div>
+                </div></div>
+              </div>
+
+              <div class="row-wrap" id="wrap-temp">
+                <button class="row" type="button" data-toggle="wrap-temp">
+                  <div class="row-left">
+                    <span class="tile orange" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.2a2 2 0 0 1 1.5.7l1.1 1.3h7.2A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/></svg>
+                    </span>
+                    <span class="row-label">Temporary Folder</span>
+                    <span class="info-btn" data-info="info-temp" role="button" tabindex="0" aria-label="About Temporary Folder"></span>
+                  </div>
+                  <span class="row-val mono">
+                    <span class="trunc" id="temp-label">—</span>
+                    <svg class="chev" width="8" height="14" viewBox="0 0 9 15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m1.5 1.5 6 6-6 6"/></svg>
+                  </span>
+                </button>
+                <div class="acc" id="info-temp"><div>
+                  <p class="info-note">Where Quick Send temporary files land before auto-deleting. Defaults to the <code>Temp</code> subfolder inside Received Folder.</p>
+                </div></div>
+                <div class="acc" id="drop-temp"><div>
+                  <div class="drop-row">
+                    <input type="text" class="field mono" id="set-temp" placeholder="C:\Users\You\Downloads\Cloudwind\Temp">
+                    <button class="tinted-btn calm" id="btn-reset-temp" type="button" style="display:none;" title="Reset to Received Folder\Temp">Reset</button>
+                    <button class="tinted-btn" id="btn-save-temp" type="button">Save</button>
                   </div>
                 </div></div>
               </div>
@@ -1468,7 +1714,7 @@
                   </span>
                 </button>
                 <div class="acc" id="info-ttl"><div>
-                  <p class="info-note">Deletes files in <code>Temp</code> after this time unless saved.</p>
+                  <p class="info-note">Deletes files in your temporary folder after this time unless saved.</p>
                 </div></div>
                 <div class="acc" id="drop-ttl"><div>
                   <div class="drop-row">
@@ -1984,10 +2230,16 @@
       $("files-path").textContent = d.files_dir || "—";
       $("backed-off").textContent = String(d.backed_off);
       $("last-check").textContent = d.last_check_at ? fmtAgo(d.last_check_at, d.now) : "Starting…";
-      try {
-        $("worker-host").textContent = d.worker_url ? new URL(d.worker_url).host : "Local folder";
-      } catch {
-        $("worker-host").textContent = d.worker_url || "Local folder";
+      const cloud = d.cloud || {};
+      const hasCloud = cloud.kind === "cloudflare" || cloud.kind === "s3";
+      if (cloud.kind === "s3") {
+        $("worker-host").textContent = cloud.host || "S3 Bucket";
+      } else if (cloud.kind === "cloudflare") {
+        $("worker-host").textContent = cloud.host || "Cloudflare Worker";
+      } else if (cloud.kind === "local") {
+        $("worker-host").textContent = "Local folder";
+      } else {
+        $("worker-host").textContent = "Direct Wi-Fi only";
       }
 
       if (d.health) {
@@ -2004,11 +2256,12 @@
         bar.className = "cap-fill" + (pct >= 90 ? " full" : pct >= 60 ? " high" : "");
         $("phone-seen").textContent = h.phone_last_seen ? fmtAgo(h.phone_last_seen, d.now) : "Not yet";
       } else {
-        $("pending-count").textContent = d.worker_url ? "—" : "Local mode";
+        $("pending-count").textContent = hasCloud ? "—" : (cloud.kind === "local" ? "Local mode" : "No cloud");
         $("kpi-pending").textContent = "—";
         $("side-pending").textContent = "—";
-        $("inbox-usage").textContent = d.worker_url ? "Checking…" : "Local folder";
-        $("kpi-usage").textContent = d.worker_url ? "checking…" : "local mode";
+        $("inbox-usage").textContent = hasCloud ? "Checking…" : (cloud.kind === "local" ? "Local folder" : "Not configured");
+        $("kpi-usage").textContent = hasCloud ? "checking…" : (cloud.kind === "local" ? "local mode" : "direct only");
+        $("inbox-bar").style.width = "0%";
         $("phone-seen").textContent = "Ready";
       }
 
@@ -2049,12 +2302,17 @@
       const ttl = Number(s.quick_send_ttl_secs || 86400);
       $("set-receive").value = s.receive_dir || "";
       $("receive-label").textContent = s.receive_dir || "—";
+      $("set-temp").value = s.temp_dir || "";
+      $("temp-label").textContent = s.temp_dir || "—";
+      $("btn-reset-temp").style.display = s.temp_dir_custom ? "" : "none";
       $("ttl-label").textContent = fmtTtl(ttl);
       const ttlIdx = Math.max(0, TTLS.indexOf(ttl));
       $("ttl-seg").style.setProperty("--si", ttlIdx);
       $("ttl-seg").querySelectorAll(".seg-opt").forEach(b => {
         b.classList.toggle("on", Number(b.dataset.ttl) === ttl);
       });
+
+      renderCloudSettings(s.cloud || { kind: "none" });
 
       $("set-ui-port").value = s.ui_port || 47616;
       $("port-label").textContent = String(s.ui_port || 47616);
@@ -2089,8 +2347,226 @@
       renderSettings(data);
       showToast(okMsg);
       refresh();
-      if ("receive_dir" in patch || "quick_send_ttl_secs" in patch) loadDrops();
+      if ("receive_dir" in patch || "temp_dir" in patch || "quick_send_ttl_secs" in patch) loadDrops();
     }
+
+    /* ---------- Cloud Storage Provider Settings ---------- */
+    let cloudFormKind = "s3";
+    let cloudFormHydrated = false;
+    const S3_PRESETS = {
+      aws:    { endpoint: "https://s3.us-east-1.amazonaws.com", region: "us-east-1", path_style: false },
+      r2:     { endpoint: "https://<account-id>.r2.cloudflarestorage.com", region: "auto", path_style: true },
+      b2:     { endpoint: "https://s3.us-west-004.backblazeb2.com", region: "us-west-004", path_style: true },
+      minio:  { endpoint: "http://127.0.0.1:9000", region: "us-east-1", path_style: true },
+      wasabi: { endpoint: "https://s3.us-east-1.wasabisys.com", region: "us-east-1", path_style: true },
+      do:     { endpoint: "https://nyc3.digitaloceanspaces.com", region: "nyc3", path_style: true },
+      custom: { endpoint: "", region: "us-east-1", path_style: true },
+    };
+
+    function setCloudFormKind(kind) {
+      cloudFormKind = kind === "cloudflare" ? "cloudflare" : "s3";
+      const idx = cloudFormKind === "s3" ? 0 : 1;
+      $("cloud-kind-seg").style.setProperty("--si", idx);
+      $("cloud-kind-seg").querySelectorAll(".seg-opt").forEach(b => {
+        b.classList.toggle("on", b.dataset.cloudKind === cloudFormKind);
+      });
+      $("cloud-form-s3").style.display = cloudFormKind === "s3" ? "flex" : "none";
+      $("cloud-form-cf").style.display = cloudFormKind === "cloudflare" ? "flex" : "none";
+    }
+
+    function setCloudMsg(kind, text) {
+      const el = $("cloud-msg");
+      if (!text) {
+        el.className = "cloud-msg";
+        el.textContent = "";
+        return;
+      }
+      el.className = "cloud-msg show " + kind;
+      el.textContent = text;
+    }
+
+    function resetRemoveConfirm() {
+      $("btn-cloud-remove").style.display = "";
+      $("btn-cloud-remove-confirm").style.display = "none";
+      $("btn-cloud-remove-cancel").style.display = "none";
+    }
+
+    function renderCloudSettings(c) {
+      const kind = c.kind || "none";
+      if (kind === "cloudflare") {
+        $("cloud-label").textContent = "Cloudflare Worker";
+        $("cloud-active-title").textContent = "Active: Cloudflare Worker";
+        $("cloud-active-host").textContent = c.host || c.worker_url || "";
+        $("cloud-remove-wrap").style.display = "";
+      } else if (kind === "s3") {
+        $("cloud-label").textContent = c.s3_bucket ? `S3 · ${c.s3_bucket}` : "S3-Compatible";
+        $("cloud-active-title").textContent = "Active: S3-Compatible Bucket";
+        $("cloud-active-host").textContent = c.host || c.s3_endpoint || "";
+        $("cloud-remove-wrap").style.display = "";
+      } else if (kind === "local") {
+        $("cloud-label").textContent = "Local Folder";
+        $("cloud-active-title").textContent = "Local Folder Inbox";
+        $("cloud-active-host").textContent = c.host || "";
+        $("cloud-remove-wrap").style.display = "none";
+      } else {
+        $("cloud-label").textContent = "Not Configured";
+        $("cloud-active-title").textContent = "No Cloud Provider Configured";
+        $("cloud-active-host").textContent = "Direct Wi-Fi only · configure S3 or Cloudflare below";
+        $("cloud-remove-wrap").style.display = "none";
+      }
+      resetRemoveConfirm();
+
+      if (!cloudFormHydrated) {
+        cloudFormHydrated = true;
+        setCloudFormKind(kind === "cloudflare" ? "cloudflare" : "s3");
+      }
+      if (c.s3_endpoint && !$("s3-endpoint").value) $("s3-endpoint").value = c.s3_endpoint;
+      if (c.s3_region && !$("s3-region").value) $("s3-region").value = c.s3_region;
+      if (c.s3_bucket && !$("s3-bucket").value) $("s3-bucket").value = c.s3_bucket;
+      if (c.s3_access_key_id && !$("s3-ak").value) $("s3-ak").value = c.s3_access_key_id;
+      if (c.s3_prefix != null && !$("s3-prefix").value) $("s3-prefix").value = c.s3_prefix;
+      if (c.s3_cap_bytes) $("s3-cap-gb").value = Math.max(1, Math.round(c.s3_cap_bytes / 1073741824));
+      if (kind === "s3") $("s3-path-style").checked = c.s3_path_style !== false;
+      $("s3-sk").placeholder = c.has_s3_secret ? "Saved (leave blank to keep)" : "Secret access key";
+
+      if (c.worker_url && !$("cf-url").value) $("cf-url").value = c.worker_url;
+      $("cf-agent-token").placeholder = c.has_worker_agent_token ? "Saved (leave blank to keep)" : "PC agent token";
+      $("cf-phone-token").placeholder = c.has_worker_phone_token ? "Saved (leave blank to keep)" : "Phone pairing token";
+    }
+
+    function readCloudPayload() {
+      if (cloudFormKind === "cloudflare") {
+        const payload = { kind: "cloudflare", url: $("cf-url").value.trim() };
+        const at = $("cf-agent-token").value.trim();
+        const pt = $("cf-phone-token").value.trim();
+        if (at) payload.agent_token = at;
+        if (pt) payload.phone_token = pt;
+        return payload;
+      }
+      const capGb = Math.max(1, Number($("s3-cap-gb").value) || 8);
+      const payload = {
+        kind: "s3",
+        endpoint: $("s3-endpoint").value.trim(),
+        region: $("s3-region").value.trim() || "us-east-1",
+        bucket: $("s3-bucket").value.trim(),
+        access_key_id: $("s3-ak").value.trim(),
+        prefix: $("s3-prefix").value.trim(),
+        path_style: $("s3-path-style").checked,
+        cap_bytes: Math.round(capGb * 1073741824),
+      };
+      const sk = $("s3-sk").value.trim();
+      if (sk) payload.secret_access_key = sk;
+      return payload;
+    }
+
+    $("cloud-kind-seg").addEventListener("click", e => {
+      const btn = e.target.closest("[data-cloud-kind]");
+      if (!btn) return;
+      setCloudFormKind(btn.dataset.cloudKind);
+      setCloudMsg("", "");
+    });
+
+    $("s3-presets").addEventListener("click", e => {
+      const btn = e.target.closest("[data-preset]");
+      if (!btn) return;
+      const p = S3_PRESETS[btn.dataset.preset];
+      if (!p) return;
+      $("s3-presets").querySelectorAll(".preset-chip").forEach(c => c.classList.toggle("on", c === btn));
+      $("s3-endpoint").value = p.endpoint;
+      $("s3-region").value = p.region;
+      $("s3-path-style").checked = p.path_style;
+      setCloudMsg("", "");
+    });
+
+    $("btn-cloud-test").addEventListener("click", async () => {
+      const btn = $("btn-cloud-test");
+      btn.disabled = true;
+      setCloudMsg("info", "Testing connection…");
+      try {
+        const res = await fetch("/api/cloud/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(readCloudPayload()),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setCloudMsg("err", data.error || "Connection failed");
+        } else {
+          setCloudMsg("ok", "Connection succeeded! Bucket/inbox is reachable.");
+        }
+      } catch {
+        setCloudMsg("err", "Agent unreachable");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-cloud-save").addEventListener("click", async () => {
+      const btn = $("btn-cloud-save");
+      btn.disabled = true;
+      setCloudMsg("info", "Saving provider…");
+      try {
+        const res = await fetch("/api/cloud", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(readCloudPayload()),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setCloudMsg("err", data.error || "Could not save provider");
+          return;
+        }
+        $("s3-sk").value = "";
+        $("cf-agent-token").value = "";
+        $("cf-phone-token").value = "";
+        renderSettings(data);
+        refresh();
+        $("btn-cloud-pair-after").style.display = "";
+        setCloudMsg("ok", "Provider saved. If you switched providers, scan the updated Pair Phone QR on your Android app.");
+        showToast("Cloud provider saved");
+      } catch {
+        setCloudMsg("err", "Agent unreachable");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-cloud-pair-after").addEventListener("click", () => $("btn-pair").click());
+
+    $("btn-cloud-remove").addEventListener("click", () => {
+      $("btn-cloud-remove").style.display = "none";
+      $("btn-cloud-remove-confirm").style.display = "";
+      $("btn-cloud-remove-cancel").style.display = "";
+    });
+    $("btn-cloud-remove-cancel").addEventListener("click", resetRemoveConfirm);
+    $("btn-cloud-remove-confirm").addEventListener("click", async () => {
+      const btn = $("btn-cloud-remove-confirm");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/cloud/remove", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) {
+          setCloudMsg("err", data.error || "Could not remove provider");
+          return;
+        }
+        $("cf-url").value = "";
+        $("cf-agent-token").value = "";
+        $("cf-phone-token").value = "";
+        $("s3-endpoint").value = "";
+        $("s3-bucket").value = "";
+        $("s3-ak").value = "";
+        $("s3-sk").value = "";
+        $("s3-prefix").value = "";
+        cloudFormHydrated = false;
+        renderSettings(data);
+        refresh();
+        $("btn-cloud-pair-after").style.display = "none";
+        setCloudMsg("info", "Cloud provider removed. Direct Wi-Fi sync still works; configure an S3 bucket or Cloudflare Worker below anytime.");
+        showToast("Cloud provider removed");
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     $("set-autostart").addEventListener("change", e => {
       const on = e.target.checked;
@@ -2114,6 +2590,14 @@
 
     $("btn-save-receive").addEventListener("click", () => {
       patchSettings({ receive_dir: $("set-receive").value }, "Received folder updated");
+    });
+
+    $("btn-save-temp").addEventListener("click", () => {
+      patchSettings({ temp_dir: $("set-temp").value }, "Temporary folder updated");
+    });
+
+    $("btn-reset-temp").addEventListener("click", () => {
+      patchSettings({ temp_dir: "" }, "Temporary folder reset to default");
     });
 
     $("ttl-seg").addEventListener("click", e => {
@@ -2167,6 +2651,7 @@
       body: JSON.stringify({ temp: !!temp }),
     });
     $("btn-open-recv").addEventListener("click", () => openRecv(false));
+    $("btn-open-temp").addEventListener("click", () => openRecv(true));
 
     $("btn-pair").addEventListener("click", async () => {
       const dlg = $("pair-dialog");

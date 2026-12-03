@@ -159,6 +159,7 @@ pub struct Lan {
     runtime: Option<Arc<Runtime>>,
     drops: Option<Arc<DropStore>>,
     receive_dir: Option<PathBuf>,
+    temp_dir: Option<PathBuf>,
     files_dir: Option<PathBuf>,
 }
 
@@ -191,6 +192,7 @@ impl Lan {
             runtime: None,
             drops: None,
             receive_dir: None,
+            temp_dir: None,
             files_dir: None,
         }
     }
@@ -203,6 +205,11 @@ impl Lan {
     pub fn with_drops(mut self, drops: Arc<DropStore>, receive_dir: PathBuf) -> Self {
         self.drops = Some(drops);
         self.receive_dir = Some(receive_dir);
+        self
+    }
+
+    pub fn with_temp_dir(mut self, temp_dir: PathBuf) -> Self {
+        self.temp_dir = Some(temp_dir);
         self
     }
 
@@ -402,7 +409,13 @@ impl Lan {
                 .map(|r| r.receive_dir())
                 .or_else(|| self.receive_dir.clone())
                 .unwrap_or_else(crate::drops::default_receive_dir);
-            let entry = drops.place(&recv_dir, &part, name, mode, "direct", modified, sha256)?;
+            let temp_dir = self
+                .runtime
+                .as_ref()
+                .map(|r| r.temp_dir())
+                .or_else(|| self.temp_dir.clone())
+                .unwrap_or_else(|| crate::drops::temp_dir_for(&recv_dir));
+            let entry = drops.place(&recv_dir, &temp_dir, &part, name, mode, "direct", modified, sha256)?;
             println!("received {} (direct, {})", entry.path.display(), mode.as_str());
             if let Some(rt) = &self.runtime {
                 rt.record_drop(&entry.name, mode == DropMode::Quick, true);
@@ -776,8 +789,9 @@ mod tests {
         let r_quick = lan
             .receive_with_delivery(&s, data.len() as u64, 0, "shot.png", None, Some("quick"), None, None, &mut Cursor::new(&data))
             .unwrap();
-        assert_eq!(r_quick, Received::Stored { path: Some(recv.join("Temp").join("shot.png")) });
-        assert_eq!(drops.quick_count(86_400), 1);
+        let default_temp = crate::drops::temp_dir_for(&recv);
+        assert_eq!(r_quick, Received::Stored { path: Some(default_temp.join("shot.png")) });
+        assert_eq!(drops.quick_count(&recv, &default_temp, 86_400), 1);
 
         // Partial drop transfer reports resume offset via plan(delivery = "quick").
         let big = vec![42u8; 4000];

@@ -189,10 +189,10 @@ fun Pairing(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
         onScan = {
             val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
             GmsBarcodeScanning.getClient(ctx, opts).startScan()
-                .addOnSuccessListener { code -> code.rawValue?.let(vm::pair) }
+                .addOnSuccessListener { code -> code.rawValue?.let { vm.pair(it) } }
                 .addOnFailureListener { vm.message("Couldn't open the scanner. You can paste the code instead.") }
         },
-        onPair = vm::pair,
+        onPair = { vm.pair(it) },
         onToggleTheme = onToggleTheme,
     )
 }
@@ -342,6 +342,7 @@ data class HomeActions(
     val allFolders: (Boolean) -> Unit = {},
     val batterySettings: () -> Unit = {},
     val phoneSteps: () -> Unit = {},
+    val rescanQr: ((String) -> Unit) -> Unit = {},
     val unpair: () -> Unit = {},
 )
 
@@ -397,6 +398,14 @@ fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
             allFolders = vm::setAllFolders,
             batterySettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
             phoneSteps = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com"))) },
+            rescanQr = { onFeedback ->
+                val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+                GmsBarcodeScanning.getClient(ctx, opts).startScan()
+                    .addOnSuccessListener { code ->
+                        code.rawValue?.let { raw -> vm.pair(raw, onUpdated = onFeedback) }
+                    }
+                    .addOnFailureListener { onFeedback("Couldn't open QR scanner") }
+            },
             unpair = vm::unpair,
         ),
         onToggleTheme = onToggleTheme,

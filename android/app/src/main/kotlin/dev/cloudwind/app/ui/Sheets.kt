@@ -132,6 +132,10 @@ fun CloudwindSheetHost(
                 ActiveSheet.HomePc -> HomePcSheetContent(
                     ui = ui,
                     onDismiss = onDismiss,
+                    onUpdateCloud = {
+                        onDismiss()
+                        a.rescanQr(onToast)
+                    },
                     onDisconnect = {
                         onDismiss()
                         a.unpair()
@@ -432,6 +436,7 @@ private fun PhotoAccessSheetContent(
 private fun HomePcSheetContent(
     ui: UiState,
     onDismiss: () -> Unit,
+    onUpdateCloud: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val col = CwTheme.colors
@@ -449,6 +454,10 @@ private fun HomePcSheetContent(
     )
 
     InsetCard(containerColor = col.sheetSurface) {
+        if (ui.cloudProvider.isNotEmpty()) {
+            SheetKvRow("Provider", ui.cloudProvider)
+            Hairline()
+        }
         SheetKvRow("Inbox", ui.server.removePrefix("https://").removePrefix("http://"))
         Hairline()
         SheetKvRow("Direct Sync", if (ui.directAvailable && ui.directEnabled) "Enabled" else "Off")
@@ -469,6 +478,12 @@ private fun HomePcSheetContent(
         }
     } else {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SheetFullButton(
+                text = "Update Cloud / Scan QR",
+                onClick = onUpdateCloud,
+                bg = col.blueTint,
+                fg = col.blue,
+            )
             SheetFullButton(
                 text = "Disconnect This Phone",
                 onClick = { confirmDisconnect = true },

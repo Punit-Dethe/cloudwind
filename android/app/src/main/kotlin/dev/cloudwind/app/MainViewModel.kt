@@ -39,6 +39,7 @@ data class UiState(
     val loaded: Boolean = false,
     val paired: Boolean = false,
     val server: String = "",
+    val cloudProvider: String = "",
     val counts: Counts = Counts(),
     val inboxBytes: Long = 0,
     val directEnabled: Boolean = true,
@@ -146,7 +147,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(
                         loaded = true,
-                        paired = pairing != null, server = pairing?.url ?: "", counts = counts,
+                        paired = pairing != null,
+                        server = pairing?.displayServer ?: "",
+                        cloudProvider = pairing?.providerLabel ?: "",
+                        counts = counts,
                         inboxBytes = SyncRunner.lastInboxBytes,
                         directEnabled = settings.directEnabled,
                         wifiOnly = settings.wifiOnly, batteryGate = settings.batteryGate, batteryMin = settings.batteryMin, bigMb = settings.bigMb,
@@ -249,7 +253,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(
                     loaded = true,
-                    paired = pairing != null, server = pairing?.url ?: "", counts = counts,
+                    paired = pairing != null,
+                    server = pairing?.displayServer ?: "",
+                    cloudProvider = pairing?.providerLabel ?: "",
+                    counts = counts,
                     inboxBytes = SyncRunner.lastInboxBytes,
                     directEnabled = settings.directEnabled,
                     wifiOnly = settings.wifiOnly, batteryGate = settings.batteryGate, batteryMin = settings.batteryMin, bigMb = settings.bigMb,
@@ -309,37 +316,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun message(text: String?) = _state.update { it.copy(message = text) }
 
-    /** Called with the text of a scanned or pasted pairing code. */
-    fun pair(text: String) {
+    /**
+     * Called with the text of a scanned or pasted pairing code.
+     *
+     * If already paired to the same PC (identical 32-byte library key), seamlessly updates
+     * the cloud provider (e.g. Cloudflare Worker -> S3 bucket) without wiping local history,
+     * thumbnails, or folder selections.
+     */
+    fun pair(text: String, onUpdated: ((String) -> Unit)? = null) {
         val p = Pairing.parse(text)
-        if (p == null) { message("That doesn't look like a Cloudwind pairing code."); return }
+        if (p == null) {
+            val msg = "That doesn't look like a Cloudwind pairing code."
+            message(msg)
+            onUpdated?.invoke(msg)
+            return
+        }
         _state.update { it.copy(busy = true, message = null) }
         viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) { WorkerClient(p.url, p.token).checkAccess() }
+            val ok = withContext(Dispatchers.IO) { p.createClient().checkAccess() }
             if (!ok) {
-                _state.update { it.copy(busy = false, message = "Couldn't reach the inbox with that code. Check your connection and try again.") }
+                val msg = "Couldn't reach the inbox with that code. Check your connection and try again."
+                _state.update { it.copy(busy = false, message = msg) }
+                onUpdated?.invoke(msg)
                 return@launch
             }
-            withContext(Dispatchers.IO) {
+            val sameLibrary = withContext(Dispatchers.IO) {
                 val app = getApplication<Application>()
+                val existing = cachedPairing ?: if (store.hasPairing()) store.loadPairing() else null
+                val sameKey = existing != null && existing.key.contentEquals(p.key)
                 store.savePairing(p)
                 cachedPairing = p
                 pairingChecked = true
-                db.clear()
                 File(app.filesDir, "staging").deleteRecursively()
-                ThumbCache.clearAll(app)
                 settings.lastLanHost = null
                 settings.pcOnNetwork = false
-                // Default: back up photos taken from now on. "Back up older photos" opts into the rest.
-                settings.since = System.currentTimeMillis() / 1000
-                settings.pairedAt = settings.since
                 settings.lastError = null
+                settings.inboxFull = false
+                if (sameKey) {
+                    db.resetCloudInFlight { WorkerClient.newObjectId() }
+                } else {
+                    db.clear()
+                    ThumbCache.clearAll(app)
+                    // Default: back up photos taken from now on. "Back up older photos" opts into the rest.
+                    settings.since = System.currentTimeMillis() / 1000
+                    settings.pairedAt = settings.since
+                }
+                sameKey
             }
             Scheduler.schedule(getApplication())
             Scheduler.backUpNow(getApplication())
             invalidateFolderDiscovery()
             _state.update { it.copy(busy = false) }
             refresh()
+            if (sameLibrary) {
+                onUpdated?.invoke("Updated cloud inbox to ${p.providerLabel}")
+            }
         }
     }
 

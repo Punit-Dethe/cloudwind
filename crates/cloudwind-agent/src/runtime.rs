@@ -7,17 +7,19 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Condvar, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    drops::{temp_dir_for, MAX_QUICK_TTL_SECS, MIN_QUICK_TTL_SECS},
-    remote::Health,
+    cloud::{CloudClient, CloudConfigReq, CloudSummary, DynamicCloud},
+    drops::{same_dir_path, temp_dir_for, MAX_QUICK_TTL_SECS, MIN_QUICK_TTL_SECS},
+    remote::{Health, RemoteInbox},
+    s3::{S3Cfg, S3Inbox},
 };
 
 const MAX_RECENT: usize = 50;
@@ -69,11 +71,13 @@ pub struct StatusSnapshot {
     pub library: String,
     pub files_dir: String,
     pub receive_dir: String,
+    pub temp_dir: String,
     pub quick_send_count: usize,
     pub lan_port: u16,
     pub lan_ips: Vec<String>,
     pub cert_fingerprint: String,
     pub worker_url: Option<String>,
+    pub cloud: CloudSummary,
     pub has_pairing_code: bool,
     pub total_stored: usize,
     pub backed_off: usize,
@@ -92,7 +96,9 @@ pub struct SettingsSnapshot {
     pub files_dir: String,
     pub receive_dir: String,
     pub temp_dir: String,
+    pub temp_dir_custom: bool,
     pub quick_send_ttl_secs: u64,
+    pub cloud: CloudSummary,
     pub lan_port: u16,
     pub ui_port: u16,
     pub config_path: String,
@@ -110,6 +116,7 @@ pub struct SettingsPatch {
     pub library: Option<String>,
     pub files_dir: Option<String>,
     pub receive_dir: Option<String>,
+    pub temp_dir: Option<String>,
     pub quick_send_ttl_secs: Option<u64>,
     pub ui_port: Option<u16>,
 }
@@ -126,7 +133,10 @@ struct Live {
     library: PathBuf,
     files_dir: PathBuf,
     receive_dir: PathBuf,
+    custom_temp_dir: Option<PathBuf>,
     ui_port: u16,
+    cloud_summary: CloudSummary,
+    pairing_code: Option<String>,
 }
 
 pub struct Runtime {
@@ -134,9 +144,9 @@ pub struct Runtime {
     pub config_path: Option<PathBuf>,
     pub lan_port: u16,
     pub cert_fingerprint: String,
-    pub worker_url: Option<String>,
-    pub pairing_code: Option<String>,
     pub ui_url: String,
+    library_key_b64: String,
+    cloud: Arc<DynamicCloud>,
     interval_secs: AtomicU64,
     organize_by_folder: AtomicBool,
     quick_send_ttl_secs: AtomicU64,
@@ -159,13 +169,16 @@ impl Runtime {
         library: PathBuf,
         files_dir: PathBuf,
         receive_dir: PathBuf,
+        custom_temp_dir: Option<PathBuf>,
         quick_send_ttl_secs: u64,
         lan_port: u16,
         ui_port: u16,
         interval_secs: u64,
         organize_by_folder: bool,
         cert_fingerprint: String,
-        worker_url: Option<String>,
+        library_key_b64: String,
+        cloud: Arc<DynamicCloud>,
+        cloud_summary: CloudSummary,
         pairing_code: Option<String>,
         ui_url: String,
     ) -> Self {
@@ -174,9 +187,9 @@ impl Runtime {
             config_path,
             lan_port,
             cert_fingerprint,
-            worker_url,
-            pairing_code,
             ui_url,
+            library_key_b64,
+            cloud,
             interval_secs: AtomicU64::new(interval_secs.clamp(10, 3600)),
             organize_by_folder: AtomicBool::new(organize_by_folder),
             quick_send_ttl_secs: AtomicU64::new(quick_send_ttl_secs.clamp(MIN_QUICK_TTL_SECS, MAX_QUICK_TTL_SECS)),
@@ -192,7 +205,10 @@ impl Runtime {
                 library,
                 files_dir,
                 receive_dir,
+                custom_temp_dir,
                 ui_port,
+                cloud_summary,
+                pairing_code,
             }),
             tray_thread_id: AtomicU32::new(0),
             tray_autostart_dirty: AtomicBool::new(false),
@@ -238,6 +254,21 @@ impl Runtime {
 
     pub fn receive_dir(&self) -> PathBuf {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).receive_dir.clone()
+    }
+
+    pub fn temp_dir(&self) -> PathBuf {
+        let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        g.custom_temp_dir
+            .clone()
+            .unwrap_or_else(|| temp_dir_for(&g.receive_dir))
+    }
+
+    pub fn pairing_code(&self) -> Option<String> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).pairing_code.clone()
+    }
+
+    pub fn cloud_client(&self) -> Option<CloudClient> {
+        self.cloud.get()
     }
 
     pub fn quick_send_ttl_secs(&self) -> u64 {
@@ -324,6 +355,10 @@ impl Runtime {
         lan_ips: Vec<String>,
     ) -> StatusSnapshot {
         let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_temp = g
+            .custom_temp_dir
+            .clone()
+            .unwrap_or_else(|| temp_dir_for(&g.receive_dir));
         StatusSnapshot {
             started_at: self.started_at,
             now: now_secs(),
@@ -334,12 +369,14 @@ impl Runtime {
             library: g.library.display().to_string(),
             files_dir: g.files_dir.display().to_string(),
             receive_dir: g.receive_dir.display().to_string(),
+            temp_dir: effective_temp.display().to_string(),
             quick_send_count,
             lan_port: self.lan_port,
             lan_ips,
             cert_fingerprint: self.cert_fingerprint.clone(),
-            worker_url: self.worker_url.clone(),
-            has_pairing_code: self.pairing_code.is_some(),
+            worker_url: g.cloud_summary.worker_url.clone(),
+            cloud: g.cloud_summary.clone(),
+            has_pairing_code: g.pairing_code.is_some(),
             total_stored,
             backed_off,
             session_direct: g.session_direct,
@@ -351,6 +388,10 @@ impl Runtime {
 
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
         let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_temp = g
+            .custom_temp_dir
+            .clone()
+            .unwrap_or_else(|| temp_dir_for(&g.receive_dir));
         SettingsSnapshot {
             start_on_login: crate::autostart::is_enabled(),
             sync_interval_secs: self.interval_secs(),
@@ -358,8 +399,10 @@ impl Runtime {
             library: g.library.display().to_string(),
             files_dir: g.files_dir.display().to_string(),
             receive_dir: g.receive_dir.display().to_string(),
-            temp_dir: temp_dir_for(&g.receive_dir).display().to_string(),
+            temp_dir: effective_temp.display().to_string(),
+            temp_dir_custom: g.custom_temp_dir.is_some(),
             quick_send_ttl_secs: self.quick_send_ttl_secs(),
+            cloud: g.cloud_summary.clone(),
             lan_port: self.lan_port,
             ui_port: g.ui_port,
             config_path: self
@@ -387,6 +430,8 @@ impl Runtime {
         let mut new_library: Option<PathBuf> = None;
         let mut new_files_dir: Option<PathBuf> = None;
         let mut new_receive_dir: Option<PathBuf> = None;
+        // Outer Option = whether patched; Inner Option = Some(custom) or None(reset to default).
+        let mut new_temp_dir: Option<Option<PathBuf>> = None;
         let mut new_quick_ttl: Option<u64> = None;
         let mut new_ui_port: Option<u16> = None;
         let mut new_organize: Option<bool> = None;
@@ -428,6 +473,11 @@ impl Runtime {
             persist_cfg = true;
         }
 
+        let (cur_recv, cur_custom_temp) = {
+            let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            (g.receive_dir.clone(), g.custom_temp_dir.clone())
+        };
+
         if let Some(ref recv) = patch.receive_dir {
             let trimmed = recv.trim();
             if trimmed.is_empty() {
@@ -437,6 +487,28 @@ impl Runtime {
             std::fs::create_dir_all(&p)?;
             new_receive_dir = Some(p);
             persist_cfg = true;
+        }
+
+        let effective_recv = new_receive_dir.as_ref().unwrap_or(&cur_recv);
+
+        if let Some(ref temp) = patch.temp_dir {
+            let trimmed = temp.trim();
+            if trimmed.is_empty() {
+                new_temp_dir = Some(None);
+                persist_cfg = true;
+            } else {
+                let p = PathBuf::from(trimmed);
+                if same_dir_path(&p, effective_recv) {
+                    bail!("temporary folder must be different from received folder");
+                }
+                std::fs::create_dir_all(&p)?;
+                new_temp_dir = Some(Some(p));
+                persist_cfg = true;
+            }
+        } else if let (Some(ref next_recv), Some(ref existing_temp)) = (&new_receive_dir, &cur_custom_temp) {
+            if same_dir_path(next_recv, existing_temp) {
+                bail!("received folder must be different from temporary folder");
+            }
         }
 
         if let Some(ttl) = patch.quick_send_ttl_secs {
@@ -463,6 +535,7 @@ impl Runtime {
                     new_library.as_deref(),
                     new_files_dir.as_deref(),
                     new_receive_dir.as_deref(),
+                    new_temp_dir.as_ref().map(|o| o.as_deref()),
                     new_quick_ttl,
                     new_interval,
                     new_ui_port,
@@ -479,6 +552,9 @@ impl Runtime {
             if let Some(p) = new_receive_dir {
                 g.receive_dir = p;
             }
+            if let Some(t) = new_temp_dir {
+                g.custom_temp_dir = t;
+            }
             if let Some(port) = new_ui_port {
                 g.ui_port = port;
             }
@@ -488,6 +564,153 @@ impl Runtime {
             self.trigger_sync();
         }
 
+        Ok(self.settings_snapshot())
+    }
+
+    fn resolve_cloud_req(&self, req: CloudConfigReq) -> Result<ResolvedCloud> {
+        let existing_cfg = self
+            .config_path
+            .as_deref()
+            .and_then(|p| crate::load_config_only(p).ok());
+        match req {
+            CloudConfigReq::Cloudflare {
+                url,
+                agent_token,
+                phone_token,
+            } => {
+                let url = url.trim().trim_end_matches('/').to_string();
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    bail!("Worker URL must start with https:// or http://");
+                }
+                let prev = existing_cfg.as_ref().and_then(|c| c.worker.as_ref());
+                let agent = agent_token
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| prev.map(|w| w.agent_token.clone()))
+                    .context("agent token is required")?;
+                let phone = phone_token
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| prev.and_then(|w| w.phone_token.clone()));
+                Ok(ResolvedCloud::Worker(crate::WorkerCfg {
+                    url,
+                    agent_token: agent,
+                    phone_token: phone,
+                }))
+            }
+            CloudConfigReq::S3 {
+                endpoint,
+                region,
+                bucket,
+                access_key_id,
+                secret_access_key,
+                prefix,
+                path_style,
+                cap_bytes,
+                grace_days,
+            } => {
+                let prev = existing_cfg.as_ref().and_then(|c| c.s3.as_ref());
+                let secret = secret_access_key
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| prev.map(|s| s.secret_access_key.clone()))
+                    .context("S3 secret access key is required")?;
+                let clean_prefix = prefix
+                    .map(|s| s.trim().trim_matches('/').to_string())
+                    .filter(|s| !s.is_empty());
+                let cfg = S3Cfg {
+                    endpoint: endpoint.trim().trim_end_matches('/').to_string(),
+                    region: region.trim().to_string(),
+                    bucket: bucket.trim().to_string(),
+                    access_key_id: access_key_id.trim().to_string(),
+                    secret_access_key: secret,
+                    prefix: clean_prefix,
+                    path_style,
+                    cap_bytes: cap_bytes.filter(|&b| b > 0),
+                    grace_days,
+                };
+                cfg.validate()?;
+                Ok(ResolvedCloud::S3(cfg))
+            }
+        }
+    }
+
+    /// Validate and test connectivity to a candidate cloud provider without modifying config.
+    pub fn test_cloud(&self, req: CloudConfigReq) -> Result<()> {
+        match self.resolve_cloud_req(req)? {
+            ResolvedCloud::Worker(w) => RemoteInbox::new(&w.url, &w.agent_token).health().map(|_| ()),
+            ResolvedCloud::S3(s) => S3Inbox::new(s)?.check_access(),
+        }
+    }
+
+    /// Persist a new cloud provider (Cloudflare Worker or S3-compatible bucket), hot-swap the live
+    /// client, regenerate the pairing QR, and wake the sync loop.
+    pub fn save_cloud(&self, req: CloudConfigReq) -> Result<SettingsSnapshot> {
+        let resolved = self.resolve_cloud_req(req)?;
+        let (client, summary, new_pair, log_msg) = match &resolved {
+            ResolvedCloud::Worker(w) => {
+                let c = CloudClient::Worker(Arc::new(RemoteInbox::new(&w.url, &w.agent_token)));
+                let sum = CloudSummary::cloudflare(&w.url, true, w.phone_token.is_some());
+                let pair = crate::pairing_code_for_worker(
+                    &self.library_key_b64,
+                    &self.cert_fingerprint,
+                    self.lan_port,
+                    w,
+                );
+                let msg = format!("Cloud storage set to Cloudflare Worker ({})", sum.host);
+                (c, sum, pair, msg)
+            }
+            ResolvedCloud::S3(s) => {
+                let inbox = S3Inbox::new(s.clone())?;
+                let c = CloudClient::S3(Arc::new(inbox));
+                let sum = CloudSummary::s3(s);
+                let pair = Some(crate::pairing_code_for_s3(
+                    &self.library_key_b64,
+                    &self.cert_fingerprint,
+                    self.lan_port,
+                    s,
+                ));
+                let msg = format!("Cloud storage set to S3 bucket ({})", sum.host);
+                (c, sum, pair, msg)
+            }
+        };
+
+        if let Some(cfg_path) = &self.config_path {
+            match &resolved {
+                ResolvedCloud::Worker(w) => crate::update_config_cloud(cfg_path, Some(w.clone()), None)?,
+                ResolvedCloud::S3(s) => crate::update_config_cloud(cfg_path, None, Some(s.clone()))?,
+            }
+        }
+
+        self.cloud.set(Some(client));
+        {
+            let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            g.cloud_summary = summary;
+            g.pairing_code = new_pair;
+            g.health = None;
+            g.last_sync_error = None;
+            g.last_hint_error = None;
+            push_event(&mut g.recent, "info", log_msg);
+        }
+        self.trigger_sync();
+        Ok(self.settings_snapshot())
+    }
+
+    /// Remove the active cloud provider (preserving library key, folders, and LAN direct sync).
+    pub fn remove_cloud(&self) -> Result<SettingsSnapshot> {
+        if let Some(cfg_path) = &self.config_path {
+            crate::update_config_cloud(cfg_path, None, None)?;
+        }
+        self.cloud.set(None);
+        {
+            let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            g.cloud_summary = CloudSummary::none();
+            g.pairing_code = None;
+            g.health = None;
+            g.last_sync_error = None;
+            g.last_hint_error = None;
+            push_event(&mut g.recent, "info", "Cloud storage provider removed (Direct Wi-Fi only)".into());
+        }
         Ok(self.settings_snapshot())
     }
 
@@ -535,6 +758,11 @@ fn push_event(recent: &mut VecDeque<ActivityEvent>, kind: &str, message: String)
     while recent.len() > MAX_RECENT {
         recent.pop_back();
     }
+}
+
+enum ResolvedCloud {
+    Worker(crate::WorkerCfg),
+    S3(S3Cfg),
 }
 
 /// Compact the heap and trim cold working-set pages back to the OS when idle.

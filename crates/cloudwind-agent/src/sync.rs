@@ -177,7 +177,7 @@ pub fn run(inbox: &dyn Inbox, key: &LibraryKey, library: &Path, state: &State, o
 }
 
 /// Like [`run`], also routing non-media Files Backup (`delivery = "files"`) into `files_dir`
-/// and Send-to-PC (`delivery = "save" | "quick"`) into `drops`.
+/// and Send-to-PC (`delivery = "save" | "quick"`) into `drops` (`receive_dir` and `temp_dir`).
 pub fn run_with_routes(
     inbox: &dyn Inbox,
     key: &LibraryKey,
@@ -185,7 +185,7 @@ pub fn run_with_routes(
     files_dir: Option<&Path>,
     state: &State,
     organize_by_folder: bool,
-    drops: Option<(&DropStore, &Path)>,
+    drops: Option<(&DropStore, &Path, &Path)>,
 ) -> Result<Report> {
     fs::create_dir_all(library)?;
     let mut report = Report::default();
@@ -356,10 +356,10 @@ fn pull_one(
     state: &State,
     id: &str,
     organize_by_folder: bool,
-    drops: Option<(&DropStore, &Path)>,
+    drops: Option<(&DropStore, &Path, &Path)>,
 ) -> Result<Pulled> {
     // If a previous run placed this cloud drop but crashed before `put_receipt`, acknowledge without re-downloading.
-    if let Some((store, _)) = drops {
+    if let Some((store, _, _)) = drops {
         if let Some(existing) = store.find_cloud_id(id) {
             inbox.put_receipt(id, &Receipt { sha256: existing.sha256.clone(), synced_at: now() })?;
             return Ok(Pulled::Drop(existing));
@@ -383,8 +383,8 @@ fn pull_one(
         }
     };
 
-    let result = if let (Some(mode), Some((store, recv_dir))) = (DropMode::parse(meta.delivery.as_deref()), drops) {
-        let item = store.place_with_cloud_id(recv_dir, &tmp, &meta.name, mode, "cloud", meta.modified, &meta.sha256, Some(id))?;
+    let result = if let (Some(mode), Some((store, recv_dir, temp_dir))) = (DropMode::parse(meta.delivery.as_deref()), drops) {
+        let item = store.place_with_cloud_id(recv_dir, temp_dir, &tmp, &meta.name, mode, "cloud", meta.modified, &meta.sha256, Some(id))?;
         Pulled::Drop(item)
     } else if meta.delivery.as_deref() == Some(DELIVERY_FILES) {
         let target = files_dir.map(PathBuf::from).unwrap_or_else(default_files_dir);
@@ -552,11 +552,12 @@ mod tests {
         let e = env();
         let key = LibraryKey::generate();
         let recv = e._d.path().join("Downloads").join("Cloudwind");
+        let temp = e._d.path().join("CustomTemp");
         let drops = DropStore::load(&e._d.path().join("state")).unwrap();
 
         // First back up a photo so its hash is in `seen.txt`.
         upload(&e.inbox, &key, "pic.jpg", b"same bytes");
-        let r0 = run_with_routes(&e.inbox, &key, &e.lib, None, &e.state, true, Some((&drops, &recv))).unwrap();
+        let r0 = run_with_routes(&e.inbox, &key, &e.lib, None, &e.state, true, Some((&drops, &recv, &temp))).unwrap();
         assert_eq!(r0.synced.len(), 1);
         assert!(r0.drops.is_empty());
 
@@ -574,12 +575,12 @@ mod tests {
         encrypt_with_delivery(&key, "tax.pdf", Some("Documents/Work/2026"), Some(DELIVERY_FILES), None, || Ok(&b"pdf data"[..]), &mut ct_doc).unwrap();
         let id_doc = e.inbox.put(&ct_doc).unwrap();
 
-        let r1 = run_with_routes(&e.inbox, &key, &e.lib, Some(&files_dir), &e.state, true, Some((&drops, &recv))).unwrap();
+        let r1 = run_with_routes(&e.inbox, &key, &e.lib, Some(&files_dir), &e.state, true, Some((&drops, &recv, &temp))).unwrap();
         assert!(r1.synced.is_empty());
         assert_eq!(r1.synced_files.len(), 1);
         assert_eq!(r1.drops.len(), 2);
         assert!(recv.join("pic.jpg").exists());
-        assert!(recv.join("Temp").join("note.pdf").exists());
+        assert!(temp.join("note.pdf").exists());
         assert!(files_dir.join("Documents").join("Work").join("2026").join("tax.pdf").exists());
         assert!(e.inbox.root.join(format!("{id_save}.synced.json")).exists());
         assert!(e.inbox.root.join(format!("{id_quick}.synced.json")).exists());
