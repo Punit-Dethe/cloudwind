@@ -1,10 +1,12 @@
-//! A blocking LocalSend v2 HTTPS receiver with optional IPv4 multicast discovery.
+//! A blocking LocalSend v2 HTTPS receiver and sender with IPv4 multicast discovery and an
+//! opt-in subnet scan.
 
 mod discovery;
 mod http;
 mod identity;
 mod protocol;
 mod receive;
+mod sender;
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -17,6 +19,10 @@ use std::{
 };
 
 pub use protocol::{safe_name, DeviceInfo, OfferedFile};
+pub use sender::{
+    OutgoingItem, Peer, PeerRegistry, RegistryConfig, ScanConfig, SendId, SendProgress, SendState,
+    Sender, SenderConfig,
+};
 
 pub const DEFAULT_PORT: u16 = 53317;
 pub const DEFAULT_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
@@ -53,6 +59,10 @@ pub struct ReceiverConfig {
     pub max_files: usize,
     pub max_file_bytes: u64,
     pub max_session_bytes: u64,
+    /// Outgoing transfers and subnet scan settings for [`Receiver::sender`].
+    pub sender: SenderConfig,
+    /// Peer liveness for [`Receiver::peers`].
+    pub registry: RegistryConfig,
 }
 
 impl ReceiverConfig {
@@ -70,6 +80,8 @@ impl ReceiverConfig {
             max_files: 128,
             max_file_bytes: 4 * 1024 * 1024 * 1024,
             max_session_bytes: 8 * 1024 * 1024 * 1024,
+            sender: SenderConfig::default(),
+            registry: RegistryConfig::default(),
         }
     }
 }
@@ -175,6 +187,31 @@ pub trait ReceiveSink: Send + Sync + 'static {
     fn on_peer(&self, _peer: PeerInfo) {}
 }
 
+/// Forwards to the caller's sink and records every peer sighting in the registry.
+struct RecordingSink {
+    inner: Arc<dyn ReceiveSink>,
+    registry: Arc<PeerRegistry>,
+}
+
+impl ReceiveSink for RecordingSink {
+    fn on_file(&self, file: ReceivedFile) -> io::Result<()> {
+        self.inner.on_file(file)
+    }
+
+    fn on_text(&self, text: ReceivedText) -> io::Result<()> {
+        self.inner.on_text(text)
+    }
+
+    fn on_prompt(&self, prompt: ReceivePrompt) {
+        self.inner.on_prompt(prompt)
+    }
+
+    fn on_peer(&self, peer: PeerInfo) {
+        self.registry.observe(&peer);
+        self.inner.on_peer(peer)
+    }
+}
+
 /// Keeps the HTTPS listener and discovery alive. Dropping it stops accepting work.
 pub struct Receiver {
     addr: SocketAddr,
@@ -182,6 +219,7 @@ pub struct Receiver {
     identity: Arc<identity::Identity>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    sender: Sender,
 }
 
 impl Receiver {
@@ -214,6 +252,18 @@ impl Receiver {
             .map(|settings| discovery::Discovery::bind(settings, config.bind))
             .transpose()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(PeerRegistry::new(&device.fingerprint, config.registry));
+        let sender = Sender::new(
+            identity.clone(),
+            device.clone(),
+            config.bind,
+            registry.clone(),
+            config.sender.clone(),
+        );
+        let sink: Arc<dyn ReceiveSink> = Arc::new(RecordingSink {
+            inner: sink,
+            registry: registry.clone(),
+        });
         let state = Arc::new(receive::State::new(config, device.clone(), policy, sink));
         let mut receiver = Self {
             addr,
@@ -221,6 +271,7 @@ impl Receiver {
             identity,
             stop,
             threads: Vec::new(),
+            sender,
         };
         receiver.threads.push(http::start(
             listener,
@@ -232,10 +283,21 @@ impl Receiver {
             receiver.threads.push(discovery.start(
                 state,
                 receiver.identity.clone(),
+                registry,
                 receiver.stop.clone(),
             )?);
         }
         Ok(receiver)
+    }
+
+    /// Outgoing transfers and subnet scanning with this receiver's identity.
+    pub fn sender(&self) -> Sender {
+        self.sender.clone()
+    }
+
+    /// Peers seen through multicast, `/register` and subnet scans (self excluded).
+    pub fn peers(&self) -> &Arc<PeerRegistry> {
+        self.sender.registry()
     }
 
     pub fn addr(&self) -> SocketAddr {

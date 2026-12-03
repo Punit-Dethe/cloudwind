@@ -2,7 +2,7 @@ use crate::{
     identity::Identity,
     protocol::{Announcement, REGISTER},
     receive::{valid_digest, RateLimit, State},
-    DeviceInfo, DiscoveryConfig, PeerInfo,
+    DeviceInfo, DiscoveryConfig, PeerInfo, PeerRegistry,
 };
 use if_addrs::IfAddr;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -21,6 +21,8 @@ use std::{
 
 const DATAGRAM_LIMIT: usize = 1536;
 const REGISTER_TIMEOUT: Duration = Duration::from_millis(1500);
+// Marks silent peers offline and expires them, notifying registry subscribers.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) struct Discovery {
     socket: UdpSocket,
@@ -57,6 +59,7 @@ impl Discovery {
         self,
         state: Arc<State>,
         identity: Arc<Identity>,
+        registry: Arc<PeerRegistry>,
         stop: Arc<AtomicBool>,
     ) -> io::Result<JoinHandle<()>> {
         let (requests, queued) = mpsc::sync_channel::<PeerInfo>(8);
@@ -84,7 +87,7 @@ impl Discovery {
             .name("localsend-multicast".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                self.listen(&state, &stop, &requests, &replies);
+                self.listen(&state, &registry, &stop, &requests, &replies);
                 drop(requests);
                 let _ = worker.join();
             })
@@ -93,12 +96,14 @@ impl Discovery {
     fn listen(
         mut self,
         state: &State,
+        registry: &PeerRegistry,
         stop: &AtomicBool,
         requests: &mpsc::SyncSender<PeerInfo>,
         replies: &mpsc::Receiver<()>,
     ) {
         let started = Instant::now();
         let mut refresh = started;
+        let mut prune = started + PRUNE_INTERVAL;
         let mut announce_at = [
             Duration::ZERO,
             Duration::from_millis(300),
@@ -116,6 +121,10 @@ impl Discovery {
                 changed = self.refresh_interfaces().unwrap_or(false);
                 refresh =
                     now + Duration::from_secs(if self.interfaces.is_empty() { 5 } else { 30 });
+            }
+            if now >= prune {
+                registry.prune();
+                prune = now + PRUNE_INTERVAL;
             }
             let burst = announce_at.next_if(|deadline| now >= *deadline).is_some();
             if changed || burst {
