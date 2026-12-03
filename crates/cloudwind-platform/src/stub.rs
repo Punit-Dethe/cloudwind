@@ -1,4 +1,4 @@
-//! Non-Windows stubs: everything compiles, every OS feature reports `Unsupported`.
+//! Non-Windows implementations: thumbnails use portable image decoding, other calls are stubs.
 //! macOS (WP-N) will get its own module alongside this one.
 
 // The guard types are never constructed here.
@@ -62,8 +62,8 @@ pub(crate) fn register_global_hotkey(
     unsupported("register_global_hotkey")
 }
 
-pub(crate) fn shell_thumbnail(_path: &Path, _max: u32) -> Result<Image> {
-    unsupported("shell_thumbnail")
+pub(crate) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
+    Ok(cloudwind_shelf_core::thumbs::decode_thumbnail(path, max)?.into())
 }
 
 pub(crate) fn watch_clipboard(

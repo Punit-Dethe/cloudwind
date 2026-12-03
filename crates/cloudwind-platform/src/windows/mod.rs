@@ -10,6 +10,8 @@
 // The guard types are not constructed until the real implementation lands.
 #![allow(dead_code)]
 
+mod thumbs;
+
 use std::{path::Path, sync::Arc};
 
 use crate::{
@@ -68,8 +70,8 @@ pub(crate) fn register_global_hotkey(
     todo("register_global_hotkey (WP-S1a)")
 }
 
-pub(crate) fn shell_thumbnail(_path: &Path, _max: u32) -> Result<Image> {
-    todo("shell_thumbnail (WP-G)")
+pub(crate) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
+    thumbs::shell_thumbnail(path, max)
 }
 
 pub(crate) fn watch_clipboard(
