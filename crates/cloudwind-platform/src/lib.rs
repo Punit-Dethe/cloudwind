@@ -27,6 +27,8 @@ use thiserror::Error;
 
 pub use cloudwind_shelf_core::SourceApp;
 
+#[cfg(any(windows, test))]
+mod drag;
 pub mod geometry;
 pub mod hotkey;
 
@@ -276,7 +278,8 @@ pub fn place_top_center(h: &ShelfWindowHandle, size: Size, monitor: MonitorChoic
     imp::place_top_center(h, size, monitor)
 }
 
-/// Start a native drag-out from the shelf window. Blocks until the drop completes or is cancelled.
+/// Start a native drag-out on the window's UI thread while the primary mouse button is held.
+/// Runs a modal event loop until the drop completes or is cancelled. Files are offered for copy.
 pub fn start_drag(
     h: &ShelfWindowHandle,
     p: DragPayload,
@@ -285,12 +288,14 @@ pub fn start_drag(
     imp::start_drag(h, p, preview)
 }
 
-/// Register the window as an OS drop target.
+/// Register the window as an OS drop target on its UI thread. On Windows this requires an STA
+/// and exclusive ownership of the window's OLE drop registration. Drop the guard before the
+/// window is destroyed.
 pub fn register_drop_target(h: &ShelfWindowHandle, sink: Arc<dyn DropSink>) -> Result<DropGuard> {
     imp::register_drop_target(h, sink).map(|i| DropGuard { _inner: i })
 }
 
-/// Create the hot-zone strip; `on_drag_enter` fires when a drag enters it.
+/// Create the hot-zone strip on the UI thread; `on_drag_enter` fires when an OLE drag enters it.
 pub fn create_hot_zone(
     edge: Edge,
     thickness_px: u32,

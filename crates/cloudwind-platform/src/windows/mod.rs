@@ -10,15 +10,22 @@
 // The guard types are not constructed until the real implementation lands.
 #![allow(dead_code)]
 
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 use crate::{
-    ClipboardSnapshot, DragOutcome, DragPayload, DropSink, Edge, HotkeySpec, Image, MonitorChoice,
-    PlatformError, Result, ShelfWindowHandle, Size, SourceApp, StyleOpts,
+    ClipboardSnapshot, HotkeySpec, Image, MonitorChoice, PlatformError, Result, ShelfWindowHandle,
+    Size, SourceApp, StyleOpts,
 };
 
-pub(crate) struct DropGuardInner;
-pub(crate) struct HotZoneInner;
+mod drag_out;
+mod drop_target;
+mod hot_zone;
+mod ole;
+
+pub(crate) use drag_out::start_drag;
+pub(crate) use drop_target::{register_drop_target, DropGuardInner};
+pub(crate) use hot_zone::{create_hot_zone, HotZoneInner};
+
 pub(crate) struct HotkeyGuardInner;
 pub(crate) struct ClipGuardInner;
 
@@ -36,29 +43,6 @@ pub(crate) fn place_top_center(
     _monitor: MonitorChoice,
 ) -> Result<()> {
     todo("place_top_center (WP-S1a)")
-}
-
-pub(crate) fn start_drag(
-    _h: &ShelfWindowHandle,
-    _p: DragPayload,
-    _preview: Option<Image>,
-) -> Result<DragOutcome> {
-    todo("start_drag (WP-S1b)")
-}
-
-pub(crate) fn register_drop_target(
-    _h: &ShelfWindowHandle,
-    _sink: Arc<dyn DropSink>,
-) -> Result<DropGuardInner> {
-    todo("register_drop_target (WP-S1c)")
-}
-
-pub(crate) fn create_hot_zone(
-    _edge: Edge,
-    _thickness_px: u32,
-    _cb: Box<dyn Fn() + Send>,
-) -> Result<HotZoneInner> {
-    todo("create_hot_zone (WP-S1c)")
 }
 
 pub(crate) fn register_global_hotkey(

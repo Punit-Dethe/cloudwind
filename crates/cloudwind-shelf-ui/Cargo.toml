@@ -29,3 +29,7 @@ slint-build = "1.19.1"
 
 [dev-dependencies]
 cloudwind-shelf-core = { path = "../cloudwind-shelf-core", features = ["fake"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The drag spike must disable winit's OLE registration before the HWND is created.
+slint = { version = "1.19.1", default-features = false, features = ["unstable-winit-030"] }
