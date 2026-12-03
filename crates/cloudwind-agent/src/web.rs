@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 
 use crate::{
     drops::{temp_dir_for, DropStore},
-    runtime::{open_target, reveal_in_folder, Runtime, SettingsPatch},
+    runtime::{open_target, reveal_in_folder, ActivityEvent, Runtime, SettingsPatch, StatusSnapshot},
     state::State,
 };
 
@@ -90,6 +90,212 @@ struct OpenReceivedReq {
     temp: bool,
 }
 
+const THROUGHPUT_BUCKETS: usize = 12;
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+struct PipelineSummary {
+    /// Transfers initiated from the phone during this session (direct + cloud).
+    phone_session_sent: u64,
+    /// Direct Wi-Fi transfers during this session.
+    phone_direct: u64,
+    /// Cloud-relayed transfers during this session.
+    phone_cloud: u64,
+    /// Last timestamp the phone checked in (if known).
+    phone_last_seen: Option<u64>,
+    /// True when the phone has been quiet >48h while items wait.
+    phone_stalled: bool,
+    /// Items currently waiting in transit in the encrypted cloud inbox (not permanent storage).
+    cloud_in_transit: Option<u64>,
+    /// Bytes currently waiting in transit in the encrypted cloud inbox.
+    cloud_in_transit_bytes: Option<u64>,
+    /// Total bytes held in the cloud inbox (including grace-period copies pending cleanup).
+    cloud_inbox_bytes: Option<u64>,
+    /// Cloud inbox capacity cap in bytes.
+    cloud_cap_bytes: Option<u64>,
+    /// Verified files permanently stored on this PC.
+    pc_stored: usize,
+    /// Active temporary Quick Send items currently on this PC.
+    pc_quick_send: usize,
+    /// Items currently backed off / retrying.
+    retrying: usize,
+    /// Explicit "left to sync" count (items waiting in cloud transit, without double-counting retries).
+    left_to_sync: u64,
+    /// Explicit "left to sync" bytes waiting in cloud transit.
+    left_to_sync_bytes: u64,
+}
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+struct ThroughputBucket {
+    start: u64,
+    end: u64,
+    direct: u32,
+    cloud: u32,
+    drops: u32,
+    total: u32,
+}
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+struct ThroughputSeries {
+    window_secs: u64,
+    bucket_secs: u64,
+    total_transfers: u32,
+    direct_transfers: u32,
+    cloud_transfers: u32,
+    drop_transfers: u32,
+    peak_bucket: u32,
+    buckets: Vec<ThroughputBucket>,
+}
+
+#[derive(serde::Serialize)]
+struct StatusResponse {
+    #[serde(flatten)]
+    snapshot: StatusSnapshot,
+    left_to_sync: u64,
+    left_to_sync_bytes: u64,
+    pipeline: PipelineSummary,
+    throughput: ThroughputSeries,
+}
+
+fn build_pipeline(snap: &StatusSnapshot) -> PipelineSummary {
+    let phone_direct = snap.session_direct;
+    let phone_cloud = snap.session_cloud;
+    let phone_session_sent = phone_direct.saturating_add(phone_cloud);
+    let (
+        phone_last_seen,
+        phone_stalled,
+        cloud_in_transit,
+        cloud_in_transit_bytes,
+        cloud_inbox_bytes,
+        cloud_cap_bytes,
+        left_to_sync,
+        left_to_sync_bytes,
+    ) = match &snap.health {
+        Some(h) => (
+            h.phone_last_seen,
+            h.phone_stalled,
+            Some(h.pending_count),
+            Some(h.pending_bytes),
+            Some(h.inbox_bytes),
+            Some(h.cap_bytes),
+            h.pending_count.max(snap.backed_off as u64),
+            h.pending_bytes,
+        ),
+        None => (None, false, None, None, None, None, snap.backed_off as u64, 0),
+    };
+
+    PipelineSummary {
+        phone_session_sent,
+        phone_direct,
+        phone_cloud,
+        phone_last_seen,
+        phone_stalled,
+        cloud_in_transit,
+        cloud_in_transit_bytes,
+        cloud_inbox_bytes,
+        cloud_cap_bytes,
+        pc_stored: snap.total_stored,
+        pc_quick_send: snap.quick_send_count,
+        retrying: snap.backed_off,
+        left_to_sync,
+        left_to_sync_bytes,
+    }
+}
+
+fn build_throughput(recent: &[ActivityEvent], now: u64) -> ThroughputSeries {
+    let oldest = recent
+        .iter()
+        .filter(|ev| matches!(ev.kind.as_str(), "direct" | "cloud" | "quick" | "saved"))
+        .map(|ev| ev.at.min(now))
+        .min();
+
+    let span = oldest.map(|t| now.saturating_sub(t)).unwrap_or(0);
+    let (window_secs, bucket_secs) = if span <= 3_600 {
+        (3_600u64, 300u64)
+    } else if span <= 6 * 3_600 {
+        (6 * 3_600, 1_800)
+    } else if span <= 12 * 3_600 {
+        (12 * 3_600, 3_600)
+    } else {
+        (24 * 3_600, 7_200)
+    };
+
+    let window_start = now.saturating_sub(window_secs);
+    let mut buckets: Vec<ThroughputBucket> = (0..THROUGHPUT_BUCKETS)
+        .map(|i| {
+            let start = window_start.saturating_add(i as u64 * bucket_secs);
+            ThroughputBucket {
+                start,
+                end: start.saturating_add(bucket_secs),
+                direct: 0,
+                cloud: 0,
+                drops: 0,
+                total: 0,
+            }
+        })
+        .collect();
+
+    let mut total_transfers = 0u32;
+    let mut direct_transfers = 0u32;
+    let mut cloud_transfers = 0u32;
+    let mut drop_transfers = 0u32;
+
+    for ev in recent {
+        let kind = ev.kind.as_str();
+        if !matches!(kind, "direct" | "cloud" | "quick" | "saved") {
+            continue;
+        }
+        let ts = ev.at.min(now);
+        if ts < window_start {
+            continue;
+        }
+        let idx = ((ts.saturating_sub(window_start) / bucket_secs) as usize)
+            .min(THROUGHPUT_BUCKETS - 1);
+        let b = &mut buckets[idx];
+        match kind {
+            "direct" => {
+                b.direct += 1;
+                direct_transfers += 1;
+            }
+            "cloud" => {
+                b.cloud += 1;
+                cloud_transfers += 1;
+            }
+            "quick" | "saved" => {
+                b.drops += 1;
+                drop_transfers += 1;
+            }
+            _ => unreachable!(),
+        }
+        b.total += 1;
+        total_transfers += 1;
+    }
+
+    let peak_bucket = buckets.iter().map(|b| b.total).max().unwrap_or(0);
+
+    ThroughputSeries {
+        window_secs,
+        bucket_secs,
+        total_transfers,
+        direct_transfers,
+        cloud_transfers,
+        drop_transfers,
+        peak_bucket,
+        buckets,
+    }
+}
+
+fn build_status_response(snap: StatusSnapshot) -> StatusResponse {
+    let pipeline = build_pipeline(&snap);
+    let throughput = build_throughput(&snap.recent, snap.now);
+    StatusResponse {
+        left_to_sync: pipeline.left_to_sync,
+        left_to_sync_bytes: pipeline.left_to_sync_bytes,
+        snapshot: snap,
+        pipeline,
+        throughput,
+    }
+}
+
 fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &DropStore) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -145,7 +351,8 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         ("GET", "/api/status") => {
             let quick_n = drops.quick_count(runtime.quick_send_ttl_secs());
             let snap = runtime.snapshot(state.seen_count(), state.failure_count(), quick_n, crate::local_addrs());
-            let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            let resp = build_status_response(snap);
+            let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
         }
         ("GET", "/api/drops") => {
@@ -440,5 +647,115 @@ mod tests {
 
         rt.request_shutdown();
         server.unblock();
+    }
+
+    #[test]
+    fn status_exposes_backward_compatible_pipeline_left_to_sync_and_throughput() {
+        let d = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::load(&d.path().join("state")).unwrap());
+        let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
+        state.claim(&"a".repeat(64)).unwrap();
+        state.claim(&"b".repeat(64)).unwrap();
+        let recv = d.path().join("Downloads").join("Cloudwind");
+        let files_dir = d.path().join("Documents").join("Cloudwind");
+        let rt = Arc::new(Runtime::new(
+            None,
+            d.path().join("photos"),
+            files_dir,
+            recv.clone(),
+            86_400,
+            47615,
+            47616,
+            60,
+            true,
+            "deadbeef".repeat(8),
+            Some("https://cloudwind.example.workers.dev".into()),
+            Some("cloudwind://pair/testpayload".into()),
+            "http://127.0.0.1:0".into(),
+        ));
+        rt.record_direct("Camera/IMG_0001.jpg", false);
+        rt.record_cloud("Camera/IMG_0002.jpg");
+        rt.record_drop("notes.pdf", true, true);
+        rt.record_info("Ignored in throughput".into());
+        rt.set_health(crate::remote::Health {
+            phone_last_seen: Some(1_700_000_000),
+            pending_count: 6,
+            pending_bytes: 184_549_376,
+            inbox_bytes: 210_000_000,
+            cap_bytes: 8_589_934_592,
+            now: 1_700_000_120,
+        });
+
+        let server = start(0).unwrap();
+        let addr = server.addr();
+        let (rt2, st2, dr2, srv2) = (rt.clone(), state.clone(), drops.clone(), server.clone());
+        std::thread::spawn(move || serve(rt2, st2, dr2, srv2));
+
+        let status: serde_json::Value = ureq::get(&format!("http://{addr}/api/status"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+
+        // Existing top-level fields remain intact.
+        assert_eq!(status["total_stored"], 2);
+        assert_eq!(status["session_direct"], 2);
+        assert_eq!(status["session_cloud"], 1);
+        assert_eq!(status["health"]["pending_count"], 6);
+
+        // New additive fields: left_to_sync, pipeline, throughput.
+        assert_eq!(status["left_to_sync"], 6);
+        assert_eq!(status["left_to_sync_bytes"], 184_549_376);
+        assert_eq!(status["pipeline"]["phone_session_sent"], 3);
+        assert_eq!(status["pipeline"]["phone_direct"], 2);
+        assert_eq!(status["pipeline"]["phone_cloud"], 1);
+        assert_eq!(status["pipeline"]["cloud_in_transit"], 6);
+        assert_eq!(status["pipeline"]["cloud_in_transit_bytes"], 184_549_376);
+        assert_eq!(status["pipeline"]["pc_stored"], 2);
+        assert_eq!(status["pipeline"]["left_to_sync"], 6);
+
+        let tp = &status["throughput"];
+        assert_eq!(tp["buckets"].as_array().unwrap().len(), THROUGHPUT_BUCKETS);
+        assert_eq!(tp["total_transfers"], 3);
+        assert_eq!(tp["direct_transfers"], 1);
+        assert_eq!(tp["cloud_transfers"], 1);
+        assert_eq!(tp["drop_transfers"], 1);
+        assert!(tp["peak_bucket"].as_u64().unwrap() >= 1);
+
+        rt.request_shutdown();
+        server.unblock();
+    }
+
+    #[test]
+    fn throughput_buckets_adapt_window_and_filter_non_transfers() {
+        let now = 1_700_100_000u64;
+
+        // Empty activity -> 1h window, 12 empty buckets of 5m.
+        let empty = build_throughput(&[], now);
+        assert_eq!(empty.window_secs, 3_600);
+        assert_eq!(empty.bucket_secs, 300);
+        assert_eq!(empty.buckets.len(), 12);
+        assert_eq!(empty.total_transfers, 0);
+        assert_eq!(empty.peak_bucket, 0);
+
+        // Events spanning ~4 hours -> 6h window (1800s buckets); info/error ignored.
+        let recent = vec![
+            ActivityEvent { at: now - 60, kind: "direct".into(), message: "a.jpg".into() },
+            ActivityEvent { at: now - 120, kind: "direct".into(), message: "b.jpg".into() },
+            ActivityEvent { at: now - 3_700, kind: "cloud".into(), message: "c.jpg".into() },
+            ActivityEvent { at: now - 14_000, kind: "quick".into(), message: "d.pdf".into() },
+            ActivityEvent { at: now - 14_100, kind: "error".into(), message: "boom".into() },
+            ActivityEvent { at: now - 14_200, kind: "info".into(), message: "saved".into() },
+        ];
+        let series = build_throughput(&recent, now);
+        assert_eq!(series.window_secs, 6 * 3_600);
+        assert_eq!(series.bucket_secs, 1_800);
+        assert_eq!(series.total_transfers, 4);
+        assert_eq!(series.direct_transfers, 2);
+        assert_eq!(series.cloud_transfers, 1);
+        assert_eq!(series.drop_transfers, 1);
+        assert_eq!(series.peak_bucket, 2);
+        assert_eq!(series.buckets.last().unwrap().direct, 2);
+        assert_eq!(series.buckets.iter().map(|b| b.total).sum::<u32>(), 4);
     }
 }
