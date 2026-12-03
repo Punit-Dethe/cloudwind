@@ -8,13 +8,15 @@ mod thumbs;
 
 use std::path::Path;
 
-use crate::{ClipboardSnapshot, Image, PlatformError, Result, ShelfWindowHandle};
+use crate::{Image, PlatformError, Result, ShelfWindowHandle};
 use windows_sys::Win32::Foundation::{GetLastError, HWND};
 
+mod clipboard;
 mod hotkey;
 mod monitor;
 mod window;
 
+pub(crate) use clipboard::{watch_clipboard, ClipGuardInner};
 pub(crate) use hotkey::{register_global_hotkey, HotkeyGuardInner};
 pub(crate) use monitor::place_top_center;
 pub(crate) use window::{apply_shelf_window_style, foreground_app};
@@ -27,8 +29,6 @@ mod ole;
 pub(crate) use drag_out::start_drag;
 pub(crate) use drop_target::{register_drop_target, DropGuardInner};
 pub(crate) use hot_zone::{create_hot_zone, HotZoneInner};
-
-pub(crate) struct ClipGuardInner;
 
 fn todo<T>(what: &'static str) -> Result<T> {
     Err(PlatformError::NotImplemented(what))
@@ -51,10 +51,4 @@ fn last_error(op: &'static str) -> PlatformError {
 
 pub(crate) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
     thumbs::shell_thumbnail(path, max)
-}
-
-pub(crate) fn watch_clipboard(
-    _cb: Box<dyn Fn(ClipboardSnapshot) + Send>,
-) -> Result<ClipGuardInner> {
-    todo("watch_clipboard (WP-I)")
 }

@@ -16,6 +16,7 @@
 //! Time is always Unix seconds (`u64`), matching `cloudwind-agent`'s `drops.rs`.
 
 mod api;
+pub mod capture;
 mod dedupe;
 mod error;
 mod kind;
@@ -35,6 +36,12 @@ pub mod thumbs;
 pub use api::{
     Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
     TrustedDevice, DEFAULT_HOTKEY,
+};
+pub use capture::{
+    execute_capture, html_to_plain_text, plan_capture, CaptureDecision, CaptureFile, CaptureImage,
+    CaptureInput, CaptureItemResult, CaptureOutcome, CapturePolicy, FileMode, OwnedFileWriter,
+    PlannedItem, SkipReason, DEFAULT_COPY_FILES_UP_TO_BYTES, DEFAULT_MAX_IMAGE_BYTES,
+    DEFAULT_MAX_TEXT_BYTES, DEFAULT_PAUSE_HOTKEY,
 };
 pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, DEDUPE_WINDOW_SECS};
 pub use error::{Result, ShelfError};
