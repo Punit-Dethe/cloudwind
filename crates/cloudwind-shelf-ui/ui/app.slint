@@ -1,17 +1,1091 @@
-// Placeholder shelf window (WP-A). WP-E replaces this with the real design.
+// Cloudwind Shelf main window (WP-E).
+
+import { Palette } from "std-widgets.slint";
+import {
+    ShelfTheme,
+    UiShelfMode,
+    CardKind,
+    CardData,
+    TabChipData,
+    CategoryOption,
+    DeviceChipData,
+    SendStatusData,
+} from "types.slint";
+import { Theme } from "theme.slint";
+import {
+    SearchIcon,
+    StarIcon,
+    GridIcon,
+    SendIcon,
+    PlusIcon,
+    CloseIcon,
+    InfoIcon,
+    CheckIcon,
+    TrashIcon,
+    FolderIcon,
+} from "icons.slint";
+import { ShelfCard } from "card.slint";
+import { DragModeView } from "drag_view.slint";
+import { AboutOverlay } from "about.slint";
+
+export {
+    Theme,
+    ShelfTheme,
+    UiShelfMode,
+    CardKind,
+    CardData,
+    TabChipData,
+    CategoryOption,
+    DeviceChipData,
+    SendStatusData,
+}
+
+component IconChip inherits Rectangle {
+    in property <bool> active: false;
+    in property <int> count: -1;
+    callback clicked();
+
+    height: 26px;
+    border-radius: Theme.radius-chip;
+    background:
+        active ? Theme.chip-active-bg :
+        ta.has-hover ? Theme.chip-hover :
+        Theme.chip-bg;
+
+    animate background { duration: Theme.anim-fast; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: count >= 0 ? 8px : 8px;
+        spacing: 5px;
+        alignment: center;
+
+        @children
+
+        if count >= 0 : Text {
+            text: count;
+            color: active ? Theme.chip-active-count : Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: 10.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component TextTabChip inherits Rectangle {
+    in property <TabChipData> tab;
+    callback clicked(id: string);
+
+    height: 26px;
+    border-radius: Theme.radius-chip;
+    background:
+        tab.active ? Theme.chip-active-bg :
+        ta.has-hover ? Theme.chip-hover :
+        Theme.chip-bg;
+
+    animate background { duration: Theme.anim-fast; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(tab.id); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: center;
+
+        Text {
+            text: tab.label;
+            color: tab.active ? Theme.chip-active-fg : Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 11.5px;
+            font-weight: tab.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: tab.count;
+            color: tab.active ? Theme.chip-active-count : Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: 10.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
 
 export component ShelfWindow inherits Window {
-    in property <int> item-count: 0;
     title: "Cloudwind Shelf";
-    preferred-width: 800px;
-    preferred-height: 240px;
-    background: #101010;
+    preferred-width: 920px;
+    preferred-height: 238px;
+    min-width: 680px;
+    min-height: 224px;
+    background: transparent;
 
-    Text {
-        text: "Cloudwind shelf: " + root.item-count + " items";
-        color: #f0f0f0;
-        font-size: 16px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    // Mode & top-level overlays
+    in-out property <UiShelfMode> mode: UiShelfMode.normal;
+    in-out property <bool> show-about: false;
+    in property <string> app-version: "0.1.1";
+
+    // Search & tabs
+    in-out property <string> search-query: "";
+    in-out property <string> active-tab-id: "history";
+    in property <int> favorites-count: 0;
+    in property <int> all-count: 0;
+    in property <int> quick-send-count: 0;
+    in property <int> history-count: 0;
+    in property <[TabChipData]> tabs;
+    in property <[CategoryOption]> categories;
+
+    // Inline add-category flow
+    in-out property <bool> adding-category: false;
+    in-out property <string> new-category-name: "";
+
+    // Virtualized horizontal card list
+    in property <int> total-card-count: 0;
+    in property <[CardData]> visible-cards;
+    in-out property <int> focused-card-index: 0;
+    in property <int> selected-count: 0;
+    in-out property <string> force-hover-card-id: "";
+
+    // Empty state copy
+    in property <string> empty-title: "No items yet";
+    in property <string> empty-subtitle: "Copy something or send a file from your phone.";
+
+    // Category move popup menu
+    in-out property <bool> category-menu-open: false;
+    in-out property <string> category-menu-item-id: "";
+    in-out property <string> category-menu-current-cat: "";
+    in-out property <length> category-menu-x: 320px;
+
+    // Devices & Send status (shared by normal-mode send action & drag-mode Quick Send box)
+    in property <[DeviceChipData]> devices;
+    in property <bool> has-online-device: false;
+    in property <string> selected-device-alias: "";
+    in property <SendStatusData> send-status;
+    in-out property <string> hovered-drop-target: "";
+
+    // Toast feedback
+    in-out property <string> toast-text: "";
+
+    // Geometry constants for horizontal virtualization
+    out property <length> card-width: 144px;
+    out property <length> card-gap: 10px;
+    out property <length> card-stride: 154px;
+    out property <length> list-pad: 14px;
+
+    // Callbacks wired to Rust ShelfController / ShelfApi
+    callback search-changed(query: string);
+    callback tab-selected(tab-id: string);
+    callback add-category-submitted(name: string);
+    callback visible-range-changed(first-index: int, visible-count: int);
+    callback card-clicked(id: string, index: int, ctrl: bool, shift: bool);
+    callback card-double-clicked(id: string);
+    callback card-copy(id: string);
+    callback card-favorite(id: string);
+    callback card-delete(id: string);
+    callback card-move-to-category(item-id: string, category-id: string);
+    callback card-send(id: string);
+    callback card-drag-started(id: string);
+    callback send-selected-clicked();
+    callback delete-selected-clicked();
+    callback clear-selection-clicked();
+    callback key-navigate(delta: int);
+    callback key-jump(to-end: bool);
+    callback key-enter();
+    callback key-delete();
+    callback request-close();
+    callback drop-on-history();
+    callback drop-on-category(category-id: string);
+    callback select-device(device-id: string);
+    callback drop-on-quick-send();
+    callback dismiss-send-status();
+    callback store-refresh();
+
+    public function sync-palette() {
+        Palette.color-scheme = Theme.is-light ? ColorScheme.light : ColorScheme.dark;
+    }
+
+    public function reset-scroll() {
+        card-flick.content-x = 0px;
+        root.emit-visible-range();
+    }
+
+    public function ensure-card-visible(index: int) {
+        if index < 0 || root.total-card-count <= 0 {
+            return;
+        }
+        if (root.list-pad + index * root.card-stride + card-flick.content-x) < root.list-pad {
+            card-flick.content-x = -(index * root.card-stride);
+            root.emit-visible-range();
+        } else if (root.list-pad + (index + 1) * root.card-stride + card-flick.content-x) > card-flick.width - root.list-pad {
+            card-flick.content-x = min(
+                0px,
+                card-flick.width - root.list-pad * 2 - (index + 1) * root.card-stride + root.card-gap
+            );
+            root.emit-visible-range();
+        }
+    }
+
+    function emit-visible-range() {
+        root.visible-range-changed(
+            max(0, floor((-card-flick.content-x) / root.card-stride)),
+            max(1, ceil(card-flick.width / root.card-stride) + 2)
+        );
+    }
+
+    function open-category-menu(item-id: string, current-cat: string, card-x-in-viewport: length) {
+        root.category-menu-item-id = item-id;
+        root.category-menu-current-cat = current-cat;
+        root.category-menu-x = clamp(
+            card-x-in-viewport + card-flick.content-x + 20px,
+            16px,
+            root.width - 196px
+        );
+        root.category-menu-open = true;
+    }
+
+    // Top-level keyboard navigation scope
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                if root.show-about {
+                    root.show-about = false;
+                    return accept;
+                }
+                if root.category-menu-open {
+                    root.category-menu-open = false;
+                    return accept;
+                }
+                if root.adding-category {
+                    root.adding-category = false;
+                    root.new-category-name = "";
+                    return accept;
+                }
+                if root.mode == UiShelfMode.drag {
+                    root.mode = UiShelfMode.normal;
+                    return accept;
+                }
+                if root.selected-count > 1 {
+                    root.clear-selection-clicked();
+                    return accept;
+                }
+                root.request-close();
+                return accept;
+            }
+
+            if root.show-about || root.adding-category || root.mode == UiShelfMode.drag {
+                return reject;
+            }
+
+            if (ev.modifiers.control || ev.modifiers.meta) && (ev.text == "f" || ev.text == "F") {
+                search-input.focus();
+                return accept;
+            }
+
+            if search-input.has-focus {
+                return reject;
+            }
+
+            if ev.text == Key.LeftArrow {
+                root.key-navigate(-1);
+                return accept;
+            }
+            if ev.text == Key.RightArrow {
+                root.key-navigate(1);
+                return accept;
+            }
+            if ev.text == Key.Home {
+                root.key-jump(false);
+                return accept;
+            }
+            if ev.text == Key.End {
+                root.key-jump(true);
+                return accept;
+            }
+            if ev.text == Key.Return {
+                root.key-enter();
+                return accept;
+            }
+            if ev.text == Key.Delete || ev.text == Key.Backspace {
+                root.key-delete();
+                return accept;
+            }
+            reject
+        }
+
+        // Main rounded translucent shelf panel
+        panel := Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: Theme.radius-panel;
+            background: Theme.panel-bg;
+            border-width: 1px;
+            border-color: Theme.panel-border;
+            clip: true;
+
+            // Normal mode layout
+            VerticalLayout {
+                visible: !root.show-about && root.mode == UiShelfMode.normal;
+                padding-top: 11px;
+                padding-bottom: 10px;
+                spacing: 8px;
+
+                // ROW 1: Search bar + contextual multi-select / active-send / About controls
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    height: 32px;
+                    spacing: 8px;
+
+                    // Search field pill
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 32px;
+                        border-radius: Theme.radius-input;
+                        background: search-input.has-focus ? Theme.search-bg-focus : Theme.search-bg;
+                        border-width: 1px;
+                        border-color: search-input.has-focus ? Theme.accent : Theme.card-border;
+
+                        animate border-color { duration: Theme.anim-fast; }
+                        animate background { duration: Theme.anim-fast; }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 7px;
+
+                            SearchIcon {
+                                y: 9px;
+                                width: 14px;
+                                height: 14px;
+                                icon-color: search-input.has-focus ? Theme.ink : Theme.ink-2;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 100%;
+
+                                if root.search-query == "" : Text {
+                                    x: 0px;
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "Search...";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                }
+
+                                search-input := TextInput {
+                                    width: 100%;
+                                    height: 100%;
+                                    text <=> root.search-query;
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    edited => {
+                                        root.search-changed(self.text);
+                                    }
+                                    accepted => {
+                                        key-scope.focus();
+                                    }
+                                }
+                            }
+
+                            if root.search-query != "" : Rectangle {
+                                y: 6px;
+                                width: 20px;
+                                height: 20px;
+                                border-radius: 10px;
+                                background: clear-search-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+
+                                clear-search-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.search-query = "";
+                                        root.search-changed("");
+                                    }
+                                }
+
+                                CloseIcon {
+                                    x: 4px;
+                                    y: 4px;
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: Theme.ink-2;
+                                }
+                            }
+                        }
+                    }
+
+                    // Multi-select batch bar (only visible when 2+ cards selected)
+                    if root.selected-count > 1 : Rectangle {
+                        horizontal-stretch: 0;
+                        width: batch-row.preferred-width;
+                        height: 32px;
+                        border-radius: Theme.radius-input;
+                        background: Theme.accent-tint;
+                        border-width: 1px;
+                        border-color: Theme.accent;
+
+                        batch-row := HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            Text {
+                                text: root.selected-count + " selected";
+                                color: Theme.ink;
+                                font-family: Theme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            if root.has-online-device : Rectangle {
+                                y: 5px;
+                                height: 22px;
+                                border-radius: 6px;
+                                background: batch-send-ta.has-hover ? Theme.accent : Theme.chip-bg;
+
+                                batch-send-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.send-selected-clicked(); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 7px;
+                                    spacing: 4px;
+                                    alignment: center;
+                                    SendIcon {
+                                        y: 5px;
+                                        width: 11px;
+                                        height: 11px;
+                                        icon-color: batch-send-ta.has-hover ? #ffffff : Theme.ink;
+                                    }
+                                    Text {
+                                        text: "Send";
+                                        color: batch-send-ta.has-hover ? #ffffff : Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 10.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                y: 5px;
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 6px;
+                                background: batch-del-ta.has-hover ? Theme.red-tint : transparent;
+
+                                batch-del-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.delete-selected-clicked(); }
+                                }
+
+                                TrashIcon {
+                                    x: 4.5px;
+                                    y: 4.5px;
+                                    width: 13px;
+                                    height: 13px;
+                                    icon-color: Theme.red;
+                                }
+                            }
+
+                            Rectangle {
+                                y: 5px;
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 6px;
+                                background: batch-clr-ta.has-hover ? Theme.chip-hover : transparent;
+
+                                batch-clr-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.clear-selection-clicked(); }
+                                }
+
+                                CloseIcon {
+                                    x: 5px;
+                                    y: 5px;
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: Theme.ink-2;
+                                }
+                            }
+                        }
+                    }
+
+                    // Active send pill in normal mode
+                    if root.send-status.active : Rectangle {
+                        horizontal-stretch: 0;
+                        width: send-pill-row.preferred-width;
+                        height: 32px;
+                        border-radius: Theme.radius-input;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: root.send-status.is-done ? Theme.green : Theme.accent;
+
+                        send-pill-row := HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            if root.send-status.is-done : CheckIcon {
+                                y: 10px;
+                                width: 12px;
+                                height: 12px;
+                                icon-color: Theme.green;
+                            }
+                            if !root.send-status.is-done : SendIcon {
+                                y: 9px;
+                                width: 13px;
+                                height: 13px;
+                                icon-color: Theme.accent;
+                            }
+
+                            Text {
+                                text: root.send-status.state-label;
+                                color: Theme.ink;
+                                font-family: Theme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: round(clamp(root.send-status.progress, 0.0, 1.0) * 100) + "%";
+                                color: Theme.ink-2;
+                                font-family: Theme.font-mono;
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // About button (opens About screen with AboutSlint)
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: Theme.radius-input;
+                        background: about-ta.has-hover ? Theme.chip-hover : Theme.search-bg;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+
+                        about-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.show-about = true; }
+                        }
+
+                        InfoIcon {
+                            x: 9px;
+                            y: 9px;
+                            width: 14px;
+                            height: 14px;
+                            icon-color: about-ta.has-hover ? Theme.ink : Theme.ink-2;
+                        }
+                    }
+                }
+
+                // ROW 2: Tab chips (Favorites star, All grid, Quick Send, History, Categories, +)
+                Flickable {
+                    height: 28px;
+                    content-height: 28px;
+                    content-width: max(self.width, tab-row.preferred-width + 28px);
+
+                    tab-row := HorizontalLayout {
+                        x: 14px;
+                        y: 1px;
+                        height: 26px;
+                        spacing: 6px;
+                        alignment: start;
+
+                        // Star (Favorites) icon chip
+                        IconChip {
+                            active: root.active-tab-id == "favorites";
+                            count: root.favorites-count > 0 ? root.favorites-count : -1;
+                            clicked => { root.tab-selected("favorites"); }
+
+                            StarIcon {
+                                y: 6px;
+                                width: 13px;
+                                height: 13px;
+                                filled: root.active-tab-id == "favorites";
+                                icon-color: root.active-tab-id == "favorites"
+                                    ? Theme.chip-active-fg
+                                    : Theme.ink;
+                            }
+                        }
+
+                        // Grid (All) icon chip
+                        IconChip {
+                            active: root.active-tab-id == "all";
+                            clicked => { root.tab-selected("all"); }
+
+                            GridIcon {
+                                y: 6px;
+                                width: 13px;
+                                height: 13px;
+                                icon-color: root.active-tab-id == "all"
+                                    ? Theme.chip-active-fg
+                                    : Theme.ink;
+                            }
+                        }
+
+                        // Quick Send lane chip
+                        IconChip {
+                            active: root.active-tab-id == "quick-send";
+                            count: root.quick-send-count;
+                            clicked => { root.tab-selected("quick-send"); }
+
+                            SendIcon {
+                                y: 6.5px;
+                                width: 12px;
+                                height: 12px;
+                                icon-color: root.active-tab-id == "quick-send"
+                                    ? Theme.chip-active-fg
+                                    : Theme.accent;
+                            }
+
+                            Text {
+                                text: "Quick Send";
+                                color: root.active-tab-id == "quick-send"
+                                    ? Theme.chip-active-fg
+                                    : Theme.ink;
+                                font-family: Theme.font-sans;
+                                font-size: 11.5px;
+                                font-weight: root.active-tab-id == "quick-send" ? 600 : 500;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // History + user category chips
+                        for tab in root.tabs : TextTabChip {
+                            tab: tab;
+                            clicked(id) => { root.tab-selected(id); }
+                        }
+
+                        // Inline "+" add-category button OR active name entry pill
+                        IconChip {
+                            visible: !root.adding-category;
+                            width: root.adding-category ? 0px : self.preferred-width;
+                            active: false;
+                            clicked => {
+                                root.adding-category = true;
+                                root.new-category-name = "";
+                                new-cat-input.focus();
+                            }
+
+                            PlusIcon {
+                                y: 6.5px;
+                                width: 13px;
+                                height: 13px;
+                                icon-color: Theme.ink-2;
+                            }
+                        }
+
+                        Rectangle {
+                            visible: root.adding-category;
+                            height: 26px;
+                            width: root.adding-category ? 158px : 0px;
+                            clip: true;
+                            border-radius: Theme.radius-chip;
+                            background: Theme.search-bg-focus;
+                            border-width: root.adding-category ? 1px : 0px;
+                            border-color: Theme.accent;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 4px;
+                                spacing: 4px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 100%;
+
+                                    if root.new-category-name == "" : Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "Category name...";
+                                        color: Theme.ink-3;
+                                        font-family: Theme.font-sans;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    new-cat-input := TextInput {
+                                        width: 100%;
+                                        height: 100%;
+                                        text <=> root.new-category-name;
+                                        color: Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        accepted => {
+                                            if self.text != "" {
+                                                root.add-category-submitted(self.text);
+                                            }
+                                            root.adding-category = false;
+                                            root.new-category-name = "";
+                                            key-scope.focus();
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    y: 3px;
+                                    width: 20px;
+                                    height: 20px;
+                                    border-radius: 5px;
+                                    background: confirm-cat-ta.has-hover ? Theme.accent : Theme.accent-tint;
+
+                                    confirm-cat-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            if root.new-category-name != "" {
+                                                root.add-category-submitted(root.new-category-name);
+                                            }
+                                            root.adding-category = false;
+                                            root.new-category-name = "";
+                                            key-scope.focus();
+                                        }
+                                    }
+
+                                    CheckIcon {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: 12px;
+                                        height: 12px;
+                                        icon-color: confirm-cat-ta.has-hover ? #ffffff : Theme.accent;
+                                    }
+                                }
+
+                                Rectangle {
+                                    y: 3px;
+                                    width: 20px;
+                                    height: 20px;
+                                    border-radius: 5px;
+                                    background: cancel-cat-ta.has-hover ? Theme.chip-hover : transparent;
+
+                                    cancel-cat-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.adding-category = false;
+                                            root.new-category-name = "";
+                                            key-scope.focus();
+                                        }
+                                    }
+
+                                    CloseIcon {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: 12px;
+                                        height: 12px;
+                                        icon-color: Theme.ink-2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ROW 3: Virtualized horizontal card list OR tailored empty state
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 124px;
+
+                    // Empty state
+                    if root.total-card-count == 0 : VerticalLayout {
+                        width: 100%;
+                        height: 100%;
+                        alignment: center;
+                        spacing: 5px;
+
+                        Text {
+                            text: root.empty-title;
+                            color: Theme.ink;
+                            font-family: Theme.font-sans;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: root.empty-subtitle;
+                            color: Theme.ink-2;
+                            font-family: Theme.font-sans;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    // Virtualized horizontal Flickable
+                    card-flick := Flickable {
+                        visible: root.total-card-count > 0;
+                        width: 100%;
+                        height: 100%;
+                        content-height: self.height;
+                        content-width: max(
+                            self.width,
+                            root.list-pad * 2 + root.total-card-count * root.card-stride - root.card-gap
+                        );
+
+                        changed content-x => {
+                            root.emit-visible-range();
+                        }
+
+                        changed width => {
+                            root.emit-visible-range();
+                        }
+
+                        for card in root.visible-cards : ShelfCard {
+                            x: root.list-pad + card.model-index * root.card-stride;
+                            y: 6px;
+                            data: card;
+                            force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
+                            multi-select-active: root.selected-count > 1;
+                            can-send: root.has-online-device;
+
+                            card-clicked(id, idx, ctrl, shift) => {
+                                key-scope.focus();
+                                root.card-clicked(id, idx, ctrl, shift);
+                            }
+                            card-double-clicked(id) => {
+                                root.card-double-clicked(id);
+                            }
+                            copy-clicked(id) => {
+                                root.card-copy(id);
+                            }
+                            favorite-clicked(id) => {
+                                root.card-favorite(id);
+                            }
+                            delete-clicked(id) => {
+                                root.card-delete(id);
+                            }
+                            move-clicked(id, anchor-x) => {
+                                root.open-category-menu(id, card.category-id, anchor-x);
+                            }
+                            send-clicked(id) => {
+                                root.card-send(id);
+                            }
+                            drag-started(id) => {
+                                root.card-drag-started(id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drag mode layout
+            if !root.show-about && root.mode == UiShelfMode.drag : DragModeView {
+                width: 100%;
+                height: 100%;
+                history-count: root.history-count;
+                categories: root.categories;
+                devices: root.devices;
+                has-online-device: root.has-online-device;
+                selected-device-alias: root.selected-device-alias;
+                hovered-drop-target: root.hovered-drop-target;
+                send-status: root.send-status;
+
+                drop-on-history => { root.drop-on-history(); }
+                drop-on-category(cid) => { root.drop-on-category(cid); }
+                select-device(did) => { root.select-device(did); }
+                drop-on-quick-send => { root.drop-on-quick-send(); }
+                dismiss-send-status => { root.dismiss-send-status(); }
+                cancel-drag-mode => { root.mode = UiShelfMode.normal; }
+            }
+
+            // Move-to-category popup overlay
+            if root.category-menu-open : Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #00000038;
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { root.category-menu-open = false; }
+                }
+
+                Rectangle {
+                    x: root.category-menu-x;
+                    y: 26px;
+                    width: 186px;
+                    height: menu-col.preferred-height;
+                    border-radius: 12px;
+                    background: Theme.popup-bg;
+                    border-width: 1px;
+                    border-color: Theme.popup-border;
+
+                    menu-col := VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 2px;
+                            padding-bottom: 4px;
+                            spacing: 6px;
+
+                            FolderIcon {
+                                y: 2px;
+                                width: 12px;
+                                height: 12px;
+                                icon-color: Theme.ink-2;
+                            }
+                            Text {
+                                text: "Move to category";
+                                color: Theme.ink-2;
+                                font-family: Theme.font-sans;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                            }
+                        }
+
+                        // Option: None (History only)
+                        Rectangle {
+                            height: 24px;
+                            border-radius: 7px;
+                            background: none-ta.has-hover ? Theme.chip-hover : transparent;
+
+                            none-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.card-move-to-category(root.category-menu-item-id, "");
+                                    root.category-menu-open = false;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                alignment: space-between;
+
+                                Text {
+                                    text: "None (History)";
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+
+                                if root.category-menu-current-cat == "" : CheckIcon {
+                                    y: 6px;
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: Theme.accent;
+                                }
+                            }
+                        }
+
+                        for cat in root.categories : Rectangle {
+                            height: 24px;
+                            border-radius: 7px;
+                            background: cat-ta.has-hover ? Theme.chip-hover : transparent;
+
+                            cat-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.card-move-to-category(root.category-menu-item-id, cat.id);
+                                    root.category-menu-open = false;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                alignment: space-between;
+
+                                Text {
+                                    text: cat.name;
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+
+                                    Text {
+                                        text: cat.count;
+                                        color: Theme.ink-2;
+                                        font-family: Theme.font-sans;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if root.category-menu-current-cat == cat.id : CheckIcon {
+                                        y: 6px;
+                                        width: 12px;
+                                        height: 12px;
+                                        icon-color: Theme.accent;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // About overlay (required Slint Royalty-Free AboutSlint widget)
+            if root.show-about : AboutOverlay {
+                app-version: root.app-version;
+                close => {
+                    root.show-about = false;
+                    key-scope.focus();
+                }
+            }
+
+            // Subtle non-blocking toast pill
+            if root.toast-text != "" : Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height - 10px;
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.toast-bg;
+                border-width: 1px;
+                border-color: #ffffff22;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    alignment: center;
+
+                    Text {
+                        text: root.toast-text;
+                        color: Theme.toast-ink;
+                        font-family: Theme.font-sans;
+                        font-size: 11px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
     }
 }

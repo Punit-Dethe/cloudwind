@@ -1,0 +1,167 @@
+// Theme tokens for Cloudwind Shelf: Dark, OLED-Dark (matching ui.html), and Light.
+
+import { ShelfTheme } from "types.slint";
+
+export global Theme {
+    in-out property <ShelfTheme> variant: ShelfTheme.dark;
+    in-out property <bool> reduced-motion: false;
+
+    out property <bool> is-light: variant == ShelfTheme.light;
+    out property <bool> is-oled: variant == ShelfTheme.oled-dark;
+
+    out property <duration> anim-fast: reduced-motion ? 0ms : 140ms;
+    out property <duration> anim-med: reduced-motion ? 0ms : 220ms;
+
+    // Typography (clean system sans stack)
+    out property <string> font-sans: "Segoe UI";
+    out property <string> font-mono: "Consolas";
+
+    // Radii
+    out property <length> radius-panel: 18px;
+    out property <length> radius-card: 12px;
+    out property <length> radius-chip: 9px;
+    out property <length> radius-input: 10px;
+
+    // Surfaces
+    out property <color> panel-bg:
+        variant == ShelfTheme.light ? #f2f2f7f2 :
+        variant == ShelfTheme.oled-dark ? #000000f5 :
+        #161619ee;
+
+    out property <color> panel-border:
+        variant == ShelfTheme.light ? #3c3c4324 :
+        variant == ShelfTheme.oled-dark ? #54545875 :
+        #ffffff1c;
+
+    out property <color> search-bg:
+        variant == ShelfTheme.light ? #7878801c :
+        variant == ShelfTheme.oled-dark ? #111113 :
+        #ffffff12;
+
+    out property <color> search-bg-focus:
+        variant == ShelfTheme.light ? #ffffff :
+        variant == ShelfTheme.oled-dark ? #1c1c1e :
+        #ffffff1a;
+
+    out property <color> chip-bg:
+        variant == ShelfTheme.light ? #7878801c :
+        variant == ShelfTheme.oled-dark ? #1c1c1e :
+        #ffffff14;
+
+    out property <color> chip-hover:
+        variant == ShelfTheme.light ? #7878802e :
+        variant == ShelfTheme.oled-dark ? #2c2c2e :
+        #ffffff22;
+
+    out property <color> chip-active-bg:
+        variant == ShelfTheme.light ? #111113 :
+        #ffffff;
+
+    out property <color> chip-active-fg:
+        variant == ShelfTheme.light ? #ffffff :
+        #111113;
+
+    out property <color> chip-active-count:
+        variant == ShelfTheme.light ? #ffffff99 :
+        #1111138c;
+
+    out property <color> card-bg:
+        variant == ShelfTheme.light ? #ffffff :
+        variant == ShelfTheme.oled-dark ? #1c1c1e :
+        #232327;
+
+    out property <color> card-hover-bg:
+        variant == ShelfTheme.light ? #f7f7fb :
+        variant == ShelfTheme.oled-dark ? #26262a :
+        #2b2b31;
+
+    out property <color> card-border:
+        variant == ShelfTheme.light ? #3c3c4322 :
+        variant == ShelfTheme.oled-dark ? #54545875 :
+        #ffffff16;
+
+    out property <color> card-surface-subtle:
+        variant == ShelfTheme.light ? #78788014 :
+        variant == ShelfTheme.oled-dark ? #111113 :
+        #ffffff0c;
+
+    out property <color> popup-bg:
+        variant == ShelfTheme.light ? #fffffff8 :
+        variant == ShelfTheme.oled-dark ? #111113fc :
+        #1e1e22fa;
+
+    out property <color> popup-border:
+        variant == ShelfTheme.light ? #3c3c4328 :
+        variant == ShelfTheme.oled-dark ? #54545888 :
+        #ffffff24;
+
+    out property <color> action-bar-bg:
+        variant == ShelfTheme.light ? #1c1c1ee6 :
+        #111113e2;
+
+    out property <color> action-bar-border: #ffffff26;
+
+    out property <color> drop-zone-bg:
+        variant == ShelfTheme.light ? #ffffffd9 :
+        variant == ShelfTheme.oled-dark ? #111113 :
+        #ffffff0d;
+
+    out property <color> drop-zone-border:
+        variant == ShelfTheme.light ? #3c3c4338 :
+        variant == ShelfTheme.oled-dark ? #54545888 :
+        #ffffff26;
+
+    // Text hierarchy (matches ui.html --ink / --ink-2 / --ink-3)
+    out property <color> ink:
+        variant == ShelfTheme.light ? #000000 :
+        #ffffff;
+
+    out property <color> ink-2:
+        variant == ShelfTheme.light ? #3c3c439e :
+        #ebebf599;
+
+    out property <color> ink-3:
+        variant == ShelfTheme.light ? #3c3c4357 :
+        #ebebf555;
+
+    // Semantic accents (exact match to ui.html)
+    out property <color> accent:
+        variant == ShelfTheme.light ? #007aff :
+        #0a84ff;
+
+    out property <color> accent-tint:
+        variant == ShelfTheme.light ? #007aff1f :
+        #0a84ff2e;
+
+    out property <color> green:
+        variant == ShelfTheme.light ? #34c759 :
+        #30d158;
+
+    out property <color> green-tint:
+        variant == ShelfTheme.light ? #34c75921 :
+        #30d15829;
+
+    out property <color> orange:
+        variant == ShelfTheme.light ? #ff9500 :
+        #ff9f0a;
+
+    out property <color> orange-tint:
+        variant == ShelfTheme.light ? #ff950021 :
+        #ff9f0a29;
+
+    out property <color> red:
+        variant == ShelfTheme.light ? #ff3b30 :
+        #ff453a;
+
+    out property <color> red-tint:
+        variant == ShelfTheme.light ? #ff3b301c :
+        #ff453a29;
+
+    out property <color> star-gold: #fbbf24;
+
+    out property <color> toast-bg:
+        variant == ShelfTheme.light ? #1c1c1ef0 :
+        #2c2c2ef5;
+
+    out property <color> toast-ink: #ffffff;
+}

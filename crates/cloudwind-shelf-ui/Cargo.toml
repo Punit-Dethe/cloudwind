@@ -12,6 +12,7 @@ license.workspace = true
 cloudwind-shelf-core = { path = "../cloudwind-shelf-core" }
 cloudwind-platform = { path = "../cloudwind-platform" }
 anyhow = "1"
+png = "0.18"
 # Renderer choice is provisional: the WP-S1 spike measures software / FemtoVG / Skia and picks
 # one. Until then: winit backend + FemtoVG (GPU, OpenGL) + the software renderer (CPU fallback,
 # also used for headless screenshots). No accessibility / system-tray features (the tray stays
@@ -22,6 +23,7 @@ slint = { version = "1.19.1", default-features = false, features = [
     "backend-winit",
     "renderer-femtovg",
     "renderer-software",
+    "raw-window-handle-06",
 ] }
 
 [build-dependencies]

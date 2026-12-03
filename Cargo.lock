@@ -893,6 +893,7 @@ dependencies = [
  "anyhow",
  "cloudwind-platform",
  "cloudwind-shelf-core",
+ "png",
  "slint",
  "slint-build",
 ]
@@ -4780,6 +4781,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

@@ -1,0 +1,83 @@
+// Shared data types between Slint UI and Rust ShelfController.
+
+export enum ShelfTheme {
+    dark,
+    oled-dark,
+    light,
+}
+
+export enum UiShelfMode {
+    normal,
+    drag,
+}
+
+export enum CardKind {
+    image,
+    video,
+    file,
+    text,
+    link,
+    color,
+}
+
+export struct CardData {
+    model-index: int,
+    id: string,
+    kind: CardKind,
+    is-quick-send: bool,
+    title: string,
+    subtitle: string,
+    body-text: string,
+    has-preview-image: bool,
+    thumbnail: image,
+    swatch-color: color,
+    swatch-dark-text: bool,
+    file-ext: string,
+    file-ext-color: color,
+    size-text: string,
+    relative-time: string,
+    ttl-text: string,
+    source-name: string,
+    source-monogram: string,
+    source-badge-color: color,
+    has-source-icon: bool,
+    source-icon: image,
+    favorite: bool,
+    category-id: string,
+    selected: bool,
+    focused: bool,
+}
+
+export struct TabChipData {
+    id: string,
+    label: string,
+    count: int,
+    active: bool,
+    is-category: bool,
+}
+
+export struct CategoryOption {
+    id: string,
+    name: string,
+    count: int,
+}
+
+export struct DeviceChipData {
+    id: string,
+    alias: string,
+    model: string,
+    device-type: string,
+    online: bool,
+    trusted: bool,
+    selected: bool,
+}
+
+export struct SendStatusData {
+    active: bool,
+    state-label: string,
+    target-alias: string,
+    progress: float,
+    detail: string,
+    is-error: bool,
+    is-done: bool,
+}

@@ -1,36 +1,1286 @@
-//! Cloudwind shelf UI (Slint). Skeleton from WP-A; WP-E builds the real design on top of
-//! `cloudwind_shelf_core::fake::FakeShelfApi`.
+//! Cloudwind shelf UI (Slint).
 //!
 //! This crate talks to the rest of the app only through [`ShelfApi`] and to the OS only through
 //! `cloudwind-platform`.
 
-use std::sync::Arc;
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
-use cloudwind_shelf_core::ShelfApi;
+use cloudwind_platform::{start_drag, PlatformError, ShelfWindowHandle};
+use cloudwind_shelf_core::{
+    Category, CategoryId, DeviceId, Item, ItemId, Kind, SendHandle, SendProgress, ShelfApi,
+};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+
+pub mod adapter;
+pub mod format;
+pub mod placeholder;
+
+use adapter::{
+    build_category_options, build_device_chips, build_send_status, build_tab_chips,
+    empty_send_status, empty_state_copy, item_to_card_data, virtualized_window, ActiveTab,
+    SelectionState,
+};
+use format::{drag_payload_for_items, make_category_id};
+use placeholder::ThumbnailCache;
 
 slint::include_modules!();
 
+/// Whether the shelf displays the normal browse/search view or the drag-drop target layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShelfMode {
+    #[default]
+    Normal,
+    Drag,
+}
+
+impl From<ShelfMode> for UiShelfMode {
+    fn from(m: ShelfMode) -> Self {
+        match m {
+            ShelfMode::Normal => UiShelfMode::Normal,
+            ShelfMode::Drag => UiShelfMode::Drag,
+        }
+    }
+}
+
+/// Visual theme for the shelf panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    OledDark,
+    Light,
+}
+
+impl From<ThemeMode> for ShelfTheme {
+    fn from(t: ThemeMode) -> Self {
+        match t {
+            ThemeMode::Dark => ShelfTheme::Dark,
+            ThemeMode::OledDark => ShelfTheme::OledDark,
+            ThemeMode::Light => ShelfTheme::Light,
+        }
+    }
+}
+
+struct ActiveTransfer {
+    handle: SendHandle,
+    target_alias: String,
+}
+
+struct ControllerState {
+    api: Arc<dyn ShelfApi>,
+    clock: Box<dyn Fn() -> u64>,
+    active_tab: ActiveTab,
+    search_query: String,
+    items: Vec<Item>,
+    categories: Vec<Category>,
+    first_visible: usize,
+    visible_count: usize,
+    selection: SelectionState,
+    thumbs: ThumbnailCache,
+    selected_device: Option<DeviceId>,
+    active_transfer: Option<ActiveTransfer>,
+    poll_timer: Timer,
+    toast_timer: Timer,
+    theme: ThemeMode,
+}
+
+impl ControllerState {
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn card_bg_rgb(&self) -> (u8, u8, u8) {
+        match self.theme {
+            ThemeMode::Light => (255, 255, 255),
+            ThemeMode::OledDark => (28, 28, 30),
+            ThemeMode::Dark => (35, 35, 39),
+        }
+    }
+
+    fn reload_all(&mut self, window: &ShelfWindow) {
+        let store = self.api.store();
+        let counts = store.counts();
+        self.categories = store.categories();
+
+        // If the active category was removed, fall back to History.
+        if let ActiveTab::Category(ref cid) = self.active_tab {
+            if !self.categories.iter().any(|c| c.id.as_str() == cid) {
+                self.active_tab = ActiveTab::History;
+            }
+        }
+
+        let query = self.active_tab.to_query(&self.search_query);
+        self.items = store.list(&query, usize::MAX, 0);
+        self.selection.sync_with_items(&self.items);
+
+        let searching = !self.search_query.trim().is_empty();
+        let tab_chips = build_tab_chips(&counts, &self.categories, &self.active_tab, searching);
+        let cat_options = build_category_options(&counts, &self.categories);
+        let (empty_title, empty_subtitle) =
+            empty_state_copy(&self.active_tab, &self.search_query, &self.categories);
+
+        window.set_active_tab_id(if searching {
+            "".into()
+        } else {
+            self.active_tab.tab_id().into()
+        });
+        window.set_favorites_count(counts.favorites.min(i32::MAX as u32) as i32);
+        window.set_all_count(counts.all.min(i32::MAX as u32) as i32);
+        window.set_quick_send_count(counts.quick_send.min(i32::MAX as u32) as i32);
+        window.set_history_count(counts.clipboard.min(i32::MAX as u32) as i32);
+        window.set_tabs(ModelRc::new(VecModel::from(tab_chips)));
+        window.set_categories(ModelRc::new(VecModel::from(cat_options)));
+        window.set_total_card_count(self.items.len().min(i32::MAX as usize) as i32);
+        window.set_empty_title(empty_title.into());
+        window.set_empty_subtitle(empty_subtitle.into());
+
+        self.sync_devices(window);
+        self.sync_visible_cards(window);
+    }
+
+    fn sync_devices(&mut self, window: &ShelfWindow) {
+        let devices = self.api.devices();
+        let has_online = devices.iter().any(|d| d.online);
+        let (chips, resolved, alias) = build_device_chips(&devices, self.selected_device.as_ref());
+        self.selected_device = resolved;
+
+        window.set_devices(ModelRc::new(VecModel::from(chips)));
+        window.set_has_online_device(has_online);
+        window.set_selected_device_alias(alias.into());
+    }
+
+    fn sync_visible_cards(&mut self, window: &ShelfWindow) {
+        let now = self.now();
+        let bg_rgb = self.card_bg_rgb();
+        let (start, end) =
+            virtualized_window(self.items.len(), self.first_visible, self.visible_count);
+
+        let mut cards = Vec::with_capacity(end.saturating_sub(start));
+        for (idx, item) in self.items[start..end].iter().enumerate() {
+            let model_index = start + idx;
+            let selected = self.selection.selected.contains(&item.id);
+            let focused = model_index == self.selection.focused_index && !self.items.is_empty();
+            cards.push(item_to_card_data(
+                item,
+                model_index,
+                now,
+                selected,
+                focused,
+                bg_rgb,
+                &mut self.thumbs,
+            ));
+        }
+
+        window.set_visible_cards(ModelRc::new(VecModel::from(cards)));
+        window.set_selected_count(self.selection.selected.len() as i32);
+        window.set_focused_card_index(self.selection.focused_index as i32);
+    }
+
+    fn show_toast(&self, window: &ShelfWindow, message: impl Into<String>) {
+        window.set_toast_text(message.into().into());
+        let weak = window.as_weak();
+        self.toast_timer
+            .start(TimerMode::SingleShot, Duration::from_secs(2), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_toast_text("".into());
+                }
+            });
+    }
+
+    fn start_send(
+        state_rc: &Rc<RefCell<Self>>,
+        window: &ShelfWindow,
+        item_ids: Vec<ItemId>,
+    ) {
+        let (dev_id, target_alias, result) = {
+            let mut st = state_rc.borrow_mut();
+            st.sync_devices(window);
+            let Some(dev_id) = st.selected_device.clone() else {
+                st.show_toast(window, "No online device available");
+                return;
+            };
+            let alias = st
+                .api
+                .devices()
+                .into_iter()
+                .find(|d| d.id == dev_id)
+                .map(|d| d.alias)
+                .unwrap_or_else(|| dev_id.0.clone());
+            let res = st.api.send_to_device(&dev_id, &item_ids);
+            (dev_id, alias, res)
+        };
+
+        let _ = dev_id;
+        match result {
+            Ok(handle) => {
+                let initial_progress = state_rc.borrow().api.send_progress(&handle);
+                let finished = initial_progress.state.is_finished();
+                window.set_send_status(build_send_status(&target_alias, &initial_progress));
+
+                let mut st = state_rc.borrow_mut();
+                st.active_transfer = Some(ActiveTransfer {
+                    handle,
+                    target_alias,
+                });
+
+                if !finished {
+                    let weak = window.as_weak();
+                    let state_for_timer = Rc::clone(state_rc);
+                    st.poll_timer.start(
+                        TimerMode::Repeated,
+                        Duration::from_millis(450),
+                        move || {
+                            let Some(w) = weak.upgrade() else {
+                                return;
+                            };
+                            let progress_update = {
+                                let st = state_for_timer.borrow();
+                                st.active_transfer.as_ref().map(|t| {
+                                    (t.target_alias.clone(), st.api.send_progress(&t.handle))
+                                })
+                            };
+                            if let Some((alias, progress)) = progress_update {
+                                w.set_send_status(build_send_status(&alias, &progress));
+                                if progress.state.is_finished() {
+                                    state_for_timer.borrow().poll_timer.stop();
+                                }
+                            } else {
+                                state_for_timer.borrow().poll_timer.stop();
+                            }
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                state_rc
+                    .borrow()
+                    .show_toast(window, format!("Send failed: {err}"));
+            }
+        }
+    }
+}
+
+/// Drives a [`ShelfWindow`] against a [`ShelfApi`], keeping the UI synchronized with the store.
+pub struct ShelfController {
+    window: ShelfWindow,
+    state: Rc<RefCell<ControllerState>>,
+}
+
+impl ShelfController {
+    /// Attach a controller using wall-clock time and start listening for live `store.subscribe()`
+    /// events.
+    pub fn attach(window: ShelfWindow, api: Arc<dyn ShelfApi>) -> Self {
+        Self::attach_inner(
+            window,
+            api,
+            Box::new(cloudwind_shelf_core::now_secs),
+            true,
+        )
+    }
+
+    /// Attach a controller with a deterministic timestamp (for tests and reproducible screenshots)
+    /// without spawning a background subscriber thread.
+    pub fn attach_deterministic(window: ShelfWindow, api: Arc<dyn ShelfApi>, now: u64) -> Self {
+        Self::attach_inner(window, api, Box::new(move || now), false)
+    }
+
+    fn attach_inner(
+        window: ShelfWindow,
+        api: Arc<dyn ShelfApi>,
+        clock: Box<dyn Fn() -> u64>,
+        subscribe_live: bool,
+    ) -> Self {
+        window.set_app_version(env!("CARGO_PKG_VERSION").into());
+        window.global::<Theme>().set_variant(ShelfTheme::Dark);
+        window.invoke_sync_palette();
+
+        let state = Rc::new(RefCell::new(ControllerState {
+            api: Arc::clone(&api),
+            clock,
+            active_tab: ActiveTab::History,
+            search_query: String::new(),
+            items: Vec::new(),
+            categories: Vec::new(),
+            first_visible: 0,
+            visible_count: 8,
+            selection: SelectionState::default(),
+            thumbs: ThumbnailCache::new(),
+            selected_device: None,
+            active_transfer: None,
+            poll_timer: Timer::default(),
+            toast_timer: Timer::default(),
+            theme: ThemeMode::Dark,
+        }));
+
+        state.borrow_mut().reload_all(&window);
+        Self::wire_callbacks(&window, &state);
+
+        if subscribe_live {
+            let rx = api.store().subscribe();
+            let weak_win = window.as_weak();
+            let _ = thread::Builder::new()
+                .name("shelf-store-subscriber".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        let weak_for_ui = weak_win.clone();
+                        let res = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_for_ui.upgrade() {
+                                w.invoke_store_refresh();
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+
+        Self { window, state }
+    }
+
+    fn wire_callbacks(window: &ShelfWindow, state: &Rc<RefCell<ControllerState>>) {
+        // Search
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_search_changed(move |query| {
+                if let Some(w) = weak.upgrade() {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.search_query = query.to_string();
+                        s.first_visible = 0;
+                        s.reload_all(&w);
+                    }
+                    w.invoke_reset_scroll();
+                }
+            });
+        }
+
+        // Tab switch
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_tab_selected(move |tab_id| {
+                if let Some(w) = weak.upgrade() {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.active_tab = ActiveTab::from_tab_id(tab_id.as_str());
+                        s.search_query.clear();
+                        s.first_visible = 0;
+                        w.set_search_query("".into());
+                        s.reload_all(&w);
+                    }
+                    w.invoke_reset_scroll();
+                }
+            });
+        }
+
+        // Inline add-category flow
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_add_category_submitted(move |raw_name| {
+                let name = raw_name.trim().to_owned();
+                if name.is_empty() {
+                    return;
+                }
+                if let Some(w) = weak.upgrade() {
+                    let added = {
+                        let mut s = st.borrow_mut();
+                        let existing = s.api.store().categories();
+                        let id = make_category_id(&name, &existing);
+                        let next_pos = existing
+                            .iter()
+                            .map(|c| c.position)
+                            .max()
+                            .map(|m| m + 1)
+                            .unwrap_or(0);
+                        let cat = Category {
+                            id: id.clone(),
+                            name: name.clone(),
+                            position: next_pos,
+                        };
+                        match s.api.store().upsert_category(cat) {
+                            Ok(()) => {
+                                s.active_tab = ActiveTab::Category(id.0);
+                                s.search_query.clear();
+                                w.set_search_query("".into());
+                                s.reload_all(&w);
+                                s.show_toast(&w, format!("Created category \"{name}\""));
+                                true
+                            }
+                            Err(err) => {
+                                s.show_toast(&w, format!("Could not add category: {err}"));
+                                false
+                            }
+                        }
+                    };
+                    if added {
+                        w.invoke_reset_scroll();
+                    }
+                }
+            });
+        }
+
+        // Horizontal virtualization window update
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_visible_range_changed(move |first, count| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let next_first = first.max(0) as usize;
+                    let next_count = count.max(1) as usize;
+                    if s.first_visible != next_first || s.visible_count != next_count {
+                        s.first_visible = next_first;
+                        s.visible_count = next_count;
+                        s.sync_visible_cards(&w);
+                    }
+                }
+            });
+        }
+
+        // Card click (single, Ctrl-toggle, Shift-range)
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_clicked(move |_id, index, ctrl, shift| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    if index >= 0 {
+                        let items = s.items.clone();
+                        s.selection.click(&items, index as usize, ctrl, shift);
+                        s.sync_visible_cards(&w);
+                    }
+                }
+            });
+        }
+
+        // Card double-click -> open file/link, or copy text/color
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_double_clicked(move |id| {
+                if let Some(w) = weak.upgrade() {
+                    let s = st.borrow();
+                    let item_id = ItemId(id.to_string());
+                    if let Some(item) = s.api.store().get(&item_id) {
+                        match item.kind {
+                            Kind::Image | Kind::Video | Kind::File | Kind::Link => {
+                                s.api.open(&item_id);
+                                s.show_toast(&w, "Opened item");
+                            }
+                            Kind::Text | Kind::Color => {
+                                s.api.copy_to_clipboard(&item_id);
+                                s.show_toast(&w, "Copied to clipboard");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Copy action
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_copy(move |id| {
+                if let Some(w) = weak.upgrade() {
+                    let s = st.borrow();
+                    s.api.copy_to_clipboard(&ItemId(id.to_string()));
+                    s.show_toast(&w, "Copied to clipboard");
+                }
+            });
+        }
+
+        // Favorite toggle
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_favorite(move |id| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let item_id = ItemId(id.to_string());
+                    if let Some(item) = s.api.store().get(&item_id) {
+                        let next_fav = !item.favorite;
+                        if s.api.store().set_favorite(&item_id, next_fav).is_ok() {
+                            s.reload_all(&w);
+                            s.show_toast(
+                                &w,
+                                if next_fav {
+                                    "Pinned to Favorites"
+                                } else {
+                                    "Removed from Favorites"
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
+        // Delete single card
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_delete(move |id| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let item_id = ItemId(id.to_string());
+                    if s.api.store().delete(&item_id).is_ok() {
+                        s.reload_all(&w);
+                        s.show_toast(&w, "Item removed");
+                    }
+                }
+            });
+        }
+
+        // Move card to category
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_move_to_category(move |item_id, category_id| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let target = if category_id.is_empty() {
+                        None
+                    } else {
+                        Some(CategoryId(category_id.to_string()))
+                    };
+                    let cat_name = target
+                        .as_ref()
+                        .and_then(|cid| {
+                            s.categories
+                                .iter()
+                                .find(|c| &c.id == cid)
+                                .map(|c| c.name.clone())
+                        })
+                        .unwrap_or_else(|| "History".to_owned());
+                    if s.api
+                        .store()
+                        .set_category(&ItemId(item_id.to_string()), target)
+                        .is_ok()
+                    {
+                        s.reload_all(&w);
+                        s.show_toast(&w, format!("Moved to {cat_name}"));
+                    }
+                }
+            });
+        }
+
+        // Send card (or selection if card is part of multi-select)
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_send(move |id| {
+                if let Some(w) = weak.upgrade() {
+                    let item_id = ItemId(id.to_string());
+                    let ids = {
+                        let s = st.borrow();
+                        if s.selection.selected.contains(&item_id) && s.selection.selected.len() > 1
+                        {
+                            s.selection.ordered_selected_ids(&s.items)
+                        } else {
+                            vec![item_id]
+                        }
+                    };
+                    ControllerState::start_send(&st, &w, ids);
+                }
+            });
+        }
+
+        // Pointer drag-out -> cloudwind_platform::start_drag
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_drag_started(move |id| {
+                if let Some(w) = weak.upgrade() {
+                    let item_id = ItemId(id.to_string());
+                    let payload = {
+                        let s = st.borrow();
+                        let dragged_items: Vec<&Item> = if s.selection.selected.contains(&item_id)
+                            && s.selection.selected.len() > 1
+                        {
+                            s.items
+                                .iter()
+                                .filter(|it| s.selection.selected.contains(&it.id))
+                                .collect()
+                        } else {
+                            s.items.iter().filter(|it| it.id == item_id).collect()
+                        };
+                        drag_payload_for_items(&dragged_items)
+                    };
+
+                    let Some(payload) = payload else {
+                        return;
+                    };
+
+                    let win_handle = w.window().window_handle();
+                    match ShelfWindowHandle::from_window(&win_handle) {
+                        Ok(handle) => match start_drag(&handle, payload, None) {
+                            Ok(_) => {}
+                            Err(PlatformError::NotImplemented(_))
+                            | Err(PlatformError::Unsupported(_)) => {
+                                st.borrow()
+                                    .show_toast(&w, "Native drag-out pending platform wiring");
+                            }
+                            Err(err) => {
+                                st.borrow().show_toast(&w, format!("Drag error: {err}"));
+                            }
+                        },
+                        Err(_) => {
+                            st.borrow()
+                                .show_toast(&w, "Native drag-out unavailable in headless window");
+                        }
+                    }
+                }
+            });
+        }
+
+        // Batch send / delete / clear selection
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_send_selected_clicked(move || {
+                if let Some(w) = weak.upgrade() {
+                    let ids = {
+                        let s = st.borrow();
+                        s.selection.ordered_selected_ids(&s.items)
+                    };
+                    if !ids.is_empty() {
+                        ControllerState::start_send(&st, &w, ids);
+                    }
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_delete_selected_clicked(move || {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let ids = s.selection.ordered_selected_ids(&s.items);
+                    let mut removed = 0usize;
+                    for id in ids {
+                        if s.api.store().delete(&id).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                    if removed > 0 {
+                        s.selection.clear();
+                        s.reload_all(&w);
+                        s.show_toast(&w, format!("Removed {removed} items"));
+                    }
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_clear_selection_clicked(move || {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    s.selection.clear();
+                    s.sync_visible_cards(&w);
+                }
+            });
+        }
+
+        // Keyboard navigation
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_key_navigate(move |delta| {
+                if let Some(w) = weak.upgrade() {
+                    let next_idx = {
+                        let mut s = st.borrow_mut();
+                        let items = s.items.clone();
+                        let idx = s.selection.move_focus(&items, delta);
+                        if idx.is_some() {
+                            s.sync_visible_cards(&w);
+                        }
+                        idx
+                    };
+                    if let Some(idx) = next_idx {
+                        w.invoke_ensure_card_visible(idx as i32);
+                    }
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_key_jump(move |to_end| {
+                if let Some(w) = weak.upgrade() {
+                    let next_idx = {
+                        let mut s = st.borrow_mut();
+                        let items = s.items.clone();
+                        let idx = s.selection.jump_focus(&items, to_end);
+                        if idx.is_some() {
+                            s.sync_visible_cards(&w);
+                        }
+                        idx
+                    };
+                    if let Some(idx) = next_idx {
+                        w.invoke_ensure_card_visible(idx as i32);
+                    }
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_key_enter(move || {
+                if let Some(w) = weak.upgrade() {
+                    let s = st.borrow();
+                    let ids = s.selection.ordered_selected_ids(&s.items);
+                    if let Some(first) = ids.first() {
+                        s.api.copy_to_clipboard(first);
+                        s.show_toast(&w, "Copied to clipboard");
+                    }
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_key_delete(move || {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let ids = s.selection.ordered_selected_ids(&s.items);
+                    let mut removed = 0usize;
+                    for id in ids {
+                        if s.api.store().delete(&id).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                    if removed > 0 {
+                        s.selection.clear();
+                        s.reload_all(&w);
+                        s.show_toast(
+                            &w,
+                            if removed == 1 {
+                                "Item removed".to_owned()
+                            } else {
+                                format!("Removed {removed} items")
+                            },
+                        );
+                    }
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            window.on_request_close(move || {
+                if let Some(w) = weak.upgrade() {
+                    let _ = w.hide();
+                }
+            });
+        }
+
+        // Drag-mode actions
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_select_device(move |dev_id| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    s.selected_device = Some(DeviceId(dev_id.to_string()));
+                    s.sync_devices(&w);
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_drop_on_history(move || {
+                if let Some(w) = weak.upgrade() {
+                    let s = st.borrow();
+                    w.set_mode(UiShelfMode::Normal);
+                    s.show_toast(&w, "Saved to History");
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_drop_on_category(move |cid| {
+                if let Some(w) = weak.upgrade() {
+                    let s = st.borrow();
+                    let name = s
+                        .categories
+                        .iter()
+                        .find(|c| c.id.as_str() == cid.as_str())
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "category".to_owned());
+                    w.set_mode(UiShelfMode::Normal);
+                    s.show_toast(&w, format!("Saved to {name}"));
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_drop_on_quick_send(move || {
+                if let Some(w) = weak.upgrade() {
+                    let ids = {
+                        let s = st.borrow();
+                        let sel = s.selection.ordered_selected_ids(&s.items);
+                        if !sel.is_empty() {
+                            sel
+                        } else {
+                            s.api
+                                .store()
+                                .list(&cloudwind_shelf_core::Query::All, 1, 0)
+                                .into_iter()
+                                .map(|i| i.id)
+                                .collect()
+                        }
+                    };
+                    if !ids.is_empty() {
+                        ControllerState::start_send(&st, &w, ids);
+                    }
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_dismiss_send_status(move || {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    s.poll_timer.stop();
+                    s.active_transfer = None;
+                    w.set_send_status(empty_send_status());
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_store_refresh(move || {
+                if let Some(w) = weak.upgrade() {
+                    st.borrow_mut().reload_all(&w);
+                }
+            });
+        }
+    }
+
+    pub fn window(&self) -> &ShelfWindow {
+        &self.window
+    }
+
+    /// Switch between Normal browse mode and Drag drop-target mode.
+    pub fn set_mode(&self, mode: ShelfMode) {
+        self.window.set_mode(mode.into());
+        if mode == ShelfMode::Drag {
+            self.state.borrow_mut().sync_devices(&self.window);
+        }
+    }
+
+    /// Switch visual theme (`Dark`, `OledDark`, `Light`) and keep `AboutSlint`'s palette in sync.
+    pub fn set_theme(&self, theme: ThemeMode) {
+        self.state.borrow_mut().theme = theme;
+        self.window.global::<Theme>().set_variant(theme.into());
+        self.window.invoke_sync_palette();
+        self.state.borrow_mut().sync_visible_cards(&self.window);
+    }
+
+    /// Enable or disable reduced motion (zeroes transition durations).
+    pub fn set_reduced_motion(&self, reduced: bool) {
+        self.window.global::<Theme>().set_reduced_motion(reduced);
+    }
+
+    /// Select a tab programmatically (e.g. `"history"`, `"quick-send"`, `"favorites"`, `"all"`, or a category ID).
+    pub fn select_tab(&self, tab_id: &str) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.active_tab = ActiveTab::from_tab_id(tab_id);
+            s.search_query.clear();
+            s.first_visible = 0;
+            self.window.set_search_query("".into());
+            s.reload_all(&self.window);
+        }
+        self.window.invoke_reset_scroll();
+    }
+
+    /// Apply a search query programmatically.
+    pub fn set_search(&self, query: &str) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.search_query = query.to_owned();
+            s.first_visible = 0;
+            self.window.set_search_query(query.into());
+            s.reload_all(&self.window);
+        }
+        self.window.invoke_reset_scroll();
+    }
+
+    /// Select specific indices (e.g. for multi-select screenshots/tests).
+    pub fn select_indices(&self, indices: &[usize]) {
+        let mut s = self.state.borrow_mut();
+        s.selection.clear();
+        let chosen: Vec<(usize, ItemId)> = indices
+            .iter()
+            .filter_map(|&idx| s.items.get(idx).map(|it| (idx, it.id.clone())))
+            .collect();
+        for (idx, id) in chosen {
+            s.selection.selected.insert(id);
+            s.selection.focused_index = idx;
+            s.selection.anchor_index = Some(idx);
+        }
+        s.sync_visible_cards(&self.window);
+    }
+
+    /// Force the hover action bar open on a card by index (for deterministic screenshots).
+    pub fn set_force_hover_index(&self, index: Option<usize>) {
+        let id = index
+            .and_then(|i| self.state.borrow().items.get(i).map(|it| it.id.0.clone()))
+            .unwrap_or_default();
+        self.window.set_force_hover_card_id(id.into());
+    }
+
+    /// Set send-status overlay directly (e.g. for deterministic progress screenshots or external
+    /// transfer updates).
+    pub fn set_send_progress(&self, target_alias: &str, progress: Option<&SendProgress>) {
+        match progress {
+            Some(p) => self
+                .window
+                .set_send_status(build_send_status(target_alias, p)),
+            None => self.window.set_send_status(empty_send_status()),
+        }
+    }
+
+    /// Force a full store & device reload into the window.
+    pub fn refresh(&self) {
+        self.state.borrow_mut().reload_all(&self.window);
+    }
+
+    /// Release cached thumbnail textures (called when hiding the shelf to meet the RAM budget).
+    pub fn release_textures(&self) {
+        self.state.borrow_mut().thumbs.clear();
+    }
+}
+
 /// Show the shelf window and run the Slint event loop until it closes. Must be called on the
 /// thread that owns the UI event loop (see SHELF_PLAN 4.4).
-///
-/// Placeholder: shows a plain window with the item count.
 pub fn run_shelf(api: Arc<dyn ShelfApi>) -> anyhow::Result<()> {
     let window = ShelfWindow::new()?;
-    window.set_item_count(api.store().counts().all.min(i32::MAX as u32) as i32);
-    window.run()?;
+    let controller = ShelfController::attach(window, api);
+    controller.window().run()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloudwind_shelf_core::fake::FakeShelfApi;
+    use cloudwind_platform::DragPayload;
+    use cloudwind_shelf_core::{
+        fake::FakeShelfApi,
+        Category, CategoryId, Item, ItemId, Lane, NewItem, Origin,
+    };
+
+    const NOW: u64 = 1_800_000_000;
 
     #[test]
     fn fake_api_fits_run_shelf_signature() {
-        // Does not open a window (no display needed); checks the contract types line up.
-        let api: Arc<dyn ShelfApi> = Arc::new(FakeShelfApi::with_now(1_800_000_000));
+        let api: Arc<dyn ShelfApi> = Arc::new(FakeShelfApi::with_now(NOW));
         let _entry: fn(Arc<dyn ShelfApi>) -> anyhow::Result<()> = run_shelf;
         assert!(api.store().counts().all > 0);
+    }
+
+    #[test]
+    fn relative_time_formatting() {
+        use format::format_relative_time;
+        assert_eq!(format_relative_time(NOW, NOW), "just now");
+        assert_eq!(format_relative_time(NOW + 100, NOW), "just now");
+        assert_eq!(format_relative_time(NOW - 59, NOW), "just now");
+        assert_eq!(format_relative_time(NOW - 60, NOW), "1 min ago");
+        assert_eq!(format_relative_time(NOW - 23 * 60, NOW), "23 min ago");
+        assert_eq!(format_relative_time(NOW - 3 * 3600, NOW), "3h ago");
+        assert_eq!(format_relative_time(NOW - 2 * 86_400, NOW), "2d ago");
+        assert_eq!(format_relative_time(NOW - 65 * 86_400, NOW), "2mo ago");
+        assert_eq!(format_relative_time(NOW - 400 * 86_400, NOW), "1y ago");
+    }
+
+    #[test]
+    fn size_formatting_locale_neutral() {
+        use format::format_size;
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(4_096), "4.0 KB");
+        assert_eq!(format_size(182_400), "178 KB");
+        assert_eq!(format_size(3_670_016), "3.5 MB");
+        assert_eq!(format_size(48_234_496), "46.0 MB");
+        assert_eq!(format_size(104_857_600), "100 MB");
+        assert_eq!(format_size(1_610_612_736), "1.5 GB");
+    }
+
+    #[test]
+    fn ttl_countdown_and_exemptions() {
+        use format::format_ttl_countdown;
+
+        let make = |expires_at: Option<u64>, fav: bool, cat: Option<&str>| {
+            let mut n = NewItem::from_text(Lane::QuickSend, "hi", Origin::device("Pixel 8"), NOW)
+                .expiring_at(expires_at)
+                .favorited(fav);
+            if let Some(c) = cat {
+                n = n.in_category(Some(CategoryId(c.into())));
+            }
+            Item::from_new(ItemId("t1".into()), n)
+        };
+
+        assert_eq!(format_ttl_countdown(&make(None, false, None), NOW), None);
+        assert_eq!(
+            format_ttl_countdown(&make(Some(NOW - 1), false, None), NOW).as_deref(),
+            Some("expiring")
+        );
+        assert_eq!(
+            format_ttl_countdown(&make(Some(NOW + 30), false, None), NOW).as_deref(),
+            Some("expires in <1m")
+        );
+        assert_eq!(
+            format_ttl_countdown(&make(Some(NOW + 45 * 60), false, None), NOW).as_deref(),
+            Some("expires in 45m")
+        );
+        assert_eq!(
+            format_ttl_countdown(&make(Some(NOW + 3 * 3600 + 200), false, None), NOW).as_deref(),
+            Some("expires in 3h")
+        );
+        assert_eq!(
+            format_ttl_countdown(&make(Some(NOW + 2 * 86_400), false, None), NOW).as_deref(),
+            Some("expires in 2d")
+        );
+        // Favorites and categorized items are exempt from expiry
+        assert_eq!(
+            format_ttl_countdown(&make(Some(NOW + 3600), true, None), NOW),
+            None
+        );
+        assert_eq!(
+            format_ttl_countdown(&make(Some(NOW + 3600), false, Some("cat-prompts")), NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn color_contrast_choice() {
+        use format::{parse_hex_rgba, use_dark_text_on_color};
+        let dark_bg = (35, 35, 39);
+        let light_bg = (255, 255, 255);
+
+        assert!(!use_dark_text_on_color(
+            parse_hex_rgba("#0080FF").unwrap(),
+            dark_bg
+        ));
+        assert!(!use_dark_text_on_color(
+            parse_hex_rgba("#1E1E1E").unwrap(),
+            dark_bg
+        ));
+        assert!(!use_dark_text_on_color(
+            parse_hex_rgba("#7C3AED").unwrap(),
+            dark_bg
+        ));
+        assert!(use_dark_text_on_color(
+            parse_hex_rgba("#F5F5F4").unwrap(),
+            dark_bg
+        ));
+        assert!(use_dark_text_on_color(
+            parse_hex_rgba("#fff").unwrap(),
+            dark_bg
+        ));
+        // Semi-transparent green (#22C55E80) adapts to the underlying theme surface
+        let translucent = parse_hex_rgba("#22C55E80").unwrap();
+        assert!(!use_dark_text_on_color(translucent, dark_bg));
+        assert!(use_dark_text_on_color(translucent, light_bg));
+    }
+
+    #[test]
+    fn drag_payload_mapping_follows_plan_table() {
+        let img = Item::from_new(
+            ItemId("img".into()),
+            NewItem::from_file(
+                Lane::QuickSend,
+                "/tmp/photo.jpg",
+                100,
+                "image/jpeg",
+                None,
+                Origin::device("Pixel 8"),
+                NOW,
+            ),
+        );
+        let vid = Item::from_new(
+            ItemId("vid".into()),
+            NewItem::from_file(
+                Lane::QuickSend,
+                "/tmp/clip.mp4",
+                200,
+                "video/mp4",
+                None,
+                Origin::device("Pixel 8"),
+                NOW,
+            ),
+        );
+        let file = Item::from_new(
+            ItemId("pdf".into()),
+            NewItem::from_file(
+                Lane::Clipboard,
+                "/tmp/pass.pdf",
+                300,
+                "application/pdf",
+                None,
+                Origin::pc(None),
+                NOW,
+            ),
+        );
+        let text = Item::from_new(
+            ItemId("txt".into()),
+            NewItem::from_text(Lane::Clipboard, "hello world", Origin::pc(None), NOW),
+        );
+        let link = Item::from_new(
+            ItemId("lnk".into()),
+            NewItem::from_text(Lane::Clipboard, "https://slint.dev/docs", Origin::pc(None), NOW),
+        );
+        let color = Item::from_new(
+            ItemId("clr".into()),
+            NewItem::from_text(Lane::Clipboard, "#0080ff", Origin::pc(None), NOW),
+        );
+
+        assert_eq!(
+            drag_payload_for_items(&[&img]),
+            Some(DragPayload::Files(vec!["/tmp/photo.jpg".into()]))
+        );
+        assert_eq!(
+            drag_payload_for_items(&[&vid]),
+            Some(DragPayload::Files(vec!["/tmp/clip.mp4".into()]))
+        );
+        assert_eq!(
+            drag_payload_for_items(&[&file]),
+            Some(DragPayload::Files(vec!["/tmp/pass.pdf".into()]))
+        );
+        assert_eq!(
+            drag_payload_for_items(&[&text]),
+            Some(DragPayload::Text("hello world".into()))
+        );
+        assert_eq!(
+            drag_payload_for_items(&[&link]),
+            Some(DragPayload::Text("https://slint.dev/docs".into()))
+        );
+        assert_eq!(
+            drag_payload_for_items(&[&color]),
+            Some(DragPayload::Text("#0080FF".into()))
+        );
+        // Multi-select files and text
+        assert_eq!(
+            drag_payload_for_items(&[&img, &file]),
+            Some(DragPayload::Files(vec![
+                "/tmp/photo.jpg".into(),
+                "/tmp/pass.pdf".into()
+            ]))
+        );
+        assert_eq!(
+            drag_payload_for_items(&[&text, &color]),
+            Some(DragPayload::Text("hello world\n#0080FF".into()))
+        );
+        assert_eq!(drag_payload_for_items(&[]), None);
+    }
+
+    #[test]
+    fn domain_extension_and_category_id_helpers() {
+        use format::{extract_domain, file_extension_badge, make_category_id};
+
+        assert_eq!(extract_domain("https://www.rust-lang.org/learn"), "rust-lang.org");
+        assert_eq!(
+            extract_domain("https://en.wikipedia.org/wiki/Cloud"),
+            "en.wikipedia.org"
+        );
+        assert_eq!(extract_domain("http://localhost:8080/api"), "localhost");
+
+        assert_eq!(file_extension_badge("Boarding pass.pdf"), "PDF");
+        assert_eq!(file_extension_badge("Q4 report.xlsx"), "XLSX");
+        assert_eq!(file_extension_badge("noext"), "FILE");
+
+        let existing = vec![Category {
+            id: "cat-notes".into(),
+            name: "Notes".into(),
+            position: 0,
+        }];
+        assert_eq!(make_category_id("Design Refs", &existing).as_str(), "cat-design-refs");
+        assert_eq!(make_category_id("Notes", &existing).as_str(), "cat-notes-2");
+    }
+
+    #[test]
+    fn virtualization_keeps_window_bounded_at_500_items() {
+        let (s0, e0) = virtualized_window(500, 0, 8);
+        assert_eq!((s0, e0), (0, 10));
+
+        let (sm, em) = virtualized_window(500, 250, 8);
+        assert_eq!((sm, em), (248, 260));
+        assert!(em - sm <= 14);
+
+        let (se, ee) = virtualized_window(500, 496, 8);
+        assert_eq!((se, ee), (494, 500));
+
+        assert_eq!(virtualized_window(0, 0, 8), (0, 0));
+    }
+
+    #[test]
+    fn selection_single_ctrl_shift_and_navigation() {
+        let items: Vec<Item> = (0..5)
+            .map(|i| {
+                Item::from_new(
+                    ItemId(format!("id-{i}")),
+                    NewItem::from_text(Lane::Clipboard, format!("t{i}"), Origin::pc(None), NOW - i as u64),
+                )
+            })
+            .collect();
+        let mut sel = SelectionState::default();
+
+        sel.click(&items, 1, false, false);
+        assert_eq!(sel.selected.len(), 1);
+        assert!(sel.selected.contains(&ItemId("id-1".into())));
+
+        // Shift-click range 1..=3
+        sel.click(&items, 3, false, true);
+        assert_eq!(sel.selected.len(), 3);
+        assert!(sel.selected.contains(&ItemId("id-1".into())));
+        assert!(sel.selected.contains(&ItemId("id-2".into())));
+        assert!(sel.selected.contains(&ItemId("id-3".into())));
+
+        // Ctrl-click toggles item 2 off
+        sel.click(&items, 2, true, false);
+        assert_eq!(sel.selected.len(), 2);
+        assert!(!sel.selected.contains(&ItemId("id-2".into())));
+
+        // Arrow navigation selects single next item
+        assert_eq!(sel.move_focus(&items, 1), Some(3));
+        assert_eq!(sel.selected.len(), 1);
+        assert!(sel.selected.contains(&ItemId("id-3".into())));
+
+        assert_eq!(sel.jump_focus(&items, false), Some(0));
+        assert_eq!(sel.jump_focus(&items, true), Some(4));
+    }
+
+    #[test]
+    fn png_icon_decode_roundtrip() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+                ])
+                .unwrap();
+        }
+        let img = placeholder::decode_png_image(&png_bytes).expect("decode png");
+        assert_eq!((img.size().width, img.size().height), (2, 2));
     }
 }

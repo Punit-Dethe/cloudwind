@@ -1,0 +1,330 @@
+//! Pure formatting, color-contrast, drag-payload, and label helpers for the shelf UI.
+//!
+//! Kept UI-framework-free (except where noted) so every formatting rule is fast and
+//! thoroughly unit-tested without opening a window.
+
+use std::path::PathBuf;
+
+use cloudwind_platform::DragPayload;
+use cloudwind_shelf_core::{Category, CategoryId, Item, Kind, Origin, Payload};
+
+/// Format a relative timestamp like `"just now"`, `"23 min ago"`, `"3h ago"`, `"2d ago"`.
+pub fn format_relative_time(created_at: u64, now: u64) -> String {
+    let elapsed = now.saturating_sub(created_at);
+    if elapsed < 60 {
+        return "just now".to_owned();
+    }
+    let mins = elapsed / 60;
+    if mins < 60 {
+        return format!("{mins} min ago");
+    }
+    let hours = elapsed / 3600;
+    if hours < 24 {
+        return format!("{hours}h ago");
+    }
+    let days = elapsed / 86_400;
+    if days < 30 {
+        return format!("{days}d ago");
+    }
+    let months = days / 30;
+    if months < 12 {
+        return format!("{months}mo ago");
+    }
+    let years = days / 365;
+    format!("{years}y ago")
+}
+
+/// Format a byte count using locale-neutral dot decimals (e.g. `"3.5 MB"`, `"178 KB"`, `"512 B"`).
+///
+/// Uses binary (KiB/MiB/GiB = 1024-based) thresholds with standard desktop `KB`/`MB`/`GB` units
+/// so `3_670_016` bytes renders cleanly as `"3.5 MB"`.
+pub fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        let v = bytes as f64 / KB;
+        if v >= 100.0 {
+            format!("{v:.0} KB")
+        } else {
+            format!("{v:.1} KB")
+        }
+    } else if (bytes as f64) < GB {
+        let v = bytes as f64 / MB;
+        if v >= 100.0 {
+            format!("{v:.0} MB")
+        } else {
+            format!("{v:.1} MB")
+        }
+    } else {
+        let v = bytes as f64 / GB;
+        format!("{v:.1} GB")
+    }
+}
+
+/// Quick Send TTL countdown text (e.g. `"expires in 3h"`, `"expires in 45m"`).
+///
+/// Returns `None` for permanent or exempt items (favorites, categorized items, or clipboard items
+/// without `expires_at`).
+pub fn format_ttl_countdown(item: &Item, now: u64) -> Option<String> {
+    let expires_at = item.effective_expires_at()?;
+    if expires_at <= now {
+        return Some("expiring".to_owned());
+    }
+    let rem = expires_at - now;
+    if rem < 60 {
+        Some("expires in <1m".to_owned())
+    } else if rem < 3600 {
+        let mins = rem / 60;
+        Some(format!("expires in {mins}m"))
+    } else if rem < 86_400 {
+        let hours = rem / 3600;
+        Some(format!("expires in {hours}h"))
+    } else {
+        let days = rem / 86_400;
+        Some(format!("expires in {days}d"))
+    }
+}
+
+/// Parse `#RGB`, `#RRGGBB`, or `#RRGGBBAA` into `(r, g, b, a)`.
+pub fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, u8)> {
+    let raw = hex.trim().strip_prefix('#')?;
+    match raw.len() {
+        3 => {
+            let r = u8::from_str_radix(&raw[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&raw[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&raw[2..3], 16).ok()? * 17;
+            Some((r, g, b, 255))
+        }
+        6 => {
+            let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+            Some((r, g, b, 255))
+        }
+        8 => {
+            let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&raw[6..8], 16).ok()?;
+            Some((r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+/// Composite an RGBA foreground over an opaque RGB background and decide whether dark text
+/// (`#111113`) gives better readability than white text (`#FFFFFF`).
+///
+/// Uses WCAG relative luminance with a threshold of `0.36` so saturated brand mid-tones like
+/// `#0080FF` and `#FF6B35` retain crisp white labels while light swatches like `#F5F5F4`
+/// automatically switch to dark ink.
+pub fn use_dark_text_on_color(rgba: (u8, u8, u8, u8), bg: (u8, u8, u8)) -> bool {
+    let alpha = rgba.3 as f64 / 255.0;
+    let blend = |fg: u8, bg_c: u8| -> f64 {
+        let c = (fg as f64 * alpha + bg_c as f64 * (1.0 - alpha)) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * blend(rgba.0, bg.0)
+        + 0.7152 * blend(rgba.1, bg.1)
+        + 0.0722 * blend(rgba.2, bg.2);
+    lum > 0.36
+}
+
+/// Extract a clean display host from an HTTP(S) URL (strips scheme, `www.`, path, query, port).
+pub fn extract_domain(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| {
+            trimmed
+                .split_once("://")
+                .map(|(_, rest)| rest)
+        })
+        .unwrap_or(trimmed);
+    let host_port = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
+}
+
+/// Extract an uppercase file extension badge (up to 4 chars, or `"FILE"` if absent).
+pub fn file_extension_badge(name: &str) -> String {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.trim())
+        .filter(|e| !e.is_empty());
+    match ext {
+        Some(e) => {
+            let up = e.to_ascii_uppercase();
+            if up.len() > 5 {
+                up[..5].to_owned()
+            } else {
+                up
+            }
+        }
+        None => "FILE".to_owned(),
+    }
+}
+
+/// Returns `(display_source_name, 1..2 char monogram, RGB badge tint)` for an item's origin.
+pub fn source_badge_info(origin: &Origin) -> (String, String, (u8, u8, u8)) {
+    if let Some(app) = &origin.app {
+        let name = app.name.trim();
+        let (mono, rgb) = match name {
+            "Figma" => ("Fg".to_owned(), (162, 89, 255)),
+            "Visual Studio Code" => ("VS".to_owned(), (0, 122, 204)),
+            "Windows Terminal" => (">_".to_owned(), (45, 45, 52)),
+            "Firefox" => ("Fx".to_owned(), (255, 113, 57)),
+            "Microsoft Edge" => ("Ed".to_owned(), (16, 132, 215)),
+            "Snipping Tool" => ("Sn".to_owned(), (239, 68, 68)),
+            "Outlook" => ("Ol".to_owned(), (0, 114, 198)),
+            "Slack" => ("Sl".to_owned(), (74, 21, 75)),
+            "Notepad" => ("Np".to_owned(), (71, 85, 105)),
+            "Photoshop" => ("Ps".to_owned(), (0, 30, 54)),
+            "Pinterest" => ("Pi".to_owned(), (230, 0, 35)),
+            "File Explorer" => ("Ex".to_owned(), (234, 179, 8)),
+            other => (monogram_from_name(other), hash_tint(other)),
+        };
+        return (name.to_owned(), mono, rgb);
+    }
+
+    if origin.device == Origin::THIS_PC {
+        ("PC".to_owned(), "PC".to_owned(), (72, 72, 78))
+    } else {
+        let dev = origin.device.trim();
+        (dev.to_owned(), monogram_from_name(dev), (10, 132, 255))
+    }
+}
+
+fn monogram_from_name(name: &str) -> String {
+    let mut parts = name.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    let mut out = String::new();
+    if let Some(c) = first.chars().next() {
+        out.push(c.to_ascii_uppercase());
+    }
+    if let Some(s) = second {
+        if let Some(c) = s.chars().next() {
+            out.push(c.to_ascii_uppercase());
+        }
+    } else if let Some(c) = first.chars().nth(1) {
+        out.push(c.to_ascii_lowercase());
+    }
+    if out.is_empty() {
+        "?".to_owned()
+    } else {
+        out
+    }
+}
+
+pub(crate) fn hash_tint(key: &str) -> (u8, u8, u8) {
+    const PALETTE: [(u8, u8, u8); 8] = [
+        (59, 130, 246),
+        (139, 92, 246),
+        (16, 185, 129),
+        (245, 158, 11),
+        (239, 68, 68),
+        (236, 72, 153),
+        (14, 165, 233),
+        (99, 102, 241),
+    ];
+    let mut h: u32 = 2166136261;
+    for b in key.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    PALETTE[(h as usize) % PALETTE.len()]
+}
+
+/// Map one or more selected shelf items into an OS [`DragPayload`] following SHELF_PLAN 2.2:
+///
+/// - `Kind::Image`, `Kind::Video`, `Kind::File` -> [`DragPayload::Files`] (real file paths)
+/// - `Kind::Text`, `Kind::Link`, `Kind::Color` -> [`DragPayload::Text`] (plain text, never a file)
+/// - Multi-selection: if all items are text-like, joins their text with `\n`; if any items are
+///   file-backed, drags the file list.
+pub fn drag_payload_for_items(items: &[&Item]) -> Option<DragPayload> {
+    if items.is_empty() {
+        return None;
+    }
+    let files: Vec<PathBuf> = items
+        .iter()
+        .filter_map(|it| match (&it.kind, &it.payload) {
+            (k, Payload::File { path, .. }) if k.is_file_backed() => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    if !files.is_empty() {
+        return Some(DragPayload::Files(files));
+    }
+
+    let texts: Vec<&str> = items
+        .iter()
+        .filter_map(|it| match it.kind {
+            Kind::Text | Kind::Link | Kind::Color => it.payload.as_text(),
+            _ => None,
+        })
+        .collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(DragPayload::Text(texts.join("\n")))
+    }
+}
+
+/// Generate a unique slug [`CategoryId`] for a newly added category name.
+pub fn make_category_id(name: &str, existing: &[Category]) -> CategoryId {
+    let mut slug = String::from("cat-");
+    let mut last_dash = true;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug == "cat" || slug.is_empty() {
+        slug = "cat-custom".to_owned();
+    }
+    if !existing.iter().any(|c| c.id.as_str() == slug) {
+        return CategoryId(slug);
+    }
+    for n in 2..1000 {
+        let candidate = format!("{slug}-{n}");
+        if !existing.iter().any(|c| c.id.as_str() == candidate) {
+            return CategoryId(candidate);
+        }
+    }
+    CategoryId(format!("{slug}-new"))
+}
+
+/// Compact display title for any item (used on cards, accessibility, and send-status text).
+pub fn item_primary_text(item: &Item) -> String {
+    match &item.payload {
+        Payload::File { name, .. } => name.clone(),
+        Payload::Text(s) => s.trim().to_owned(),
+        Payload::Url(u) => item
+            .link_meta
+            .as_ref()
+            .and_then(|m| m.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| extract_domain(u)),
+        Payload::Hex(h) => h.clone(),
+    }
+}
