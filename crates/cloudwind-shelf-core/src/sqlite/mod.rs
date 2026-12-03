@@ -1,0 +1,947 @@
+//! [`SqliteStore`]: the persistent [`ItemStore`] (SHELF_PLAN 4.3, WP-F). Cargo feature `sqlite`.
+//!
+//! Layout (see [`SqliteStore::open_in_state_dir`]):
+//! - `<state_dir>/shelf.db`: the metadata database (bundled SQLite, rollback journal, FTS5).
+//! - `<state_dir>/shelf/`: the app-owned folder for files the shelf itself stores (clipboard
+//!   images, category copies), and `<state_dir>/shelf/thumbs/` for cached thumbnails.
+//!
+//! Semantics match [`crate::fake::FakeStore`] (the reference implementation) exactly, except that
+//! `Query::Search` uses an FTS5 trigram index for needles of 3+ characters (same case-insensitive
+//! substring semantics; Unicode case folding is SQLite's rather than Rust's `to_lowercase`).
+//! De-duplication and retention call the shared pure helpers ([`crate::find_duplicate`],
+//! [`crate::items_to_expire`]), so the rules live in one place.
+//!
+//! # Files and crash safety
+//! The store never writes item files itself during `insert`; producers place the file first and
+//! insert the row afterwards. Contract for callers storing a file in the shelf folder:
+//! **write to a temp file -> flush -> rename into place -> `insert`**. [`SqliteStore::write_owned_file`]
+//! does the first three steps (`*.part` temp files left by a crash are removed on the next open),
+//! so a half-written file never appears as an item. A crash between rename and insert leaves an
+//! unreferenced file in the shelf folder but never a broken item.
+//!
+//! Deleting an item (via `delete` or `sweep`) removes its payload file, thumbnail and link preview
+//! image **only if** they resolve (after following symlinks and `..`) to a file strictly inside the
+//! shelf folder and no other item still references the same path. Files anywhere else (for
+//! example Quick Send files in `<receive_dir>/Temp`, which `DropStore` owns) are never touched.
+//!
+//! # Errors
+//! Trait methods without a `Result` (`list`, `counts`, `get`, `categories`, `sweep`) return an
+//! empty value if the database fails; mutations return `ShelfError::Other`.
+
+mod schema;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Mutex, MutexGuard,
+    },
+};
+
+use rusqlite::{params, Connection, OptionalExtension, Row, ToSql};
+
+pub use schema::SCHEMA_VERSION;
+
+use crate::{
+    dedupe::{dedupe_key, find_duplicate},
+    error::{Result, ShelfError},
+    model::{
+        Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload,
+        SourceApp,
+    },
+    retention::{items_to_expire, RetentionPolicy},
+    store::{Counts, ItemStore, Query, ShelfEvent},
+};
+
+/// File name of the database inside the state directory.
+pub const DB_FILE_NAME: &str = "shelf.db";
+/// The app-owned folder (inside the state directory) for files the shelf stores itself.
+pub const SHELF_DIR_NAME: &str = "shelf";
+/// Thumbnail cache folder inside the shelf folder.
+pub const THUMBS_DIR_NAME: &str = "thumbs";
+/// Suffix of in-progress files written by [`SqliteStore::write_owned_file`].
+pub const PART_SUFFIX: &str = ".part";
+
+const SEARCH_SEP: char = '\u{1f}';
+const FTS_MIN_CHARS: usize = 3;
+
+const COLS: &str = "id, kind, lane, ptype, text, file_path, file_name, file_size, mime, sha256, \
+    origin_device, app_name, app_icon, created_at, expires_at, favorite, category, thumb, \
+    link_present, link_title, link_image, link_fetched_at";
+
+const ORDER_NEWEST: &str = "ORDER BY created_at DESC, id DESC";
+
+/// Persistent, thread-safe [`ItemStore`] backed by SQLite.
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+    subscribers: Mutex<Vec<Sender<ShelfEvent>>>,
+    /// The shelf folder as given (for callers building paths).
+    shelf_dir: PathBuf,
+    /// Canonical shelf folder (for the "is this file ours?" check).
+    shelf_dir_canon: PathBuf,
+    /// Canonical database path (never deleted, even if it sits in the shelf folder).
+    db_canon: Option<PathBuf>,
+    fts: bool,
+}
+
+trait DbResult<T> {
+    fn db(self) -> Result<T>;
+}
+
+impl<T> DbResult<T> for rusqlite::Result<T> {
+    fn db(self) -> Result<T> {
+        self.map_err(|e| ShelfError::Other(e.into()))
+    }
+}
+
+/// `u64` <-> SQLite `INTEGER` by bit pattern (every value round-trips).
+fn to_db(v: u64) -> i64 {
+    v as i64
+}
+
+fn from_db(v: i64) -> u64 {
+    v as u64
+}
+
+fn to_db_limit(v: usize) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn path_str(p: &Path) -> Result<&str> {
+    p.to_str().ok_or_else(|| {
+        ShelfError::InvalidInput(format!("path is not valid UTF-8: {}", p.display()))
+    })
+}
+
+fn opt_path_str(p: Option<&PathBuf>) -> Result<Option<&str>> {
+    p.map(|p| path_str(p)).transpose()
+}
+
+fn kind_from_str(s: &str) -> Option<Kind> {
+    Kind::ALL.into_iter().find(|k| k.as_str() == s)
+}
+
+fn lane_from_str(s: &str) -> Option<Lane> {
+    [Lane::QuickSend, Lane::Clipboard]
+        .into_iter()
+        .find(|l| l.as_str() == s)
+}
+
+fn bad_column(idx: usize, what: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        idx,
+        rusqlite::types::Type::Text,
+        format!("unknown {what}").into(),
+    )
+}
+
+fn row_to_item(r: &Row<'_>) -> rusqlite::Result<Item> {
+    row_to_item_at(r, 0)
+}
+
+/// Decode an item whose columns (`COLS` order) start at index `o`.
+fn row_to_item_at(r: &Row<'_>, o: usize) -> rusqlite::Result<Item> {
+    let kind: String = r.get(o + 1)?;
+    let lane: String = r.get(o + 2)?;
+    let ptype: String = r.get(o + 3)?;
+    let text: Option<String> = r.get(o + 4)?;
+    let payload = match ptype.as_str() {
+        "file" => Payload::File {
+            path: PathBuf::from(r.get::<_, Option<String>>(o + 5)?.unwrap_or_default()),
+            name: r.get::<_, Option<String>>(o + 6)?.unwrap_or_default(),
+            size: from_db(r.get::<_, Option<i64>>(o + 7)?.unwrap_or(0)),
+            mime: r.get::<_, Option<String>>(o + 8)?.unwrap_or_default(),
+            sha256: r.get(o + 9)?,
+        },
+        "text" => Payload::Text(text.unwrap_or_default()),
+        "url" => Payload::Url(text.unwrap_or_default()),
+        "hex" => Payload::Hex(text.unwrap_or_default()),
+        _ => return Err(bad_column(o + 3, "payload type")),
+    };
+    let app_name: Option<String> = r.get(o + 11)?;
+    let link_present: bool = r.get(o + 18)?;
+    Ok(Item {
+        id: ItemId(r.get(o)?),
+        kind: kind_from_str(&kind).ok_or_else(|| bad_column(o + 1, "kind"))?,
+        lane: lane_from_str(&lane).ok_or_else(|| bad_column(o + 2, "lane"))?,
+        payload,
+        origin: Origin {
+            device: r.get(o + 10)?,
+            app: app_name
+                .map(|name| -> rusqlite::Result<SourceApp> {
+                    Ok(SourceApp {
+                        name,
+                        icon_png: r.get(o + 12)?,
+                    })
+                })
+                .transpose()?,
+        },
+        created_at: from_db(r.get(o + 13)?),
+        expires_at: r.get::<_, Option<i64>>(o + 14)?.map(from_db),
+        favorite: r.get(o + 15)?,
+        category: r.get::<_, Option<String>>(o + 16)?.map(CategoryId),
+        thumb: r.get::<_, Option<String>>(o + 17)?.map(PathBuf::from),
+        link_meta: if link_present {
+            Some(LinkMeta {
+                title: r.get(o + 19)?,
+                image: r.get::<_, Option<String>>(o + 20)?.map(PathBuf::from),
+                fetched_at: from_db(r.get::<_, Option<i64>>(o + 21)?.unwrap_or(0)),
+            })
+        } else {
+            None
+        },
+    })
+}
+
+/// Lowercased searchable text, mirroring `store::search_matches` field by field.
+fn search_body(it: &Item) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    parts.push(match &it.payload {
+        Payload::Text(s) | Payload::Url(s) | Payload::Hex(s) => s,
+        Payload::File { name, .. } => name,
+    });
+    if let Some(t) = it.link_meta.as_ref().and_then(|m| m.title.as_deref()) {
+        parts.push(t);
+    }
+    if let Some(a) = &it.origin.app {
+        parts.push(&a.name);
+    }
+    parts.push(&it.origin.device);
+    parts.join(&SEARCH_SEP.to_string()).to_lowercase()
+}
+
+/// An FTS5 phrase query matching `needle` literally.
+fn fts_phrase(needle: &str) -> String {
+    format!("\"{}\"", needle.replace('"', "\"\""))
+}
+
+/// The SQL values of an item's columns (everything except `seq`, `id`, `dedupe_key`,
+/// `external_id`).
+struct Cols<'a> {
+    ptype: &'static str,
+    text: Option<&'a str>,
+    file_path: Option<&'a str>,
+    file_name: Option<&'a str>,
+    file_size: Option<i64>,
+    mime: Option<&'a str>,
+    sha256: Option<&'a str>,
+    thumb: Option<&'a str>,
+    link_image: Option<&'a str>,
+}
+
+impl<'a> Cols<'a> {
+    fn of(it: &'a Item) -> Result<Self> {
+        let mut c = Cols {
+            ptype: "text",
+            text: None,
+            file_path: None,
+            file_name: None,
+            file_size: None,
+            mime: None,
+            sha256: None,
+            thumb: opt_path_str(it.thumb.as_ref())?,
+            link_image: opt_path_str(it.link_meta.as_ref().and_then(|m| m.image.as_ref()))?,
+        };
+        match &it.payload {
+            Payload::File {
+                path,
+                name,
+                size,
+                mime,
+                sha256,
+            } => {
+                c.ptype = "file";
+                c.file_path = Some(path_str(path)?);
+                c.file_name = Some(name);
+                c.file_size = Some(to_db(*size));
+                c.mime = Some(mime);
+                c.sha256 = sha256.as_deref();
+            }
+            Payload::Text(s) => c.text = Some(s),
+            Payload::Url(s) => {
+                c.ptype = "url";
+                c.text = Some(s);
+            }
+            Payload::Hex(s) => {
+                c.ptype = "hex";
+                c.text = Some(s);
+            }
+        }
+        Ok(c)
+    }
+}
+
+impl SqliteStore {
+    /// Open (or create) `<state_dir>/shelf.db` with the shelf folder `<state_dir>/shelf/`.
+    pub fn open_in_state_dir(state_dir: &Path) -> Result<Self> {
+        Self::open(
+            &state_dir.join(DB_FILE_NAME),
+            &state_dir.join(SHELF_DIR_NAME),
+        )
+    }
+
+    /// Open (or create) the database at `db_path`; `shelf_dir` is the app-owned file folder
+    /// (created if missing, together with its `thumbs/` subfolder). Runs migrations.
+    pub fn open(db_path: &Path, shelf_dir: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path).db()?;
+        let db_canon = fs::canonicalize(db_path).ok();
+        Self::with_connection(conn, shelf_dir, db_canon)
+    }
+
+    /// An in-memory database (tests, previews). Files are still owned under `shelf_dir`.
+    pub fn open_in_memory(shelf_dir: &Path) -> Result<Self> {
+        Self::with_connection(Connection::open_in_memory().db()?, shelf_dir, None)
+    }
+
+    fn with_connection(
+        mut conn: Connection,
+        shelf_dir: &Path,
+        db_canon: Option<PathBuf>,
+    ) -> Result<Self> {
+        fs::create_dir_all(shelf_dir.join(THUMBS_DIR_NAME))?;
+        let shelf_dir_canon = fs::canonicalize(shelf_dir)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).db()?;
+        conn.pragma_update(None, "foreign_keys", true).db()?;
+        let fts = schema::migrate(&mut conn)?;
+        remove_partials(shelf_dir);
+        Ok(Self {
+            conn: Mutex::new(conn),
+            subscribers: Mutex::new(Vec::new()),
+            shelf_dir: shelf_dir.to_path_buf(),
+            shelf_dir_canon,
+            db_canon,
+            fts,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deliver events to every live subscriber. Called while the connection lock is held so
+    /// events from concurrent mutations arrive in commit order.
+    fn emit(&self, events: impl IntoIterator<Item = ShelfEvent>) {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in events {
+            subs.retain(|tx| tx.send(ev.clone()).is_ok());
+        }
+    }
+
+    /// The app-owned shelf folder (as passed to `open`).
+    pub fn shelf_dir(&self) -> &Path {
+        &self.shelf_dir
+    }
+
+    /// Where thumbnails are cached (`<shelf>/thumbs/`).
+    pub fn thumbs_dir(&self) -> PathBuf {
+        self.shelf_dir.join(THUMBS_DIR_NAME)
+    }
+
+    /// Whether `Query::Search` uses the FTS5 index (otherwise the `instr()` fallback).
+    pub fn fts_enabled(&self) -> bool {
+        self.fts
+    }
+
+    /// Number of stored items.
+    pub fn len(&self) -> usize {
+        self.lock()
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Crash-safe write of a new file into the shelf folder (or `thumbs/` when `thumb` is true):
+    /// writes `<name>.part`, flushes it to disk, then renames it to a free name based on
+    /// `file_name` (`a.png`, `a (1).png`, ...). Insert the item **after** this returns.
+    pub fn write_owned_file(&self, file_name: &str, data: &[u8], thumb: bool) -> Result<PathBuf> {
+        let dir = if thumb {
+            self.thumbs_dir()
+        } else {
+            self.shelf_dir.clone()
+        };
+        fs::create_dir_all(&dir)?;
+        let clean = clean_file_name(file_name);
+        let (stem, ext) = match clean.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+            _ => (clean.clone(), String::new()),
+        };
+        let part = dir.join(format!("{clean}.{}{PART_SUFFIX}", crate::now_secs()));
+        {
+            let mut f = fs::File::create(&part)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        for n in 0u32.. {
+            let candidate = if n == 0 {
+                dir.join(&clean)
+            } else {
+                dir.join(format!("{stem} ({n}){ext}"))
+            };
+            if candidate.exists() {
+                continue;
+            }
+            return match fs::rename(&part, &candidate) {
+                Ok(()) => Ok(candidate),
+                Err(e) => {
+                    let _ = fs::remove_file(&part);
+                    Err(e.into())
+                }
+            };
+        }
+        unreachable!("u32 range exhausted")
+    }
+
+    /// Read a `meta` value (integrators may keep small markers here, e.g. one-time imports).
+    pub fn meta(&self, key: &str) -> Option<String> {
+        schema::get_meta(&self.lock(), key).ok().flatten()
+    }
+
+    /// Write a `meta` value. Keys starting with `"shelf."` are reserved for the store itself.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        schema::set_meta(&self.lock(), key, value).db()
+    }
+
+    /// Insert an item linked to an outside record (`external_id`, unique). Idempotent: if the
+    /// external id is already linked, returns the existing item and `false` without emitting.
+    /// Unlike [`ItemStore::insert`] this does **not** de-duplicate by content (the outside record
+    /// is the identity, e.g. one `DropStore` file = one item).
+    pub fn insert_external(&self, external_id: &str, item: NewItem) -> Result<(Item, bool)> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        if let Some(existing) = query_one(&tx, "WHERE external_id = ?1", &[&external_id])? {
+            return Ok((existing, false));
+        }
+        check_category(&tx, &item.category)?;
+        let stored = insert_row(&tx, item, Some(external_id))?;
+        tx.commit().db()?;
+        self.emit([
+            ShelfEvent::Added(stored.id.clone()),
+            ShelfEvent::CountsChanged,
+        ]);
+        Ok((stored, true))
+    }
+
+    /// The item linked to `external_id`, if any.
+    pub fn find_external(&self, external_id: &str) -> Option<Item> {
+        query_one(&self.lock(), "WHERE external_id = ?1", &[&external_id])
+            .ok()
+            .flatten()
+    }
+
+    /// The external id linked to an item, if any.
+    pub fn external_id_of(&self, id: &ItemId) -> Option<String> {
+        self.lock()
+            .query_row(
+                "SELECT external_id FROM items WHERE id = ?1",
+                [&id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    /// All items whose external id starts with `prefix`, with their external ids.
+    pub fn external_items(&self, prefix: &str) -> Vec<(String, Item)> {
+        let conn = self.lock();
+        let sql = format!(
+            "SELECT external_id, {COLS} FROM items WHERE substr(external_id, 1, ?1) = ?2 ORDER BY seq"
+        );
+        let run = || -> rusqlite::Result<Vec<(String, Item)>> {
+            let mut st = conn.prepare(&sql)?;
+            let rows = st.query_map(params![prefix.chars().count() as i64, prefix], |r| {
+                let ext: String = r.get(0)?;
+                Ok((ext, row_to_item_at(r, 1)?))
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        };
+        run().unwrap_or_default()
+    }
+
+    /// Delete the item linked to `external_id` (same file rules as `delete`). Returns whether an
+    /// item was removed.
+    pub fn delete_external(&self, external_id: &str) -> Result<bool> {
+        let Some(item) = self.find_external(external_id) else {
+            return Ok(false);
+        };
+        match self.delete(&item.id) {
+            Ok(()) => Ok(true),
+            Err(ShelfError::ItemNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replace every stored field of an existing item (kind, lane, payload, origin, times,
+    /// favorite, category, thumbnail, link preview) except its id. Emits `Changed` and
+    /// `CountsChanged`. Used by the DropStore bridge (promote) and for link previews (WP-J).
+    pub fn update_item(&self, item: &Item) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        check_category(&tx, &item.category)?;
+        let c = Cols::of(item)?;
+        let link = item.link_meta.as_ref();
+        let n = tx
+            .execute(
+                "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
+                    file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
+                    created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
+                    link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
+                    dedupe_key=?23, search_body=?24
+                 WHERE id=?1",
+                params![
+                    item.id.0,
+                    item.kind.as_str(),
+                    item.lane.as_str(),
+                    c.ptype,
+                    c.text,
+                    c.file_path,
+                    c.file_name,
+                    c.file_size,
+                    c.mime,
+                    c.sha256,
+                    item.origin.device,
+                    item.origin.app.as_ref().map(|a| &a.name),
+                    item.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+                    to_db(item.created_at),
+                    item.expires_at.map(to_db),
+                    item.favorite,
+                    item.category.as_ref().map(|c| &c.0),
+                    c.thumb,
+                    link.is_some(),
+                    link.and_then(|m| m.title.as_ref()),
+                    c.link_image,
+                    link.map(|m| to_db(m.fetched_at)),
+                    dedupe_key(&item.payload),
+                    search_body(item),
+                ],
+            )
+            .db()?;
+        if n == 0 {
+            return Err(ShelfError::ItemNotFound(item.id.0.clone()));
+        }
+        tx.commit().db()?;
+        self.emit([
+            ShelfEvent::Changed(item.id.clone()),
+            ShelfEvent::CountsChanged,
+        ]);
+        Ok(())
+    }
+
+    /// Replace an item's link preview (WP-J). Emits `Changed`.
+    pub fn set_link_meta(&self, id: &ItemId, meta: Option<LinkMeta>) -> Result<()> {
+        let mut item = self
+            .get(id)
+            .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
+        item.link_meta = meta;
+        self.update_item(&item)
+    }
+
+    /// Whether `path` resolves to a regular file strictly inside the shelf folder; returns the
+    /// resolved path to delete.
+    fn owned_file(&self, path: &Path) -> Option<PathBuf> {
+        let canon = fs::canonicalize(path).ok()?;
+        if canon == self.shelf_dir_canon || !canon.starts_with(&self.shelf_dir_canon) {
+            return None;
+        }
+        if self.db_canon.as_ref() == Some(&canon) {
+            return None;
+        }
+        fs::metadata(&canon).ok().filter(|m| m.is_file())?;
+        Some(canon)
+    }
+
+    /// Remove the owned files of items that were just deleted (rows already gone), unless a
+    /// remaining item still references the same path. Errors are ignored (best effort; a file
+    /// open in a viewer on Windows stays behind).
+    fn remove_owned_files(&self, conn: &Connection, removed: &[Item]) {
+        for it in removed {
+            let mut paths: Vec<&Path> = Vec::with_capacity(3);
+            if let Payload::File { path, .. } = &it.payload {
+                paths.push(path);
+            }
+            if let Some(t) = &it.thumb {
+                paths.push(t);
+            }
+            if let Some(img) = it.link_meta.as_ref().and_then(|m| m.image.as_ref()) {
+                paths.push(img);
+            }
+            for p in paths {
+                let Some(s) = p.to_str() else { continue };
+                let still_used = conn
+                    .query_row(
+                        "SELECT 1 FROM items WHERE file_path = ?1 OR thumb = ?1 OR link_image = ?1 LIMIT 1",
+                        [s],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map(|o| o.is_some())
+                    .unwrap_or(true);
+                if still_used {
+                    continue;
+                }
+                if let Some(canon) = self.owned_file(p) {
+                    let _ = fs::remove_file(canon);
+                }
+            }
+        }
+    }
+
+    fn try_list(&self, q: &Query, limit: usize, offset: usize) -> rusqlite::Result<Vec<Item>> {
+        let conn = self.lock();
+        let (filter, arg): (&str, Option<Box<dyn ToSql>>) = match q {
+            Query::All => ("", None),
+            Query::Lane(l) => ("WHERE lane = ?3", Some(Box::new(l.as_str()))),
+            Query::Category(c) => ("WHERE category = ?3", Some(Box::new(c.0.clone()))),
+            Query::Favorites => ("WHERE favorite = 1", None),
+            Query::Search(needle) => {
+                let n = needle.trim().to_lowercase();
+                if n.is_empty() {
+                    ("", None)
+                } else if self.fts && n.chars().count() >= FTS_MIN_CHARS {
+                    (
+                        "WHERE seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?3)",
+                        Some(Box::new(fts_phrase(&n))),
+                    )
+                } else {
+                    ("WHERE instr(search_body, ?3) > 0", Some(Box::new(n)))
+                }
+            }
+        };
+        let sql = format!("SELECT {COLS} FROM items {filter} {ORDER_NEWEST} LIMIT ?1 OFFSET ?2");
+        let mut st = conn.prepare(&sql)?;
+        let limit = to_db_limit(limit);
+        let offset = to_db_limit(offset);
+        let rows = match &arg {
+            Some(a) => st
+                .query_map(params![limit, offset, a], row_to_item)?
+                .collect::<Vec<_>>(),
+            None => st
+                .query_map(params![limit, offset], row_to_item)?
+                .collect::<Vec<_>>(),
+        };
+        // Skip rows that fail to decode (e.g. written by a newer build) instead of failing all.
+        Ok(rows.into_iter().filter_map(|r| r.ok()).collect())
+    }
+
+    fn try_counts(&self) -> rusqlite::Result<Counts> {
+        let conn = self.lock();
+        let mut c = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(lane = 'quick_send'), 0),
+                    COALESCE(SUM(lane = 'clipboard'), 0), COALESCE(SUM(favorite), 0)
+             FROM items",
+            [],
+            |r| {
+                Ok(Counts {
+                    all: r.get::<_, i64>(0)? as u32,
+                    quick_send: r.get::<_, i64>(1)? as u32,
+                    clipboard: r.get::<_, i64>(2)? as u32,
+                    favorites: r.get::<_, i64>(3)? as u32,
+                    ..Default::default()
+                })
+            },
+        )?;
+        let mut st = conn.prepare(
+            "SELECT c.id, COUNT(i.seq) FROM categories c
+             LEFT JOIN items i ON i.category = c.id GROUP BY c.id",
+        )?;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (id, n) = row?;
+            c.by_category.insert(CategoryId(id), n as u32);
+        }
+        Ok(c)
+    }
+
+    fn try_sweep(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
+        let mut conn = self.lock();
+        // Exempt items can never expire, so only non-exempt rows are candidates.
+        let candidates = query_many(&conn, "WHERE favorite = 0 AND category IS NULL", &[])?;
+        let gone = items_to_expire(&candidates, now, policy);
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction().db()?;
+        {
+            let mut st = tx.prepare("DELETE FROM items WHERE id = ?1").db()?;
+            for id in &gone {
+                st.execute([&id.0]).db()?;
+            }
+        }
+        tx.commit().db()?;
+        let removed: Vec<Item> = candidates
+            .into_iter()
+            .filter(|it| gone.contains(&it.id))
+            .collect();
+        self.remove_owned_files(&conn, &removed);
+        self.emit(
+            gone.iter()
+                .cloned()
+                .map(ShelfEvent::Removed)
+                .chain([ShelfEvent::CountsChanged]),
+        );
+        Ok(gone.len())
+    }
+}
+
+fn check_category(conn: &Connection, c: &Option<CategoryId>) -> Result<()> {
+    if let Some(c) = c {
+        let known = conn
+            .query_row("SELECT 1 FROM categories WHERE id = ?1", [&c.0], |_| Ok(()))
+            .optional()
+            .db()?
+            .is_some();
+        if !known {
+            return Err(ShelfError::CategoryNotFound(c.0.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn query_many(conn: &Connection, filter_and_order: &str, args: &[&dyn ToSql]) -> Result<Vec<Item>> {
+    let sql = format!("SELECT {COLS} FROM items {filter_and_order}");
+    let mut st = conn.prepare(&sql).db()?;
+    let rows = st.query_map(args, row_to_item).db()?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+fn query_one(conn: &Connection, filter: &str, args: &[&dyn ToSql]) -> Result<Option<Item>> {
+    Ok(query_many(conn, &format!("{filter} LIMIT 1"), args)?
+        .into_iter()
+        .next())
+}
+
+/// Allocate the next id (`it-000000000001`, ...; zero-padded so string order = insertion order,
+/// which `list` and retention use as the tie-break). Never reuses ids.
+fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
+    let next: i64 = schema::get_meta(conn, schema::META_NEXT_SEQ)
+        .db()?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .max(
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM items", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .db()?,
+        )
+        + 1;
+    schema::set_meta(conn, schema::META_NEXT_SEQ, &next.to_string()).db()?;
+    Ok((next, ItemId(format!("it-{next:012}"))))
+}
+
+fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Result<Item> {
+    let (seq, id) = next_id(conn)?;
+    let item = Item::from_new(id, n);
+    let c = Cols::of(&item)?;
+    conn.execute(
+        "INSERT INTO items (seq, id, kind, lane, ptype, text, file_path, file_name, file_size, mime,
+            sha256, origin_device, app_name, app_icon, created_at, expires_at, favorite, category,
+            thumb, link_present, link_title, link_image, link_fetched_at, dedupe_key, search_body,
+            external_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22)",
+        params![
+            seq,
+            item.id.0,
+            item.kind.as_str(),
+            item.lane.as_str(),
+            c.ptype,
+            c.text,
+            c.file_path,
+            c.file_name,
+            c.file_size,
+            c.mime,
+            c.sha256,
+            item.origin.device,
+            item.origin.app.as_ref().map(|a| &a.name),
+            item.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+            to_db(item.created_at),
+            item.expires_at.map(to_db),
+            item.favorite,
+            item.category.as_ref().map(|c| &c.0),
+            c.thumb,
+            dedupe_key(&item.payload),
+            search_body(&item),
+            external_id,
+        ],
+    )
+    .db()?;
+    Ok(item)
+}
+
+/// Keep only the final path component and drop characters Windows rejects.
+fn clean_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    // Windows strips trailing dots and spaces.
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        return "item".to_owned();
+    }
+    // Windows device names (`CON.png` would open the console device, not a file).
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Remove `*.part` files left by a crash in [`SqliteStore::write_owned_file`].
+fn remove_partials(shelf_dir: &Path) {
+    for dir in [shelf_dir.to_path_buf(), shelf_dir.join(THUMBS_DIR_NAME)] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let is_part = e.file_name().to_string_lossy().ends_with(PART_SUFFIX);
+            if is_part && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+impl ItemStore for SqliteStore {
+    fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item> {
+        self.try_list(q, limit, offset).unwrap_or_default()
+    }
+
+    fn counts(&self) -> Counts {
+        self.try_counts().unwrap_or_default()
+    }
+
+    fn get(&self, id: &ItemId) -> Option<Item> {
+        query_one(&self.lock(), "WHERE id = ?1", &[&id.0])
+            .ok()
+            .flatten()
+    }
+
+    fn insert(&self, item: NewItem) -> Result<Item> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        check_category(&tx, &item.category)?;
+        if let Some(key) = dedupe_key(&item.payload) {
+            // Insertion order, like FakeStore's Vec, so the "first duplicate" is the same item.
+            let same_key = query_many(&tx, "WHERE dedupe_key = ?1 ORDER BY seq", &[&key])?;
+            if let Some(dup) = find_duplicate(&item, &same_key) {
+                return Ok(dup.clone());
+            }
+        }
+        let stored = insert_row(&tx, item, None)?;
+        tx.commit().db()?;
+        self.emit([
+            ShelfEvent::Added(stored.id.clone()),
+            ShelfEvent::CountsChanged,
+        ]);
+        Ok(stored)
+    }
+
+    fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()> {
+        let conn = self.lock();
+        check_category(&conn, &c)?;
+        let n = conn
+            .execute(
+                "UPDATE items SET category = ?1 WHERE id = ?2",
+                params![c.as_ref().map(|c| &c.0), id.0],
+            )
+            .db()?;
+        if n == 0 {
+            return Err(ShelfError::ItemNotFound(id.0.clone()));
+        }
+        self.emit([ShelfEvent::Changed(id.clone()), ShelfEvent::CountsChanged]);
+        Ok(())
+    }
+
+    fn set_favorite(&self, id: &ItemId, fav: bool) -> Result<()> {
+        let conn = self.lock();
+        let n = conn
+            .execute(
+                "UPDATE items SET favorite = ?1 WHERE id = ?2",
+                params![fav, id.0],
+            )
+            .db()?;
+        if n == 0 {
+            return Err(ShelfError::ItemNotFound(id.0.clone()));
+        }
+        self.emit([ShelfEvent::Changed(id.clone()), ShelfEvent::CountsChanged]);
+        Ok(())
+    }
+
+    fn delete(&self, id: &ItemId) -> Result<()> {
+        let conn = self.lock();
+        let item = query_one(&conn, "WHERE id = ?1", &[&id.0])?
+            .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
+        conn.execute("DELETE FROM items WHERE id = ?1", [&id.0])
+            .db()?;
+        self.remove_owned_files(&conn, std::slice::from_ref(&item));
+        self.emit([ShelfEvent::Removed(id.clone()), ShelfEvent::CountsChanged]);
+        Ok(())
+    }
+
+    fn categories(&self) -> Vec<Category> {
+        let conn = self.lock();
+        let run = || -> rusqlite::Result<Vec<Category>> {
+            let mut st =
+                conn.prepare("SELECT id, name, position FROM categories ORDER BY position, name")?;
+            let rows = st.query_map([], |r| {
+                Ok(Category {
+                    id: CategoryId(r.get(0)?),
+                    name: r.get(1)?,
+                    position: r.get::<_, i64>(2)? as u32,
+                })
+            })?;
+            rows.collect()
+        };
+        run().unwrap_or_default()
+    }
+
+    fn upsert_category(&self, c: Category) -> Result<()> {
+        if c.name.trim().is_empty() {
+            return Err(ShelfError::InvalidInput("category name is empty".into()));
+        }
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO categories (id, name, position) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, position = excluded.position",
+            params![c.id.0, c.name, i64::from(c.position)],
+        )
+        .db()?;
+        self.emit([ShelfEvent::CountsChanged]);
+        Ok(())
+    }
+
+    fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize {
+        self.try_sweep(now, policy).unwrap_or(0)
+    }
+
+    fn subscribe(&self) -> Receiver<ShelfEvent> {
+        let (tx, rx) = channel();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        rx
+    }
+}

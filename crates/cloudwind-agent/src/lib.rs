@@ -5,6 +5,8 @@ mod install;
 mod lan;
 mod remote;
 mod runtime;
+#[cfg(feature = "shelf")]
+mod shelf_bridge;
 mod state;
 mod sync;
 mod tray;

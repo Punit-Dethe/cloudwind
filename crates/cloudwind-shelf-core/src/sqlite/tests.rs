@@ -1,0 +1,896 @@
+use std::{collections::HashMap, fs, path::Path, sync::Arc, thread};
+
+use super::*;
+use crate::{fake::FakeStore, model::SourceApp, retention::DEFAULT_CLIPBOARD_MAX_AGE_SECS};
+
+const DAY: u64 = 86_400;
+const NOW: u64 = 100 * DAY;
+
+fn mem(dir: &Path) -> SqliteStore {
+    SqliteStore::open_in_memory(&dir.join("shelf")).unwrap()
+}
+
+fn on_disk(dir: &Path) -> SqliteStore {
+    SqliteStore::open_in_state_dir(dir).unwrap()
+}
+
+fn clip(text: &str, at: u64) -> NewItem {
+    NewItem::from_text(Lane::Clipboard, text, Origin::pc(None), at)
+}
+
+fn quick(text: &str, at: u64, expires: Option<u64>) -> NewItem {
+    NewItem::from_text(Lane::QuickSend, text, Origin::device("Pixel 8"), at).expiring_at(expires)
+}
+
+fn file_item(path: &Path, sha: Option<&str>, at: u64) -> NewItem {
+    NewItem::from_file(
+        Lane::Clipboard,
+        path,
+        3,
+        "image/png",
+        sha.map(str::to_owned),
+        Origin::pc(None),
+        at,
+    )
+}
+
+fn cat(id: &str, name: &str, pos: u32) -> Category {
+    Category {
+        id: id.into(),
+        name: name.into(),
+        position: pos,
+    }
+}
+
+fn drain(rx: &Receiver<ShelfEvent>) -> Vec<ShelfEvent> {
+    rx.try_iter().collect()
+}
+
+fn texts(v: &[Item]) -> Vec<String> {
+    v.iter()
+        .map(|it| match &it.payload {
+            Payload::File { name, .. } => name.clone(),
+            p => p.as_text().unwrap().to_owned(),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parity with FakeStore (the reference implementation)
+// ---------------------------------------------------------------------------------------------
+
+/// Runs one scenario against a store and returns a transcript in which store-specific ids are
+/// replaced by insertion labels (`#0`, `#1`, ...), so two stores can be compared.
+fn scenario(s: &dyn ItemStore) -> Vec<String> {
+    let mut labels: HashMap<ItemId, String> = HashMap::new();
+    let mut out = Vec::new();
+    let rx = s.subscribe();
+    macro_rules! label {
+        ($id:expr) => {{
+            let n = labels.len();
+            labels
+                .entry($id.clone())
+                .or_insert_with(|| format!("#{n}"))
+                .clone()
+        }};
+    }
+    macro_rules! log {
+        ($($t:tt)*) => { out.push(format!($($t)*)) };
+    }
+    let show = |labels: &HashMap<ItemId, String>, v: &[Item]| -> String {
+        v.iter()
+            .map(|it| {
+                format!(
+                    "{}:{}:{}:{}:{}:{:?}:{:?}",
+                    labels.get(&it.id).cloned().unwrap_or("?".into()),
+                    it.kind.as_str(),
+                    it.lane.as_str(),
+                    it.favorite,
+                    it.category.as_ref().map(|c| c.as_str()).unwrap_or("-"),
+                    it.expires_at,
+                    it.payload,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    s.upsert_category(cat("p", "Prompts", 1)).unwrap();
+    s.upsert_category(cat("c", "Colors", 0)).unwrap();
+    s.upsert_category(cat("a", "Assets", 1)).unwrap();
+    log!(
+        "upsert empty: {:?}",
+        s.upsert_category(cat("x", "  ", 0))
+            .map_err(|e| e.to_string())
+    );
+    s.upsert_category(cat("p", "Prompts!", 1)).unwrap();
+    log!("cats: {:?}", s.categories());
+
+    let mut ids = Vec::new();
+    let inserts = vec![
+        clip("hello world", NOW - 10),
+        clip("#0080ff", NOW - 10),
+        clip(" #0080FF ", NOW - 9), // duplicate (normalised colour, within window)
+        clip("https://rust-lang.org", NOW - 8),
+        quick("from phone", NOW - 7, Some(NOW + 3600)),
+        quick("expired", NOW - 7, Some(NOW - 1)),
+        clip("hello world", NOW - 7), // outside the 2s window: new item
+        clip("same second a", NOW - 5),
+        clip("same second b", NOW - 5),
+        file_item(Path::new("/nowhere/a.png"), Some("ABCD"), NOW - 4),
+        file_item(Path::new("/nowhere/b.png"), Some("abcd"), NOW - 3), // duplicate by hash
+        file_item(Path::new("/nowhere/c.png"), None, NOW - 3),
+        file_item(Path::new("/nowhere/c.png"), None, NOW - 3), // no hash: never deduped
+        clip("old", NOW - 20 * DAY),
+        clip("in cat", NOW - 30 * DAY).in_category(Some("p".into())),
+        clip("fav", NOW - 30 * DAY).favorited(true),
+    ];
+    for n in inserts {
+        let it = s.insert(n).unwrap();
+        ids.push(it.id.clone());
+        log!("insert -> {}", label!(it.id));
+    }
+    let bad = s.insert(clip("x", NOW).in_category(Some("nope".into())));
+    log!(
+        "insert bad cat: {:?}",
+        bad.map(|_| ()).map_err(|e| e.to_string())
+    );
+
+    s.set_favorite(&ids[0], true).unwrap();
+    s.set_category(&ids[3], Some("c".into())).unwrap();
+    s.set_category(&ids[7], Some("a".into())).unwrap();
+    s.set_category(&ids[7], None).unwrap();
+    log!(
+        "fav unknown: {:?}",
+        s.set_favorite(&"nope".into(), true)
+            .map_err(|e| e.to_string())
+    );
+    log!(
+        "cat unknown item: {:?}",
+        s.set_category(&"nope".into(), None)
+            .map_err(|e| e.to_string())
+    );
+    log!(
+        "cat unknown cat: {:?}",
+        s.set_category(&ids[0], Some("zz".into()))
+            .map_err(|e| e.to_string())
+    );
+    log!(
+        "delete unknown: {:?}",
+        s.delete(&"nope".into()).map_err(|e| e.to_string())
+    );
+
+    for q in [
+        Query::All,
+        Query::Lane(Lane::Clipboard),
+        Query::Lane(Lane::QuickSend),
+        Query::Category("p".into()),
+        Query::Category("c".into()),
+        Query::Favorites,
+        Query::Search("HELLO".into()),
+        Query::Search("he".into()),
+        Query::Search("png".into()),
+        Query::Search("pixel".into()),
+        Query::Search("  ".into()),
+        Query::Search("zzz".into()),
+        Query::Search("#0080".into()),
+    ] {
+        log!("{q:?}: {}", show(&labels, &s.list(&q, 100, 0)));
+    }
+    log!("page: {}", show(&labels, &s.list(&Query::All, 3, 2)));
+    log!(
+        "page past end: {}",
+        show(&labels, &s.list(&Query::All, 3, 100))
+    );
+    log!("counts: {:?}", s.counts());
+    log!(
+        "get: {}",
+        show(&labels, &s.get(&ids[4]).into_iter().collect::<Vec<_>>())
+    );
+
+    s.delete(&ids[1]).unwrap();
+    let policy = RetentionPolicy {
+        clipboard_max_items: 4,
+        ..RetentionPolicy::default()
+    };
+    log!("sweep: {}", s.sweep(NOW, &policy));
+    log!("sweep again: {}", s.sweep(NOW, &policy));
+    log!(
+        "after sweep: {}",
+        show(&labels, &s.list(&Query::All, 100, 0))
+    );
+    log!("counts: {:?}", s.counts());
+
+    let events: Vec<String> = drain(&rx)
+        .into_iter()
+        .map(|e| match e {
+            ShelfEvent::Added(id) => format!("Added({})", label!(id)),
+            ShelfEvent::Removed(id) => format!("Removed({})", label!(id)),
+            ShelfEvent::Changed(id) => format!("Changed({})", label!(id)),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    log!("events: {events:?}");
+    out
+}
+
+#[test]
+fn parity_with_fake_store() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = scenario(&FakeStore::new());
+    let sql = scenario(&mem(d.path()));
+    for (i, (a, b)) in fake.iter().zip(&sql).enumerate() {
+        assert_eq!(a, b, "transcript line {i} differs");
+    }
+    assert_eq!(fake.len(), sql.len());
+    // Same scenario on disk.
+    let d2 = tempfile::tempdir().unwrap();
+    assert_eq!(scenario(&on_disk(d2.path())), fake);
+}
+
+#[test]
+fn parity_on_sample_data() {
+    // FakeShelfApi's ~30 sample items, inserted into both stores, then every query compared.
+    let sample = crate::fake::FakeStore::new();
+    crate::fake::seed(&sample, NOW);
+    let mut all = sample.list(&Query::All, 1000, 0);
+    all.reverse(); // oldest first
+    let d = tempfile::tempdir().unwrap();
+    let sql = mem(d.path());
+    let fake = FakeStore::new();
+    for c in sample.categories() {
+        sql.upsert_category(c.clone()).unwrap();
+        fake.upsert_category(c).unwrap();
+    }
+    for it in &all {
+        let n = NewItem {
+            kind: it.kind,
+            lane: it.lane,
+            payload: it.payload.clone(),
+            origin: it.origin.clone(),
+            created_at: it.created_at,
+            expires_at: it.expires_at,
+            favorite: it.favorite,
+            category: it.category.clone(),
+            thumb: it.thumb.clone(),
+        };
+        let a = fake.insert(n.clone()).unwrap();
+        let b = sql.insert(n).unwrap();
+        if let Some(m) = &it.link_meta {
+            fake.set_link_meta(&a.id, Some(m.clone())).unwrap();
+            sql.set_link_meta(&b.id, Some(m.clone())).unwrap();
+        }
+    }
+    // Ids differ between stores (fake-0001 vs it-000000000001); compare everything else.
+    let strip = |v: Vec<Item>| -> Vec<Item> {
+        v.into_iter()
+            .map(|mut i| {
+                i.id = ItemId(String::new());
+                i
+            })
+            .collect()
+    };
+    let mut queries = vec![
+        Query::All,
+        Query::Favorites,
+        Query::Lane(Lane::QuickSend),
+        Query::Lane(Lane::Clipboard),
+    ];
+    queries.extend(
+        sample
+            .categories()
+            .into_iter()
+            .map(|c| Query::Category(c.id)),
+    );
+    for needle in [
+        "a", "png", "PIXEL", "#", "http", "rust", "fn main", "notion", "zzzz",
+    ] {
+        queries.push(Query::Search(needle.into()));
+    }
+    for q in &queries {
+        assert_eq!(
+            strip(fake.list(q, 1000, 0)),
+            strip(sql.list(q, 1000, 0)),
+            "{q:?}"
+        );
+    }
+    assert_eq!(fake.counts(), sql.counts());
+    for now in [NOW, NOW + DAY, NOW + 20 * DAY] {
+        assert_eq!(
+            fake.sweep(now, &RetentionPolicy::default()),
+            sql.sweep(now, &RetentionPolicy::default()),
+            "sweep at {now}"
+        );
+        assert_eq!(
+            strip(fake.list(&Query::All, 1000, 0)),
+            strip(sql.list(&Query::All, 1000, 0))
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Retention edge cases on the SQLite store
+// ---------------------------------------------------------------------------------------------
+
+fn fill_clipboard(s: &SqliteStore, n: usize) -> Vec<Item> {
+    (0..n)
+        .map(|i| {
+            s.insert(clip(&format!("text {i}"), NOW - i as u64))
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn exactly_500_kept_501_evicts_oldest() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    let items = fill_clipboard(&s, 500);
+    assert_eq!(s.sweep(NOW, &RetentionPolicy::default()), 0);
+    assert_eq!(s.len(), 500);
+
+    let newest = s.insert(clip("newest", NOW + 1)).unwrap();
+    let rx = s.subscribe();
+    assert_eq!(s.sweep(NOW + 1, &RetentionPolicy::default()), 1);
+    assert_eq!(
+        drain(&rx),
+        vec![
+            ShelfEvent::Removed(items[499].id.clone()),
+            ShelfEvent::CountsChanged
+        ]
+    );
+    assert!(s.get(&items[499].id).is_none());
+    assert!(s.get(&newest.id).is_some());
+    assert_eq!(s.counts().clipboard, 500);
+}
+
+#[test]
+fn fifteen_day_boundary() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    let max = DEFAULT_CLIPBOARD_MAX_AGE_SECS;
+    let young = s.insert(clip("young", NOW - max + 1)).unwrap();
+    let edge = s.insert(clip("edge", NOW - max)).unwrap();
+    let old = s.insert(clip("old", NOW - max - 1)).unwrap();
+    assert_eq!(s.sweep(NOW, &RetentionPolicy::default()), 2);
+    assert!(s.get(&young.id).is_some());
+    assert!(s.get(&edge.id).is_none(), "age == max expires");
+    assert!(s.get(&old.id).is_none());
+    // One second later the young item reaches the boundary too.
+    assert_eq!(s.sweep(NOW + 1, &RetentionPolicy::default()), 1);
+    assert!(s.is_empty());
+}
+
+#[test]
+fn favorites_and_categorized_exempt() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("p", "Prompts", 0)).unwrap();
+    let fav = s
+        .insert(clip("fav", NOW - 40 * DAY).favorited(true))
+        .unwrap();
+    let in_cat = s
+        .insert(clip("cat", NOW - 40 * DAY).in_category(Some("p".into())))
+        .unwrap();
+    let later_fav = s.insert(clip("later fav", NOW - 40 * DAY)).unwrap();
+    s.set_favorite(&later_fav.id, true).unwrap();
+    let q_fav = s.insert(quick("qf", 0, Some(10)).favorited(true)).unwrap();
+    let q_cat = s.insert(quick("qc", 0, Some(10))).unwrap();
+    s.set_category(&q_cat.id, Some("p".into())).unwrap();
+    // 500 newer regular items: exempt items do not count toward the limit.
+    fill_clipboard(&s, 500);
+    assert_eq!(s.sweep(NOW, &RetentionPolicy::default()), 0);
+    for id in [&fav.id, &in_cat.id, &later_fav.id, &q_fav.id, &q_cat.id] {
+        assert!(s.get(id).is_some());
+    }
+    // Un-favoriting makes it eligible again.
+    s.set_favorite(&later_fav.id, false).unwrap();
+    assert_eq!(s.sweep(NOW, &RetentionPolicy::default()), 1);
+    assert!(s.get(&later_fav.id).is_none());
+}
+
+#[test]
+fn quick_send_ttl() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    let p = RetentionPolicy::default();
+    let past = s.insert(quick("past", 0, Some(NOW - 1))).unwrap();
+    let now = s.insert(quick("now", 0, Some(NOW))).unwrap();
+    let future = s.insert(quick("future", 0, Some(NOW + 1))).unwrap();
+    let saved = s.insert(quick("saved", 0, None)).unwrap();
+    let max = s
+        .insert(quick(
+            "max",
+            0,
+            Some(crate::quick_send_expires_at(u64::MAX, &p)),
+        ))
+        .unwrap();
+    assert_eq!(s.get(&max.id).unwrap().expires_at, Some(u64::MAX));
+    assert_eq!(s.sweep(NOW, &p), 2);
+    assert!(s.get(&past.id).is_none() && s.get(&now.id).is_none());
+    assert!(s.get(&future.id).is_some() && s.get(&saved.id).is_some());
+    // Quick Send items are not subject to the clipboard count/age rules.
+    assert_eq!(
+        s.sweep(
+            NOW,
+            &RetentionPolicy {
+                clipboard_max_items: 0,
+                clipboard_max_age_secs: 0,
+                ..p
+            }
+        ),
+        0
+    );
+    assert_eq!(s.sweep(u64::MAX - 1, &p), 1); // future
+    assert!(s.get(&max.id).is_some() && s.get(&saved.id).is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search, dedupe, events
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn fts_search() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    assert!(s.fts_enabled(), "bundled SQLite ships FTS5");
+    let mut app = clip("Summarise this \"quoted\" text", NOW);
+    app.origin.app = Some(SourceApp {
+        name: "Notepad".into(),
+        icon_png: Some(vec![1, 2, 3]),
+    });
+    s.insert(app).unwrap();
+    let link = s.insert(clip("https://example.com/page", NOW + 1)).unwrap();
+    s.insert(clip("#AbCdEf", NOW + 2)).unwrap();
+    s.insert(clip("Ünïcödé Straße", NOW + 3)).unwrap();
+    s.insert(file_item(Path::new("/x/Holiday_Photo.JPG"), None, NOW + 4))
+        .unwrap();
+    s.set_link_meta(
+        &link.id,
+        Some(LinkMeta {
+            title: Some("Example Domain Title".into()),
+            image: None,
+            fetched_at: 5,
+        }),
+    )
+    .unwrap();
+
+    let find = |n: &str| texts(&s.list(&Query::Search(n.into()), 100, 0));
+    assert_eq!(find("SUMMARISE"), ["Summarise this \"quoted\" text"]);
+    assert_eq!(find("\"quoted\""), ["Summarise this \"quoted\" text"]); // quotes escaped
+    assert_eq!(find("notepad"), ["Summarise this \"quoted\" text"]); // app name
+    assert_eq!(find("domain tit"), ["https://example.com/page"]); // link title
+    assert_eq!(find("example.com/pa"), ["https://example.com/page"]);
+    assert_eq!(find("abcdef"), ["#ABCDEF"]); // hex (normalised)
+    assert_eq!(find("holiday_photo"), ["Holiday_Photo.JPG"]); // file name
+    assert_eq!(find("ünïcö"), ["Ünïcödé Straße"]);
+    assert_eq!(find("  STRASSE ").len(), 0); // substring, not stemming
+    assert_eq!(
+        find("pc").len(),
+        5,
+        "origin device, 2-char needle uses instr fallback"
+    );
+    assert_eq!(find("ä").len(), 0);
+    assert_eq!(find("e.").len(), 1);
+    assert_eq!(find("***").len(), 0); // FTS syntax characters are literal
+    assert_eq!(find("AND OR NOT").len(), 0);
+    assert_eq!(find("").len(), 5);
+    // Ordering and paging apply to search too.
+    assert_eq!(s.list(&Query::Search("e".into()), 2, 0).len(), 2);
+    assert_eq!(
+        texts(&s.list(&Query::Search("f".into()), 1, 0)),
+        ["#ABCDEF"]
+    );
+
+    // Updates and deletes keep the index in sync.
+    s.set_link_meta(&link.id, None).unwrap();
+    assert!(find("domain tit").is_empty());
+    s.delete(&link.id).unwrap();
+    assert!(find("example.com").is_empty());
+}
+
+#[test]
+fn search_fallback_without_fts() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = mem(d.path());
+    s.insert(clip("Hello World", NOW)).unwrap();
+    s.fts = false;
+    assert_eq!(
+        texts(&s.list(&Query::Search("LO WO".into()), 10, 0)),
+        ["Hello World"]
+    );
+    assert_eq!(
+        texts(&s.list(&Query::Search("100%".into()), 10, 0)).len(),
+        0
+    );
+}
+
+#[test]
+fn dedupe_window() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    let a = s.insert(clip("hello", 100)).unwrap();
+    let rx = s.subscribe();
+    for at in [98, 100, 102] {
+        assert_eq!(s.insert(clip("hello", at)).unwrap(), a, "at {at}");
+    }
+    assert!(drain(&rx).is_empty(), "duplicates emit nothing");
+    let b = s.insert(clip("hello", 103)).unwrap();
+    assert_ne!(a.id, b.id);
+    assert_eq!(
+        drain(&rx),
+        vec![ShelfEvent::Added(b.id.clone()), ShelfEvent::CountsChanged]
+    );
+    // 104 is within 2s of b (103) but 4s from a, so it duplicates b.
+    assert_eq!(s.insert(clip("hello", 104)).unwrap().id, b.id);
+    // Files by hash (case-insensitive), not by path; hashless files are never deduped.
+    let f = s
+        .insert(file_item(Path::new("/a.png"), Some("ABC"), 200))
+        .unwrap();
+    assert_eq!(
+        s.insert(file_item(Path::new("/b.png"), Some("abc"), 201))
+            .unwrap()
+            .id,
+        f.id
+    );
+    let g = s.insert(file_item(Path::new("/c.png"), None, 200)).unwrap();
+    assert_ne!(
+        s.insert(file_item(Path::new("/c.png"), None, 200))
+            .unwrap()
+            .id,
+        g.id
+    );
+    // Text and a file can never collide.
+    assert_ne!(s.insert(clip("abc", 200)).unwrap().id, f.id);
+    assert_eq!(s.len(), 6);
+}
+
+#[test]
+fn subscribe_fans_out_and_forgets_dropped_receivers() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    let a = s.subscribe();
+    let b = s.subscribe();
+    let it = s.insert(clip("x", 1)).unwrap();
+    let want = vec![ShelfEvent::Added(it.id.clone()), ShelfEvent::CountsChanged];
+    assert_eq!(drain(&a), want);
+    assert_eq!(drain(&b), want);
+    drop(b);
+    s.set_favorite(&it.id, true).unwrap();
+    assert_eq!(s.subscribers.lock().unwrap().len(), 1);
+    assert_eq!(
+        drain(&a),
+        vec![
+            ShelfEvent::Changed(it.id.clone()),
+            ShelfEvent::CountsChanged
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence, migrations, concurrency
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn persists_and_never_reuses_ids() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b);
+    {
+        let s = on_disk(d.path());
+        s.upsert_category(cat("p", "Prompts", 0)).unwrap();
+        a = s
+            .insert(clip("a", 1).in_category(Some("p".into())).favorited(true))
+            .unwrap();
+        b = s.insert(clip("b", 2)).unwrap();
+        s.delete(&b.id).unwrap();
+    }
+    assert!(d.path().join(DB_FILE_NAME).is_file());
+    assert!(d.path().join(SHELF_DIR_NAME).join(THUMBS_DIR_NAME).is_dir());
+    let s = on_disk(d.path());
+    assert_eq!(s.get(&a.id), Some(a.clone()));
+    assert_eq!(s.categories(), vec![cat("p", "Prompts", 0)]);
+    let c = s.insert(clip("c", 3)).unwrap();
+    assert!(c.id > b.id, "{} must sort after deleted {}", c.id, b.id);
+}
+
+#[test]
+fn migrates_v1_database() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join(DB_FILE_NAME);
+    {
+        let mut conn = Connection::open(&db).unwrap();
+        schema::migrate_to(&mut conn, 1).unwrap();
+        assert_eq!(schema::user_version(&conn).unwrap(), 1);
+        conn.execute_batch(
+            "INSERT INTO categories VALUES ('p', 'Prompts', 0);
+             INSERT INTO items (seq, id, kind, lane, ptype, text, origin_device, created_at,
+                                favorite, category, search_body)
+             VALUES (7, 'it-000000000007', 'text', 'clipboard', 'text', 'Legacy Prompt', 'pc',
+                     1000, 0, 'p', 'legacy prompt' || char(31) || 'pc');",
+        )
+        .unwrap();
+    }
+    let s = SqliteStore::open(&db, &d.path().join(SHELF_DIR_NAME)).unwrap();
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), SCHEMA_VERSION);
+    assert!(s.fts_enabled());
+    let found = s.list(&Query::Search("legacy".into()), 10, 0);
+    assert_eq!(
+        texts(&found),
+        ["Legacy Prompt"],
+        "FTS index rebuilt from old rows"
+    );
+    assert_eq!(found[0].category, Some("p".into()));
+    assert_eq!(s.counts().category(&"p".into()), 1);
+    // New ids continue after the old max seq.
+    assert_eq!(s.insert(clip("new", 2000)).unwrap().id.0, "it-000000000008");
+    // External ids (added in v2) work on the migrated table.
+    let (e, new) = s.insert_external("drop:x", clip("ext", 3000)).unwrap();
+    assert!(new);
+    assert_eq!(s.find_external("drop:x"), Some(e));
+}
+
+#[test]
+fn refuses_newer_schema() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join(DB_FILE_NAME);
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+    }
+    let err = SqliteStore::open(&db, &d.path().join("shelf"))
+        .err()
+        .expect("must refuse");
+    assert!(err.to_string().contains("newer"), "{err}");
+}
+
+#[test]
+fn concurrent_inserts_while_sweeping() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Arc::new(on_disk(d.path()));
+    let rx = s.subscribe();
+    let policy = RetentionPolicy {
+        clipboard_max_items: 50,
+        ..RetentionPolicy::default()
+    };
+    let writers: Vec<_> = (0..4)
+        .map(|t| {
+            let s = s.clone();
+            thread::spawn(move || {
+                for i in 0..60u64 {
+                    s.insert(clip(&format!("t{t} i{i}"), NOW + i)).unwrap();
+                }
+            })
+        })
+        .collect();
+    let sweeper = {
+        let s = s.clone();
+        thread::spawn(move || {
+            let mut removed = 0;
+            for _ in 0..40 {
+                removed += s.sweep(NOW + 100, &policy);
+                let _ = s.list(&Query::All, 20, 0);
+                let _ = s.counts();
+            }
+            removed
+        })
+    };
+    for w in writers {
+        w.join().unwrap();
+    }
+    let mut removed = sweeper.join().unwrap();
+    removed += s.sweep(NOW + 100, &policy);
+    assert_eq!(s.len(), 50);
+    assert_eq!(removed, 240 - 50);
+    let events = drain(&rx);
+    let added = events
+        .iter()
+        .filter(|e| matches!(e, ShelfEvent::Added(_)))
+        .count();
+    let gone = events
+        .iter()
+        .filter(|e| matches!(e, ShelfEvent::Removed(_)))
+        .count();
+    assert_eq!((added, gone), (240, 190));
+    // Survivors are exactly the newest 50 (ties by id).
+    let all = s.list(&Query::All, 1000, 0);
+    assert!(all.iter().all(|it| it.created_at >= NOW + 47));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files: ownership, deletion safety, crash-safe writes
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn deletes_only_owned_files() {
+    let d = tempfile::tempdir().unwrap();
+    let s = on_disk(d.path());
+    let shelf = s.shelf_dir().to_path_buf();
+
+    // Inside the shelf folder: deleted with the item, together with its thumbnail.
+    let owned = s.write_owned_file("clip.png", b"png", false).unwrap();
+    let thumb = s.write_owned_file("clip.webp", b"thumb", true).unwrap();
+    assert!(thumb.starts_with(s.thumbs_dir()));
+    let mut n = file_item(&owned, None, 1);
+    n.thumb = Some(thumb.clone());
+    let it = s.insert(n).unwrap();
+    s.delete(&it.id).unwrap();
+    assert!(!owned.exists() && !thumb.exists());
+
+    // Outside: a Quick Send file in <receive_dir>/Temp, and the state dir itself.
+    let temp = d.path().join("Downloads").join("Cloudwind").join("Temp");
+    fs::create_dir_all(&temp).unwrap();
+    let qs = temp.join("photo.jpg");
+    fs::write(&qs, b"keep").unwrap();
+    let outside_thumb = d.path().join("thumb.png");
+    fs::write(&outside_thumb, b"keep").unwrap();
+    let mut n = file_item(&qs, None, 2);
+    n.thumb = Some(outside_thumb.clone());
+    let it = s.insert(n).unwrap();
+    s.delete(&it.id).unwrap();
+    assert!(qs.exists() && outside_thumb.exists());
+
+    // `..` escaping the shelf folder, the shelf folder itself, a directory inside it, and the
+    // database file are never deleted.
+    let sneaky = shelf.join("..").join("thumb.png");
+    let dir_inside = shelf.join("sub");
+    fs::create_dir_all(&dir_inside).unwrap();
+    for p in [
+        sneaky,
+        shelf.clone(),
+        dir_inside.clone(),
+        d.path().join(DB_FILE_NAME),
+    ] {
+        let it = s.insert(file_item(&p, None, 3)).unwrap();
+        s.delete(&it.id).unwrap();
+    }
+    assert!(outside_thumb.exists() && shelf.is_dir() && dir_inside.is_dir());
+    assert!(d.path().join(DB_FILE_NAME).is_file());
+
+    // A file still referenced by another item survives until the last reference goes.
+    let shared = s.write_owned_file("shared.png", b"x", false).unwrap();
+    let a = s.insert(file_item(&shared, None, 4)).unwrap();
+    let b = s.insert(file_item(&shared, None, 4)).unwrap();
+    s.delete(&a.id).unwrap();
+    assert!(shared.exists());
+    s.delete(&b.id).unwrap();
+    assert!(!shared.exists());
+
+    // Sweep removes owned files too, and still never touches outside files.
+    let swept = s.write_owned_file("old.png", b"x", false).unwrap();
+    s.insert(file_item(&swept, None, NOW - 30 * DAY)).unwrap();
+    s.insert(file_item(&qs, None, NOW - 30 * DAY)).unwrap();
+    assert_eq!(s.sweep(NOW, &RetentionPolicy::default()), 2);
+    assert!(!swept.exists());
+    assert!(qs.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_pointing_outside_is_not_followed() {
+    let d = tempfile::tempdir().unwrap();
+    let s = on_disk(d.path());
+    let target = d.path().join("precious.txt");
+    fs::write(&target, b"keep").unwrap();
+    let link = s.shelf_dir().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let it = s.insert(file_item(&link, None, 1)).unwrap();
+    s.delete(&it.id).unwrap();
+    assert!(target.exists());
+}
+
+#[test]
+fn write_owned_file_is_atomic_and_cleans_partials() {
+    let d = tempfile::tempdir().unwrap();
+    let shelf = d.path().join(SHELF_DIR_NAME);
+    fs::create_dir_all(shelf.join(THUMBS_DIR_NAME)).unwrap();
+    // Leftovers from a crash mid-write.
+    fs::write(shelf.join(format!("half.png.1{PART_SUFFIX}")), b"ha").unwrap();
+    fs::write(
+        shelf
+            .join(THUMBS_DIR_NAME)
+            .join(format!("t.png.1{PART_SUFFIX}")),
+        b"t",
+    )
+    .unwrap();
+    fs::write(shelf.join("keep.png"), b"done").unwrap();
+    let s = on_disk(d.path());
+    let names: Vec<String> = fs::read_dir(&shelf)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.ends_with(PART_SUFFIX)), "{names:?}");
+    assert!(shelf.join("keep.png").exists());
+    assert_eq!(fs::read_dir(s.thumbs_dir()).unwrap().count(), 0);
+
+    let a = s.write_owned_file("keep.png", b"new", false).unwrap();
+    assert_eq!(a.file_name().unwrap(), "keep (1).png");
+    assert_eq!(fs::read(&a).unwrap(), b"new");
+    let evil = s
+        .write_owned_file("../../evil:name?.txt", b"x", false)
+        .unwrap();
+    assert_eq!(evil.parent().unwrap(), shelf);
+    assert_eq!(evil.file_name().unwrap(), "evil_name_.txt");
+    assert_eq!(
+        s.write_owned_file("..", b"x", false)
+            .unwrap()
+            .file_name()
+            .unwrap(),
+        "item"
+    );
+    let name = |n: &str| {
+        s.write_owned_file(n, b"x", false)
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(name("con.png"), "_con.png");
+    assert_eq!(name("a.txt. "), "a.txt");
+}
+
+#[test]
+fn external_links() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    let rx = s.subscribe();
+    let (a, new) = s.insert_external("drop:1", clip("same", 5)).unwrap();
+    assert!(new);
+    // Idempotent per external id, and content dedupe is bypassed for linked items.
+    let (again, new) = s.insert_external("drop:1", clip("other", 6)).unwrap();
+    assert!(!new);
+    assert_eq!(again, a);
+    let (b, _) = s.insert_external("drop:2", clip("same", 5)).unwrap();
+    assert_ne!(a.id, b.id);
+    assert_eq!(s.external_id_of(&b.id).as_deref(), Some("drop:2"));
+    assert_eq!(s.external_id_of(&ItemId("nope".into())), None);
+    s.insert(clip("unlinked", 7)).unwrap();
+    s.insert_external("other:1", clip("o", 8)).unwrap();
+    let linked: Vec<String> = s
+        .external_items("drop:")
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
+    assert_eq!(linked, ["drop:1", "drop:2"]);
+
+    let mut upd = b.clone();
+    upd.expires_at = Some(99);
+    upd.payload = Payload::Text("changed".into());
+    s.update_item(&upd).unwrap();
+    assert_eq!(s.get(&b.id), Some(upd.clone()));
+    assert_eq!(
+        texts(&s.list(&Query::Search("chang".into()), 10, 0)),
+        ["changed"]
+    );
+    upd.id = ItemId("missing".into());
+    assert!(matches!(
+        s.update_item(&upd),
+        Err(ShelfError::ItemNotFound(_))
+    ));
+
+    assert!(s.delete_external("drop:1").unwrap());
+    assert!(!s.delete_external("drop:1").unwrap());
+    assert!(s.find_external("drop:1").is_none());
+    let ev = drain(&rx);
+    assert!(ev.contains(&ShelfEvent::Removed(a.id.clone())));
+    assert_eq!(s.meta("k"), None);
+    s.set_meta("k", "v").unwrap();
+    assert_eq!(s.meta("k").as_deref(), Some("v"));
+}
+
+#[test]
+fn rejects_non_utf8_paths() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let s = mem(d.path());
+        let p = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff.png"));
+        assert!(matches!(
+            s.insert(file_item(p, None, 1)),
+            Err(ShelfError::InvalidInput(_))
+        ));
+    }
+}

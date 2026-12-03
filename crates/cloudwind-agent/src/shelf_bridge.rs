@@ -1,0 +1,563 @@
+//! DropStore -> shelf bridge (SHELF_PLAN 4.3, WP-F; `shelf` feature).
+//!
+//! `DropStore` keeps owning Send-to-PC files: it moves them into place and sweeps Quick Send TTLs.
+//! [`ShelfBridge`] observes it ([`DropObserver`]) and mirrors every drop into the shelf's
+//! [`SqliteStore`], so `shelf.db` is the single index the UI reads:
+//!
+//! | DropStore | shelf item |
+//! |---|---|
+//! | `place` (Quick) | lane QuickSend, kind from the file name, `expires_at = received_at + TTL` |
+//! | `place` (Save) / `promote` | lane QuickSend, `expires_at = None` (permanent), new path/name |
+//! | delete / expiry / missing file / saved-history prune | item removed |
+//!
+//! Each drop is linked to its item through the store's external id `drop:<drop id>`. Bridged
+//! items skip content de-duplication: one DropStore file is always exactly one item. The shelf
+//! store never deletes these files (they live in `<receive_dir>`, outside the shelf folder); the
+//! file side stays DropStore's job. WP-M: a UI delete of a bridged item should therefore go
+//! through `DropStore::delete_quick(drop_id_for(..))`, which then removes the item via the
+//! observer.
+//!
+//! Startup (WP-M wiring): open the store, `import_drops_json(state_dir)` (one time, marker in the
+//! DB), `reconcile(&drops)` (repairs anything missed by a crash between the two indexes), then
+//! `drops.set_observer(bridge)`.
+
+// The agent wires this in WP-M; until then nothing in the crate calls it.
+#![allow(dead_code)]
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use anyhow::{Context, Result};
+use cloudwind_shelf_core::{
+    kind_for_file, now_secs, quick_send_expires_at, sqlite::SqliteStore, Item, ItemId, Lane,
+    NewItem, Origin, Payload, RetentionPolicy,
+};
+
+use crate::drops::{DropItem, DropMode, DropObserver, DropStore};
+
+/// External-id namespace for bridged drops.
+pub const DROP_PREFIX: &str = "drop:";
+/// `meta` key set once `drops.json` was imported (value: Unix seconds of the import).
+pub const IMPORT_MARKER: &str = "agent.drops_json_imported_at";
+
+/// Mirrors [`DropStore`] changes into the shelf store.
+pub struct ShelfBridge {
+    store: Arc<SqliteStore>,
+    quick_ttl_secs: AtomicU64,
+}
+
+fn external_id(drop_id: &str) -> String {
+    format!("{DROP_PREFIX}{drop_id}")
+}
+
+/// A best-effort MIME type from the file extension (the kind is derived from it too).
+fn mime_for_name(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "3gp" => "video/3gpp",
+        "wmv" => "video/x-ms-wmv",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Who sent the drop: the paired phone for the existing transports, otherwise the source label
+/// (e.g. `"localsend"`; WP-S2 may pass a peer alias later).
+fn origin_for(source: &str) -> Origin {
+    match source {
+        "direct" | "cloud" | "" => Origin::device("Phone"),
+        other => Origin::device(other),
+    }
+}
+
+impl ShelfBridge {
+    pub fn new(store: Arc<SqliteStore>, quick_ttl_secs: u64) -> Self {
+        Self {
+            store,
+            quick_ttl_secs: AtomicU64::new(quick_ttl_secs),
+        }
+    }
+
+    pub fn store(&self) -> &Arc<SqliteStore> {
+        &self.store
+    }
+
+    fn expires_at(&self, d: &DropItem) -> Option<u64> {
+        match d.mode {
+            DropMode::Save => None,
+            DropMode::Quick => {
+                let policy = RetentionPolicy {
+                    quick_send_ttl_secs: self.quick_ttl_secs.load(Ordering::Relaxed),
+                    ..RetentionPolicy::default()
+                };
+                Some(quick_send_expires_at(d.received_at, &policy))
+            }
+        }
+    }
+
+    /// The shelf item a drop maps to (before it is stored).
+    pub fn new_item_for(&self, d: &DropItem) -> NewItem {
+        let mime = mime_for_name(&d.name);
+        let sha = Some(d.sha256.to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let mut n = NewItem::from_file(
+            Lane::QuickSend,
+            d.path.clone(),
+            d.size,
+            mime,
+            sha,
+            origin_for(&d.source),
+            d.received_at,
+        )
+        .expiring_at(self.expires_at(d));
+        // Keep DropStore's final (collision-safe) name even if the path were unusual.
+        if let Payload::File { name, .. } = &mut n.payload {
+            name.clone_from(&d.name);
+        }
+        n.kind = kind_for_file(mime, &d.name);
+        n
+    }
+
+    /// Insert or update the item for a drop. Updates keep the user's favorite / category /
+    /// thumbnail / link data and only emit an event when something changed.
+    pub fn upsert(&self, d: &DropItem) -> Result<Item> {
+        let ext = external_id(&d.id);
+        let n = self.new_item_for(d);
+        let Some(existing) = self.store.find_external(&ext) else {
+            return Ok(self.store.insert_external(&ext, n)?.0);
+        };
+        let updated = Item {
+            kind: n.kind,
+            lane: n.lane,
+            payload: n.payload,
+            origin: n.origin,
+            created_at: n.created_at,
+            expires_at: n.expires_at,
+            ..existing.clone()
+        };
+        if updated != existing {
+            self.store.update_item(&updated)?;
+        }
+        Ok(updated)
+    }
+
+    /// Remove the item for a drop. Returns whether one existed.
+    pub fn remove(&self, drop_id: &str) -> Result<bool> {
+        Ok(self.store.delete_external(&external_id(drop_id))?)
+    }
+
+    /// The shelf item mirroring a drop.
+    pub fn item_for_drop(&self, drop_id: &str) -> Option<Item> {
+        self.store.find_external(&external_id(drop_id))
+    }
+
+    /// The drop behind a shelf item (for Save / delete / open through `DropStore`).
+    pub fn drop_id_for(&self, item: &ItemId) -> Option<String> {
+        self.store
+            .external_id_of(item)?
+            .strip_prefix(DROP_PREFIX)
+            .map(str::to_owned)
+    }
+
+    /// Apply a new Quick Send TTL to bridged, unsaved items (DropStore applies the TTL at sweep
+    /// time, so `expires_at` must follow setting changes). Returns how many items changed.
+    pub fn set_quick_ttl(&self, ttl_secs: u64) -> Result<usize> {
+        self.quick_ttl_secs.store(ttl_secs, Ordering::Relaxed);
+        let policy = RetentionPolicy {
+            quick_send_ttl_secs: ttl_secs,
+            ..RetentionPolicy::default()
+        };
+        let mut changed = 0;
+        for (_, mut item) in self.store.external_items(DROP_PREFIX) {
+            let Some(old) = item.expires_at else { continue };
+            let new = quick_send_expires_at(item.created_at, &policy);
+            if old != new {
+                item.expires_at = Some(new);
+                self.store.update_item(&item)?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// One-time import of `<state_dir>/drops.json` (first run with the shelf). Idempotent: a
+    /// marker in the database makes later calls no-ops, and drops already linked are skipped.
+    /// Entries whose file no longer exists are skipped (DropStore drops them on its next sweep).
+    /// Returns how many items were added.
+    pub fn import_drops_json(&self, state_dir: &Path) -> Result<usize> {
+        if self.store.meta(IMPORT_MARKER).is_some() {
+            return Ok(0);
+        }
+        let path = state_dir.join("drops.json");
+        // Same leniency as `DropStore::load`: a missing or unreadable manifest is empty.
+        let drops: Vec<DropItem> = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut added = 0;
+        for d in drops.iter().filter(|d| d.path.exists()) {
+            if self.item_for_drop(&d.id).is_none() {
+                self.upsert(d)
+                    .with_context(|| format!("importing drop {}", d.id))?;
+                added += 1;
+            }
+        }
+        self.store
+            .set_meta(IMPORT_MARKER, &now_secs().to_string())?;
+        Ok(added)
+    }
+
+    /// Make the shelf match `drops` exactly: add/update every tracked drop, remove bridged items
+    /// whose drop is gone. Safe to run on every startup.
+    pub fn reconcile(&self, drops: &DropStore) -> Result<()> {
+        let current = drops.items();
+        let ids: HashSet<&str> = current.iter().map(|d| d.id.as_str()).collect();
+        for (ext, _) in self.store.external_items(DROP_PREFIX) {
+            let drop_id = &ext[DROP_PREFIX.len()..];
+            if !ids.contains(drop_id) {
+                self.remove(drop_id)?;
+            }
+        }
+        for d in &current {
+            self.upsert(d)?;
+        }
+        Ok(())
+    }
+}
+
+impl DropObserver for ShelfBridge {
+    fn placed(&self, item: &DropItem) {
+        if let Err(e) = self.upsert(item) {
+            eprintln!("warning: shelf could not index {}: {e:#}", item.name);
+        }
+    }
+
+    fn promoted(&self, item: &DropItem) {
+        if let Err(e) = self.upsert(item) {
+            eprintln!("warning: shelf could not update {}: {e:#}", item.name);
+        }
+    }
+
+    fn removed(&self, id: &str) {
+        if let Err(e) = self.remove(id) {
+            eprintln!("warning: shelf could not remove drop {id}: {e:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use cloudwind_shelf_core::{ItemStore, Kind, Query, ShelfEvent};
+
+    use super::*;
+
+    const TTL: u64 = 3600;
+
+    struct Env {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        state: PathBuf,
+        recv: PathBuf,
+    }
+
+    fn env() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        Env {
+            state: root.join("state"),
+            recv: root.join("Downloads").join("Cloudwind"),
+            root,
+            _dir: dir,
+        }
+    }
+
+    impl Env {
+        fn tmp(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let p = self.root.join(format!("incoming-{name}"));
+            fs::write(&p, bytes).unwrap();
+            p
+        }
+
+        fn bridge(&self) -> Arc<ShelfBridge> {
+            let store = Arc::new(SqliteStore::open_in_state_dir(&self.state).unwrap());
+            Arc::new(ShelfBridge::new(store, TTL))
+        }
+    }
+
+    #[test]
+    fn place_promote_delete_flow() {
+        let e = env();
+        let drops = DropStore::load(&e.state).unwrap();
+        let bridge = e.bridge();
+        drops.set_observer(bridge.clone());
+        let rx = bridge.store().subscribe();
+
+        let q = drops
+            .place_at(&e.recv, &e.tmp("a", b"img"), "IMG_1.JPG", DropMode::Quick, "direct", None, "ABCD", None, 1000)
+            .unwrap();
+        let item = bridge.item_for_drop(&q.id).expect("placed -> item");
+        assert_eq!(item.lane, Lane::QuickSend);
+        assert_eq!(item.kind, Kind::Image);
+        assert_eq!(item.created_at, 1000);
+        assert_eq!(item.expires_at, Some(1000 + TTL));
+        assert_eq!(item.origin.device, "Phone");
+        assert_eq!(
+            item.payload,
+            Payload::File {
+                path: q.path.clone(),
+                name: "IMG_1.JPG".into(),
+                size: 3,
+                mime: "image/jpeg".into(),
+                sha256: Some("abcd".into()),
+            }
+        );
+        assert_eq!(bridge.drop_id_for(&item.id).as_deref(), Some(q.id.as_str()));
+        assert_eq!(rx.try_iter().next(), Some(ShelfEvent::Added(item.id.clone())));
+
+        // User favorites it on the shelf, then hits Save: permanent, favorite kept, same item.
+        bridge.store().set_favorite(&item.id, true).unwrap();
+        let p = drops.promote_at(&q.id, &e.recv, 1100).unwrap();
+        let after = bridge.item_for_drop(&q.id).unwrap();
+        assert_eq!(after.id, item.id);
+        assert_eq!(after.expires_at, None);
+        assert!(after.favorite);
+        assert_eq!(after.payload.file_name(), Some(p.name.as_str()));
+        assert!(matches!(&after.payload, Payload::File { path, .. } if *path == p.path));
+
+        // Save mode from the start is permanent too; a video and a generic file get their kinds.
+        let s = drops
+            .place_at(&e.recv, &e.tmp("b", b"vid"), "clip.mp4", DropMode::Save, "cloud", None, "", Some("c1"), 1200)
+            .unwrap();
+        let si = bridge.item_for_drop(&s.id).unwrap();
+        assert_eq!((si.kind, si.expires_at), (Kind::Video, None));
+        assert_eq!(si.payload, Payload::File {
+            path: s.path.clone(),
+            name: "clip.mp4".into(),
+            size: 3,
+            mime: "video/mp4".into(),
+            sha256: None,
+        });
+        let f = drops
+            .place_at(&e.recv, &e.tmp("c", b"doc"), "notes.txt", DropMode::Quick, "localsend", None, "ff", None, 1300)
+            .unwrap();
+        let fi = bridge.item_for_drop(&f.id).unwrap();
+        assert_eq!((fi.kind, fi.origin.device.as_str()), (Kind::File, "localsend"));
+
+        // Delete removes the item; the shelf store never touched the receive dir file itself.
+        assert!(drops.delete_quick(&f.id).unwrap());
+        assert!(bridge.item_for_drop(&f.id).is_none());
+        assert_eq!(bridge.store().len(), 2);
+
+        // DropStore expiry removes the item.
+        let g = drops
+            .place_at(&e.recv, &e.tmp("d", b"gone"), "g.png", DropMode::Quick, "direct", None, "aa", None, 2000)
+            .unwrap();
+        assert!(bridge.item_for_drop(&g.id).is_some());
+        assert_eq!(drops.sweep_expired(TTL, 2000 + TTL), 1);
+        assert!(bridge.item_for_drop(&g.id).is_none());
+
+        // Deleting a bridged item from the shelf never deletes the receive-dir file.
+        bridge.store().delete(&si.id).unwrap();
+        assert!(s.path.exists());
+        assert_eq!(
+            bridge.store().list(&Query::All, 10, 0).len(),
+            1,
+            "only the promoted item remains"
+        );
+    }
+
+    #[test]
+    fn same_content_twice_is_two_items() {
+        // DropStore keeps two files, so the shelf keeps two cards (no content dedupe for drops).
+        let e = env();
+        let drops = DropStore::load(&e.state).unwrap();
+        let bridge = e.bridge();
+        drops.set_observer(bridge.clone());
+        let a = drops
+            .place_at(&e.recv, &e.tmp("a", b"x"), "x.png", DropMode::Quick, "direct", None, "same", None, 1)
+            .unwrap();
+        let b = drops
+            .place_at(&e.recv, &e.tmp("b", b"x"), "x.png", DropMode::Quick, "direct", None, "same", None, 1)
+            .unwrap();
+        assert_ne!(
+            bridge.item_for_drop(&a.id).unwrap().id,
+            bridge.item_for_drop(&b.id).unwrap().id
+        );
+        assert_eq!(bridge.store().len(), 2);
+    }
+
+    #[test]
+    fn ttl_change_updates_unsaved_items() {
+        let e = env();
+        let drops = DropStore::load(&e.state).unwrap();
+        let bridge = e.bridge();
+        drops.set_observer(bridge.clone());
+        let q = drops
+            .place_at(&e.recv, &e.tmp("a", b"x"), "a.png", DropMode::Quick, "direct", None, "1", None, 100)
+            .unwrap();
+        let s = drops
+            .place_at(&e.recv, &e.tmp("b", b"y"), "b.png", DropMode::Save, "direct", None, "2", None, 100)
+            .unwrap();
+        assert_eq!(bridge.set_quick_ttl(600).unwrap(), 1);
+        assert_eq!(bridge.item_for_drop(&q.id).unwrap().expires_at, Some(700));
+        assert_eq!(bridge.item_for_drop(&s.id).unwrap().expires_at, None);
+        assert_eq!(bridge.set_quick_ttl(600).unwrap(), 0);
+        // New drops use the new TTL.
+        let q2 = drops
+            .place_at(&e.recv, &e.tmp("c", b"z"), "c.png", DropMode::Quick, "direct", None, "3", None, 200)
+            .unwrap();
+        assert_eq!(bridge.item_for_drop(&q2.id).unwrap().expires_at, Some(800));
+    }
+
+    /// Builds `drops.json` through DropStore's own serialization (no observer), like an install
+    /// that ran before the shelf existed.
+    fn legacy_install(e: &Env) -> Vec<DropItem> {
+        let drops = DropStore::load(&e.state).unwrap();
+        let q = drops
+            .place_at(&e.recv, &e.tmp("q", b"quick"), "receipt.jpg", DropMode::Quick, "cloud", Some(1_700_000_000), "AA11", Some("cloud-7"), 5000)
+            .unwrap();
+        let s = drops
+            .place_at(&e.recv, &e.tmp("s", b"saved"), "report.pdf", DropMode::Save, "direct", None, "bb22", None, 4000)
+            .unwrap();
+        let p = drops
+            .place_at(&e.recv, &e.tmp("p", b"promo"), "song.mp4", DropMode::Quick, "direct", None, "cc33", None, 3000)
+            .unwrap();
+        let p = drops.promote_at(&p.id, &e.recv, 3500).unwrap();
+        let gone = drops
+            .place_at(&e.recv, &e.tmp("g", b"gone"), "gone.png", DropMode::Quick, "direct", None, "dd44", None, 2000)
+            .unwrap();
+        fs::remove_file(&gone.path).unwrap();
+        vec![q, s, p]
+    }
+
+    #[test]
+    fn imports_real_drops_json_once() {
+        let e = env();
+        let expected = legacy_install(&e);
+        let json = fs::read_to_string(e.state.join("drops.json")).unwrap();
+        // The fixture really is DropStore's format (pretty JSON with saved_at / cloud_id).
+        assert!(json.contains("\"cloud_id\": \"cloud-7\"") && json.contains("\"saved_at\": 3500"));
+
+        let bridge = e.bridge();
+        assert_eq!(bridge.import_drops_json(&e.state).unwrap(), 3, "missing file skipped");
+        assert!(bridge.store().meta(IMPORT_MARKER).is_some());
+        let [q, s, p] = &expected[..] else { unreachable!() };
+        let qi = bridge.item_for_drop(&q.id).unwrap();
+        assert_eq!((qi.kind, qi.created_at, qi.expires_at), (Kind::Image, 5000, Some(5000 + TTL)));
+        assert_eq!(bridge.item_for_drop(&s.id).unwrap().expires_at, None);
+        let pi = bridge.item_for_drop(&p.id).unwrap();
+        assert_eq!((pi.kind, pi.expires_at, pi.created_at), (Kind::Video, None, 3000));
+        // Newest first, like the dashboard.
+        let names: Vec<_> = bridge
+            .store()
+            .list(&Query::Lane(Lane::QuickSend), 10, 0)
+            .into_iter()
+            .map(|i| i.payload.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["receipt.jpg", "report.pdf", "song.mp4"]);
+
+        // Second run (even after the store was reopened) is a no-op.
+        drop(bridge);
+        let bridge = e.bridge();
+        assert_eq!(bridge.import_drops_json(&e.state).unwrap(), 0);
+        assert_eq!(bridge.store().len(), 3);
+    }
+
+    #[test]
+    fn import_handles_static_fixture_and_missing_manifest() {
+        let e = env();
+        fs::create_dir_all(&e.state).unwrap();
+        let file = e.recv.join("Temp").join("a.png");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"x").unwrap();
+        // Hand-written manifest in the format drops.json had at v0.1.1 (minimal fields).
+        let fixture = format!(
+            r#"[
+  {{ "id": "d1", "name": "a.png", "path": {path}, "size": 1, "sha256": "ab",
+     "mode": "quick", "source": "direct", "received_at": 10 }},
+  {{ "id": "d2", "name": "missing.png", "path": "/definitely/not/here.png", "size": 1,
+     "sha256": "cd", "mode": "save", "source": "cloud", "received_at": 9, "saved_at": 9,
+     "cloud_id": "c" }}
+]"#,
+            path = serde_json::to_string(&file).unwrap()
+        );
+        fs::write(e.state.join("drops.json"), fixture).unwrap();
+        let bridge = e.bridge();
+        assert_eq!(bridge.import_drops_json(&e.state).unwrap(), 1);
+        assert_eq!(bridge.item_for_drop("d1").unwrap().expires_at, Some(10 + TTL));
+
+        let e2 = env();
+        let b2 = e2.bridge();
+        assert_eq!(b2.import_drops_json(&e2.state).unwrap(), 0);
+        assert!(b2.store().meta(IMPORT_MARKER).is_some());
+    }
+
+    #[test]
+    fn reconcile_repairs_drift() {
+        let e = env();
+        let drops = DropStore::load(&e.state).unwrap();
+        let bridge = e.bridge();
+        drops.set_observer(bridge.clone());
+        let keep = drops
+            .place_at(&e.recv, &e.tmp("a", b"a"), "a.png", DropMode::Quick, "direct", None, "1", None, 1)
+            .unwrap();
+        let stale = drops
+            .place_at(&e.recv, &e.tmp("b", b"b"), "b.png", DropMode::Quick, "direct", None, "2", None, 1)
+            .unwrap();
+        // Changes the observer missed (e.g. a crash between the two writes).
+        drops.clear_observer();
+        let missed = drops
+            .place_at(&e.recv, &e.tmp("c", b"c"), "c.png", DropMode::Quick, "direct", None, "3", None, 2)
+            .unwrap();
+        drops.delete_quick(&stale.id).unwrap();
+        let promoted = drops.promote_at(&keep.id, &e.recv, 3).unwrap();
+
+        bridge.reconcile(&drops).unwrap();
+        assert!(bridge.item_for_drop(&missed.id).is_some());
+        assert!(bridge.item_for_drop(&stale.id).is_none());
+        let k = bridge.item_for_drop(&keep.id).unwrap();
+        assert_eq!(k.expires_at, None);
+        assert!(matches!(&k.payload, Payload::File { path, .. } if *path == promoted.path));
+
+        // A second reconcile changes nothing and emits nothing.
+        let rx = bridge.store().subscribe();
+        bridge.reconcile(&drops).unwrap();
+        assert!(rx.try_iter().next().is_none());
+        assert_eq!(bridge.store().len(), 2);
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(mime_for_name("A.JPEG"), "image/jpeg");
+        assert_eq!(mime_for_name("noext"), "application/octet-stream");
+        assert_eq!(origin_for("cloud").device, "Phone");
+        assert_eq!(external_id("x"), "drop:x");
+    }
+}

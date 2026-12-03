@@ -25,6 +25,8 @@ mod store;
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 pub use api::{
     Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
