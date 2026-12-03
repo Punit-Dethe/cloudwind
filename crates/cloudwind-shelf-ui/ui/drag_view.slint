@@ -133,6 +133,7 @@ component DropTargetSlot inherits Rectangle {
 component DeviceChip inherits Rectangle {
     in property <DeviceChipData> device;
     callback clicked(id: string);
+    callback drag-hovered(id: string);
 
     height: 24px;
     border-radius: 8px;
@@ -148,6 +149,9 @@ component DeviceChip inherits Rectangle {
         enabled: device.online;
         mouse-cursor: device.online ? pointer : default;
         clicked => { root.clicked(device.id); }
+        changed has-hover => {
+            if self.has-hover && device.online { root.drag-hovered(device.id); }
+        }
     }
 
     HorizontalLayout {
@@ -194,6 +198,7 @@ export component DragModeView inherits VerticalLayout {
     in property <[CategoryOption]> categories;
     in property <[DeviceChipData]> devices;
     in property <bool> has-online-device: false;
+    in property <bool> localsend-enabled: true;
     in property <string> selected-device-alias: "";
     in property <string> hovered-drop-target: "";
     in property <SendStatusData> send-status;
@@ -204,6 +209,37 @@ export component DragModeView inherits VerticalLayout {
     callback drop-on-quick-send();
     callback dismiss-send-status();
     callback cancel-drag-mode();
+
+    // Native OLE drop hit-testing (window coordinates, logical px).
+    // Slots are 124px wide with 10px spacing (134px stride), History first.
+    public function target-at(x: length, y: length) -> string {
+        if x >= quick-box.absolute-position.x && x < quick-box.absolute-position.x + quick-box.width
+            && y >= quick-box.absolute-position.y && y < quick-box.absolute-position.y + quick-box.height {
+            return "quick-send";
+        }
+        let slot-x = x - cat-flick.absolute-position.x - cat-flick.content-x;
+        if x < cat-flick.absolute-position.x || x >= cat-flick.absolute-position.x + cat-flick.width
+            || y < cat-flick.absolute-position.y || y >= cat-flick.absolute-position.y + 116px
+            || slot-x < 0px || mod(slot-x / 1px, 134) >= 124 {
+            return "";
+        }
+        let index = floor(slot-x / 134px);
+        if index == 0 { return "history"; }
+        return index <= root.categories.length ? root.categories[index - 1].id : "";
+    }
+
+    // Auto-scroll the category strip while an OLE drag hovers near its edges.
+    public function scroll-targets(x: length, y: length) {
+        let left = cat-flick.absolute-position.x;
+        if y < cat-flick.absolute-position.y || y >= cat-flick.absolute-position.y + cat-flick.height {
+            return;
+        }
+        if x >= left && x < left + 24px {
+            cat-flick.content-x = min(0px, cat-flick.content-x + 10px);
+        } else if x >= left + cat-flick.width - 24px && x < left + cat-flick.width {
+            cat-flick.content-x = max(cat-flick.width - cat-flick.content-width, cat-flick.content-x - 10px);
+        }
+    }
 
     padding: 12px;
     spacing: 8px;
@@ -325,7 +361,7 @@ export component DragModeView inherits VerticalLayout {
         spacing: 14px;
         vertical-stretch: 1;
 
-        // Left: horizontally scrollable category drop slots clipped cleanly with edge fades
+        // Left: horizontally scrollable category drop slots (History first), clipped with edge fades
         Rectangle {
             horizontal-stretch: 1;
             height: 116px;
@@ -400,7 +436,7 @@ export component DragModeView inherits VerticalLayout {
         }
 
         // Right: fixed Quick Send drop box
-        Rectangle {
+        quick-box := Rectangle {
             width: 274px;
             height: 116px;
             border-radius: 13px;
@@ -608,6 +644,9 @@ export component DragModeView inherits VerticalLayout {
                     for dev in root.devices : DeviceChip {
                         device: dev;
                         clicked(id) => { root.select-device(id); }
+                        drag-hovered(id) => {
+                            if root.hovered-drop-target == "quick-send" { root.select-device(id); }
+                        }
                     }
                 }
 
@@ -668,7 +707,7 @@ export component DragModeView inherits VerticalLayout {
                             padding-right: 7px;
                             alignment: center;
                             Text {
-                                text: "Offline";
+                                text: root.localsend-enabled ? "Offline" : "Disabled";
                                 color: Theme.red;
                                 font-family: Theme.font-sans;
                                 font-size: 9.5px;
@@ -680,7 +719,9 @@ export component DragModeView inherits VerticalLayout {
                 }
 
                 Text {
-                    text: "No devices reachable on your network. Open Cloudwind or LocalSend on your phone to send.";
+                    text: root.localsend-enabled
+                        ? "No devices reachable on your network. Open Cloudwind or LocalSend on your phone to send."
+                        : "Turn on LocalSend in Shelf settings";
                     color: Theme.ink-2;
                     font-family: Theme.font-sans;
                     font-size: 10.5px;

@@ -839,6 +839,7 @@ dependencies = [
  "cloudwind-localsend",
  "cloudwind-platform",
  "cloudwind-shelf-core",
+ "cloudwind-shelf-ui",
  "if-addrs",
  "qrcode",
  "rcgen",

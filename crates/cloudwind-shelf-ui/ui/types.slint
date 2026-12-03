@@ -25,6 +25,7 @@ export struct CardData {
     id: string,
     kind: CardKind,
     is-quick-send: bool,
+    can-save: bool,
     title: string,
     subtitle: string,
     body-text: string,
@@ -80,4 +81,6 @@ export struct SendStatusData {
     detail: string,
     is-error: bool,
     is-done: bool,
+    finished: bool,
+    needs-pin: bool,
 }

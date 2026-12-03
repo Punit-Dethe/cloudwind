@@ -12,18 +12,18 @@ use std::{
 
 use anyhow::Result;
 use cloudwind_localsend::ReceiverConfig;
-use cloudwind_shelf_core::{sqlite::SqliteStore, Lane, ShelfApi, ShelfEvent};
+use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, Lane, ShelfApi, ShelfEvent};
 
 use crate::{
     drops::DropStore, localsend_glue, runtime::Runtime, shelf_api::AgentShelfApi,
     shelf_bridge::ShelfBridge,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ShowReason {
     #[cfg(windows)]
     Hotkey,
-    Arrival,
+    Arrival(ItemId),
 }
 
 /// These calls may come from the registration thread or the tray. Implementations should
@@ -100,6 +100,7 @@ impl ShelfRuntime {
         let worker_rt = runtime.clone();
         let worker_drops = drops.clone();
         let worker_ui = ui.clone();
+        let worker_api = api.clone();
         let config = ReceiverConfig::new(
             state_dir.join("localsend-identity.pem"),
             state_dir.join("localsend-staging"),
@@ -114,26 +115,20 @@ impl ShelfRuntime {
                 let _services = services;
                 let mut receiving = false;
                 let mut receiver = None;
+                let mut peers = None;
+                let mut trusted_devices = Vec::new();
                 let mut was_enabled = worker_rt.with_shelf_settings(|s| s.enabled);
-                #[cfg(windows)]
-                let mut inputs = windows::NativeInputs::default();
                 while !worker_stop.load(Ordering::Relaxed) && !worker_rt.is_shutdown() {
                     let enabled = worker_rt.with_shelf_settings(|s| s.enabled);
                     if was_enabled && !enabled {
                         worker_ui.hide();
                     }
                     was_enabled = enabled;
-                    #[cfg(windows)]
-                    {
-                        inputs.refresh(&worker_rt, &worker_ui);
-                        windows::pump_messages();
-                    }
-
                     let receive = worker_rt.localsend_enabled();
                     if receiving != receive {
                         receiving = receive;
-                        receiver = if receive {
-                            match localsend_glue::start(
+                        if receive {
+                            receiver = match localsend_glue::start(
                                 config.clone(),
                                 worker_rt.clone(),
                                 worker_drops.clone(),
@@ -146,10 +141,28 @@ impl ShelfRuntime {
                                     ));
                                     None
                                 }
-                            }
+                            };
+                            let sender =
+                                receiver.as_ref().map(cloudwind_localsend::Receiver::sender);
+                            peers = sender.as_ref().map(cloudwind_localsend::Sender::subscribe);
+                            worker_api.set_sender(sender);
                         } else {
-                            None
-                        };
+                            peers = None;
+                            worker_api.set_sender(None);
+                            drop(receiver.take());
+                        }
+                    }
+
+                    let trust_changed = worker_rt.with_shelf_settings(|s| {
+                        if trusted_devices == s.trusted_devices {
+                            return false;
+                        }
+                        trusted_devices.clone_from(&s.trusted_devices);
+                        true
+                    });
+                    let peers_changed = peers.as_ref().is_some_and(|rx| rx.try_iter().count() > 0);
+                    if trust_changed || peers_changed {
+                        worker_api.notify_devices();
                     }
 
                     if let Ok(ShelfEvent::Added(id)) =
@@ -161,17 +174,16 @@ impl ShelfRuntime {
                                 .is_some_and(|item| item.lane == Lane::QuickSend)
                             && !arrival_suppressed()
                         {
-                            worker_ui.show(ShowReason::Arrival);
+                            worker_ui.show(ShowReason::Arrival(id));
                         }
                     }
                 }
+                worker_api.set_sender(None);
                 drop(receiver);
                 worker_rt.localsend_prompts.clear();
             })
             .inspect_err(|_| drops.clear_observer())?;
         let _ = runtime.shelf_bridge.set(bridge);
-        #[cfg(windows)]
-        let _ = runtime.shelf_ui.set(ui);
         Ok(Self {
             api,
             stop,
@@ -195,6 +207,8 @@ impl Drop for ShelfRuntime {
 
 #[cfg(windows)]
 use windows::arrival_suppressed;
+#[cfg(windows)]
+pub(crate) use windows::NativeInputs;
 
 #[cfg(not(windows))]
 fn arrival_suppressed() -> bool {
@@ -203,7 +217,7 @@ fn arrival_suppressed() -> bool {
 
 #[cfg(windows)]
 mod windows {
-    use std::{ptr::null_mut, sync::Arc};
+    use std::sync::Arc;
 
     use cloudwind_platform::{create_hot_zone, register_global_hotkey, Edge, HotZone, HotkeyGuard};
     use cloudwind_shelf_core::ShelfEdge;
@@ -216,8 +230,8 @@ mod windows {
         UI::{
             Shell::{SHQueryUserNotificationState, QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN},
             WindowsAndMessaging::{
-                DispatchMessageW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
-                GetWindowRect, IsIconic, IsZoomed, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+                GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect, IsIconic,
+                IsZoomed,
             },
         },
     };
@@ -225,7 +239,7 @@ mod windows {
     use super::{Runtime, ShelfUiHandle, ShowReason};
 
     #[derive(Default)]
-    pub(super) struct NativeInputs {
+    pub(crate) struct NativeInputs {
         hotkey_spec: Option<String>,
         hotkey: Option<HotkeyGuard>,
         hot_zone_edge: Option<ShelfEdge>,
@@ -233,7 +247,7 @@ mod windows {
     }
 
     impl NativeInputs {
-        pub(super) fn refresh(&mut self, runtime: &Arc<Runtime>, ui: &Arc<dyn ShelfUiHandle>) {
+        pub(crate) fn refresh(&mut self, runtime: &Arc<Runtime>, ui: &Arc<dyn ShelfUiHandle>) {
             let (hotkey_change, edge) = runtime.with_shelf_settings(|s| {
                 let hotkey = s.enabled.then_some(s.hotkey.as_str());
                 let hotkey_change =
@@ -289,16 +303,6 @@ mod windows {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    pub(super) fn pump_messages() {
-        unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
             }
         }
     }

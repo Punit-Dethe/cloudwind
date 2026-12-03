@@ -15,6 +15,8 @@ mod shelf_bridge;
 mod shelf_runtime;
 #[cfg(feature = "shelf")]
 mod shelf_services;
+#[cfg(all(windows, feature = "shelf"))]
+mod shelf_ui;
 mod state;
 mod sync;
 mod tray;
@@ -416,10 +418,22 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     ));
     rt.record_info(format!("Listening on port {}", addr.port()));
 
+    #[cfg(all(windows, feature = "shelf"))]
+    let use_shelf_ui = !opts.no_tray && match shelf_ui::select_backend() {
+        Ok(()) => true,
+        Err(err) => {
+            rt.record_error(format!("Shelf window backend unavailable: {err:#}"));
+            false
+        }
+    };
+
     #[cfg(feature = "shelf")]
     let shelf = {
         rt.load_shelf_settings(cfg.shelf);
-        let ui = Arc::new(shelf_runtime::LogShelfUi::new(&rt));
+        let ui: Arc<dyn shelf_runtime::ShelfUiHandle> = Arc::new(shelf_runtime::LogShelfUi::new(&rt));
+        #[cfg(all(windows, feature = "shelf"))]
+        let ui: Arc<dyn shelf_runtime::ShelfUiHandle> =
+            if use_shelf_ui { Arc::new(shelf_ui::SlintShelfUi) } else { ui };
         match shelf_runtime::ShelfRuntime::start(&state_dir, rt.clone(), drop_store.clone(), ui) {
             Ok(shelf) => Some(shelf),
             Err(err) => {
@@ -428,6 +442,10 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             }
         }
     };
+    #[cfg(all(windows, feature = "shelf"))]
+    let desktop_shelf = shelf.as_ref().filter(|_| use_shelf_ui).map(|shelf| {
+        shelf_ui::DesktopShelf::install(rt.clone(), shelf.api())
+    });
 
     let receiver = Arc::new(
         lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
@@ -573,6 +591,8 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         eprintln!("warning: system tray unavailable ({e:#}); continuing without tray");
         let _ = sync_handle.join();
     } else {
+        #[cfg(all(windows, feature = "shelf"))]
+        drop(desktop_shelf);
         rt.request_shutdown();
         lan_server.unblock();
         if let Some(srv) = &ui_server {
@@ -585,12 +605,19 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
 
 /// Entry point for the windowless desktop launcher (`cloudwind-app.exe`).
 pub fn run_desktop_app() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--uninstall") {
-        return install::uninstall();
+    let mut args = std::env::args_os().skip(1);
+    let mut open = false;
+    let mut config = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--uninstall") => return install::uninstall(),
+            Some("--open") => open = true,
+            Some("--config") => config = Some(PathBuf::from(args.next().context("--config requires a path")?)),
+            _ => {}
+        }
     }
-    let open = args.iter().any(|a| a == "--open");
-    let path = default_config_path()?;
+    let custom_config = config.is_some();
+    let path = config.map_or_else(default_config_path, Ok)?;
     let (cfg, key) = load(&path)?;
     daemon(
         cfg,
@@ -605,7 +632,7 @@ pub fn run_desktop_app() -> Result<()> {
             no_ui: false,
             no_tray: false,
             open,
-            enforce_single_instance: true,
+            enforce_single_instance: !custom_config,
         },
     )
 }

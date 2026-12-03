@@ -1,6 +1,6 @@
 // Cloudwind Shelf main window (WP-E).
 
-import { Palette } from "std-widgets.slint";
+import { Button, LineEdit, Palette } from "std-widgets.slint";
 import {
     ShelfTheme,
     UiShelfMode,
@@ -129,11 +129,17 @@ export component ShelfWindow inherits Window {
     min-width: 680px;
     min-height: 204px;
     background: transparent;
+    no-frame: root.native-host;
+    always-on-top: root.native-host;
 
     // Mode & top-level overlays
     in-out property <UiShelfMode> mode: UiShelfMode.normal;
     in-out property <bool> show-about: false;
     in property <string> app-version: "0.1.1";
+    in property <bool> native-host: false;
+    in property <bool> keyboard-active: false;
+    in property <string> arriving-item: "";
+    in property <bool> arrival-pending: false;
 
     // Search & tabs
     in-out property <string> search-query: "";
@@ -169,6 +175,7 @@ export component ShelfWindow inherits Window {
     // Devices & Send status (shared by normal-mode send action & drag-mode Quick Send box)
     in property <[DeviceChipData]> devices;
     in property <bool> has-online-device: false;
+    in property <bool> localsend-enabled: true;
     in property <string> selected-device-alias: "";
     in property <SendStatusData> send-status;
     in-out property <string> hovered-drop-target: "";
@@ -192,6 +199,7 @@ export component ShelfWindow inherits Window {
     callback card-copy(id: string);
     callback card-favorite(id: string);
     callback card-delete(id: string);
+    callback card-save(id: string);
     callback card-move-to-category(item-id: string, category-id: string);
     callback card-send(id: string);
     callback card-drag-started(id: string);
@@ -203,15 +211,39 @@ export component ShelfWindow inherits Window {
     callback key-enter();
     callback key-delete();
     callback request-close();
+    callback request-text-focus();
+    callback item-picked();
     callback drop-on-history();
     callback drop-on-category(category-id: string);
     callback select-device(device-id: string);
     callback drop-on-quick-send();
     callback dismiss-send-status();
+    callback submit-pin(pin: string);
     callback store-refresh();
 
     public function sync-palette() {
         Palette.color-scheme = Theme.is-light ? ColorScheme.light : ColorScheme.dark;
+    }
+
+    public function focus-search() {
+        if root.mode == UiShelfMode.normal && !root.show-about && !root.send-status.needs-pin {
+            search-input.focus();
+        }
+    }
+
+    public function focus-cards() {
+        key-scope.focus();
+    }
+
+    public function drop-target-at(x: length, y: length) -> string {
+        if root.mode != UiShelfMode.drag || root.send-status.needs-pin {
+            return "";
+        }
+        return drag-view.target-at(x, y);
+    }
+
+    public function scroll-drop-targets(x: length, y: length) {
+        if root.mode == UiShelfMode.drag { drag-view.scroll-targets(x, y); }
     }
 
     public function reset-scroll() {
@@ -290,7 +322,7 @@ export component ShelfWindow inherits Window {
             }
 
             if (ev.modifiers.control || ev.modifiers.meta) && (ev.text == "f" || ev.text == "F") {
-                search-input.focus();
+                root.focus-search();
                 return accept;
             }
 
@@ -425,6 +457,14 @@ export component ShelfWindow inherits Window {
                                     height: 12px;
                                     icon-color: Theme.ink-2;
                                 }
+                            }
+                        }
+
+                        if root.native-host && !root.keyboard-active : TouchArea {
+                            mouse-cursor: text;
+                            clicked => {
+                                root.request-text-focus();
+                                root.focus-search();
                             }
                         }
                     }
@@ -576,6 +616,12 @@ export component ShelfWindow inherits Window {
                                 font-size: 10.5px;
                                 vertical-alignment: center;
                             }
+
+                            Button {
+                                height: 24px;
+                                text: root.send-status.finished ? "Dismiss" : "Cancel";
+                                clicked => { root.dismiss-send-status(); }
+                            }
                         }
                     }
 
@@ -694,6 +740,7 @@ export component ShelfWindow inherits Window {
                             clicked => {
                                 root.adding-category = true;
                                 root.new-category-name = "";
+                                root.request-text-focus();
                                 new-cat-input.focus();
                             }
 
@@ -890,7 +937,9 @@ export component ShelfWindow inherits Window {
 
                         for card in root.visible-cards : ShelfCard {
                             x: root.list-pad + card.model-index * root.card-stride;
-                            y: max(0px, (parent.height - self.height) / 2);
+                            y: max(0px, (parent.height - self.height) / 2) + (root.arrival-pending && root.arriving-item == card.id ? 11px : 0px);
+                            opacity: root.arrival-pending && root.arriving-item == card.id ? 0 : 1;
+                            animate y, opacity { duration: Theme.anim-med; easing: ease-out; }
                             data: card;
                             force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
                             multi-select-active: root.selected-count > 1;
@@ -911,6 +960,9 @@ export component ShelfWindow inherits Window {
                             }
                             delete-clicked(id) => {
                                 root.card-delete(id);
+                            }
+                            save-clicked(id) => {
+                                root.card-save(id);
                             }
                             move-clicked(id, anchor-x) => {
                                 root.open-category-menu(id, card.category-id, anchor-x);
@@ -960,23 +1012,72 @@ export component ShelfWindow inherits Window {
             }
 
             // Drag mode layout
-            if !root.show-about && root.mode == UiShelfMode.drag : DragModeView {
+            drag-view := DragModeView {
+                visible: !root.show-about && root.mode == UiShelfMode.drag;
                 width: 100%;
                 height: 100%;
                 history-count: root.history-count;
                 categories: root.categories;
                 devices: root.devices;
                 has-online-device: root.has-online-device;
+                localsend-enabled: root.localsend-enabled;
                 selected-device-alias: root.selected-device-alias;
                 hovered-drop-target: root.hovered-drop-target;
                 send-status: root.send-status;
 
-                drop-on-history => { root.drop-on-history(); }
-                drop-on-category(cid) => { root.drop-on-category(cid); }
+                drop-on-history => { if !root.native-host { root.drop-on-history(); } }
+                drop-on-category(cid) => { if !root.native-host { root.drop-on-category(cid); } }
                 select-device(did) => { root.select-device(did); }
-                drop-on-quick-send => { root.drop-on-quick-send(); }
+                drop-on-quick-send => { if !root.native-host { root.drop-on-quick-send(); } }
                 dismiss-send-status => { root.dismiss-send-status(); }
-                cancel-drag-mode => { root.mode = UiShelfMode.normal; }
+                cancel-drag-mode => {
+                    if root.native-host { root.request-close(); }
+                    else { root.mode = UiShelfMode.normal; }
+                }
+            }
+
+            if root.send-status.needs-pin : Rectangle {
+                background: Theme.panel-bg;
+                width: 100%;
+                height: 100%;
+                TouchArea {}
+                VerticalLayout {
+                    width: min(parent.width - 32px, 380px);
+                    x: (parent.width - self.width) / 2;
+                    alignment: center;
+                    spacing: 10px;
+                    Text {
+                        text: root.send-status.state-label;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        height: 32px;
+                        pin := LineEdit {
+                            height: 100%;
+                            placeholder-text: "Receiver PIN";
+                            input-type: password;
+                            accepted => { root.submit-pin(self.text); self.text = ""; }
+                        }
+                        if root.native-host && !root.keyboard-active : TouchArea {
+                            mouse-cursor: text;
+                            clicked => { root.request-text-focus(); pin.focus(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button {
+                            text: "Cancel transfer";
+                            clicked => { root.dismiss-send-status(); }
+                        }
+                        Button {
+                            text: "Send PIN";
+                            enabled: pin.text != "";
+                            clicked => { root.submit-pin(pin.text); pin.text = ""; }
+                        }
+                    }
+                }
             }
 
             // Move-to-category popup overlay
