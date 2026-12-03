@@ -4,12 +4,9 @@
 // Some guard types are still stubs.
 #![allow(dead_code)]
 
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
-use crate::{
-    ClipboardSnapshot, DragOutcome, DragPayload, DropSink, Edge, Image, PlatformError, Result,
-    ShelfWindowHandle,
-};
+use crate::{ClipboardSnapshot, Image, PlatformError, Result, ShelfWindowHandle};
 use windows_sys::Win32::Foundation::{GetLastError, HWND};
 
 mod hotkey;
@@ -20,8 +17,15 @@ pub(crate) use hotkey::{register_global_hotkey, HotkeyGuardInner};
 pub(crate) use monitor::place_top_center;
 pub(crate) use window::{apply_shelf_window_style, foreground_app};
 
-pub(crate) struct DropGuardInner;
-pub(crate) struct HotZoneInner;
+mod drag_out;
+mod drop_target;
+mod hot_zone;
+mod ole;
+
+pub(crate) use drag_out::start_drag;
+pub(crate) use drop_target::{register_drop_target, DropGuardInner};
+pub(crate) use hot_zone::{create_hot_zone, HotZoneInner};
+
 pub(crate) struct ClipGuardInner;
 
 fn todo<T>(what: &'static str) -> Result<T> {
@@ -41,28 +45,7 @@ fn last_error(op: &'static str) -> PlatformError {
     }
 }
 
-pub(crate) fn start_drag(
-    _h: &ShelfWindowHandle,
-    _p: DragPayload,
-    _preview: Option<Image>,
-) -> Result<DragOutcome> {
-    todo("start_drag (WP-S1b)")
-}
-
-pub(crate) fn register_drop_target(
-    _h: &ShelfWindowHandle,
-    _sink: Arc<dyn DropSink>,
-) -> Result<DropGuardInner> {
-    todo("register_drop_target (WP-S1c)")
-}
-
-pub(crate) fn create_hot_zone(
-    _edge: Edge,
-    _thickness_px: u32,
-    _cb: Box<dyn Fn() + Send>,
-) -> Result<HotZoneInner> {
-    todo("create_hot_zone (WP-S1c)")
-}
+// (drag, drop target and hot zone live in their own modules)
 
 pub(crate) fn shell_thumbnail(_path: &Path, _max: u32) -> Result<Image> {
     todo("shell_thumbnail (WP-G)")
