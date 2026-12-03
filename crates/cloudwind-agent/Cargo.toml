@@ -20,7 +20,7 @@ path = "src/bin/cloudwind-app.rs"
 [features]
 default = []
 # The floating shelf (docs/SHELF_PLAN.md). Not on by default yet; WP-M wires it into daemon().
-shelf = ["dep:cloudwind-shelf-core", "dep:cloudwind-shelf-ui", "dep:cloudwind-platform"]
+shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "dep:cloudwind-shelf-ui", "dep:cloudwind-platform"]
 
 [dependencies]
 cloudwind-core = { path = "../cloudwind-core" }

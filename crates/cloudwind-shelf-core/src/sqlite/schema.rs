@@ -1,0 +1,151 @@
+//! Schema and migrations for [`super::SqliteStore`]. The schema version lives in SQLite's
+//! `PRAGMA user_version`; each step runs in its own transaction, so a crash mid-migration leaves
+//! the database at the previous version.
+
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+/// The schema version this build writes. Databases with a higher version are refused (a newer
+/// Cloudwind created them), lower versions are migrated step by step.
+pub const SCHEMA_VERSION: i32 = 2;
+
+/// `meta` key: `"1"` when the FTS5 index exists, `"0"` when this SQLite lacks FTS5 (search then
+/// uses the `instr()` fallback).
+pub(crate) const META_FTS: &str = "fts5";
+/// `meta` key: next item sequence number (ids are never reused).
+pub(crate) const META_NEXT_SEQ: &str = "next_seq";
+
+/// v1: items, categories, meta. Timestamps are Unix seconds stored as the bit pattern of the
+/// `u64` (`as i64`), so every `u64` round-trips; ordering in SQL is only meaningful below 2^63.
+const V1: &str = "
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE categories (
+    id       TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+CREATE TABLE items (
+    seq             INTEGER PRIMARY KEY,
+    id              TEXT NOT NULL UNIQUE,
+    kind            TEXT NOT NULL,
+    lane            TEXT NOT NULL,
+    ptype           TEXT NOT NULL,          -- file | text | url | hex
+    text            TEXT,                   -- text / url / hex payloads
+    file_path       TEXT,
+    file_name       TEXT,
+    file_size       INTEGER,
+    mime            TEXT,
+    sha256          TEXT,
+    origin_device   TEXT NOT NULL,
+    app_name        TEXT,
+    app_icon        BLOB,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER,
+    favorite        INTEGER NOT NULL DEFAULT 0,
+    category        TEXT REFERENCES categories(id),
+    thumb           TEXT,
+    link_present    INTEGER NOT NULL DEFAULT 0,
+    link_title      TEXT,
+    link_image      TEXT,
+    link_fetched_at INTEGER,
+    dedupe_key      TEXT,
+    search_body     TEXT NOT NULL DEFAULT ''  -- lowercased searchable text, fields joined by U+001F
+);
+CREATE INDEX items_newest   ON items(created_at DESC, id DESC);
+CREATE INDEX items_lane     ON items(lane);
+CREATE INDEX items_category ON items(category);
+CREATE INDEX items_dedupe   ON items(dedupe_key) WHERE dedupe_key IS NOT NULL;
+";
+
+/// v2: link to an outside record (the DropStore bridge uses `drop:<id>`).
+const V2: &str = "
+ALTER TABLE items ADD COLUMN external_id TEXT;
+CREATE UNIQUE INDEX items_external ON items(external_id) WHERE external_id IS NOT NULL;
+";
+
+/// v2 (optional part): FTS5 trigram index over `search_body`, kept in sync by triggers. Trigram
+/// matching is case-insensitive substring matching, i.e. the same semantics as `Query::matches`
+/// for needles of 3+ characters.
+const V2_FTS: &str = "
+CREATE VIRTUAL TABLE items_fts USING fts5(
+    search_body, content='items', content_rowid='seq', tokenize='trigram'
+);
+CREATE TRIGGER items_fts_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, search_body) VALUES (new.seq, new.search_body);
+END;
+CREATE TRIGGER items_fts_ad AFTER DELETE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, search_body) VALUES ('delete', old.seq, old.search_body);
+END;
+CREATE TRIGGER items_fts_au AFTER UPDATE OF search_body ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, search_body) VALUES ('delete', old.seq, old.search_body);
+    INSERT INTO items_fts(rowid, search_body) VALUES (new.seq, new.search_body);
+END;
+INSERT INTO items_fts(items_fts) VALUES ('rebuild');
+";
+
+pub(crate) fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0))
+}
+
+/// Migrate to [`SCHEMA_VERSION`]. Returns whether the FTS5 index is available.
+pub(crate) fn migrate(conn: &mut Connection) -> anyhow::Result<bool> {
+    migrate_to(conn, SCHEMA_VERSION)?;
+    Ok(fts_enabled(conn)?)
+}
+
+/// Migrate up to `target` (tests use this to build old-version databases).
+pub(crate) fn migrate_to(conn: &mut Connection, target: i32) -> anyhow::Result<()> {
+    let current = user_version(conn)?;
+    if current > SCHEMA_VERSION {
+        anyhow::bail!(
+            "shelf database schema version {current} is newer than this Cloudwind supports \
+             ({SCHEMA_VERSION}); update Cloudwind"
+        );
+    }
+    for step in (current + 1)..=target {
+        let tx = conn.transaction()?;
+        apply(step, &tx)?;
+        tx.pragma_update(None, "user_version", step)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn apply(step: i32, tx: &Transaction<'_>) -> anyhow::Result<()> {
+    match step {
+        1 => tx.execute_batch(V1)?,
+        2 => {
+            tx.execute_batch(V2)?;
+            // FTS5 is optional: if this SQLite was built without it, fall back to instr().
+            tx.execute_batch("SAVEPOINT shelf_fts")?;
+            let fts = tx.execute_batch(V2_FTS).is_ok();
+            if !fts {
+                tx.execute_batch("ROLLBACK TO shelf_fts")?;
+            }
+            tx.execute_batch("RELEASE shelf_fts")?;
+            set_meta(tx, META_FTS, if fts { "1" } else { "0" })?;
+        }
+        _ => anyhow::bail!("unknown shelf schema step {step}"),
+    }
+    Ok(())
+}
+
+pub(crate) fn fts_enabled(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(get_meta(conn, META_FTS)?.as_deref() == Some("1"))
+}
+
+pub(crate) fn get_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()
+}
+
+pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}

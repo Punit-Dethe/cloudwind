@@ -8,7 +8,7 @@
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -117,9 +117,33 @@ fn is_inside_temp_dir(path: &Path) -> bool {
         .is_some_and(|n| n == TEMP_SUBDIR)
 }
 
+/// Notified after `DropStore` changes its index (SHELF_PLAN 4.3). The shelf bridge
+/// (`shelf_bridge.rs`, `shelf` feature) implements this to mirror drops into `shelf.db`.
+///
+/// Calls happen **after** the store's lock is released and only after the change was applied, so
+/// an observer may call back into the `DropStore`. Observers must not panic; errors are theirs to
+/// log.
+pub trait DropObserver: Send + Sync {
+    /// A new file was placed (Save or Quick).
+    fn placed(&self, item: &DropItem);
+    /// A Quick Send file was promoted to Save (new path and name, `mode == Save`).
+    fn promoted(&self, item: &DropItem);
+    /// An item left the index: deleted, expired, found missing on disk, or pruned from the
+    /// saved history (the file itself may still exist in that last case).
+    fn removed(&self, id: &str);
+}
+
+/// Changes collected while the items lock is held, delivered afterwards.
+enum DropEvent {
+    Placed(DropItem),
+    Promoted(DropItem),
+    Removed(String),
+}
+
 pub struct DropStore {
     manifest_path: PathBuf,
     items: Mutex<Vec<DropItem>>,
+    observer: RwLock<Option<Arc<dyn DropObserver>>>,
 }
 
 impl DropStore {
@@ -133,7 +157,48 @@ impl DropStore {
         Ok(Self {
             manifest_path,
             items: Mutex::new(items),
+            observer: RwLock::new(None),
         })
+    }
+
+    /// Install the observer notified on place / promote / delete / sweep (replaces any previous).
+    #[allow(dead_code)] // used by shelf_bridge; WP-M wires it into daemon()
+    pub fn set_observer(&self, observer: Arc<dyn DropObserver>) {
+        *self.observer.write().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    /// Remove the observer.
+    #[allow(dead_code)] // used by shelf_bridge; WP-M wires it into daemon()
+    pub fn clear_observer(&self) {
+        *self.observer.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A copy of every tracked item (newest first), e.g. to reconcile the shelf index on startup.
+    #[allow(dead_code)] // used by shelf_bridge; WP-M wires it into daemon()
+    pub fn items(&self) -> Vec<DropItem> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Deliver collected events. Must be called without holding the items lock.
+    fn notify(&self, events: Vec<DropEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let Some(obs) = self
+            .observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        for ev in events {
+            match ev {
+                DropEvent::Placed(it) => obs.placed(&it),
+                DropEvent::Promoted(it) => obs.promoted(&it),
+                DropEvent::Removed(id) => obs.removed(&id),
+            }
+        }
     }
 
     fn persist(manifest_path: &Path, items: &[DropItem]) -> Result<()> {
@@ -203,6 +268,28 @@ impl DropStore {
         cloud_id: Option<&str>,
         at: u64,
     ) -> Result<DropItem> {
+        let mut events = Vec::new();
+        let r = self.place_locked(
+            receive_dir, tmp, name, mode, source, modified, sha256, cloud_id, at, &mut events,
+        );
+        self.notify(events);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_locked(
+        &self,
+        receive_dir: &Path,
+        tmp: &Path,
+        name: &str,
+        mode: DropMode,
+        source: &str,
+        modified: Option<u64>,
+        sha256: &str,
+        cloud_id: Option<&str>,
+        at: u64,
+        events: &mut Vec<DropEvent>,
+    ) -> Result<DropItem> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cid) = cloud_id {
             if let Some(existing) = items.iter().find(|it| it.cloud_id.as_deref() == Some(cid)) {
@@ -243,8 +330,10 @@ impl DropStore {
             cloud_id: cloud_id.map(str::to_string),
         };
         items.insert(0, entry.clone());
-        prune_saved_history(&mut items);
+        let pruned = prune_saved_history(&mut items);
         Self::persist(&self.manifest_path, &items)?;
+        events.push(DropEvent::Placed(entry.clone()));
+        events.extend(pruned.into_iter().map(DropEvent::Removed));
         Ok(entry)
     }
 
@@ -254,6 +343,19 @@ impl DropStore {
     }
 
     pub fn promote_at(&self, id: &str, receive_dir: &Path, at: u64) -> Result<DropItem> {
+        let mut events = Vec::new();
+        let r = self.promote_locked(id, receive_dir, at, &mut events);
+        self.notify(events);
+        r
+    }
+
+    fn promote_locked(
+        &self,
+        id: &str,
+        receive_dir: &Path,
+        at: u64,
+        events: &mut Vec<DropEvent>,
+    ) -> Result<DropItem> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let idx = items
             .iter()
@@ -264,8 +366,9 @@ impl DropStore {
         }
         let src = items[idx].path.clone();
         if !src.exists() {
-            items.remove(idx);
+            let gone = items.remove(idx);
             let _ = Self::persist(&self.manifest_path, &items);
+            events.push(DropEvent::Removed(gone.id));
             bail!("temporary file was already moved or deleted");
         }
         fs::create_dir_all(receive_dir)?;
@@ -285,13 +388,22 @@ impl DropStore {
 
         // Place at the top so newly promoted files appear first in Saved.
         items.insert(0, promoted.clone());
-        prune_saved_history(&mut items);
+        let pruned = prune_saved_history(&mut items);
         Self::persist(&self.manifest_path, &items)?;
+        events.push(DropEvent::Promoted(promoted.clone()));
+        events.extend(pruned.into_iter().map(DropEvent::Removed));
         Ok(promoted)
     }
 
     /// Immediately delete a Quick Send file from `Temp` and remove its tracking record.
     pub fn delete_quick(&self, id: &str) -> Result<bool> {
+        let mut events = Vec::new();
+        let r = self.delete_quick_locked(id, &mut events);
+        self.notify(events);
+        r
+    }
+
+    fn delete_quick_locked(&self, id: &str, events: &mut Vec<DropEvent>) -> Result<bool> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let Some(idx) = items.iter().position(|it| it.id == id) else {
             return Ok(false);
@@ -304,12 +416,21 @@ impl DropStore {
             fs::remove_file(&path)?;
         }
         items.remove(idx);
+        // The file is gone at this point, so the observer hears about it even if persisting fails.
+        events.push(DropEvent::Removed(id.to_string()));
         Self::persist(&self.manifest_path, &items)?;
         Ok(true)
     }
 
     /// Look up the verified on-disk path for a tracked item (for Open / Show in Folder).
     pub fn existing_path(&self, id: &str) -> Result<PathBuf> {
+        let mut events = Vec::new();
+        let r = self.existing_path_locked(id, &mut events);
+        self.notify(events);
+        r
+    }
+
+    fn existing_path_locked(&self, id: &str, events: &mut Vec<DropEvent>) -> Result<PathBuf> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let idx = items
             .iter()
@@ -319,6 +440,7 @@ impl DropStore {
         if !path.exists() {
             items.remove(idx);
             let _ = Self::persist(&self.manifest_path, &items);
+            events.push(DropEvent::Removed(id.to_string()));
             bail!("file no longer exists on disk");
         }
         Ok(path)
@@ -327,38 +449,42 @@ impl DropStore {
     /// Delete expired Quick Send files still inside `Temp` and reconcile missing files from disk.
     /// Returns the number of expired files deleted from disk.
     pub fn sweep_expired(&self, ttl_secs: u64, now: u64) -> usize {
-        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        let mut deleted = 0usize;
-        let mut changed = false;
+        let mut removed: Vec<String> = Vec::new();
+        let deleted = {
+            let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            let mut deleted = 0usize;
 
-        items.retain(|it| {
-            if !it.path.exists() {
-                changed = true;
-                return false;
-            }
-            if it.mode == DropMode::Quick && now >= it.received_at.saturating_add(ttl_secs) {
-                if is_inside_temp_dir(&it.path) {
-                    match fs::remove_file(&it.path) {
-                        Ok(()) => {
-                            deleted += 1;
-                            changed = true;
-                            return false;
-                        }
-                        Err(_) => {
-                            // Keep entry so we retry next tick (e.g. file currently open in a viewer on Windows).
-                            return true;
+            items.retain(|it| {
+                if !it.path.exists() {
+                    removed.push(it.id.clone());
+                    return false;
+                }
+                if it.mode == DropMode::Quick && now >= it.received_at.saturating_add(ttl_secs) {
+                    if is_inside_temp_dir(&it.path) {
+                        match fs::remove_file(&it.path) {
+                            Ok(()) => {
+                                deleted += 1;
+                                removed.push(it.id.clone());
+                                return false;
+                            }
+                            Err(_) => {
+                                // Keep entry so we retry next tick (e.g. file currently open in a viewer on Windows).
+                                return true;
+                            }
                         }
                     }
+                    removed.push(it.id.clone());
+                    return false;
                 }
-                changed = true;
-                return false;
-            }
-            true
-        });
+                true
+            });
 
-        if changed {
-            let _ = Self::persist(&self.manifest_path, &items);
-        }
+            if !removed.is_empty() {
+                let _ = Self::persist(&self.manifest_path, &items);
+            }
+            deleted
+        };
+        self.notify(removed.into_iter().map(DropEvent::Removed).collect());
         deleted
     }
 
@@ -435,16 +561,23 @@ impl DropStore {
     }
 }
 
-fn prune_saved_history(items: &mut Vec<DropItem>) {
+/// Drop saved entries beyond the history limit (the files stay on disk). Returns the pruned ids.
+fn prune_saved_history(items: &mut Vec<DropItem>) -> Vec<String> {
     let mut saved_seen = 0usize;
+    let mut pruned = Vec::new();
     items.retain(|it| {
         if it.mode == DropMode::Save {
             saved_seen += 1;
-            saved_seen <= MAX_SAVED_HISTORY
+            let keep = saved_seen <= MAX_SAVED_HISTORY;
+            if !keep {
+                pruned.push(it.id.clone());
+            }
+            keep
         } else {
             true
         }
     });
+    pruned
 }
 
 #[cfg(test)]
@@ -580,5 +713,116 @@ mod tests {
         assert!(!q.path.exists());
         assert!(store.delete_quick(&s.id).is_err());
         assert!(s.path.exists());
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl DropObserver for Recorder {
+        fn placed(&self, item: &DropItem) {
+            self.0.lock().unwrap().push(format!("placed {} {}", item.name, item.mode.as_str()));
+        }
+        fn promoted(&self, item: &DropItem) {
+            self.0.lock().unwrap().push(format!("promoted {} {}", item.name, item.mode.as_str()));
+        }
+        fn removed(&self, id: &str) {
+            self.0.lock().unwrap().push(format!("removed {id}"));
+        }
+    }
+
+    impl Recorder {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn observer_sees_place_promote_delete_sweep_and_prune() {
+        let d = tempfile::tempdir().unwrap();
+        let recv = d.path().join("Cloudwind");
+        let store = DropStore::load(&d.path().join("state")).unwrap();
+        let rec = Arc::new(Recorder::default());
+        store.set_observer(rec.clone());
+
+        let q = store
+            .place_at(&recv, &write_tmp(d.path(), "a", b"a"), "a.png", DropMode::Quick, "direct", None, "s1", Some("c1"), 1000)
+            .unwrap();
+        // Idempotent cloud re-place: no event.
+        store
+            .place_at(&recv, &write_tmp(d.path(), "a2", b"a"), "a.png", DropMode::Quick, "cloud", None, "s1", Some("c1"), 1001)
+            .unwrap();
+        assert_eq!(rec.take(), ["placed a.png quick"]);
+
+        let p = store.promote_at(&q.id, &recv, 1100).unwrap();
+        assert_eq!(rec.take(), ["promoted a.png save"]);
+        store.promote_at(&p.id, &recv, 1200).unwrap(); // already saved: no event
+        assert!(rec.take().is_empty());
+
+        let q2 = store
+            .place_at(&recv, &write_tmp(d.path(), "b", b"b"), "b.png", DropMode::Quick, "direct", None, "s2", None, 1000)
+            .unwrap();
+        let q3 = store
+            .place_at(&recv, &write_tmp(d.path(), "c", b"c"), "c.png", DropMode::Quick, "direct", None, "s3", None, 5000)
+            .unwrap();
+        rec.take();
+        assert!(store.delete_quick(&q2.id).unwrap());
+        assert!(!store.delete_quick(&q2.id).unwrap());
+        assert_eq!(rec.take(), [format!("removed {}", q2.id)]);
+
+        // Expiry and a file that vanished from disk both notify.
+        fs::remove_file(&p.path).unwrap();
+        assert_eq!(store.sweep_expired(3600, 9000), 1);
+        let mut got = rec.take();
+        got.sort();
+        let mut want = vec![format!("removed {}", p.id), format!("removed {}", q3.id)];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(store.sweep_expired(3600, 9000), 0);
+        assert!(rec.take().is_empty());
+
+        // Missing file found by existing_path / promote.
+        let q4 = store
+            .place_at(&recv, &write_tmp(d.path(), "d", b"d"), "d.png", DropMode::Quick, "direct", None, "s4", None, 9000)
+            .unwrap();
+        fs::remove_file(&q4.path).unwrap();
+        assert!(store.promote_at(&q4.id, &recv, 9001).is_err());
+        let q5 = store
+            .place_at(&recv, &write_tmp(d.path(), "e", b"e"), "e.png", DropMode::Save, "direct", None, "s5", None, 9000)
+            .unwrap();
+        fs::remove_file(&q5.path).unwrap();
+        assert!(store.existing_path(&q5.id).is_err());
+        assert_eq!(
+            rec.take(),
+            [
+                "placed d.png quick".to_string(),
+                format!("removed {}", q4.id),
+                "placed e.png save".to_string(),
+                format!("removed {}", q5.id),
+            ]
+        );
+
+        // Saved-history pruning notifies for the entry that falls off (its file stays).
+        let first = store
+            .place_at(&recv, &write_tmp(d.path(), "s0", b"0"), "s0.txt", DropMode::Save, "direct", None, "h0", None, 10_000)
+            .unwrap();
+        for i in 1..MAX_SAVED_HISTORY {
+            let t = write_tmp(d.path(), &format!("s{i}"), b"x");
+            store
+                .place_at(&recv, &t, &format!("s{i}.txt"), DropMode::Save, "direct", None, "h", None, 10_000 + i as u64)
+                .unwrap();
+        }
+        rec.take();
+        store
+            .place_at(&recv, &write_tmp(d.path(), "last", b"x"), "last.txt", DropMode::Save, "direct", None, "h", None, 20_000)
+            .unwrap();
+        assert_eq!(rec.take(), ["placed last.txt save".to_string(), format!("removed {}", first.id)]);
+        assert!(first.path.exists());
+
+        store.clear_observer();
+        store
+            .place_at(&recv, &write_tmp(d.path(), "z", b"z"), "z.png", DropMode::Quick, "direct", None, "z", None, 1)
+            .unwrap();
+        assert!(rec.take().is_empty());
+        assert!(store.items().iter().any(|it| it.name == "z.png"));
     }
 }
