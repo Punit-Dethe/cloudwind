@@ -384,6 +384,17 @@
     .banner.show { display: block; }
     .banner.warn { background: var(--orange-tint); color: var(--orange-text); }
     .banner.err { background: var(--red-tint); color: var(--red-text); }
+    .localsend-banner { margin-bottom: 16px; overflow-wrap: anywhere; }
+    .localsend-banner summary { cursor: pointer; }
+    .localsend-banner ul { padding-inline-start: 20px; }
+    .localsend-actions, .shelf-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .localsend-actions { margin-top: 8px; }
+    .localsend-actions label { display: flex; align-items: center; gap: 6px; }
+    .shelf-settings[hidden] { display: none; }
+    .shelf-settings .row { flex-wrap: wrap; gap: 8px; }
+    .shelf-settings .field { width: auto; min-width: 0; max-width: 100%; }
+    .shelf-settings .shelf-number { width: 6em; }
+    .shelf-settings .trusted-alias { overflow-wrap: anywhere; }
 
     /* ---------- Redesigned Overview: Pipeline Hero + Left to Sync ---------- */
     .pipeline-hero {
@@ -1564,6 +1575,20 @@
 
     <!-- ==================== MAIN DESKTOP WORKSPACE ==================== -->
     <main class="main">
+      <section id="localsend-banner" class="banner warn localsend-banner" aria-label="Incoming LocalSend transfer">
+        <strong id="localsend-offer" aria-live="polite"></strong>
+        <details id="localsend-file-details" hidden>
+          <summary>Review files</summary>
+          <ul id="localsend-files"></ul>
+        </details>
+        <div class="localsend-actions">
+          <button class="tinted-btn" id="localsend-accept" type="button">Accept</button>
+          <button class="tinted-btn" id="localsend-reject" type="button">Reject</button>
+          <span id="localsend-trust-wrap" hidden>
+            <label><input type="checkbox" id="localsend-trust"> Always trust this device</label>
+          </span>
+        </div>
+      </section>
       <!-- ==================== OVERVIEW ==================== -->
       <section id="view-overview" class="view active">
         <div class="page-head">
@@ -2062,6 +2087,82 @@
             </div>
           </div>
 
+          <div class="group shelf-settings" id="shelf-settings" hidden>
+            <div class="sec-head"><span>Shelf</span></div>
+            <div class="card">
+              <div class="row">
+                <label class="row-label" for="set-shelf-enabled">Enable Shelf</label>
+                <label class="switch"><input type="checkbox" id="set-shelf-enabled"><i></i></label>
+              </div>
+              <form class="row" id="shelf-hotkey-form">
+                <label class="row-label" for="set-shelf-hotkey">Global hotkey</label>
+                <div class="shelf-fields">
+                  <input class="field mono" id="set-shelf-hotkey" type="text" size="16" placeholder="Ctrl+Shift+V" required>
+                  <button class="tinted-btn" type="submit">Save</button>
+                </div>
+              </form>
+              <div class="row">
+                <label class="row-label" for="set-shelf-hot-zone">Drag hot zone</label>
+                <div class="shelf-fields">
+                  <select class="field" id="set-shelf-edge" aria-label="Hot zone edge">
+                    <option value="top">Top</option>
+                    <option value="bottom">Bottom</option>
+                    <option value="left">Left</option>
+                    <option value="right">Right</option>
+                  </select>
+                  <label class="switch"><input type="checkbox" id="set-shelf-hot-zone"><i></i></label>
+                </div>
+              </div>
+              <div class="row">
+                <label class="row-label" for="set-shelf-auto-reveal">Show when Quick Send arrives</label>
+                <label class="switch"><input type="checkbox" id="set-shelf-auto-reveal"><i></i></label>
+              </div>
+              <div class="row-wrap">
+                <div class="row">
+                  <label class="row-label" for="set-shelf-capture">Clipboard capture</label>
+                  <label class="switch"><input type="checkbox" id="set-shelf-capture" aria-describedby="shelf-capture-note"><i></i></label>
+                </div>
+                <p class="info-note" id="shelf-capture-note">When available, copied content is kept on this PC. Leave this off if you copy sensitive information.</p>
+              </div>
+              <form class="row" id="shelf-retention-form">
+                <span class="row-label">Clipboard retention</span>
+                <div class="shelf-fields">
+                  <input class="field mono shelf-number" id="set-shelf-max-items" type="number" min="0" max="9007199254740991" required>
+                  <label for="set-shelf-max-items">items</label>
+                  <input class="field mono shelf-number" id="set-shelf-max-days" type="number" min="0" max="1000000" step="any" required>
+                  <label for="set-shelf-max-days">days</label>
+                  <button class="tinted-btn" type="submit">Save</button>
+                </div>
+              </form>
+              <div class="row-wrap">
+                <div class="row">
+                  <label class="row-label" for="set-shelf-link-previews">Link previews</label>
+                  <label class="switch"><input type="checkbox" id="set-shelf-link-previews" aria-describedby="shelf-previews-note"><i></i></label>
+                </div>
+                <p class="info-note" id="shelf-previews-note">When available, previews make web requests from this PC.</p>
+              </div>
+              <div class="row-wrap">
+                <div class="row">
+                  <label class="row-label" for="set-localsend-enabled">Receive with LocalSend</label>
+                  <label class="switch"><input type="checkbox" id="set-localsend-enabled" aria-describedby="localsend-note"><i></i></label>
+                </div>
+                <p class="info-note" id="localsend-note">Opens a LAN port and announces this PC on your network. Keep this dashboard open to approve new devices.</p>
+              </div>
+              <form class="row" id="localsend-pin-form">
+                <label class="row-label" for="set-localsend-pin">LocalSend PIN</label>
+                <div class="shelf-fields">
+                  <input class="field mono" id="set-localsend-pin" type="password" autocomplete="new-password" size="16" maxlength="64" required>
+                  <button class="tinted-btn" type="submit">Save PIN</button>
+                  <button class="tinted-btn" id="clear-localsend-pin" type="button">Clear PIN</button>
+                </div>
+              </form>
+              <div class="row-wrap">
+                <div class="row"><span class="row-label">Trusted devices</span></div>
+                <div id="shelf-trusted-devices"></div>
+              </div>
+            </div>
+          </div>
+
           <div class="group">
             <div class="sec-head"><span>Windows App &amp; System</span></div>
             <div class="card has-tiles">
@@ -2142,6 +2243,8 @@
     let activeTab = "overview";
     let lastStatus = null;
     let lastDrops = null;
+    let shelfAvailable = false;
+    let localsendPrompt = null;
 
     const INFO_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9.2"/><circle cx="12" cy="8.2" r="1.2" fill="currentColor" stroke="none"/><path d="M12 11.4v5.1"/></svg>`;
     const SUN_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="4" fill="currentColor"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>`;
@@ -2997,6 +3100,112 @@
     }
 
     /* ---------- Settings ---------- */
+    const SHELF_SWITCHES = {
+      "set-shelf-enabled": "enabled",
+      "set-shelf-hot-zone": "hot_zone_enabled",
+      "set-shelf-auto-reveal": "auto_reveal",
+      "set-shelf-capture": "clipboard_capture",
+      "set-shelf-link-previews": "link_preview_opt_in",
+      "set-localsend-enabled": "localsend_enabled",
+    };
+
+    function renderShelfSettings(shelf, pinSet) {
+      $("shelf-settings").hidden = !shelf;
+      if (!shelf) return;
+      for (const [id, field] of Object.entries(SHELF_SWITCHES)) {
+        $(id).checked = shelf[field];
+      }
+      $("set-shelf-hotkey").value = shelf.hotkey;
+      $("set-shelf-edge").value = shelf.hot_zone_edge;
+      $("set-shelf-max-items").value = shelf.retention.clipboard_max_items;
+      $("set-shelf-max-days").value = shelf.retention.clipboard_max_age_secs / 86400;
+      $("set-localsend-pin").placeholder = pinSet ? "PIN configured" : "Optional";
+      $("clear-localsend-pin").disabled = !pinSet;
+
+      const list = $("shelf-trusted-devices");
+      list.replaceChildren();
+      if (!shelf.trusted_devices.length) {
+        const note = document.createElement("p");
+        note.className = "info-note";
+        note.textContent = "Incoming transfers from trusted devices are accepted automatically.";
+        list.append(note);
+      }
+      for (const device of shelf.trusted_devices) {
+        const row = document.createElement("div");
+        row.className = "row";
+        const alias = document.createElement("span");
+        alias.className = "row-label trusted-alias";
+        alias.textContent = device.alias;
+        alias.title = device.id;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "tinted-btn";
+        remove.textContent = "Remove";
+        remove.setAttribute("aria-label", "Remove " + device.alias);
+        remove.addEventListener("click", () => updateShelf({ remove_trusted_device: device.id }));
+        row.append(alias, remove);
+        list.append(row);
+      }
+    }
+
+    function renderLocalSendPrompt(prompt) {
+      if (prompt?.id === localsendPrompt?.id) return;
+      localsendPrompt = prompt;
+      $("localsend-banner").classList.toggle("show", !!prompt);
+      $("localsend-trust").checked = false;
+      $("localsend-files").replaceChildren();
+      $("localsend-file-details").open = false;
+      if (!prompt) return;
+      const count = prompt.files.length;
+      const offer = prompt.is_inline_text ? "a message" : `${count} file${count === 1 ? "" : "s"}`;
+      $("localsend-offer").textContent = `${prompt.alias} wants to send ${offer} via LocalSend.`;
+      $("localsend-file-details").hidden = !count;
+      $("localsend-trust-wrap").hidden = !prompt.can_always_trust;
+      for (const file of prompt.files) {
+        const li = document.createElement("li");
+        li.textContent = `${file.name} · ${fmtBytes(file.size)}`;
+        $("localsend-files").append(li);
+      }
+    }
+
+    async function loadLocalSendPrompt() {
+      if (!shelfAvailable) return;
+      try {
+        const res = await fetch("/api/localsend/prompts", { cache: "no-store" });
+        if (res.ok) renderLocalSendPrompt((await res.json())[0]);
+      } catch {}
+    }
+
+    async function decideLocalSend(action) {
+      const prompt = localsendPrompt;
+      if (!prompt) return;
+      const accept = $("localsend-accept");
+      const reject = $("localsend-reject");
+      accept.disabled = reject.disabled = true;
+      try {
+        const res = await fetch(`/api/localsend/prompts/${prompt.id}/${action}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ always_trust: action === "accept" && $("localsend-trust").checked }),
+        });
+        if (!res.ok) {
+          showToast((await res.json()).error || "Could not answer the offer");
+        } else {
+          showToast(action === "accept" ? "Transfer accepted" : "Transfer rejected");
+          if (activeTab === "settings") loadSettings();
+          loadDrops();
+        }
+        await loadLocalSendPrompt();
+      } catch {
+        showToast("Could not answer the offer");
+      } finally {
+        accept.disabled = reject.disabled = false;
+      }
+    }
+
+    $("localsend-accept").addEventListener("click", () => decideLocalSend("accept"));
+    $("localsend-reject").addEventListener("click", () => decideLocalSend("reject"));
+
     async function loadSettings() {
       try {
         const res = await fetch("/api/settings", { cache: "no-store" });
@@ -3006,6 +3215,9 @@
     }
 
     function renderSettings(s) {
+      shelfAvailable = !!s.shelf;
+      renderShelfSettings(s.shelf, s.localsend_pin_set);
+      loadLocalSendPrompt();
       $("set-autostart").checked = !!s.start_on_login;
       $("interval-label").textContent = fmtInterval(s.sync_interval_secs);
       const idx = Math.max(0, INTERVALS.indexOf(Number(s.sync_interval_secs)));
@@ -3066,6 +3278,35 @@
       refresh();
       if ("receive_dir" in patch || "quick_send_ttl_secs" in patch) loadDrops();
     }
+
+    function updateShelf(patch) {
+      return patchSettings({ shelf: patch }, "Shelf settings saved").catch(() => {
+        showToast("Could not save Shelf settings");
+        loadSettings();
+      });
+    }
+    for (const [id, field] of Object.entries(SHELF_SWITCHES)) {
+      $(id).addEventListener("change", e => updateShelf({ [field]: e.target.checked }));
+    }
+    $("set-shelf-edge").addEventListener("change", e => updateShelf({ hot_zone_edge: e.target.value }));
+    $("shelf-hotkey-form").addEventListener("submit", e => {
+      e.preventDefault();
+      updateShelf({ hotkey: $("set-shelf-hotkey").value });
+    });
+    $("shelf-retention-form").addEventListener("submit", e => {
+      e.preventDefault();
+      updateShelf({ retention: {
+        clipboard_max_items: $("set-shelf-max-items").valueAsNumber,
+        clipboard_max_age_secs: Math.round($("set-shelf-max-days").valueAsNumber * 86400),
+      } });
+    });
+    $("localsend-pin-form").addEventListener("submit", e => {
+      e.preventDefault();
+      const pin = $("set-localsend-pin");
+      updateShelf({ localsend_pin: pin.value });
+      pin.value = "";
+    });
+    $("clear-localsend-pin").addEventListener("click", () => updateShelf({ localsend_pin: "" }));
 
     $("set-autostart").addEventListener("change", e => {
       const on = e.target.checked;
@@ -3183,12 +3424,14 @@
       timer = setInterval(() => {
         if (document.hidden) return;
         refresh();
+        loadLocalSendPrompt();
         if (activeTab === "received" || activeTab === "overview") loadDrops();
       }, 3000);
     }
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         refresh();
+        loadLocalSendPrompt();
         if (activeTab === "received" || activeTab === "overview") loadDrops();
       }
     });

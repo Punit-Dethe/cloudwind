@@ -360,6 +360,16 @@ pub fn foreground_app() -> Option<SourceApp> {
     imp::foreground_app()
 }
 
+/// Replace the clipboard with plain Unicode text. Windows only.
+pub fn set_clipboard_text(text: &str) -> Result<()> {
+    imp::set_clipboard_text(text)
+}
+
+/// Replace the clipboard with a file list that the Windows Shell pastes as copies.
+pub fn set_clipboard_files(paths: &[PathBuf]) -> Result<()> {
+    imp::set_clipboard_files(paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

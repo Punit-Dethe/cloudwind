@@ -4,7 +4,10 @@
 // The guard types are never constructed here.
 #![allow(dead_code)]
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::{
     ClipboardSnapshot, DragOutcome, DragPayload, DropSink, Edge, HotkeySpec, Image, MonitorChoice,
@@ -74,4 +77,12 @@ pub(crate) fn watch_clipboard(
 
 pub(crate) fn foreground_app() -> Option<SourceApp> {
     None
+}
+
+pub(crate) fn set_clipboard_text(_text: &str) -> Result<()> {
+    unsupported("set_clipboard_text")
+}
+
+pub(crate) fn set_clipboard_files(_paths: &[PathBuf]) -> Result<()> {
+    unsupported("set_clipboard_files")
 }

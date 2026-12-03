@@ -22,6 +22,8 @@ pub const DEFAULT_UI_PORT: u16 = 47616;
 const INDEX_HTML: &str = include_str!("ui.html");
 const MAX_HEADER_LINES: usize = 64;
 const MAX_POST_BODY: usize = 16 * 1024;
+#[cfg(feature = "shelf")]
+const LOCALSEND_PROMPTS: &str = "/api/localsend/prompts";
 
 pub struct WebServer {
     listener: TcpListener,
@@ -67,6 +69,65 @@ fn is_local_origin(origin: Option<&str>) -> bool {
                 || o == "http://localhost"
         }
     }
+}
+
+#[cfg(feature = "shelf")]
+fn is_shelf_dashboard_request(host: Option<&str>, origin: Option<&str>, port: u16) -> bool {
+    let Some(host) = host else { return false };
+    let local_host = ["127.0.0.1", "localhost"].iter().any(|name| {
+        host.eq_ignore_ascii_case(&format!("{name}:{port}")) || (port == 80 && host == *name)
+    });
+    local_host && origin.is_none_or(|origin| origin == format!("http://{host}"))
+}
+
+#[cfg(feature = "shelf")]
+fn handle_prompt_decision(
+    stream: &mut TcpStream,
+    runtime: &Runtime,
+    suffix: &str,
+    body: &[u8],
+    content_len: usize,
+) {
+    use crate::localsend_glue::{resolve_prompt, PromptError};
+    const JSON: &str = "application/json; charset=utf-8";
+
+    #[derive(serde::Deserialize, Default)]
+    struct Approval {
+        #[serde(default)]
+        always_trust: bool,
+    }
+
+    let Some((id, action)) = suffix.strip_prefix('/').and_then(|s| s.split_once('/')) else {
+        write_response(stream, "404 Not Found", JSON, br#"{"error":"not_found"}"#);
+        return;
+    };
+    let (Ok(id), Some(accept)) = (id.parse(), match action {
+        "accept" => Some(true),
+        "reject" => Some(false),
+        _ => None,
+    }) else {
+        write_response(stream, "404 Not Found", JSON, br#"{"error":"not_found"}"#);
+        return;
+    };
+    let approval = if content_len == 0 {
+        Approval::default()
+    } else {
+        let Ok(approval) = serde_json::from_slice::<Approval>(body) else {
+            write_response(stream, "400 Bad Request", JSON, br#"{"error":"invalid_json"}"#);
+            return;
+        };
+        approval
+    };
+    let (status, response) = match resolve_prompt(runtime, id, accept, approval.always_trust) {
+        Ok(()) => ("200 OK", br#"{"ok":true}"#.as_slice()),
+        Err(PromptError::Gone) => ("404 Not Found", br#"{"error":"This offer is no longer pending"}"#.as_slice()),
+        Err(PromptError::Unverified) => ("400 Bad Request", br#"{"error":"The device did not prove its identity. You can accept this transfer once."}"#.as_slice()),
+        Err(PromptError::TrustWrite(err)) => {
+            runtime.record_error(format!("LocalSend could not save trusted device: {err:#}"));
+            ("500 Internal Server Error", br#"{"error":"Transfer accepted, but device trust could not be saved"}"#.as_slice())
+        }
+    };
+    write_response(stream, status, JSON, response);
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
@@ -315,6 +376,8 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut origin: Option<String> = None;
+    #[cfg(feature = "shelf")]
+    let mut host = None;
     let mut content_len: usize = 0;
     let mut line = String::new();
     for _ in 0..MAX_HEADER_LINES {
@@ -328,6 +391,10 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 origin = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            }
+            #[cfg(feature = "shelf")]
+            if k.eq_ignore_ascii_case("host") {
+                host = Some(v.trim().to_owned());
             }
         }
     }
@@ -343,6 +410,20 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         Vec::new()
     };
     drop(reader);
+
+    #[cfg(feature = "shelf")]
+    let shelf_dashboard_allowed = || {
+        stream.local_addr().is_ok_and(|addr| {
+            is_shelf_dashboard_request(host.as_deref(), origin.as_deref(), addr.port())
+        })
+    };
+    #[cfg(feature = "shelf")]
+    if (path == LOCALSEND_PROMPTS || path.starts_with("/api/localsend/prompts/"))
+        && !shelf_dashboard_allowed()
+    {
+        write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+        return;
+    }
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -476,6 +557,11 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                     return;
                 }
             };
+            #[cfg(feature = "shelf")]
+            if patch.shelf.is_some() && !shelf_dashboard_allowed() {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
             match runtime.update_settings(patch) {
                 Ok(snap) => {
                     let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
@@ -486,6 +572,17 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                     write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", err.as_bytes());
                 }
             }
+        }
+        #[cfg(feature = "shelf")]
+        ("GET", LOCALSEND_PROMPTS) => {
+            let body = serde_json::to_vec(&runtime.localsend_prompts.list()).unwrap_or_else(|_| b"[]".to_vec());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", path) if path.starts_with("/api/localsend/prompts/") => {
+            handle_prompt_decision(
+                &mut stream, runtime, &path[LOCALSEND_PROMPTS.len()..], &body, content_len,
+            );
         }
         ("GET", "/api/pair") => {
             let Some(code) = &runtime.pairing_code else {
@@ -555,6 +652,125 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "shelf")]
+    #[test]
+    fn shelf_settings_and_localsend_approvals_are_local_and_persist() {
+        use cloudwind_localsend::{Decision, DeviceInfo, IncomingTransfer, OfferedFile, PeerInfo, ReceivePrompt};
+        use serde_json::{json, Value};
+
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        std::fs::write(&config, json!({
+            "key": cloudwind_core::LibraryKey::generate().to_base64(),
+            "library": d.path().join("photos"),
+        }).to_string()).unwrap();
+        let (old_config, _) = crate::load(&config).unwrap();
+        assert_eq!(old_config.shelf, cloudwind_shelf_core::ShelfSettings::default());
+        let state = Arc::new(State::load(d.path()).unwrap());
+        let drops = Arc::new(DropStore::load(d.path()).unwrap());
+        let runtime = Arc::new(Runtime::new(
+            Some(config.clone()), d.path().join("photos"), d.path().join("files"),
+            d.path().join("received"), 86_400, 0, 0, 60, true, String::new(), None, None,
+            String::new(),
+        ));
+        let server = start(0).unwrap();
+        let base = format!("http://{}", server.addr());
+        let serve_runtime = runtime.clone();
+        let serve_server = server.clone();
+        let worker = std::thread::spawn(move || serve(serve_runtime, state, drops, serve_server));
+        let settings_url = format!("{base}/api/settings");
+        let prompts_url = format!("{base}{LOCALSEND_PROMPTS}");
+        let get = |url| ureq::get(url).call().unwrap().into_json::<Value>().unwrap();
+        let patch = || ureq::post(&settings_url);
+
+        assert_eq!(get(&settings_url)["shelf"]["localsend_enabled"], false);
+        assert_eq!(get(&prompts_url), json!([]));
+        let forbidden = ureq::post(&settings_url).set("Origin", "https://remote.example")
+            .send_json(json!({"shelf": {"localsend_enabled": true}}));
+        assert!(matches!(forbidden, Err(ureq::Error::Status(403, _))));
+        let invalid = patch().send_json(json!({"shelf": {"hotkey": "No such key"}}));
+        assert!(matches!(invalid, Err(ureq::Error::Status(400, _))));
+        let updated = patch().send_json(json!({
+            "quick_send_ttl_secs": 3600,
+            "shelf": {
+                "hotkey": "Alt+Space", "hot_zone_edge": "left", "localsend_enabled": true,
+                "localsend_pin": "1234", "retention": {"clipboard_max_items": 42},
+            }
+        })).unwrap().into_json::<Value>().unwrap();
+        assert_eq!(updated["shelf"]["hot_zone_edge"], "left");
+        assert_eq!(updated["shelf"]["retention"]["clipboard_max_items"], 42);
+        assert_eq!(updated["shelf"]["retention"]["quick_send_ttl_secs"], 3600);
+        assert_eq!(updated["shelf"]["retention"]["clipboard_max_age_secs"], 15 * 86_400);
+        assert_eq!(updated["shelf"]["localsend_pin"], Value::Null);
+        assert_eq!(updated["localsend_pin_set"], true);
+        assert_eq!(crate::load(&config).unwrap().0.shelf.localsend_pin.as_deref(), Some("1234"));
+
+        let fingerprint = "A".repeat(64);
+        let offer = |verified| {
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            runtime.localsend_prompts.push(ReceivePrompt {
+                transfer: IncomingTransfer {
+                    sender: PeerInfo {
+                        ip: "127.0.0.1".parse().unwrap(),
+                        device: DeviceInfo {
+                            alias: "Test phone <sender>".into(), version: "2.2".into(),
+                            device_model: None, device_type: None, fingerprint: fingerprint.clone(),
+                            download: false, port: None, protocol: None,
+                        },
+                        authenticated_fingerprint: if verified { Some(fingerprint.clone()) } else { None },
+                    },
+                    files: vec![OfferedFile {
+                        id: "test".into(), file_name: "example.txt".into(), size: 3,
+                        mime: "text/plain".into(), sha256: None,
+                    }],
+                    is_inline_text: false,
+                },
+                reply,
+            }, Duration::from_secs(60));
+            let view = get(&prompts_url);
+            assert_eq!(view[0]["alias"], "Test phone <sender>");
+            assert_eq!(view[0]["files"][0]["name"], "example.txt");
+            assert_eq!(view[0]["can_always_trust"], verified);
+            (view[0]["id"].as_u64().unwrap(), answer)
+        };
+
+        let (id, answer) = offer(false);
+        let spoof = ureq::post(&format!("{prompts_url}/{id}/accept"))
+            .send_json(json!({"always_trust": true}));
+        assert!(matches!(spoof, Err(ureq::Error::Status(400, _))));
+        let blocked = ureq::post(&format!("{prompts_url}/{id}/reject"))
+            .set("Origin", "https://remote.example").call();
+        assert!(matches!(blocked, Err(ureq::Error::Status(403, _))));
+        assert!(answer.try_recv().is_err());
+        assert_eq!(ureq::post(&format!("{prompts_url}/{id}/reject")).call().unwrap().status(), 200);
+        assert!(matches!(answer.recv_timeout(Duration::from_secs(1)), Ok(Decision::Reject)));
+        assert!(matches!(
+            ureq::post(&format!("{prompts_url}/{id}/accept")).call(),
+            Err(ureq::Error::Status(404, _))
+        ));
+        assert_eq!(get(&prompts_url), json!([]));
+
+        let (id, answer) = offer(true);
+        assert_eq!(
+            ureq::post(&format!("{prompts_url}/{id}/accept")).send_json(json!({"always_trust": true})).unwrap().status(),
+            200
+        );
+        assert!(matches!(answer.recv_timeout(Duration::from_secs(1)), Ok(Decision::AcceptAll)));
+        assert_eq!(get(&settings_url)["shelf"]["trusted_devices"][0]["id"], fingerprint);
+        assert_eq!(crate::load(&config).unwrap().0.shelf.trusted_devices[0].id.0, fingerprint);
+        patch().send_json(json!({"shelf": {
+            "remove_trusted_device": fingerprint.to_ascii_lowercase(), "localsend_pin": ""
+        }})).unwrap();
+        let (stored, _) = crate::load(&config).unwrap();
+        assert!(stored.shelf.trusted_devices.is_empty());
+        assert_eq!(stored.shelf.localsend_pin, None);
+        assert!(stored.shelf.localsend_enabled);
+        assert_eq!(stored.shelf.hotkey, "Alt+Space");
+        runtime.request_shutdown();
+        server.unblock();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn serves_dashboard_status_settings_drops_and_pair_qr() {

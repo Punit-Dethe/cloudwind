@@ -3,10 +3,16 @@ mod drops;
 mod inbox;
 mod install;
 mod lan;
+#[cfg(feature = "shelf")]
+mod localsend_glue;
 mod remote;
 mod runtime;
 #[cfg(feature = "shelf")]
+mod shelf_api;
+#[cfg(feature = "shelf")]
 mod shelf_bridge;
+#[cfg(feature = "shelf")]
+mod shelf_runtime;
 mod state;
 mod sync;
 mod tray;
@@ -138,6 +144,12 @@ struct Config {
     /// How long Quick Send temporary files are kept before auto-deletion (seconds, default 24h).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quick_send_ttl_secs: Option<u64>,
+    #[cfg(feature = "shelf")]
+    #[serde(default)]
+    shelf: cloudwind_shelf_core::ShelfSettings,
+    #[cfg(not(feature = "shelf"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shelf: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -179,6 +191,7 @@ fn load(path: &Path) -> Result<(Config, LibraryKey)> {
 }
 
 /// Atomically persist mutable settings back into `config.json`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_config_file(
     path: &Path,
     library: Option<&Path>,
@@ -188,6 +201,7 @@ pub(crate) fn update_config_file(
     sync_interval_secs: Option<u64>,
     ui_port: Option<u16>,
     organize_by_folder: Option<bool>,
+    #[cfg(feature = "shelf")] shelf: Option<&cloudwind_shelf_core::ShelfSettings>,
 ) -> Result<()> {
     let (mut cfg, _) = load(path)?;
     if let Some(lib) = library {
@@ -211,16 +225,24 @@ pub(crate) fn update_config_file(
     if let Some(org) = organize_by_folder {
         cfg.organize_by_folder = Some(org);
     }
+    #[cfg(feature = "shelf")]
+    if let Some(shelf) = shelf {
+        cfg.shelf = shelf.clone();
+    }
+    persist_config(path, &cfg)
+}
+
+fn persist_config(path: &Path, cfg: &Config) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(&cfg)?;
+    let data = serde_json::to_vec_pretty(cfg)?;
     fs::write(&tmp, &data)?;
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "shelf")))]
     {
         // On Windows `fs::rename` fails if the destination exists; write directly after validating tmp.
         fs::write(path, &data)?;
         let _ = fs::remove_file(&tmp);
     }
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), feature = "shelf"))]
     {
         fs::rename(&tmp, path)?;
     }
@@ -392,6 +414,19 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     ));
     rt.record_info(format!("Listening on port {}", addr.port()));
 
+    #[cfg(feature = "shelf")]
+    let shelf = {
+        rt.load_shelf_settings(cfg.shelf);
+        let ui = Arc::new(shelf_runtime::LogShelfUi::new(&rt));
+        match shelf_runtime::ShelfRuntime::start(&state_dir, rt.clone(), drop_store.clone(), ui) {
+            Ok(shelf) => Some(shelf),
+            Err(err) => {
+                rt.record_error(format!("Shelf could not start: {err:#}"));
+                None
+            }
+        }
+    };
+
     let receiver = Arc::new(
         lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
             .with_runtime(rt.clone())
@@ -428,6 +463,8 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let rt_sync = rt.clone();
     let st_sync = state.clone();
     let dr_sync = drop_store.clone();
+    #[cfg(feature = "shelf")]
+    let shelf_api = shelf.as_ref().map(|shelf| shelf.api());
     let lan_port = addr.port();
     let sync_handle = std::thread::Builder::new()
         .name("sync-loop".into())
@@ -440,7 +477,17 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                 let recv = rt_sync.receive_dir();
                 let organize = rt_sync.organize_by_folder();
                 let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                let swept = dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s);
+                let swept = {
+                    #[cfg(feature = "shelf")]
+                    let _settings = rt_sync.lock_settings();
+                    let swept = dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s);
+                    #[cfg(feature = "shelf")]
+                    if let Some(api) = &shelf_api {
+                        use cloudwind_shelf_core::ShelfApi;
+                        api.store().sweep(now_s, &api.settings().retention);
+                    }
+                    swept
+                };
                 if swept > 0 {
                     rt_sync.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));
                 }
@@ -603,6 +650,7 @@ pub fn run_cli() -> Result<()> {
                 files_dir: None,
                 receive_dir: None,
                 quick_send_ttl_secs: None,
+                shelf: Default::default(),
             };
             fs::create_dir_all(path.parent().unwrap())?;
             write_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;

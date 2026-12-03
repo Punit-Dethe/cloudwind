@@ -34,8 +34,8 @@ pub mod sqlite;
 pub mod thumbs;
 
 pub use api::{
-    Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
-    TrustedDevice, DEFAULT_HOTKEY,
+    Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfEdge,
+    ShelfSettings, TrustedDevice, DEFAULT_HOTKEY,
 };
 pub use capture::{
     execute_capture, html_to_plain_text, plan_capture, CaptureDecision, CaptureFile, CaptureImage,
