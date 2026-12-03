@@ -179,3 +179,29 @@ Turn on **Clipboard capture** first. The History lane is the clipboard lane.
 - [ ] Copy `http://localhost:8080/` or a `192.168.x.x` link → never fetched; only the URL shows.
 - [ ] Copy a few links and immediately turn **Link previews** off → pending previews stop; nothing new appears.
 - [ ] Delete a link card with a preview → its `link-*.png`/`.jpg` image in `<state>\shelf\thumbs\` is gone.
+
+### Shelf window integration (WP-M2a)
+The integrated shelf opens at the top center of the monitor **under the pointer** for every reveal: hotkey, tray,
+arrival and drag mode. Where an item above says "primary monitor", expect the pointer's monitor instead. See
+`docs/SPIKE_RESULTS.md` → *Shelf integration* for the scripted checks already run.
+- [ ] Open the Shelf with the hotkey while typing in Notepad, then click the search field → the Shelf takes focus and
+  the search caret blinks. Press **Esc** → the Shelf hides and Notepad has focus again with the caret where it was.
+- [ ] Open the Shelf, then press **Ctrl+F** → the search field takes focus. Press the Shelf hotkey again → it closes and
+  Notepad gets focus back. With the Shelf closed, **Ctrl+F** in a browser still opens the browser's Find.
+- [ ] Focus the Shelf (click the search field), open a card's **Move to category** menu and press **Esc** → only the
+  menu closes. Press **Esc** again → the Shelf closes. Do the same with the **+** add-category prompt.
+- [ ] Search, select a card with the arrow keys and press **Enter** → the card is copied, the Shelf hides, and
+  **Ctrl+V** in Notepad pastes it.
+- [ ] With **Receive with LocalSend** off, drag a file to the top edge → the Quick Send box says "Turn on LocalSend in
+  Shelf settings", and dropping on it shows that message instead of sending.
+- [ ] With LocalSend on and a phone online, drop a file on Quick Send → progress shows in the Shelf, with **Cancel**
+  while it sends and **Dismiss** when it is done. If the phone requires a PIN → a PIN field appears in the Shelf; a
+  wrong PIN asks again.
+- [ ] Receive a Quick Send item while the Shelf is closed → it slides in with the new card animating in. Leave the
+  pointer outside → it hides after about 5 s. Hover it → it stays open.
+- [ ] Drop a file over 50 MB on a category → the card points to the original file (nothing is copied into
+  `<state>\shelf\`). A file under 50 MB → it is copied there.
+- [ ] Quick Send card received from the phone → **Save** keeps it permanently (no countdown), and the file moves from
+  Received\Temp to the Received folder. Delete a Quick Send card → its file in Received\Temp is gone.
+- [ ] Task Manager → Details → **Memory (private working set)**. With the Shelf hidden after use, it is under 30 MB.
+  With 50 image cards visible, it is under 90 MB.

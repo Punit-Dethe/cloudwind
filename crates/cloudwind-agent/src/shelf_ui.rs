@@ -45,9 +45,10 @@ use crate::{
     shelf_runtime::{NativeInputs, ShelfUiHandle, ShowReason},
 };
 
+// Matches ShelfWindow's preferred size (app.slint, WP-E2) in logical px.
 const SIZE: Size = Size {
     width: 920,
-    height: 238,
+    height: 206,
 };
 const ARRIVAL_IDLE: Duration = Duration::from_secs(5);
 const DROP_GRACE: Duration = Duration::from_millis(180);
@@ -503,7 +504,9 @@ impl DesktopWindow {
         if self.controller.is_dragging() {
             return;
         }
-        if input.escape && !previous.escape {
+        // Without focus the shelf only sees Esc through the async key state. With focus, the
+        // Slint key handler closes menus/prompts first and then requests close itself.
+        if input.escape && !previous.escape && !self.ui().get_keyboard_active() {
             self.hide();
             return;
         }
