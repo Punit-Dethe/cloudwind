@@ -29,3 +29,20 @@ slint-build = "1.19.1"
 
 [dev-dependencies]
 cloudwind-shelf-core = { path = "../cloudwind-shelf-core", features = ["fake"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["unstable-winit-030"] }
+tray-icon = "0.27"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+renderer-skia = ["slint/renderer-skia"]
