@@ -69,7 +69,11 @@ impl ActiveTab {
 ///
 /// Always includes a 2-card overscan buffer on each side so rapid scrolling never flashes blanks,
 /// while keeping the materialized Slint model tiny (typically <= 14 items even for 500+ items).
-pub fn virtualized_window(total: usize, first_visible: usize, visible_count: usize) -> (usize, usize) {
+pub fn virtualized_window(
+    total: usize,
+    first_visible: usize,
+    visible_count: usize,
+) -> (usize, usize) {
     if total == 0 {
         return (0, 0);
     }
@@ -168,6 +172,7 @@ pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendSta
     let (state_label, is_error, is_done) = match &progress.state {
         SendState::Pending => (format!("Connecting to {target_alias}..."), false, false),
         SendState::AwaitingAccept => (format!("Waiting for {target_alias}..."), false, false),
+        SendState::NeedsPin => (format!("Enter PIN for {target_alias}"), false, false),
         SendState::Sending => (format!("Sending to {target_alias}..."), false, false),
         SendState::Done => (format!("Sent to {target_alias}"), false, true),
         SendState::Rejected => (format!("{target_alias} declined"), true, false),
@@ -199,6 +204,8 @@ pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendSta
         detail: detail.into(),
         is_error,
         is_done,
+        finished: progress.state.is_finished(),
+        needs_pin: progress.state == SendState::NeedsPin,
     }
 }
 
@@ -211,6 +218,8 @@ pub fn empty_send_status() -> SendStatusData {
         detail: SharedString::default(),
         is_error: false,
         is_done: false,
+        finished: false,
+        needs_pin: false,
     }
 }
 
@@ -408,6 +417,7 @@ pub fn item_to_card_data(
         id: item.id.as_str().into(),
         kind,
         is_quick_send: item.lane == Lane::QuickSend,
+        can_save: item.lane == Lane::QuickSend && item.expires_at.is_some(),
         title: title.into(),
         subtitle: subtitle.into(),
         body_text: body_text.into(),
@@ -483,7 +493,10 @@ impl SelectionState {
             return;
         };
         if shift {
-            let anchor = self.anchor_index.unwrap_or(self.focused_index).min(items.len() - 1);
+            let anchor = self
+                .anchor_index
+                .unwrap_or(self.focused_index)
+                .min(items.len() - 1);
             let (lo, hi) = if anchor <= index {
                 (anchor, index)
             } else {
@@ -514,8 +527,8 @@ impl SelectionState {
         if items.is_empty() {
             return None;
         }
-        let next = (self.focused_index as i64 + delta as i64)
-            .clamp(0, (items.len() - 1) as i64) as usize;
+        let next =
+            (self.focused_index as i64 + delta as i64).clamp(0, (items.len() - 1) as i64) as usize;
         self.focused_index = next;
         self.selected.clear();
         self.selected.insert(items[next].id.clone());

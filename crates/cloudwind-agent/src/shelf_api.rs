@@ -1,10 +1,14 @@
-//! In-process Shelf actions shared by the backend and the future Slint window.
+//! In-process Shelf actions and LocalSend transfer adapter.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex, MutexGuard},
+};
 
+use cloudwind_localsend::{OutgoingItem, SendId, SendState as LocalSendState, Sender};
 use cloudwind_shelf_core::{
-    detect_kind, Device, DeviceId, ItemId, ItemStore, Kind, Lane, Payload, Result, SendHandle,
-    SendProgress, SendState, ShelfApi, ShelfError, ShelfSettings,
+    detect_kind, CategoryId, Device, DeviceId, DeviceType, ItemId, ItemStore, Kind, Lane, Payload,
+    Result, SendHandle, SendProgress, SendState, ShelfApi, ShelfError, ShelfSettings,
 };
 
 use crate::{
@@ -17,6 +21,15 @@ pub(crate) struct AgentShelfApi {
     runtime: Arc<Runtime>,
     drops: Arc<DropStore>,
     bridge: Arc<ShelfBridge>,
+    sending: Mutex<Sending>,
+}
+
+#[derive(Default)]
+struct Sending {
+    sender: Option<Sender>,
+    generation: u64,
+    active: Vec<SendId>,
+    subscribers: Vec<mpsc::SyncSender<()>>,
 }
 
 impl AgentShelfApi {
@@ -29,24 +42,94 @@ impl AgentShelfApi {
             runtime,
             drops,
             bridge,
+            sending: Mutex::default(),
         }
     }
 
-    // WP-M2 wires the Slint Delete action here so bridged files go through DropStore.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn delete(&self, id: &ItemId) -> Result<()> {
-        if let Some(drop_id) = self.bridge.drop_id_for(id) {
-            self.drops.delete_quick(&drop_id)?;
-            Ok(())
-        } else {
-            self.bridge.store().delete(id)
+    fn sending(&self) -> MutexGuard<'_, Sending> {
+        self.sending.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(crate) fn set_sender(&self, sender: Option<Sender>) {
+        let mut sending = self.sending();
+        if let Some(previous) = sending.sender.take() {
+            for id in sending.active.drain(..) {
+                previous.cancel(id);
+            }
+        }
+        sending.generation += 1;
+        sending.sender = sender;
+        drop(sending);
+        self.notify_devices();
+    }
+
+    pub(crate) fn notify_devices(&self) {
+        self.sending()
+            .subscribers
+            .retain(|tx| !matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_))));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn scan_now(&self) {
+        if self.runtime.localsend_enabled() {
+            if let Some(sender) = &self.sending().sender {
+                sender.scan_now();
+            }
         }
     }
 
-    // WP-M2 wires the Slint Save action here. Quick Send text stays in the store.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn promote(&self, id: &ItemId) -> Result<()> {
+    pub(crate) fn send_items(
+        &self,
+        dev: &DeviceId,
+        items: Vec<OutgoingItem>,
+    ) -> Result<SendHandle> {
+        if items.is_empty() {
+            return Err(ShelfError::InvalidInput("Nothing to send".into()));
+        }
         let _settings = self.runtime.lock_settings();
+        if !self.runtime.localsend_enabled() {
+            return Err(ShelfError::Unsupported(
+                "Turn on LocalSend in Shelf settings".into(),
+            ));
+        }
+        let mut sending = self.sending();
+        let sender = sending
+            .sender
+            .clone()
+            .ok_or_else(|| ShelfError::Unsupported("LocalSend is unavailable".into()))?;
+        let peer = sender
+            .peers()
+            .into_iter()
+            .find(|peer| peer.online && peer.fingerprint == dev.0)
+            .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
+        let id = sender.send(&peer, items);
+        sending
+            .active
+            .retain(|id| sender.progress(*id).is_some_and(|p| !p.state.is_finished()));
+        sending.active.push(id);
+        Ok(SendHandle(format!("{}:{id}", sending.generation)))
+    }
+
+    fn with_transfer<T>(
+        &self,
+        handle: &SendHandle,
+        f: impl FnOnce(&Sender, SendId) -> T,
+    ) -> Option<T> {
+        let (generation, id) = handle.0.split_once(':')?;
+        let sending = self.sending();
+        if generation.parse::<u64>().ok()? != sending.generation {
+            return None;
+        }
+        Some(f(sending.sender.as_ref()?, id.parse().ok()?))
+    }
+
+    fn file_path(&self, id: &ItemId, path: PathBuf) -> Option<PathBuf> {
+        match self.bridge.drop_id_for(id) {
+            Some(drop_id) => self.drops.existing_path(&drop_id).ok(),
+            None => Some(path),
+        }
+    }
+    fn promote_quick_send(&self, id: &ItemId) -> Result<()> {
         if let Some(drop_id) = self.bridge.drop_id_for(id) {
             self.drops.promote(&drop_id, &self.runtime.receive_dir())?;
             return Ok(());
@@ -66,11 +149,57 @@ impl AgentShelfApi {
         Ok(())
     }
 
-    fn file_path(&self, id: &ItemId, path: PathBuf) -> Option<PathBuf> {
-        match self.bridge.drop_id_for(id) {
-            Some(drop_id) => self.drops.existing_path(&drop_id).ok(),
-            None => Some(path),
+    fn categorize(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
+        let store = self.bridge.store();
+        if let Some(category) = &category {
+            if !store.categories().iter().any(|entry| &entry.id == category) {
+                return Err(ShelfError::CategoryNotFound(category.0.clone()));
+            }
+            if store
+                .get(id)
+                .is_some_and(|item| item.lane == Lane::QuickSend && item.expires_at.is_some())
+            {
+                self.promote_quick_send(id)?;
+            }
         }
+        store.set_category(id, category)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save_drop(
+        &self,
+        input: &cloudwind_shelf_core::capture::CaptureInput,
+        category: Option<CategoryId>,
+    ) -> Result<()> {
+        use cloudwind_shelf_core::capture::{execute_capture, CaptureOutcome, CapturePolicy};
+
+        let _settings = self.runtime.lock_settings();
+        let store = self.bridge.store().as_ref();
+        if let Some(category) = &category {
+            if !store.categories().iter().any(|entry| &entry.id == category) {
+                return Err(ShelfError::CategoryNotFound(category.0.clone()));
+            }
+        }
+        let policy = CapturePolicy {
+            enabled: true,
+            ..Default::default()
+        };
+        let CaptureOutcome::Stored(items) = execute_capture(
+            store,
+            store,
+            input,
+            &policy,
+            cloudwind_shelf_core::now_secs(),
+        )?
+        else {
+            return Err(ShelfError::InvalidInput("Drop a file, link or text".into()));
+        };
+        if let Some(category) = category {
+            for entry in items {
+                self.categorize(&entry.item.id, Some(category.clone()))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -79,23 +208,142 @@ impl ShelfApi for AgentShelfApi {
         self.bridge.store().clone()
     }
 
-    fn devices(&self) -> Vec<Device> {
-        // TODO(WP-H): return the sender's discovered and paired devices.
-        Vec::new()
-    }
-
-    fn send_to_device(&self, _dev: &DeviceId, _items: &[ItemId]) -> Result<SendHandle> {
-        Err(ShelfError::Unsupported("sending from the Shelf".into()))
-    }
-
-    fn send_progress(&self, _handle: &SendHandle) -> SendProgress {
-        SendProgress {
-            state: SendState::Failed("Sending from the Shelf is unavailable".into()),
-            bytes_sent: 0,
-            bytes_total: 0,
-            items_done: 0,
-            items_total: 0,
+    fn delete(&self, id: &ItemId) -> Result<()> {
+        let _settings = self.runtime.lock_settings();
+        if let Some(drop_id) = self.bridge.drop_id_for(id) {
+            self.drops.delete_quick(&drop_id)?;
+            Ok(())
+        } else {
+            self.bridge.store().delete(id)
         }
+    }
+
+    fn promote(&self, id: &ItemId) -> Result<()> {
+        let _settings = self.runtime.lock_settings();
+        self.promote_quick_send(id)
+    }
+
+    fn set_category(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
+        let _settings = self.runtime.lock_settings();
+        self.categorize(id, category)
+    }
+
+    fn devices(&self) -> Vec<Device> {
+        let settings = self.settings();
+        if !settings.localsend_enabled {
+            return Vec::new();
+        }
+        let Some(sender) = self.sending().sender.clone() else {
+            return Vec::new();
+        };
+        sender
+            .peers()
+            .into_iter()
+            .map(|peer| {
+                let id = DeviceId(peer.fingerprint);
+                let trusted = settings
+                    .trusted_devices
+                    .iter()
+                    .any(|device| device.id.0.eq_ignore_ascii_case(&id.0));
+                Device {
+                    id,
+                    alias: peer.alias,
+                    device_type: match peer
+                        .device_type
+                        .as_deref()
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                    {
+                        Some("mobile") => DeviceType::Mobile,
+                        Some("web") => DeviceType::Web,
+                        Some("headless") => DeviceType::Headless,
+                        Some("server") => DeviceType::Server,
+                        _ => DeviceType::Desktop,
+                    },
+                    model: peer.device_model,
+                    online: peer.online,
+                    trusted,
+                }
+            })
+            .collect()
+    }
+
+    fn subscribe_devices(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.sending().subscribers.push(tx);
+        rx
+    }
+
+    fn send_to_device(&self, dev: &DeviceId, items: &[ItemId]) -> Result<SendHandle> {
+        let store = self.store();
+        let items = items
+            .iter()
+            .map(|id| {
+                let item = store
+                    .get(id)
+                    .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
+                Ok(match item.payload {
+                    Payload::File {
+                        path, name, mime, ..
+                    } => OutgoingItem::File {
+                        path: self
+                            .file_path(id, path)
+                            .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?,
+                        name,
+                        mime,
+                    },
+                    Payload::Text(text) | Payload::Url(text) | Payload::Hex(text) => {
+                        OutgoingItem::Text(text)
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.send_items(dev, items)
+    }
+
+    fn send_progress(&self, handle: &SendHandle) -> SendProgress {
+        let Some(progress) = self.with_transfer(handle, Sender::progress).flatten() else {
+            return SendProgress {
+                state: SendState::Failed("The transfer is no longer available".into()),
+                bytes_sent: 0,
+                bytes_total: 0,
+                items_done: 0,
+                items_total: 0,
+            };
+        };
+        SendProgress {
+            state: match progress.state {
+                LocalSendState::Pending => SendState::Pending,
+                LocalSendState::AwaitingAccept => SendState::AwaitingAccept,
+                LocalSendState::NeedsPin => SendState::NeedsPin,
+                LocalSendState::Sending => SendState::Sending,
+                LocalSendState::Done => SendState::Done,
+                LocalSendState::Rejected => SendState::Rejected,
+                LocalSendState::Cancelled => SendState::Cancelled,
+                LocalSendState::Failed(error) => SendState::Failed(error),
+            },
+            bytes_sent: progress.bytes_sent,
+            bytes_total: progress.bytes_total,
+            items_done: progress.items_done,
+            items_total: progress.items_total,
+        }
+    }
+
+    fn cancel_send(&self, handle: &SendHandle) -> Result<()> {
+        self.with_transfer(handle, Sender::cancel)
+            .filter(|cancelled| *cancelled)
+            .map(|_| ())
+            .ok_or_else(|| ShelfError::InvalidInput("No active transfer".into()))
+    }
+
+    fn provide_pin(&self, handle: &SendHandle, pin: String) -> Result<()> {
+        if pin.is_empty() {
+            return Err(ShelfError::InvalidInput("Enter the receiver's PIN".into()));
+        }
+        self.with_transfer(handle, |sender, id| sender.provide_pin(id, pin))
+            .filter(|sent| *sent)
+            .map(|_| ())
+            .ok_or_else(|| ShelfError::InvalidInput("The transfer is not waiting for a PIN".into()))
     }
 
     fn settings(&self) -> ShelfSettings {
@@ -213,6 +461,13 @@ mod tests {
         assert!(api.devices().is_empty());
         assert!(matches!(
             api.send_to_device(&DeviceId("test".into()), &[]),
+            Err(ShelfError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            api.send_items(
+                &DeviceId("test".into()),
+                vec![OutgoingItem::Text("hello".into())]
+            ),
             Err(ShelfError::Unsupported(_))
         ));
     }

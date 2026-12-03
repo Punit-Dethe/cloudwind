@@ -19,8 +19,8 @@ path = "src/bin/cloudwind-app.rs"
 
 [features]
 default = []
-# Shelf backend preview (docs/SHELF_PLAN.md).
-shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "dep:cloudwind-platform", "dep:cloudwind-localsend"]
+# Shelf backend and Windows desktop UI (docs/SHELF_PLAN.md).
+shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "dep:cloudwind-platform", "dep:cloudwind-localsend", "dep:cloudwind-shelf-ui"]
 
 [dependencies]
 cloudwind-core = { path = "../cloudwind-core" }
@@ -38,10 +38,13 @@ rcgen = "0.14.10"
 if-addrs = "0.15.0"
 
 [target.'cfg(windows)'.dependencies]
+cloudwind-shelf-ui = { path = "../cloudwind-shelf-ui", optional = true, default-features = false }
 tray-icon = "0.27"
 windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",

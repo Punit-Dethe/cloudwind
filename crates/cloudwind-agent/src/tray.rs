@@ -75,6 +75,8 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     crate::runtime::trim_memory();
 
     let rt_menu = runtime.clone();
+    #[cfg(feature = "shelf")]
+    let slint_loop = runtime.shelf_ui.get().is_some();
     MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
         #[cfg(feature = "shelf")]
         if ev.id == id_shelf {
@@ -107,6 +109,11 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
             rt_menu.notify_tray_autostart_changed();
         } else if ev.id == id_quit {
             rt_menu.request_shutdown();
+            #[cfg(feature = "shelf")]
+            if slint_loop {
+                let _ = cloudwind_shelf_ui::slint::quit_event_loop();
+                return;
+            }
             unsafe { PostQuitMessage(0) };
         }
     })));
@@ -124,6 +131,27 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
             }
         }
     }));
+
+    #[cfg(feature = "shelf")]
+    if slint_loop {
+        use cloudwind_shelf_ui::slint::{self, Timer, TimerMode};
+
+        let update = Timer::default();
+        let runtime = runtime.clone();
+        update.start(
+            TimerMode::Repeated,
+            std::time::Duration::from_millis(250),
+            move || {
+                if runtime.take_tray_autostart_dirty() {
+                    item_autostart.set_checked(crate::autostart::is_enabled());
+                }
+                if runtime.is_shutdown() {
+                    let _ = slint::quit_event_loop();
+                }
+            },
+        );
+        return Ok(slint::run_event_loop_until_quit()?);
+    }
 
     unsafe {
         let mut msg: MSG = std::mem::zeroed();

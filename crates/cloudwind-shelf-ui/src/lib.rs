@@ -3,18 +3,13 @@
 //! This crate talks to the rest of the app only through [`ShelfApi`] and to the OS only through
 //! `cloudwind-platform`.
 
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::Arc,
-    thread,
-    time::Duration,
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
-use cloudwind_platform::{start_drag, PlatformError, ShelfWindowHandle};
+use cloudwind_platform::{start_drag, ShelfWindowHandle};
 use cloudwind_shelf_core::{
-    Category, CategoryId, DeviceId, Item, ItemId, Kind, SendHandle, SendProgress, ShelfApi,
+    Category, CategoryId, DeviceId, Item, ItemId, Kind, Result, SendHandle, SendProgress, ShelfApi,
 };
+pub use slint;
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 pub mod adapter;
@@ -86,7 +81,10 @@ struct ControllerState {
     selected_device: Option<DeviceId>,
     active_transfer: Option<ActiveTransfer>,
     poll_timer: Timer,
+    refresh_timer: Timer,
     toast_timer: Timer,
+    suspended: bool,
+    dragging: bool,
     theme: ThemeMode,
 }
 
@@ -104,6 +102,9 @@ impl ControllerState {
     }
 
     fn reload_all(&mut self, window: &ShelfWindow) {
+        if self.suspended {
+            return;
+        }
         let store = self.api.store();
         let counts = store.counts();
         self.categories = store.categories();
@@ -146,6 +147,7 @@ impl ControllerState {
 
     fn sync_devices(&mut self, window: &ShelfWindow) {
         let devices = self.api.devices();
+        window.set_localsend_enabled(self.api.settings().localsend_enabled);
         let has_online = devices.iter().any(|d| d.online);
         let (chips, resolved, alias) = build_device_chips(&devices, self.selected_device.as_ref());
         self.selected_device = resolved;
@@ -156,6 +158,9 @@ impl ControllerState {
     }
 
     fn sync_visible_cards(&mut self, window: &ShelfWindow) {
+        if self.suspended {
+            return;
+        }
         let now = self.now();
         let bg_rgb = self.card_bg_rgb();
         let (start, end) =
@@ -193,30 +198,38 @@ impl ControllerState {
             });
     }
 
-    fn start_send(
-        state_rc: &Rc<RefCell<Self>>,
-        window: &ShelfWindow,
-        item_ids: Vec<ItemId>,
-    ) {
-        let (dev_id, target_alias, result) = {
+    fn start_send(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow, item_ids: Vec<ItemId>) {
+        let (target_alias, result) = {
             let mut st = state_rc.borrow_mut();
+            if window.get_send_status().active && !window.get_send_status().finished {
+                st.show_toast(window, "A transfer is already in progress");
+                return;
+            }
             st.sync_devices(window);
             let Some(dev_id) = st.selected_device.clone() else {
-                st.show_toast(window, "No online device available");
+                st.show_toast(
+                    window,
+                    if window.get_localsend_enabled() {
+                        "No online device available"
+                    } else {
+                        "Turn on LocalSend in Shelf settings"
+                    },
+                );
                 return;
             };
-            let alias = st
-                .api
-                .devices()
-                .into_iter()
-                .find(|d| d.id == dev_id)
-                .map(|d| d.alias)
-                .unwrap_or_else(|| dev_id.0.clone());
+            let alias = window.get_selected_device_alias().to_string();
             let res = st.api.send_to_device(&dev_id, &item_ids);
-            (dev_id, alias, res)
+            (alias, res)
         };
+        Self::track_send(state_rc, window, target_alias, result);
+    }
 
-        let _ = dev_id;
+    fn track_send(
+        state_rc: &Rc<RefCell<Self>>,
+        window: &ShelfWindow,
+        target_alias: String,
+        result: Result<SendHandle>,
+    ) {
         match result {
             Ok(handle) => {
                 let initial_progress = state_rc.borrow().api.send_progress(&handle);
@@ -224,6 +237,7 @@ impl ControllerState {
                 window.set_send_status(build_send_status(&target_alias, &initial_progress));
 
                 let mut st = state_rc.borrow_mut();
+                st.poll_timer.stop();
                 st.active_transfer = Some(ActiveTransfer {
                     handle,
                     target_alias,
@@ -231,12 +245,14 @@ impl ControllerState {
 
                 if !finished {
                     let weak = window.as_weak();
-                    let state_for_timer = Rc::clone(state_rc);
+                    let state_for_timer = Rc::downgrade(state_rc);
                     st.poll_timer.start(
                         TimerMode::Repeated,
                         Duration::from_millis(450),
                         move || {
-                            let Some(w) = weak.upgrade() else {
+                            let (Some(w), Some(state_for_timer)) =
+                                (weak.upgrade(), state_for_timer.upgrade())
+                            else {
                                 return;
                             };
                             let progress_update = {
@@ -270,18 +286,14 @@ impl ControllerState {
 pub struct ShelfController {
     window: ShelfWindow,
     state: Rc<RefCell<ControllerState>>,
+    subscribe_live: bool,
 }
 
 impl ShelfController {
     /// Attach a controller using wall-clock time and start listening for live `store.subscribe()`
     /// events.
     pub fn attach(window: ShelfWindow, api: Arc<dyn ShelfApi>) -> Self {
-        Self::attach_inner(
-            window,
-            api,
-            Box::new(cloudwind_shelf_core::now_secs),
-            true,
-        )
+        Self::attach_inner(window, api, Box::new(cloudwind_shelf_core::now_secs), true)
     }
 
     /// Attach a controller with a deterministic timestamp (for tests and reproducible screenshots)
@@ -314,34 +326,85 @@ impl ShelfController {
             selected_device: None,
             active_transfer: None,
             poll_timer: Timer::default(),
+            refresh_timer: Timer::default(),
             toast_timer: Timer::default(),
+            suspended: false,
+            dragging: false,
             theme: ThemeMode::Dark,
         }));
 
-        state.borrow_mut().reload_all(&window);
         Self::wire_callbacks(&window, &state);
+        let controller = Self {
+            window,
+            state,
+            subscribe_live,
+        };
+        controller.resume();
+        controller
+    }
 
-        if subscribe_live {
-            let rx = api.store().subscribe();
-            let weak_win = window.as_weak();
-            let _ = thread::Builder::new()
-                .name("shelf-store-subscriber".into())
-                .spawn(move || {
-                    while rx.recv().is_ok() {
-                        let weak_for_ui = weak_win.clone();
-                        let res = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_for_ui.upgrade() {
-                                w.invoke_store_refresh();
-                            }
-                        });
-                        if res.is_err() {
-                            break;
+    /// Refresh and subscribe while the window is open. Batch changes from the store and
+    /// device registry on the UI thread before rebuilding models.
+    pub fn resume(&self) {
+        let mut state = self.state.borrow_mut();
+        state.suspended = false;
+        if self.subscribe_live && !state.refresh_timer.running() {
+            let store_events = state.api.store().subscribe();
+            let device_events = state.api.subscribe_devices();
+            let window = self.window.as_weak();
+            let weak = Rc::downgrade(&self.state);
+            let mut last_minute = state.now() / 60;
+            state
+                .refresh_timer
+                .start(TimerMode::Repeated, Duration::from_millis(120), move || {
+                    let (Some(window), Some(state)) = (window.upgrade(), weak.upgrade()) else {
+                        return;
+                    };
+                    let changed_store = store_events.try_iter().take(512).count() > 0;
+                    let changed_devices = device_events.try_iter().take(512).count() > 0;
+                    let mut state = state.borrow_mut();
+                    let minute = state.now() / 60;
+                    if changed_store {
+                        state.reload_all(&window);
+                    } else {
+                        if changed_devices {
+                            state.sync_devices(&window);
+                        }
+                        if minute != last_minute {
+                            state.sync_visible_cards(&window);
                         }
                     }
+                    last_minute = minute;
                 });
         }
+        state.reload_all(&self.window);
+    }
 
-        Self { window, state }
+    /// Suspend store refreshes and release models and cached images when hidden.
+    pub fn suspend(&self) {
+        let mut state = self.state.borrow_mut();
+        state.suspended = true;
+        state.refresh_timer = Timer::default();
+        state.items = Vec::new();
+        state.thumbs = ThumbnailCache::new();
+        self.window.set_visible_cards(ModelRc::default());
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.state.borrow().dragging
+    }
+
+    pub fn selected_device(&self) -> Option<DeviceId> {
+        self.state.borrow().selected_device.clone()
+    }
+
+    /// Display progress for a transfer started by a native drop.
+    pub fn track_send(&self, alias: String, result: Result<SendHandle>) {
+        ControllerState::track_send(&self.state, &self.window, alias, result);
+    }
+
+    pub fn show_toast(&self, message: impl Into<String>) {
+        self.state.borrow().show_toast(&self.window, message);
     }
 
     fn wire_callbacks(window: &ShelfWindow, state: &Rc<RefCell<ControllerState>>) {
@@ -481,6 +544,7 @@ impl ShelfController {
                                 s.show_toast(&w, "Copied to clipboard");
                             }
                         }
+                        w.invoke_item_picked();
                     }
                 }
             });
@@ -495,6 +559,7 @@ impl ShelfController {
                     let s = st.borrow();
                     s.api.copy_to_clipboard(&ItemId(id.to_string()));
                     s.show_toast(&w, "Copied to clipboard");
+                    w.invoke_item_picked();
                 }
             });
         }
@@ -533,9 +598,12 @@ impl ShelfController {
                 if let Some(w) = weak.upgrade() {
                     let mut s = st.borrow_mut();
                     let item_id = ItemId(id.to_string());
-                    if s.api.store().delete(&item_id).is_ok() {
-                        s.reload_all(&w);
-                        s.show_toast(&w, "Item removed");
+                    match s.api.delete(&item_id) {
+                        Ok(()) => {
+                            s.reload_all(&w);
+                            s.show_toast(&w, "Item removed");
+                        }
+                        Err(err) => s.show_toast(&w, format!("Could not remove item: {err}")),
                     }
                 }
             });
@@ -562,13 +630,29 @@ impl ShelfController {
                                 .map(|c| c.name.clone())
                         })
                         .unwrap_or_else(|| "History".to_owned());
-                    if s.api
-                        .store()
-                        .set_category(&ItemId(item_id.to_string()), target)
-                        .is_ok()
-                    {
-                        s.reload_all(&w);
-                        s.show_toast(&w, format!("Moved to {cat_name}"));
+                    match s.api.set_category(&ItemId(item_id.to_string()), target) {
+                        Ok(()) => {
+                            s.reload_all(&w);
+                            s.show_toast(&w, format!("Moved to {cat_name}"));
+                        }
+                        Err(err) => s.show_toast(&w, format!("Could not move item: {err}")),
+                    }
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_card_save(move |id| {
+                if let Some(w) = weak.upgrade() {
+                    let mut state = st.borrow_mut();
+                    match state.api.promote(&ItemId(id.to_string())) {
+                        Ok(()) => {
+                            state.reload_all(&w);
+                            state.show_toast(&w, "Saved permanently");
+                        }
+                        Err(err) => state.show_toast(&w, format!("Could not save item: {err}")),
                     }
                 }
             });
@@ -621,24 +705,36 @@ impl ShelfController {
                         return;
                     };
 
-                    let win_handle = w.window().window_handle();
-                    match ShelfWindowHandle::from_window(&win_handle) {
-                        Ok(handle) => match start_drag(&handle, payload, None) {
-                            Ok(_) => {}
-                            Err(PlatformError::NotImplemented(_))
-                            | Err(PlatformError::Unsupported(_)) => {
-                                st.borrow()
-                                    .show_toast(&w, "Native drag-out pending platform wiring");
-                            }
-                            Err(err) => {
-                                st.borrow().show_toast(&w, format!("Drag error: {err}"));
-                            }
-                        },
-                        Err(_) => {
-                            st.borrow()
-                                .show_toast(&w, "Native drag-out unavailable in headless window");
-                        }
+                    if st.borrow().dragging {
+                        return;
                     }
+                    st.borrow_mut().dragging = true;
+                    let weak = w.as_weak();
+                    let state = Rc::clone(&st);
+                    // OLE pumps a modal loop. Let Slint complete pointer dispatch first.
+                    Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(w) = weak.upgrade() {
+                            let win_handle = w.window().window_handle();
+                            match ShelfWindowHandle::from_window(&win_handle) {
+                                Ok(handle) => {
+                                    if let Err(err) = start_drag(&handle, payload, None) {
+                                        state.borrow().show_toast(&w, format!("Drag error: {err}"));
+                                    }
+                                }
+                                Err(_) => {
+                                    state.borrow().show_toast(&w, "Native drag-out unavailable")
+                                }
+                            }
+                            // DoDragDrop consumed the mouse-up or Escape.
+                            w.window().dispatch_event(
+                                slint::platform::WindowEvent::PointerReleased {
+                                    position: slint::LogicalPosition::new(-1.0, -1.0),
+                                    button: slint::platform::PointerEventButton::Left,
+                                },
+                            );
+                        }
+                        state.borrow_mut().dragging = false;
+                    });
                 }
             });
         }
@@ -668,9 +764,12 @@ impl ShelfController {
                     let ids = s.selection.ordered_selected_ids(&s.items);
                     let mut removed = 0usize;
                     for id in ids {
-                        if s.api.store().delete(&id).is_ok() {
+                        if s.api.delete(&id).is_ok() {
                             removed += 1;
                         }
+                    }
+                    if removed == 0 {
+                        s.show_toast(&w, "Could not remove the selected items");
                     }
                     if removed > 0 {
                         s.selection.clear();
@@ -740,9 +839,11 @@ impl ShelfController {
                 if let Some(w) = weak.upgrade() {
                     let s = st.borrow();
                     let ids = s.selection.ordered_selected_ids(&s.items);
-                    if let Some(first) = ids.first() {
+                    let focused = s.items.get(s.selection.focused_index).map(|item| &item.id);
+                    if let Some(first) = ids.first().or(focused) {
                         s.api.copy_to_clipboard(first);
                         s.show_toast(&w, "Copied to clipboard");
+                        w.invoke_item_picked();
                     }
                 }
             });
@@ -753,10 +854,15 @@ impl ShelfController {
             window.on_key_delete(move || {
                 if let Some(w) = weak.upgrade() {
                     let mut s = st.borrow_mut();
-                    let ids = s.selection.ordered_selected_ids(&s.items);
+                    let mut ids = s.selection.ordered_selected_ids(&s.items);
+                    if ids.is_empty() {
+                        if let Some(item) = s.items.get(s.selection.focused_index) {
+                            ids.push(item.id.clone());
+                        }
+                    }
                     let mut removed = 0usize;
                     for id in ids {
-                        if s.api.store().delete(&id).is_ok() {
+                        if s.api.delete(&id).is_ok() {
                             removed += 1;
                         }
                     }
@@ -771,6 +877,8 @@ impl ShelfController {
                                 format!("Removed {removed} items")
                             },
                         );
+                    } else {
+                        s.show_toast(&w, "Could not remove the selected items");
                     }
                 }
             });
@@ -791,8 +899,11 @@ impl ShelfController {
             window.on_select_device(move |dev_id| {
                 if let Some(w) = weak.upgrade() {
                     let mut s = st.borrow_mut();
-                    s.selected_device = Some(DeviceId(dev_id.to_string()));
-                    s.sync_devices(&w);
+                    let id = DeviceId(dev_id.to_string());
+                    if s.selected_device.as_ref() != Some(&id) {
+                        s.selected_device = Some(id);
+                        s.sync_devices(&w);
+                    }
                 }
             });
         }
@@ -855,9 +966,34 @@ impl ShelfController {
             window.on_dismiss_send_status(move || {
                 if let Some(w) = weak.upgrade() {
                     let mut s = st.borrow_mut();
-                    s.poll_timer.stop();
-                    s.active_transfer = None;
-                    w.set_send_status(empty_send_status());
+                    if w.get_send_status().finished {
+                        s.poll_timer.stop();
+                        s.active_transfer = None;
+                        w.set_send_status(empty_send_status());
+                    } else if let Some(transfer) = &s.active_transfer {
+                        if let Err(err) = s.api.cancel_send(&transfer.handle) {
+                            s.show_toast(&w, err.to_string());
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_submit_pin(move |pin| {
+                if let Some(w) = weak.upgrade() {
+                    let s = st.borrow();
+                    if let Some(transfer) = &s.active_transfer {
+                        match s.api.provide_pin(&transfer.handle, pin.to_string()) {
+                            Ok(()) => {
+                                let mut status = w.get_send_status();
+                                status.needs_pin = false;
+                                w.set_send_status(status);
+                            }
+                            Err(err) => s.show_toast(&w, err.to_string()),
+                        }
+                    }
                 }
             });
         }
@@ -982,8 +1118,7 @@ mod tests {
     use super::*;
     use cloudwind_platform::DragPayload;
     use cloudwind_shelf_core::{
-        fake::FakeShelfApi,
-        Category, CategoryId, Item, ItemId, Lane, NewItem, Origin,
+        fake::FakeShelfApi, Category, CategoryId, Item, ItemId, Lane, NewItem, Origin,
     };
 
     const NOW: u64 = 1_800_000_000;
@@ -1144,7 +1279,12 @@ mod tests {
         );
         let link = Item::from_new(
             ItemId("lnk".into()),
-            NewItem::from_text(Lane::Clipboard, "https://slint.dev/docs", Origin::pc(None), NOW),
+            NewItem::from_text(
+                Lane::Clipboard,
+                "https://slint.dev/docs",
+                Origin::pc(None),
+                NOW,
+            ),
         );
         let color = Item::from_new(
             ItemId("clr".into()),
@@ -1194,7 +1334,10 @@ mod tests {
     fn domain_extension_and_category_id_helpers() {
         use format::{extract_domain, file_extension_badge, make_category_id};
 
-        assert_eq!(extract_domain("https://www.rust-lang.org/learn"), "rust-lang.org");
+        assert_eq!(
+            extract_domain("https://www.rust-lang.org/learn"),
+            "rust-lang.org"
+        );
         assert_eq!(
             extract_domain("https://en.wikipedia.org/wiki/Cloud"),
             "en.wikipedia.org"
@@ -1210,7 +1353,10 @@ mod tests {
             name: "Notes".into(),
             position: 0,
         }];
-        assert_eq!(make_category_id("Design Refs", &existing).as_str(), "cat-design-refs");
+        assert_eq!(
+            make_category_id("Design Refs", &existing).as_str(),
+            "cat-design-refs"
+        );
         assert_eq!(make_category_id("Notes", &existing).as_str(), "cat-notes-2");
     }
 
@@ -1235,7 +1381,12 @@ mod tests {
             .map(|i| {
                 Item::from_new(
                     ItemId(format!("id-{i}")),
-                    NewItem::from_text(Lane::Clipboard, format!("t{i}"), Origin::pc(None), NOW - i as u64),
+                    NewItem::from_text(
+                        Lane::Clipboard,
+                        format!("t{i}"),
+                        Origin::pc(None),
+                        NOW - i as u64,
+                    ),
                 )
             })
             .collect();
