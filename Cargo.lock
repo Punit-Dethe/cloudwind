@@ -890,6 +890,7 @@ name = "cloudwind-platform"
 version = "0.1.1"
 dependencies = [
  "cloudwind-shelf-core",
+ "png",
  "raw-window-handle",
  "thiserror 2.0.21",
  "windows",
@@ -902,6 +903,7 @@ name = "cloudwind-shelf-core"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "png",
  "rusqlite",
  "serde",
  "serde_json",
