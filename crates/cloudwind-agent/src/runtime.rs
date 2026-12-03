@@ -20,6 +20,13 @@ use crate::{
     remote::Health,
 };
 
+#[cfg(feature = "shelf")]
+use {
+    crate::{localsend_glue::PromptQueue, shelf_bridge::ShelfBridge},
+    cloudwind_shelf_core::{ShelfEdge, ShelfSettings, TrustedDevice},
+    std::sync::{Arc, MutexGuard, OnceLock},
+};
+
 const MAX_RECENT: usize = 50;
 
 #[derive(Serialize, Clone, Debug)]
@@ -100,6 +107,10 @@ pub struct SettingsSnapshot {
     pub install_dir: Option<String>,
     pub exe_path: String,
     pub version: String,
+    #[cfg(feature = "shelf")]
+    pub shelf: ShelfSettings,
+    #[cfg(feature = "shelf")]
+    pub localsend_pin_set: bool,
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -112,6 +123,74 @@ pub struct SettingsPatch {
     pub receive_dir: Option<String>,
     pub quick_send_ttl_secs: Option<u64>,
     pub ui_port: Option<u16>,
+    #[cfg(feature = "shelf")]
+    pub shelf: Option<ShelfSettingsPatch>,
+}
+
+#[cfg(feature = "shelf")]
+#[derive(Deserialize, Default)]
+pub struct ShelfSettingsPatch {
+    enabled: Option<bool>,
+    hotkey: Option<String>,
+    hot_zone_enabled: Option<bool>,
+    hot_zone_edge: Option<ShelfEdge>,
+    auto_reveal: Option<bool>,
+    clipboard_capture: Option<bool>,
+    retention: Option<ClipboardRetentionPatch>,
+    link_preview_opt_in: Option<bool>,
+    localsend_enabled: Option<bool>,
+    // Missing leaves the PIN in place. An empty string clears it.
+    localsend_pin: Option<String>,
+    remove_trusted_device: Option<String>,
+}
+
+#[cfg(feature = "shelf")]
+impl std::fmt::Debug for ShelfSettingsPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShelfSettingsPatch").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "shelf")]
+#[derive(Deserialize)]
+struct ClipboardRetentionPatch {
+    clipboard_max_items: Option<usize>,
+    clipboard_max_age_secs: Option<u64>,
+}
+
+#[cfg(feature = "shelf")]
+impl ShelfSettingsPatch {
+    fn apply(self, s: &mut ShelfSettings) -> Result<()> {
+        if let Some(hotkey) = self.hotkey {
+            cloudwind_platform::parse_hotkey(&hotkey)?;
+            s.hotkey = hotkey.trim().to_owned();
+        }
+        if let Some(pin) = self.localsend_pin {
+            if pin.len() > 64 || pin.chars().any(char::is_control) {
+                bail!("LocalSend PIN must be at most 64 bytes with no control characters");
+            }
+            s.localsend_pin = Some(pin).filter(|pin| !pin.is_empty());
+        }
+        s.enabled = self.enabled.unwrap_or(s.enabled);
+        s.hot_zone_enabled = self.hot_zone_enabled.unwrap_or(s.hot_zone_enabled);
+        s.hot_zone_edge = self.hot_zone_edge.unwrap_or(s.hot_zone_edge);
+        s.auto_reveal = self.auto_reveal.unwrap_or(s.auto_reveal);
+        s.clipboard_capture = self.clipboard_capture.unwrap_or(s.clipboard_capture);
+        s.link_preview_opt_in = self.link_preview_opt_in.unwrap_or(s.link_preview_opt_in);
+        s.localsend_enabled = self.localsend_enabled.unwrap_or(s.localsend_enabled);
+        if let Some(retention) = self.retention {
+            if let Some(items) = retention.clipboard_max_items {
+                s.retention.clipboard_max_items = items;
+            }
+            if let Some(secs) = retention.clipboard_max_age_secs {
+                s.retention.clipboard_max_age_secs = secs;
+            }
+        }
+        if let Some(id) = self.remove_trusted_device {
+            s.trusted_devices.retain(|d| !d.id.0.eq_ignore_ascii_case(&id));
+        }
+        Ok(())
+    }
 }
 
 struct Live {
@@ -127,6 +206,8 @@ struct Live {
     files_dir: PathBuf,
     receive_dir: PathBuf,
     ui_port: u16,
+    #[cfg(feature = "shelf")]
+    shelf: ShelfSettings,
 }
 
 pub struct Runtime {
@@ -146,6 +227,14 @@ pub struct Runtime {
     wake_lock: Mutex<bool>,
     wake_cv: Condvar,
     shutdown: AtomicBool,
+    #[cfg(feature = "shelf")]
+    settings_lock: Mutex<()>,
+    #[cfg(feature = "shelf")]
+    pub(crate) shelf_bridge: OnceLock<Arc<ShelfBridge>>,
+    #[cfg(all(feature = "shelf", windows))]
+    pub(crate) shelf_ui: OnceLock<Arc<dyn crate::shelf_runtime::ShelfUiHandle>>,
+    #[cfg(feature = "shelf")]
+    pub(crate) localsend_prompts: PromptQueue,
 }
 
 fn now_secs() -> u64 {
@@ -193,12 +282,22 @@ impl Runtime {
                 files_dir,
                 receive_dir,
                 ui_port,
+                #[cfg(feature = "shelf")]
+                shelf: ShelfSettings::default(),
             }),
             tray_thread_id: AtomicU32::new(0),
             tray_autostart_dirty: AtomicBool::new(false),
             wake_lock: Mutex::new(false),
             wake_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            #[cfg(feature = "shelf")]
+            settings_lock: Mutex::new(()),
+            #[cfg(feature = "shelf")]
+            shelf_bridge: OnceLock::new(),
+            #[cfg(all(feature = "shelf", windows))]
+            shelf_ui: OnceLock::new(),
+            #[cfg(feature = "shelf")]
+            localsend_prompts: PromptQueue::default(),
         }
     }
 
@@ -351,6 +450,13 @@ impl Runtime {
 
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
         let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "shelf")]
+        let (shelf, localsend_pin_set) = {
+            let mut shelf = g.shelf.clone();
+            shelf.retention.quick_send_ttl_secs = self.quick_send_ttl_secs();
+            let pin_set = shelf.localsend_pin.take().is_some();
+            (shelf, pin_set)
+        };
         SettingsSnapshot {
             start_on_login: crate::autostart::is_enabled(),
             sync_interval_secs: self.interval_secs(),
@@ -373,16 +479,74 @@ impl Runtime {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            #[cfg(feature = "shelf")]
+            shelf,
+            #[cfg(feature = "shelf")]
+            localsend_pin_set,
         }
     }
 
+    #[cfg(feature = "shelf")]
+    pub(crate) fn lock_settings(&self) -> MutexGuard<'_, ()> {
+        self.settings_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn load_shelf_settings(&self, settings: ShelfSettings) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).shelf = settings;
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn shelf_settings(&self) -> ShelfSettings {
+        let mut s = self.with_shelf_settings(Clone::clone);
+        s.retention.quick_send_ttl_secs = self.quick_send_ttl_secs();
+        s
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn with_shelf_settings<T>(&self, read: impl FnOnce(&ShelfSettings) -> T) -> T {
+        read(&self.live.lock().unwrap_or_else(|e| e.into_inner()).shelf)
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn localsend_enabled(&self) -> bool {
+        self.with_shelf_settings(|s| s.localsend_enabled)
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn trust_localsend_device(&self, device: TrustedDevice) -> Result<()> {
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shelf = g.shelf.clone();
+        shelf.trusted_devices.retain(|d| !d.id.0.eq_ignore_ascii_case(&device.id.0));
+        shelf.trusted_devices.push(device);
+        if let Some(path) = &self.config_path {
+            crate::update_config_file(path, None, None, None, None, None, None, None, Some(&shelf))?;
+        }
+        g.shelf = shelf;
+        Ok(())
+    }
+
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<SettingsSnapshot> {
+        #[cfg(feature = "shelf")]
+        let _settings = self.lock_settings();
+        #[cfg(feature = "shelf")]
+        let new_shelf = if let Some(shelf_patch) = patch.shelf {
+            let mut shelf = self.shelf_settings();
+            shelf_patch.apply(&mut shelf)?;
+            Some(shelf)
+        } else {
+            None
+        };
         if let Some(enable) = patch.start_on_login {
             crate::autostart::set_enabled(enable)?;
             self.notify_tray_autostart_changed();
         }
 
         let mut persist_cfg = false;
+        #[cfg(feature = "shelf")]
+        if new_shelf.is_some() {
+            persist_cfg = true;
+        }
         let mut new_interval: Option<u64> = None;
         let mut new_library: Option<PathBuf> = None;
         let mut new_files_dir: Option<PathBuf> = None;
@@ -443,6 +607,7 @@ impl Runtime {
             if !(MIN_QUICK_TTL_SECS..=MAX_QUICK_TTL_SECS).contains(&ttl) {
                 bail!("Quick Send auto-delete must be between 5 minutes and 30 days");
             }
+            #[cfg(not(feature = "shelf"))]
             self.quick_send_ttl_secs.store(ttl, Ordering::Relaxed);
             new_quick_ttl = Some(ttl);
             persist_cfg = true;
@@ -467,9 +632,27 @@ impl Runtime {
                     new_interval,
                     new_ui_port,
                     new_organize,
+                    #[cfg(feature = "shelf")]
+                    new_shelf.as_ref(),
                 )?;
             }
+            #[cfg(feature = "shelf")]
+            if let Some(ttl) = new_quick_ttl {
+                if let Some(bridge) = self.shelf_bridge.get() {
+                    if let Err(err) = bridge.set_quick_ttl(ttl) {
+                        self.record_error(format!("Shelf could not update Quick Send expiry: {err:#}"));
+                    }
+                }
+                self.quick_send_ttl_secs.store(ttl, Ordering::Relaxed);
+            }
             let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "shelf")]
+            if let Some(shelf) = new_shelf {
+                if !shelf.localsend_enabled {
+                    self.localsend_prompts.clear();
+                }
+                g.shelf = shelf;
+            }
             if let Some(p) = new_library {
                 g.library = p;
             }

@@ -105,6 +105,17 @@ pub struct TrustedDevice {
     pub alias: String,
 }
 
+/// Screen edge used by the Shelf hot zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShelfEdge {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
 /// Shelf settings, persisted in the agent's existing config (SHELF_PLAN 5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -113,8 +124,9 @@ pub struct ShelfSettings {
     pub enabled: bool,
     /// Global hotkey spec, e.g. `"Ctrl+Shift+V"` (parsed by the platform crate).
     pub hotkey: String,
-    /// Open the shelf by hovering / dragging to the top-center screen edge.
+    /// Open the shelf when a drag enters the configured screen edge.
     pub hot_zone_enabled: bool,
+    pub hot_zone_edge: ShelfEdge,
     /// Reveal the shelf when an item arrives from another device.
     pub auto_reveal: bool,
     /// Capture the PC clipboard into the Clipboard lane. Off until the user opts in (privacy).
@@ -122,6 +134,9 @@ pub struct ShelfSettings {
     pub retention: RetentionPolicy,
     /// Fetch link titles / preview images (outbound requests; opt-in only).
     pub link_preview_opt_in: bool,
+    /// Listen for LocalSend transfers and announce on the local network.
+    pub localsend_enabled: bool,
+    pub localsend_pin: Option<String>,
     pub trusted_devices: Vec<TrustedDevice>,
 }
 
@@ -131,10 +146,13 @@ impl Default for ShelfSettings {
             enabled: true,
             hotkey: DEFAULT_HOTKEY.to_owned(),
             hot_zone_enabled: true,
+            hot_zone_edge: ShelfEdge::Top,
             auto_reveal: true,
             clipboard_capture: false,
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
+            localsend_enabled: false,
+            localsend_pin: None,
             trusted_devices: Vec::new(),
         }
     }
@@ -176,6 +194,9 @@ mod tests {
         assert_eq!(p.retention.clipboard_max_items, 10);
         assert_eq!(p.retention.clipboard_max_age_secs, 15 * 86_400);
         assert!(p.enabled);
+        assert_eq!(p.hot_zone_edge, ShelfEdge::Top);
+        assert!(!p.localsend_enabled);
+        assert_eq!(p.localsend_pin, None);
     }
 
     #[test]

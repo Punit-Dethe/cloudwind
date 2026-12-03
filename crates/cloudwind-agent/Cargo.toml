@@ -19,14 +19,14 @@ path = "src/bin/cloudwind-app.rs"
 
 [features]
 default = []
-# The floating shelf (docs/SHELF_PLAN.md). Not on by default yet; WP-M wires it into daemon().
-shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "dep:cloudwind-shelf-ui", "dep:cloudwind-platform"]
+# Shelf backend preview (docs/SHELF_PLAN.md).
+shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "dep:cloudwind-platform", "dep:cloudwind-localsend"]
 
 [dependencies]
 cloudwind-core = { path = "../cloudwind-core" }
 cloudwind-shelf-core = { path = "../cloudwind-shelf-core", optional = true }
-cloudwind-shelf-ui = { path = "../cloudwind-shelf-ui", optional = true }
 cloudwind-platform = { path = "../cloudwind-platform", optional = true }
+cloudwind-localsend = { path = "../cloudwind-localsend", optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 ureq = { version = "2", features = ["native-certs", "json"] }
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +43,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",

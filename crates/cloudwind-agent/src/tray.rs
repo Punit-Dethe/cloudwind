@@ -24,6 +24,8 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     let menu = Menu::new();
     let item_header = MenuItem::new("Cloudwind — Running", false, None);
     let item_open = MenuItem::new("Open Dashboard", has_ui, None);
+    #[cfg(feature = "shelf")]
+    let item_shelf = MenuItem::new("Open shelf", runtime.shelf_ui.get().is_some(), None);
     let item_sync = MenuItem::new("Sync Now", true, None);
     let item_folder = MenuItem::new("Open Photo Folder", true, None);
     let item_files = MenuItem::new("Open Files Folder", true, None);
@@ -39,6 +41,8 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     menu.append(&item_header)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_open)?;
+    #[cfg(feature = "shelf")]
+    menu.append(&item_shelf)?;
     menu.append(&item_sync)?;
     menu.append(&item_folder)?;
     menu.append(&item_files)?;
@@ -49,6 +53,8 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     menu.append(&item_quit)?;
 
     let id_open = item_open.id().clone();
+    #[cfg(feature = "shelf")]
+    let id_shelf = item_shelf.id().clone();
     let id_sync = item_sync.id().clone();
     let id_folder = item_folder.id().clone();
     let id_files = item_files.id().clone();
@@ -70,6 +76,15 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
 
     let rt_menu = runtime.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
+        #[cfg(feature = "shelf")]
+        if ev.id == id_shelf {
+            if rt_menu.with_shelf_settings(|s| s.enabled) {
+                if let Some(ui) = rt_menu.shelf_ui.get() {
+                    ui.toggle();
+                }
+            }
+            return;
+        }
         if ev.id == id_open {
             if has_ui {
                 open_target(&rt_menu.ui_url);

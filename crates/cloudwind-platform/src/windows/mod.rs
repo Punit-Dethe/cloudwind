@@ -9,10 +9,12 @@ use std::path::Path;
 use crate::{ClipboardSnapshot, Image, PlatformError, Result, ShelfWindowHandle};
 use windows_sys::Win32::Foundation::{GetLastError, HWND};
 
+mod clipboard_write;
 mod hotkey;
 mod monitor;
 mod window;
 
+pub(crate) use clipboard_write::{set_clipboard_files, set_clipboard_text};
 pub(crate) use hotkey::{register_global_hotkey, HotkeyGuardInner};
 pub(crate) use monitor::place_top_center;
 pub(crate) use window::{apply_shelf_window_style, foreground_app};

@@ -29,8 +29,8 @@ pub mod fake;
 pub mod sqlite;
 
 pub use api::{
-    Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
-    TrustedDevice, DEFAULT_HOTKEY,
+    Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfEdge,
+    ShelfSettings, TrustedDevice, DEFAULT_HOTKEY,
 };
 pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, DEDUPE_WINDOW_SECS};
 pub use error::{Result, ShelfError};

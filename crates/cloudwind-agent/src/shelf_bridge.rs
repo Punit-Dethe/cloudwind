@@ -21,23 +21,17 @@
 //! DB), `reconcile(&drops)` (repairs anything missed by a crash between the two indexes), then
 //! `drops.set_observer(bridge)`.
 
-// The agent wires this in WP-M; until then nothing in the crate calls it.
-#![allow(dead_code)]
-
 use std::{
     collections::HashSet,
     fs,
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result};
 use cloudwind_shelf_core::{
-    kind_for_file, now_secs, quick_send_expires_at, sqlite::SqliteStore, Item, ItemId, Lane,
-    NewItem, Origin, Payload, RetentionPolicy,
+    kind_for_file, now_secs, quick_send_expires_at, sqlite::SqliteStore, Item, ItemId, ItemStore,
+    Lane, NewItem, Origin, Payload, Query, RetentionPolicy,
 };
 
 use crate::drops::{DropItem, DropMode, DropObserver, DropStore};
@@ -50,7 +44,7 @@ pub const IMPORT_MARKER: &str = "agent.drops_json_imported_at";
 /// Mirrors [`DropStore`] changes into the shelf store.
 pub struct ShelfBridge {
     store: Arc<SqliteStore>,
-    quick_ttl_secs: AtomicU64,
+    quick_ttl_secs: Mutex<u64>,
 }
 
 fn external_id(drop_id: &str) -> String {
@@ -100,7 +94,7 @@ impl ShelfBridge {
     pub fn new(store: Arc<SqliteStore>, quick_ttl_secs: u64) -> Self {
         Self {
             store,
-            quick_ttl_secs: AtomicU64::new(quick_ttl_secs),
+            quick_ttl_secs: Mutex::new(quick_ttl_secs),
         }
     }
 
@@ -108,12 +102,12 @@ impl ShelfBridge {
         &self.store
     }
 
-    fn expires_at(&self, d: &DropItem) -> Option<u64> {
+    fn expires_at(d: &DropItem, quick_ttl_secs: u64) -> Option<u64> {
         match d.mode {
             DropMode::Save => None,
             DropMode::Quick => {
                 let policy = RetentionPolicy {
-                    quick_send_ttl_secs: self.quick_ttl_secs.load(Ordering::Relaxed),
+                    quick_send_ttl_secs: quick_ttl_secs,
                     ..RetentionPolicy::default()
                 };
                 Some(quick_send_expires_at(d.received_at, &policy))
@@ -122,7 +116,7 @@ impl ShelfBridge {
     }
 
     /// The shelf item a drop maps to (before it is stored).
-    pub fn new_item_for(&self, d: &DropItem) -> NewItem {
+    fn new_item_for(d: &DropItem, quick_ttl_secs: u64) -> NewItem {
         let mime = mime_for_name(&d.name);
         let sha = Some(d.sha256.to_ascii_lowercase()).filter(|s| !s.is_empty());
         let mut n = NewItem::from_file(
@@ -134,7 +128,7 @@ impl ShelfBridge {
             origin_for(&d.source),
             d.received_at,
         )
-        .expiring_at(self.expires_at(d));
+        .expiring_at(Self::expires_at(d, quick_ttl_secs));
         // Keep DropStore's final (collision-safe) name even if the path were unusual.
         if let Payload::File { name, .. } = &mut n.payload {
             name.clone_from(&d.name);
@@ -146,8 +140,9 @@ impl ShelfBridge {
     /// Insert or update the item for a drop. Updates keep the user's favorite / category /
     /// thumbnail / link data and only emit an event when something changed.
     pub fn upsert(&self, d: &DropItem) -> Result<Item> {
+        let ttl = self.quick_ttl_secs.lock().unwrap_or_else(|e| e.into_inner());
         let ext = external_id(&d.id);
-        let n = self.new_item_for(d);
+        let n = Self::new_item_for(d, *ttl);
         let Some(existing) = self.store.find_external(&ext) else {
             return Ok(self.store.insert_external(&ext, n)?.0);
         };
@@ -168,6 +163,7 @@ impl ShelfBridge {
 
     /// Remove the item for a drop. Returns whether one existed.
     pub fn remove(&self, drop_id: &str) -> Result<bool> {
+        let _ttl = self.quick_ttl_secs.lock().unwrap_or_else(|e| e.into_inner());
         Ok(self.store.delete_external(&external_id(drop_id))?)
     }
 
@@ -184,16 +180,17 @@ impl ShelfBridge {
             .map(str::to_owned)
     }
 
-    /// Apply a new Quick Send TTL to bridged, unsaved items (DropStore applies the TTL at sweep
-    /// time, so `expires_at` must follow setting changes). Returns how many items changed.
+    /// Apply a new TTL to unsaved Quick Send items. DropStore reads the current TTL when it
+    /// sweeps files, so the Shelf's absolute expiry must follow the same setting.
     pub fn set_quick_ttl(&self, ttl_secs: u64) -> Result<usize> {
-        self.quick_ttl_secs.store(ttl_secs, Ordering::Relaxed);
+        let mut ttl = self.quick_ttl_secs.lock().unwrap_or_else(|e| e.into_inner());
+        *ttl = ttl_secs;
         let policy = RetentionPolicy {
             quick_send_ttl_secs: ttl_secs,
             ..RetentionPolicy::default()
         };
         let mut changed = 0;
-        for (_, mut item) in self.store.external_items(DROP_PREFIX) {
+        for mut item in self.store.list(&Query::Lane(Lane::QuickSend), usize::MAX, 0) {
             let Some(old) = item.expires_at else { continue };
             let new = quick_send_expires_at(item.created_at, &policy);
             if old != new {
@@ -274,7 +271,7 @@ impl DropObserver for ShelfBridge {
 mod tests {
     use std::path::PathBuf;
 
-    use cloudwind_shelf_core::{ItemStore, Kind, Query, ShelfEvent};
+    use cloudwind_shelf_core::{Kind, ShelfEvent};
 
     use super::*;
 
@@ -425,9 +422,14 @@ mod tests {
         let s = drops
             .place_at(&e.recv, &e.tmp("b", b"y"), "b.png", DropMode::Save, "direct", None, "2", None, 100)
             .unwrap();
-        assert_eq!(bridge.set_quick_ttl(600).unwrap(), 1);
+        let text = bridge.store().insert(
+            NewItem::from_text(Lane::QuickSend, "message", Origin::device("Phone"), 100)
+                .expiring_at(Some(100 + TTL))
+        ).unwrap();
+        assert_eq!(bridge.set_quick_ttl(600).unwrap(), 2);
         assert_eq!(bridge.item_for_drop(&q.id).unwrap().expires_at, Some(700));
         assert_eq!(bridge.item_for_drop(&s.id).unwrap().expires_at, None);
+        assert_eq!(bridge.store().get(&text.id).unwrap().expires_at, Some(700));
         assert_eq!(bridge.set_quick_ttl(600).unwrap(), 0);
         // New drops use the new TTL.
         let q2 = drops
