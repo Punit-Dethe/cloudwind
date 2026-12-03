@@ -29,7 +29,7 @@ use slint::{
 };
 
 const LOGICAL_W: u32 = 920;
-const LOGICAL_H: u32 = 238;
+const LOGICAL_H: u32 = 206;
 const SCALE: f32 = 2.0;
 const PHYS_W: u32 = (LOGICAL_W as f32 * SCALE) as u32;
 const PHYS_H: u32 = (LOGICAL_H as f32 * SCALE) as u32;
@@ -205,6 +205,11 @@ fn main() -> anyhow::Result<()> {
     ctrl.select_tab("history");
     render_window_to_png(&out_dir.join("01_history_dark.png"), false)?;
 
+    // 1b. Mid-scroll History tab (verifying both left & right edge fades)
+    ctrl.window().invoke_ensure_card_visible(10);
+    render_window_to_png(&out_dir.join("01b_scrolled_fades.png"), false)?;
+    ctrl.window().invoke_reset_scroll();
+
     // 2. Quick Send lane tab (showing TTL countdown badges & all media/file/text/link/color kinds)
     ctrl.select_tab("quick-send");
     render_window_to_png(&out_dir.join("02_quick_send_ttl.png"), false)?;
@@ -260,6 +265,7 @@ fn main() -> anyhow::Result<()> {
     ctrl.select_tab("history");
     ctrl.select_indices(&[0, 1, 3]);
     render_window_to_png(&out_dir.join("13_multi_select.png"), false)?;
+    ctrl.select_indices(&[0]);
     ctrl.select_indices(&[]);
 
     // 14. Inline "+" Add-category flow
@@ -308,6 +314,13 @@ fn main() -> anyhow::Result<()> {
     ctrl.set_theme(ThemeMode::Light);
     ctrl.select_tab("history");
     render_window_to_png(&out_dir.join("19_theme_light.png"), true)?;
+
+    // 19b. Light theme in Drag mode (verifying light fades & drop target contrast)
+    ctrl.set_mode(ShelfMode::Drag);
+    ctrl.window().set_hovered_drop_target(CAT_ASSETS.into());
+    render_window_to_png(&out_dir.join("19b_drag_mode_light.png"), true)?;
+    ctrl.window().set_hovered_drop_target("".into());
+    ctrl.set_mode(ShelfMode::Normal);
 
     // 20. OLED-Dark theme (History tab — exact ui.html #000000 / #1C1C1E palette)
     ctrl.set_theme(ThemeMode::OledDark);

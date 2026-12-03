@@ -17,16 +17,16 @@ export global Theme {
     out property <string> font-mono: "Consolas";
 
     // Radii
-    out property <length> radius-panel: 18px;
-    out property <length> radius-card: 12px;
+    out property <length> radius-panel: 16px;
+    out property <length> radius-card: 11px;
     out property <length> radius-chip: 9px;
-    out property <length> radius-input: 10px;
+    out property <length> radius-input: 9px;
 
     // Surfaces
     out property <color> panel-bg:
-        variant == ShelfTheme.light ? #f2f2f7f2 :
-        variant == ShelfTheme.oled-dark ? #000000f5 :
-        #161619ee;
+        variant == ShelfTheme.light ? #f2f2f7fa :
+        variant == ShelfTheme.oled-dark ? #000000f6 :
+        #161619f5;
 
     out property <color> panel-border:
         variant == ShelfTheme.light ? #3c3c4324 :
@@ -79,6 +79,32 @@ export global Theme {
         variant == ShelfTheme.light ? #3c3c4322 :
         variant == ShelfTheme.oled-dark ? #54545875 :
         #ffffff16;
+
+    out property <color> card-focus-border:
+        variant == ShelfTheme.light ? #11111358 :
+        variant == ShelfTheme.oled-dark ? #ffffff70 :
+        #ffffff66;
+
+    // Scroller edge-fade gradient stops (matched to panel surface RGB per theme)
+    out property <color> fade-solid:
+        variant == ShelfTheme.light ? #f2f2f7 :
+        variant == ShelfTheme.oled-dark ? #000000 :
+        #161619;
+
+    out property <color> fade-mid:
+        variant == ShelfTheme.light ? #f2f2f7c8 :
+        variant == ShelfTheme.oled-dark ? #000000c8 :
+        #161619c8;
+
+    out property <color> fade-soft:
+        variant == ShelfTheme.light ? #f2f2f755 :
+        variant == ShelfTheme.oled-dark ? #00000055 :
+        #16161955;
+
+    out property <color> fade-clear:
+        variant == ShelfTheme.light ? #f2f2f700 :
+        variant == ShelfTheme.oled-dark ? #00000000 :
+        #16161900;
 
     out property <color> card-surface-subtle:
         variant == ShelfTheme.light ? #78788014 :
