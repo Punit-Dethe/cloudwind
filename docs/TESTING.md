@@ -103,7 +103,7 @@ show / toggle / enter drag mode** entries in the dashboard's Overview activity i
 
 ### Window, hotkey and tray (from SPIKE_RESULTS.md)
 - [ ] Caret in Notepad, press **Ctrl+Shift+V**, keep typing, hover and click a card → the Shelf slides in at the top
-  center of the primary monitor, reacts to the pointer, and typing continues in Notepad with the caret unmoved.
+  center of the monitor under the pointer, reacts to the pointer, and typing continues in Notepad with the caret unmoved.
 - [ ] **Esc**, then open and close ten times → it slides both ways; Notepad still receives Esc.
 - [ ] While open, check the taskbar and Alt+Tab → no Shelf button or Alt+Tab entry; it stays above normal windows.
 - [ ] Tray → **Open shelf** twice → opens, then closes.
