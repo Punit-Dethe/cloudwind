@@ -125,9 +125,9 @@ component TextTabChip inherits Rectangle {
 export component ShelfWindow inherits Window {
     title: "Cloudwind Shelf";
     preferred-width: 920px;
-    preferred-height: 238px;
+    preferred-height: 206px;
     min-width: 680px;
-    min-height: 224px;
+    min-height: 204px;
     background: transparent;
 
     // Mode & top-level overlays
@@ -180,7 +180,7 @@ export component ShelfWindow inherits Window {
     out property <length> card-width: 144px;
     out property <length> card-gap: 10px;
     out property <length> card-stride: 154px;
-    out property <length> list-pad: 14px;
+    out property <length> list-pad: 0px;
 
     // Callbacks wired to Rust ShelfController / ShelfApi
     callback search-changed(query: string);
@@ -246,9 +246,9 @@ export component ShelfWindow inherits Window {
         root.category-menu-item-id = item-id;
         root.category-menu-current-cat = current-cat;
         root.category-menu-x = clamp(
-            card-x-in-viewport + card-flick.content-x + 20px,
-            16px,
-            root.width - 196px
+            12px + card-x-in-viewport + card-flick.content-x + 20px,
+            14px,
+            root.width - 198px
         );
         root.category-menu-open = true;
     }
@@ -338,21 +338,18 @@ export component ShelfWindow inherits Window {
             // Normal mode layout
             VerticalLayout {
                 visible: !root.show-about && root.mode == UiShelfMode.normal;
-                padding-top: 11px;
-                padding-bottom: 10px;
+                padding: 12px;
                 spacing: 8px;
 
                 // ROW 1: Search bar + contextual multi-select / active-send / About controls
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    height: 32px;
+                    height: 30px;
                     spacing: 8px;
 
                     // Search field pill
                     Rectangle {
                         horizontal-stretch: 1;
-                        height: 32px;
+                        height: 30px;
                         border-radius: Theme.radius-input;
                         background: search-input.has-focus ? Theme.search-bg-focus : Theme.search-bg;
                         border-width: 1px;
@@ -363,11 +360,11 @@ export component ShelfWindow inherits Window {
 
                         HorizontalLayout {
                             padding-left: 10px;
-                            padding-right: 8px;
+                            padding-right: 7px;
                             spacing: 7px;
 
                             SearchIcon {
-                                y: 9px;
+                                y: 8px;
                                 width: 14px;
                                 height: 14px;
                                 icon-color: search-input.has-focus ? Theme.ink : Theme.ink-2;
@@ -407,7 +404,7 @@ export component ShelfWindow inherits Window {
                             }
 
                             if root.search-query != "" : Rectangle {
-                                y: 6px;
+                                y: 5px;
                                 width: 20px;
                                 height: 20px;
                                 border-radius: 10px;
@@ -436,7 +433,7 @@ export component ShelfWindow inherits Window {
                     if root.selected-count > 1 : Rectangle {
                         horizontal-stretch: 0;
                         width: batch-row.preferred-width;
-                        height: 32px;
+                        height: 30px;
                         border-radius: Theme.radius-input;
                         background: Theme.accent-tint;
                         border-width: 1px;
@@ -444,7 +441,7 @@ export component ShelfWindow inherits Window {
 
                         batch-row := HorizontalLayout {
                             padding-left: 10px;
-                            padding-right: 6px;
+                            padding-right: 5px;
                             spacing: 6px;
                             alignment: center;
 
@@ -458,7 +455,7 @@ export component ShelfWindow inherits Window {
                             }
 
                             if root.has-online-device : Rectangle {
-                                y: 5px;
+                                y: 4px;
                                 height: 22px;
                                 border-radius: 6px;
                                 background: batch-send-ta.has-hover ? Theme.accent : Theme.chip-bg;
@@ -491,7 +488,7 @@ export component ShelfWindow inherits Window {
                             }
 
                             Rectangle {
-                                y: 5px;
+                                y: 4px;
                                 width: 22px;
                                 height: 22px;
                                 border-radius: 6px;
@@ -512,7 +509,7 @@ export component ShelfWindow inherits Window {
                             }
 
                             Rectangle {
-                                y: 5px;
+                                y: 4px;
                                 width: 22px;
                                 height: 22px;
                                 border-radius: 6px;
@@ -538,7 +535,7 @@ export component ShelfWindow inherits Window {
                     if root.send-status.active : Rectangle {
                         horizontal-stretch: 0;
                         width: send-pill-row.preferred-width;
-                        height: 32px;
+                        height: 30px;
                         border-radius: Theme.radius-input;
                         background: Theme.card-bg;
                         border-width: 1px;
@@ -551,13 +548,13 @@ export component ShelfWindow inherits Window {
                             alignment: center;
 
                             if root.send-status.is-done : CheckIcon {
-                                y: 10px;
+                                y: 9px;
                                 width: 12px;
                                 height: 12px;
                                 icon-color: Theme.green;
                             }
                             if !root.send-status.is-done : SendIcon {
-                                y: 9px;
+                                y: 8px;
                                 width: 13px;
                                 height: 13px;
                                 icon-color: Theme.accent;
@@ -584,8 +581,8 @@ export component ShelfWindow inherits Window {
 
                     // About button (opens About screen with AboutSlint)
                     Rectangle {
-                        width: 32px;
-                        height: 32px;
+                        width: 30px;
+                        height: 30px;
                         border-radius: Theme.radius-input;
                         background: about-ta.has-hover ? Theme.chip-hover : Theme.search-bg;
                         border-width: 1px;
@@ -597,8 +594,8 @@ export component ShelfWindow inherits Window {
                         }
 
                         InfoIcon {
-                            x: 9px;
-                            y: 9px;
+                            x: 8px;
+                            y: 8px;
                             width: 14px;
                             height: 14px;
                             icon-color: about-ta.has-hover ? Theme.ink : Theme.ink-2;
@@ -606,18 +603,23 @@ export component ShelfWindow inherits Window {
                     }
                 }
 
-                // ROW 2: Tab chips (Favorites star, All grid, Quick Send, History, Categories, +)
-                Flickable {
-                    height: 28px;
-                    content-height: 28px;
-                    content-width: max(self.width, tab-row.preferred-width + 28px);
+                // ROW 2: Tab chips (clipped to inner padding with subtle left/right overflow fades)
+                Rectangle {
+                    height: 26px;
+                    clip: true;
 
-                    tab-row := HorizontalLayout {
-                        x: 14px;
-                        y: 1px;
-                        height: 26px;
-                        spacing: 6px;
-                        alignment: start;
+                    tab-flick := Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-height: 26px;
+                        content-width: max(self.width, tab-row.preferred-width);
+
+                        tab-row := HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            height: 26px;
+                            spacing: 6px;
+                            alignment: start;
 
                         // Star (Favorites) icon chip
                         IconChip {
@@ -807,12 +809,40 @@ export component ShelfWindow inherits Window {
                             }
                         }
                     }
+                    }
+
+                    if tab-flick.content-x < -2px : Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 24px;
+                        height: 100%;
+                        background: @linear-gradient(
+                            90deg,
+                            Theme.fade-solid 0%,
+                            Theme.fade-mid 45%,
+                            Theme.fade-clear 100%
+                        );
+                    }
+
+                    if (tab-flick.content-width + tab-flick.content-x) > (tab-flick.width + 2px) : Rectangle {
+                        x: parent.width - self.width;
+                        y: 0px;
+                        width: 26px;
+                        height: 100%;
+                        background: @linear-gradient(
+                            90deg,
+                            Theme.fade-clear 0%,
+                            Theme.fade-mid 55%,
+                            Theme.fade-solid 100%
+                        );
+                    }
                 }
 
-                // ROW 3: Virtualized horizontal card list OR tailored empty state
+                // ROW 3: Virtualized horizontal card list (clipped inside inner padding with edge fades)
                 Rectangle {
                     vertical-stretch: 1;
-                    min-height: 124px;
+                    min-height: 110px;
+                    clip: true;
 
                     // Empty state
                     if root.total-card-count == 0 : VerticalLayout {
@@ -860,7 +890,7 @@ export component ShelfWindow inherits Window {
 
                         for card in root.visible-cards : ShelfCard {
                             x: root.list-pad + card.model-index * root.card-stride;
-                            y: 6px;
+                            y: max(0px, (parent.height - self.height) / 2);
                             data: card;
                             force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
                             multi-select-active: root.selected-count > 1;
@@ -892,6 +922,39 @@ export component ShelfWindow inherits Window {
                                 root.card-drag-started(id);
                             }
                         }
+                    }
+
+                    // Subtle left-edge fade mask when more cards exist to the left
+                    if root.total-card-count > 0 && card-flick.content-x < -2px : Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 44px;
+                        height: 100%;
+                        background: @linear-gradient(
+                            90deg,
+                            Theme.fade-solid 0%,
+                            Theme.fade-solid 14%,
+                            Theme.fade-mid 48%,
+                            Theme.fade-soft 76%,
+                            Theme.fade-clear 100%
+                        );
+                    }
+
+                    // Subtle right-edge fade mask when more cards exist to the right
+                    if root.total-card-count > 0
+                        && (card-flick.content-width + card-flick.content-x) > (card-flick.width + 2px) : Rectangle {
+                        x: parent.width - self.width;
+                        y: 0px;
+                        width: 48px;
+                        height: 100%;
+                        background: @linear-gradient(
+                            90deg,
+                            Theme.fade-clear 0%,
+                            Theme.fade-soft 24%,
+                            Theme.fade-mid 54%,
+                            Theme.fade-solid 86%,
+                            Theme.fade-solid 100%
+                        );
                     }
                 }
             }
@@ -930,23 +993,24 @@ export component ShelfWindow inherits Window {
 
                 Rectangle {
                     x: root.category-menu-x;
-                    y: 26px;
+                    y: 16px;
                     width: 186px;
-                    height: menu-col.preferred-height;
+                    height: min(menu-col.preferred-height, parent.height - 28px);
                     border-radius: 12px;
                     background: Theme.popup-bg;
                     border-width: 1px;
                     border-color: Theme.popup-border;
+                    clip: true;
 
                     menu-col := VerticalLayout {
-                        padding: 6px;
+                        padding: 5px;
                         spacing: 2px;
 
                         HorizontalLayout {
                             padding-left: 8px;
                             padding-right: 8px;
                             padding-top: 2px;
-                            padding-bottom: 4px;
+                            padding-bottom: 3px;
                             spacing: 6px;
 
                             FolderIcon {
@@ -966,7 +1030,7 @@ export component ShelfWindow inherits Window {
 
                         // Option: None (History only)
                         Rectangle {
-                            height: 24px;
+                            height: 23px;
                             border-radius: 7px;
                             background: none-ta.has-hover ? Theme.chip-hover : transparent;
 
@@ -992,7 +1056,7 @@ export component ShelfWindow inherits Window {
                                 }
 
                                 if root.category-menu-current-cat == "" : CheckIcon {
-                                    y: 6px;
+                                    y: 5.5px;
                                     width: 12px;
                                     height: 12px;
                                     icon-color: Theme.accent;
@@ -1001,7 +1065,7 @@ export component ShelfWindow inherits Window {
                         }
 
                         for cat in root.categories : Rectangle {
-                            height: 24px;
+                            height: 23px;
                             border-radius: 7px;
                             background: cat-ta.has-hover ? Theme.chip-hover : transparent;
 
@@ -1040,7 +1104,7 @@ export component ShelfWindow inherits Window {
                                     }
 
                                     if root.category-menu-current-cat == cat.id : CheckIcon {
-                                        y: 6px;
+                                        y: 5.5px;
                                         width: 12px;
                                         height: 12px;
                                         icon-color: Theme.accent;
