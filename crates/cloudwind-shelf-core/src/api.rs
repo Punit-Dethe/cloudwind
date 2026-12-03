@@ -1,11 +1,19 @@
 //! [`ShelfApi`]: what the shelf UI needs from the rest of the agent. Implemented by the agent
 //! (WP-M) and by `fake::FakeShelfApi` for UI work.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{mpsc::Receiver, Arc},
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{error::Result, model::ItemId, retention::RetentionPolicy, store::ItemStore};
+use crate::{
+    error::Result,
+    model::{CategoryId, ItemId},
+    retention::RetentionPolicy,
+    store::ItemStore,
+};
 
 /// Default global hotkey (SHELF_PLAN 11.2).
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
@@ -60,6 +68,8 @@ pub enum SendState {
     Pending,
     /// Waiting for the receiver to accept.
     AwaitingAccept,
+    /// The receiver requires a PIN or rejected the previous PIN.
+    NeedsPin,
     Sending,
     Done,
     /// The receiver declined.
@@ -164,8 +174,19 @@ pub trait ShelfApi: Send + Sync {
     fn store(&self) -> Arc<dyn ItemStore>;
     /// Paired / discovered send targets.
     fn devices(&self) -> Vec<Device>;
+    /// Notification that the device list or availability should be read again.
+    fn subscribe_devices(&self) -> Receiver<()>;
     fn send_to_device(&self, dev: &DeviceId, items: &[ItemId]) -> Result<SendHandle>;
     fn send_progress(&self, h: &SendHandle) -> SendProgress;
+    fn cancel_send(&self, h: &SendHandle) -> Result<()>;
+    fn provide_pin(&self, h: &SendHandle, pin: String) -> Result<()>;
+    /// Save a Quick Send item permanently.
+    fn promote(&self, id: &ItemId) -> Result<()>;
+    /// Remove an item through the backend that owns its payload.
+    fn delete(&self, id: &ItemId) -> Result<()>;
+    fn set_category(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
+        self.store().set_category(id, category)
+    }
     fn settings(&self) -> ShelfSettings;
     /// Open the item with its default app (files) or browser (links).
     fn open(&self, id: &ItemId);

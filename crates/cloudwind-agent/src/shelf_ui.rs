@@ -1,0 +1,797 @@
+//! Windows Slint host. The tray, hotkey, hot zone and shelf HWND share the UI thread.
+
+use std::{
+    cell::{Cell, RefCell},
+    ptr,
+    rc::Rc,
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use cloudwind_localsend::OutgoingItem;
+use cloudwind_platform::{
+    apply_shelf_window_style, place_top_center, register_drop_target, register_global_hotkey,
+    Backdrop, DropGuard, DropSink, HotkeyGuard, IncomingDrag, MonitorChoice, Point,
+    ShelfWindowHandle, Size, StyleOpts,
+};
+use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle};
+use cloudwind_shelf_ui::{
+    slint::{
+        self,
+        platform::WindowEvent,
+        winit_030::{winit::platform::windows::WindowAttributesExtWindows, WinitWindowAccessor},
+        ComponentHandle, LogicalPosition, Timer, TimerMode,
+    },
+    ShelfController, ShelfMode, ShelfWindow, UiShelfMode,
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, POINT},
+    UI::{
+        HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
+        WindowsAndMessaging::{
+            GetCursorPos, GetForegroundWindow, IsWindow, SetForegroundWindow, SetWindowPos,
+            WindowFromPoint, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW,
+        },
+    },
+};
+
+use crate::{
+    runtime::{trim_memory, Runtime},
+    shelf_api::AgentShelfApi,
+    shelf_runtime::{NativeInputs, ShelfUiHandle, ShowReason},
+};
+
+// Matches ShelfWindow's preferred size (app.slint, WP-E2) in logical px.
+const SIZE: Size = Size {
+    width: 920,
+    height: 206,
+};
+const ARRIVAL_IDLE: Duration = Duration::from_secs(5);
+const DROP_GRACE: Duration = Duration::from_millis(180);
+
+thread_local! {
+    static HOST: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
+}
+
+fn with_host<T>(f: impl FnOnce(&Host) -> T) -> Option<T> {
+    let host = HOST.with_borrow(Clone::clone)?;
+    Some(f(&host))
+}
+
+fn with_window<T>(f: impl FnOnce(&DesktopWindow) -> T) -> Option<T> {
+    let window = with_host(|host| host.window.borrow().clone()).flatten()?;
+    Some(f(&window))
+}
+
+fn queue(f: impl FnOnce(&Host) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(|| {
+        with_host(f);
+    });
+}
+
+pub(crate) fn select_backend() -> Result<()> {
+    // The tray creates an HWND before the loop starts.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .with_winit_window_attributes_hook(|attrs| {
+            attrs
+                .with_visible(false)
+                .with_active(false)
+                .with_skip_taskbar(true)
+                .with_drag_and_drop(false)
+        })
+        .select()?;
+    Ok(())
+}
+
+pub(crate) struct SlintShelfUi;
+
+impl ShelfUiHandle for SlintShelfUi {
+    fn show(&self, reason: ShowReason) {
+        queue(move |host| match reason {
+            ShowReason::Hotkey => host.hotkey(),
+            ShowReason::Arrival(id) => host.reveal(Reveal::Arrival(id)),
+        });
+    }
+
+    fn hide(&self) {
+        queue(Host::hide);
+    }
+
+    fn toggle(&self) {
+        queue(|host| {
+            if host.is_shown() || host.pending.borrow().is_some() {
+                host.hide();
+            } else {
+                host.reveal(Reveal::Browse);
+            }
+        });
+    }
+
+    fn enter_drag_mode(&self) {
+        // The hot zone calls on the UI thread. Ignore drags sourced by our own cards before
+        // posting a command that might otherwise outlive DoDragDrop.
+        if with_window(|window| window.controller.is_dragging()) != Some(true) {
+            queue(|host| host.reveal(Reveal::Drag));
+        }
+    }
+}
+
+pub(crate) struct DesktopShelf {
+    _inputs: Rc<RefCell<NativeInputs>>,
+    _settings: Timer,
+}
+
+impl DesktopShelf {
+    pub(crate) fn install(runtime: Arc<Runtime>, api: Arc<AgentShelfApi>) -> Self {
+        HOST.with_borrow_mut(|host| {
+            *host = Some(Rc::new(Host {
+                runtime: runtime.clone(),
+                api,
+                window: RefCell::new(None),
+                pending: RefCell::new(None),
+                creating: Cell::new(false),
+            }));
+        });
+        let ui: Arc<dyn ShelfUiHandle> = Arc::new(SlintShelfUi);
+        let _ = runtime.shelf_ui.set(ui.clone());
+        let inputs = Rc::new(RefCell::new(NativeInputs::default()));
+        // Create the first guard on the running loop, after winit has initialized.
+        let current_inputs = inputs.clone();
+        let settings = Timer::default();
+        settings.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+            current_inputs.borrow_mut().refresh(&runtime, &ui);
+        });
+        Self {
+            _inputs: inputs,
+            _settings: settings,
+        }
+    }
+}
+
+impl Drop for DesktopShelf {
+    fn drop(&mut self) {
+        let host = HOST.with_borrow_mut(Option::take);
+        if let Some(host) = host {
+            host.hide();
+            if let Some(window) = host.window.borrow().as_ref() {
+                if let Some(worker) = window.drop_worker.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+    }
+}
+
+enum Reveal {
+    Browse,
+    Drag,
+    Arrival(ItemId),
+}
+
+struct Host {
+    runtime: Arc<Runtime>,
+    api: Arc<AgentShelfApi>,
+    window: RefCell<Option<Rc<DesktopWindow>>>,
+    pending: RefCell<Option<Reveal>>,
+    creating: Cell<bool>,
+}
+
+impl Host {
+    fn is_shown(&self) -> bool {
+        self.window
+            .borrow()
+            .as_ref()
+            .is_some_and(|window| window.shown.get())
+    }
+
+    fn hotkey(&self) {
+        let window = self
+            .window
+            .borrow()
+            .clone()
+            .filter(|window| window.shown.get());
+        match window {
+            Some(window) if window.hwnd() == foreground() => self.hide(),
+            Some(window) if window.ui().get_mode() == UiShelfMode::Normal => window.focus_search(),
+            _ => self.reveal(Reveal::Browse),
+        }
+    }
+
+    fn reveal(&self, reason: Reveal) {
+        if !self.runtime.with_shelf_settings(|s| s.enabled) {
+            return;
+        }
+        if let Some(window) = self.window.borrow().clone() {
+            if let Err(error) = window.open(reason) {
+                self.runtime
+                    .record_error(format!("Shelf could not open: {error:#}"));
+            }
+            return;
+        }
+        self.pending.replace(Some(reason));
+        if self.creating.replace(true) {
+            return;
+        }
+        let api = self.api.clone();
+        if let Err(error) = slint::spawn_local(async move {
+            let result = DesktopWindow::create(api).await;
+            with_host(|host| {
+                host.creating.set(false);
+                let pending = host.pending.take();
+                match result {
+                    Ok(window) => {
+                        host.window.replace(Some(window));
+                        if let Some(reason) = pending {
+                            host.reveal(reason);
+                        }
+                    }
+                    Err(error) => host
+                        .runtime
+                        .record_error(format!("Shelf window unavailable: {error:#}")),
+                }
+            });
+        }) {
+            self.creating.set(false);
+            self.pending.take();
+            self.runtime
+                .record_error(format!("Shelf window unavailable: {error:#}"));
+        }
+    }
+
+    fn hide(&self) {
+        self.pending.take();
+        if let Some(window) = self.window.borrow().as_ref() {
+            window.hide();
+        }
+    }
+}
+
+struct DesktopWindow {
+    // Revoke OLE before the component destroys the HWND.
+    _drop_target: DropGuard,
+    controller: ShelfController,
+    api: Arc<AgentShelfApi>,
+    native: ShelfWindowHandle,
+    started: Cell<bool>,
+    shown: Cell<bool>,
+    previous: Cell<HWND>,
+    input: Cell<Input>,
+    input_timer: Timer,
+    search_hotkey: RefCell<Option<HotkeyGuard>>,
+    arrival_idle: Cell<Option<Instant>>,
+    drag_position: Cell<Option<Point>>,
+    drag_release: Cell<Option<Instant>>,
+    drop_worker: Cell<Option<JoinHandle<()>>>,
+    drop_pending: Cell<bool>,
+}
+
+impl DesktopWindow {
+    async fn create(api: Arc<AgentShelfApi>) -> Result<Rc<Self>> {
+        let ui = ShelfWindow::new()?;
+        ui.window().set_size(slint::LogicalSize::new(
+            SIZE.width as f32,
+            SIZE.height as f32,
+        ));
+        ui.set_native_host(true);
+        let winit = ui.window().winit_window().await?;
+        let native = ShelfWindowHandle::from_window(winit.as_ref())?;
+        apply_shelf_window_style(
+            &native,
+            StyleOpts {
+                backdrop: Backdrop::Blur,
+                ..StyleOpts::default()
+            },
+        )?;
+        let target = register_drop_target(&native, Arc::new(NativeDropTarget))?;
+        let window = Rc::new(Self {
+            _drop_target: target,
+            controller: ShelfController::attach(ui, api.clone()),
+            api,
+            native,
+            started: Cell::new(false),
+            shown: Cell::new(false),
+            previous: Cell::new(ptr::null_mut()),
+            input: Cell::new(Input::default()),
+            input_timer: Timer::default(),
+            search_hotkey: RefCell::new(None),
+            arrival_idle: Cell::new(None),
+            drag_position: Cell::new(None),
+            drag_release: Cell::new(None),
+            drop_worker: Cell::new(None),
+            drop_pending: Cell::new(false),
+        });
+
+        let ui = window.ui();
+        ui.on_request_close(|| queue(Host::hide));
+        ui.on_item_picked(|| queue(Host::hide));
+        ui.on_request_text_focus(|| {
+            with_window(DesktopWindow::activate);
+        });
+        ui.window().on_close_requested(|| {
+            queue(Host::hide);
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+        Ok(window)
+    }
+
+    fn ui(&self) -> &ShelfWindow {
+        self.controller.window()
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.native
+            .hwnd()
+            .expect("the winit window has a Win32 HWND") as HWND
+    }
+
+    fn open(self: &Rc<Self>, reason: Reveal) -> Result<()> {
+        let was_shown = self.shown.get();
+        let drag = matches!(reason, Reveal::Drag);
+        // An arrival can update the model while the user is already working in the shelf.
+        if matches!(reason, Reveal::Arrival(_))
+            && was_shown
+            && (self.ui().get_keyboard_active() || self.ui().get_mode() == UiShelfMode::Drag)
+        {
+            return Ok(());
+        }
+        self.drag_release.set(None);
+        self.set_mode(if drag {
+            ShelfMode::Drag
+        } else {
+            ShelfMode::Normal
+        });
+        match reason {
+            Reveal::Arrival(id) => {
+                self.animate_arrival(id);
+                if !was_shown || self.arrival_idle.get().is_some() {
+                    self.arrival_idle.set(Some(Instant::now() + ARRIVAL_IDLE));
+                }
+            }
+            Reveal::Browse | Reveal::Drag => self.arrival_idle.set(None),
+        }
+        if !was_shown || drag {
+            place_top_center(&self.native, SIZE, MonitorChoice::UnderCursor)?;
+            self.api.scan_now();
+        }
+        if !self.started.get() {
+            // winit's first show with active=false uses SW_SHOWNOACTIVATE. Subsequent
+            // visibility changes bypass winit's activating show path.
+            self.ui().show()?;
+            self.started.set(true);
+        }
+        self.set_visible(true)?;
+        self.shown.set(true);
+        self.update_search_hotkey();
+        self.controller.resume();
+        self.ui().window().request_redraw();
+        if !was_shown {
+            self.input.set(Input::read());
+            self.ui().invoke_focus_cards();
+            let weak = Rc::downgrade(self);
+            self.input_timer
+                .start(TimerMode::Repeated, Duration::from_millis(16), move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.poll_input();
+                    }
+                });
+        }
+        Ok(())
+    }
+
+    fn animate_arrival(&self, id: ItemId) {
+        let ui = self.ui();
+        ui.set_show_about(false);
+        ui.set_category_menu_open(false);
+        ui.set_arriving_item(id.0.as_str().into());
+        ui.set_arrival_pending(true);
+        self.controller.select_tab("quick-send");
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(45), move || {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_arriving_item() == id.0.as_str() {
+                    ui.set_arrival_pending(false);
+                }
+            }
+        });
+    }
+
+    fn set_visible(&self, visible: bool) -> Result<()> {
+        let flags = if visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+        let result = unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                flags | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        };
+        if result == 0 {
+            return Err(std::io::Error::last_os_error()).context("setting shelf visibility");
+        }
+        Ok(())
+    }
+
+    fn hide(&self) {
+        if !self.shown.replace(false) {
+            return;
+        }
+        self.input_timer.stop();
+        self.search_hotkey.borrow_mut().take();
+        self.arrival_idle.set(None);
+        self.clear_drop_hover();
+        let previous = self.previous.replace(ptr::null_mut());
+        if foreground() == self.hwnd() && !previous.is_null() && unsafe { IsWindow(previous) } != 0
+        {
+            unsafe { SetForegroundWindow(previous) };
+        }
+        self.ui().set_keyboard_active(false);
+        self.ui().set_arrival_pending(false);
+        self.ui().set_arriving_item("".into());
+        self.ui().set_category_menu_open(false);
+        self.ui().set_adding_category(false);
+        self.ui().set_new_category_name("".into());
+        self.ui().set_show_about(false);
+        if let Err(error) = self.set_visible(false) {
+            with_host(|host| {
+                host.runtime
+                    .record_error(format!("Shelf could not hide: {error:#}"))
+            });
+        }
+        self.controller.suspend();
+        trim_memory();
+    }
+
+    fn activate(&self) {
+        if !self.shown.get() {
+            return;
+        }
+        let current = foreground();
+        if current != self.hwnd() {
+            if unsafe { SetForegroundWindow(self.hwnd()) } == 0 {
+                return;
+            }
+            self.previous.set(current);
+        }
+        self.arrival_idle.set(None);
+        self.ui().set_keyboard_active(true);
+    }
+
+    fn focus_search(&self) {
+        self.activate();
+        self.ui().invoke_focus_search();
+    }
+
+    fn set_mode(&self, mode: ShelfMode) {
+        self.controller.set_mode(mode);
+        self.update_search_hotkey();
+    }
+
+    fn update_search_hotkey(&self) {
+        let mut hotkey = self.search_hotkey.borrow_mut();
+        if !self.shown.get() || self.ui().get_mode() == UiShelfMode::Drag {
+            hotkey.take();
+        } else if hotkey.is_none() {
+            // WM_HOTKEY gives this thread foreground permission for the user's shortcut.
+            *hotkey = register_global_hotkey("Ctrl+F", Box::new(|| {
+                queue(|_| {
+                    with_window(|window| {
+                        if window.shown.get() && window.ui().get_mode() == UiShelfMode::Normal {
+                            window.focus_search();
+                        }
+                    });
+                });
+            })).ok();
+        }
+    }
+
+    fn poll_input(&self) {
+        let input = Input::read();
+        let previous = self.input.replace(input);
+        if self.controller.is_dragging() {
+            return;
+        }
+        // Without focus the shelf only sees Esc through the async key state. With focus, the
+        // Slint key handler closes menus/prompts first and then requests close itself.
+        if input.escape && !previous.escape && !self.ui().get_keyboard_active() {
+            self.hide();
+            return;
+        }
+        if self.ui().get_keyboard_active() && foreground() != self.hwnd() {
+            self.hide();
+            return;
+        }
+        let cursor = cursor_position();
+        let inside = cursor.is_some_and(|point| unsafe { WindowFromPoint(point) } == self.hwnd());
+        if input.mouse & !previous.mouse != 0 && cursor.is_some() && !inside {
+            self.hide();
+            return;
+        }
+        if let Some(deadline) = self.arrival_idle.get() {
+            if inside {
+                self.arrival_idle.set(Some(Instant::now() + ARRIVAL_IDLE));
+            } else if Instant::now() >= deadline {
+                self.hide();
+            }
+        }
+        if self.ui().get_mode() == UiShelfMode::Drag && !self.drop_pending.get() {
+            if input.mouse != 0 {
+                self.drag_release.set(None);
+                if let Some(point) = self.drag_position.get() {
+                    let pos = self.logical_point(point);
+                    self.ui().invoke_scroll_drop_targets(pos.x, pos.y);
+                    self.update_drop_hover(point);
+                }
+            } else if self.ui().get_send_status().active {
+                // Keep the drop result on screen until dismissed.
+                self.drag_release.set(None);
+            } else if let Some(released) = self.drag_release.get() {
+                if released.elapsed() >= DROP_GRACE {
+                    self.hide();
+                }
+            } else {
+                self.drag_release.set(Some(Instant::now()));
+            }
+        }
+    }
+
+    fn logical_point(&self, point: Point) -> LogicalPosition {
+        let scale = self.ui().window().scale_factor();
+        LogicalPosition::new(point.x as f32 / scale, point.y as f32 / scale)
+    }
+
+    fn update_drop_hover(&self, point: Point) {
+        if self.ui().get_mode() != UiShelfMode::Drag {
+            return;
+        }
+        self.drag_position.set(Some(point));
+        let pos = self.logical_point(point);
+        let target = self.ui().invoke_drop_target_at(pos.x, pos.y);
+        let quick_send = target == "quick-send";
+        let was_quick_send = self.ui().get_hovered_drop_target() == "quick-send";
+        self.ui().set_hovered_drop_target(target);
+        if quick_send {
+            // OLE owns the native move stream. Let Slint hit-test the peer chips.
+            self.ui()
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        } else if was_quick_send {
+            self.ui()
+                .window()
+                .dispatch_event(WindowEvent::PointerExited);
+        }
+    }
+
+    fn clear_drop_hover(&self) {
+        self.drag_position.set(None);
+        self.ui().set_hovered_drop_target("".into());
+        self.ui()
+            .window()
+            .dispatch_event(WindowEvent::PointerExited);
+    }
+
+    fn accept_drop(&self, incoming: IncomingDrag, point: Point) {
+        self.update_drop_hover(point);
+        let target = self.ui().get_hovered_drop_target();
+        self.clear_drop_hover();
+        if target.is_empty() || !self.shown.get() || self.drop_pending.get() {
+            return;
+        }
+        let action = match target.as_str() {
+            "quick-send" => {
+                if !self.ui().get_localsend_enabled() {
+                    self.show_drop_error("Turn on LocalSend in Shelf settings");
+                    return;
+                }
+                let status = self.ui().get_send_status();
+                if status.active && !status.finished {
+                    self.show_drop_error("A transfer is already in progress");
+                    return;
+                }
+                let Some(device) = self.controller.selected_device() else {
+                    self.show_drop_error("No online device available");
+                    return;
+                };
+                DropAction::Send(device, self.ui().get_selected_device_alias().to_string())
+            }
+            "history" => DropAction::Save(None),
+            category => DropAction::Save(Some(CategoryId(category.to_owned()))),
+        };
+        let api = self.api.clone();
+        self.drop_pending.set(true);
+        if let Some(previous) = self.drop_worker.take() {
+            let _ = previous.join();
+        }
+        match thread::Builder::new()
+            .name("shelf-drop".into())
+            .spawn(move || {
+                let result = process_drop(&api, incoming, action);
+                queue(move |_| {
+                    with_window(|window| {
+                        window.drop_pending.set(false);
+                        match result {
+                            Ok(DropResult::Saved(category)) => {
+                                window.set_mode(ShelfMode::Normal);
+                                window.controller.select_tab(
+                                    category.as_ref().map_or("history", CategoryId::as_str),
+                                );
+                                window.controller.show_toast("Saved to Shelf");
+                            }
+                            Ok(DropResult::Sending(alias, handle)) => {
+                                window.controller.track_send(alias, Ok(handle));
+                            }
+                            Err(err) => window.show_drop_error(format!("Drop failed: {err}")),
+                        }
+                    });
+                });
+            }) {
+            Ok(worker) => self.drop_worker.set(Some(worker)),
+            Err(err) => {
+                self.drop_pending.set(false);
+                self.show_drop_error(format!("Could not process the drop: {err}"));
+            }
+        }
+    }
+
+    fn show_drop_error(&self, message: impl Into<String>) {
+        self.set_mode(ShelfMode::Normal);
+        self.controller.show_toast(message);
+    }
+}
+
+fn foreground() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+fn cursor_position() -> Option<POINT> {
+    let mut point = POINT::default();
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Input {
+    escape: bool,
+    mouse: u8,
+}
+
+impl Input {
+    fn read() -> Self {
+        let pressed = |key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 };
+        Self {
+            escape: pressed(VK_ESCAPE),
+            mouse: u8::from(pressed(VK_LBUTTON))
+                | (u8::from(pressed(VK_RBUTTON)) << 1)
+                | (u8::from(pressed(VK_MBUTTON)) << 2),
+        }
+    }
+}
+
+struct NativeDropTarget;
+
+impl DropSink for NativeDropTarget {
+    fn on_enter(&self, _incoming: IncomingDrag) {
+        // The first DragOver supplies client coordinates just as an ordinary pointer move does.
+    }
+
+    fn on_over(&self, point: Point) {
+        with_window(|window| {
+            if !window.controller.is_dragging() {
+                window.update_drop_hover(point);
+            }
+        });
+    }
+
+    fn on_leave(&self) {
+        with_window(|window| {
+            if window.ui().get_mode() == UiShelfMode::Drag {
+                window.clear_drop_hover();
+            }
+        });
+    }
+
+    fn on_drop(&self, incoming: IncomingDrag, point: Point) {
+        // Finish OLE dispatch before starting work or changing the window layout.
+        if with_window(|window| window.controller.is_dragging()) == Some(false) {
+            queue(move |_| {
+                with_window(|window| window.accept_drop(incoming, point));
+            });
+        }
+    }
+}
+
+enum DropAction {
+    Send(cloudwind_shelf_core::DeviceId, String),
+    Save(Option<CategoryId>),
+}
+
+enum DropResult {
+    Sending(String, SendHandle),
+    Saved(Option<CategoryId>),
+}
+
+fn process_drop(
+    api: &AgentShelfApi,
+    incoming: IncomingDrag,
+    action: DropAction,
+) -> Result<DropResult> {
+    use cloudwind_shelf_core::capture::{CaptureFile, CaptureInput};
+
+    let input = CaptureInput {
+        files: incoming
+            .files
+            .into_iter()
+            .map(CaptureFile::from_disk)
+            .collect(),
+        text: incoming.url.or(incoming.text),
+        ..Default::default()
+    };
+    match action {
+        DropAction::Save(category) => {
+            api.save_drop(&input, category.clone())?;
+            Ok(DropResult::Saved(category))
+        }
+        DropAction::Send(device, alias) => {
+            let items = if input.files.is_empty() {
+                input
+                    .text
+                    .filter(|text| !text.trim().is_empty())
+                    .map(OutgoingItem::Text)
+                    .into_iter()
+                    .collect()
+            } else {
+                outgoing_files(&input)
+            };
+            let handle = api.send_items(&device, items)?;
+            Ok(DropResult::Sending(alias, handle))
+        }
+    }
+}
+
+fn outgoing_files(input: &cloudwind_shelf_core::capture::CaptureInput) -> Vec<OutgoingItem> {
+    use cloudwind_shelf_core::capture::{
+        plan_capture, CaptureDecision, CapturePolicy, PlannedItem,
+    };
+
+    let policy = CapturePolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let CaptureDecision::Capture(items) =
+        plan_capture(input, &policy, cloudwind_shelf_core::now_secs())
+    else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if let PlannedItem::File {
+                source_path,
+                name,
+                mime,
+                ..
+            } = item
+            {
+                Some(OutgoingItem::File {
+                    path: source_path,
+                    name,
+                    mime,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}

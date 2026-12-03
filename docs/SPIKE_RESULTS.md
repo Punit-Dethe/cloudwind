@@ -205,3 +205,96 @@ foreach ($renderer in @("software", "femtovg", "skia")) {
 ## Drag-in & hot zone (S1c)
 
 *Reserved for WP-S1c evidence for G1 criteria 4 and 5.*
+
+## Shelf integration (WP-M2a)
+
+The agent now runs the real Slint shelf when it is built with `--features shelf` on Windows. The logging stand-in
+(`LogShelfUi`) is used only when the tray is off (`run --no-tray`) or the Slint backend cannot start.
+
+### What runs where
+
+- `shelf_ui::select_backend` sets per-monitor-v2 DPI awareness and picks winit + the **software** renderer before the
+  tray creates its HWND. The winit window attributes are `visible=false`, `active=false`, `skip_taskbar` and
+  `drag_and_drop=false`, so winit's own OLE target is never registered.
+- The tray, the global hotkey, the hot-zone strip and the shelf HWND all live on the main thread, inside
+  `slint::run_event_loop_until_quit`. Settings are re-read every 200 ms by a Slint timer (`NativeInputs::refresh`). The
+  ShelfRuntime worker thread and other threads reach the UI only through `slint::invoke_from_event_loop`
+  (`SlintShelfUi::{show, hide, toggle, enter_drag_mode}`).
+- The shelf window is created on first use. Before its first show it gets `apply_shelf_window_style` (blur backdrop,
+  no-activate tool window), its native OLE drop target, and its `ShelfController`. Every reveal places it at the top
+  center of the monitor under the cursor (SHELF_PLAN open question 4: cursor monitor) and calls `scan_now()` when
+  LocalSend is on. Later shows and hides use `SetWindowPos(SWP_NOACTIVATE)`.
+- Hiding releases the card model and thumbnail cache (`ShelfController::suspend`) and calls `runtime::trim_memory()`.
+- Tray **Quit** calls `slint::quit_event_loop`; `daemon()` then drops the desktop shelf, requests shutdown and joins
+  the workers as before. The no-shelf build keeps the old `GetMessageW` loop.
+
+### Keyboard focus
+
+The shelf never activates on show. It activates (and remembers the previous foreground HWND) only after user input
+aimed at it: a click in the search field, add-category field or PIN field; **Ctrl+F** (a global hotkey registered
+only while the shelf is visible in normal mode, so `WM_HOTKEY` grants foreground rights); or the shelf hotkey pressed
+again while the shelf is open. Esc, any hide, clicking outside, or picking an item (Enter/Copy) hides the shelf and
+restores the remembered window. While unfocused, Esc is seen through the async key state and still reaches the app
+underneath. While focused, Slint's key handler gets Esc first, so it closes the category menu, add-category prompt or
+About screen before closing the shelf.
+
+### Live verification (2026-12-04)
+
+Release `cloudwind.exe run --bind 127.0.0.1` with a throwaway config and state dir, LocalSend off, 50 seeded History
+cards and a **Work** category. The test hotkey was Ctrl+Alt+Shift+V because an installed Cloudwind already held
+Ctrl+Shift+V. Display: one 1920×1080 monitor at 96 DPI. A WinForms text box stood in for Notepad. A STA harness drove
+`SendInput` and checked `GetForegroundWindow`, `IsWindowVisible` and OLE data. **33/33 checks passed:**
+
+- There was no shelf HWND before the first show. The hotkey showed a 920×206 shelf at the top center, the target app
+  stayed in the foreground, and typing kept going to it. Clicking a card left the target app in the foreground.
+- Clicking the search field activated the shelf and typed text went into the search. Esc hid it and restored focus.
+- Hotkey again while open activated the search; a third press hid the shelf and restored focus.
+- **Ctrl+F** activated the shelf. Searching `number 4` and pressing Enter twice copied
+  "Note number 48: the quick brown fox", hid the shelf and restored focus.
+- Clicking outside hid the shelf. Esc while unfocused hid it and the target app kept focus.
+- **Drag-out:** dragging the newest card (a link) into the text box delivered `UnicodeText` =
+  `https://example.com/page/49` and no `FileDrop`.
+- **Drag-in:** an OLE drag of a file from the target app to the top-center strip opened drag mode without taking
+  focus. Dropping it on **Work** returned `DROPEFFECT_COPY` and stored a file item in category `work`, copied into
+  `<state>\shelf\dropme.txt`. A text drag dropped on **History** stored a clipboard-lane text item. Esc during a drag
+  over the shelf cancelled it (`None`) and closed the shelf.
+- Tray **Open shelf** opened the shelf without taking focus, a second click closed it, and **Quit Cloudwind** ended the
+  process with exit code 0.
+
+### Memory
+
+These values come from `GetProcessMemoryInfo` on the same process (MiB): private bytes / private working set / working
+set. The hidden samples come about 2.5 s after the hide, so the working set reflects the trim, not settled use.
+
+| Stage | Private bytes | Private WS | WS |
+|---|---:|---:|---:|
+| Running, shelf never opened (no window yet) | 3.3 | 1.3 | 7.5 |
+| Visible, 50 cards (History tab) | 5.0 | 3.1 | 16.2 |
+| Hidden after the focus tests | 6.1 | 0.4 | 1.1 |
+| Hidden after the OLE drag-in/out tests | 10.5 | 0.5 | 1.3 |
+
+Goals: under 30 MB hidden and under 90 MB visible. Both are met with a wide margin. The drag samples include OLE/COM
+initialization and the copied file. Text cards have no thumbnails, so image-heavy shelves still need a check with real
+thumbnails (TESTING.md).
+
+### Binary size (release profile)
+
+| Executable | `--no-default-features` (bytes) | `--features shelf` (bytes) | Delta |
+|---|---:|---:|---:|
+| `cloudwind.exe` | 4,378,624 | 18,425,344 | +14.0 MB |
+| `cloudwind-app.exe` | 3,936,256 | 17,986,048 | +14.0 MB |
+
+Slint (winit + software renderer + text stack), the SQLite store, thumbnails, link previews and LocalSend now ship in
+the shelf build. FemtoVG is no longer compiled into the agent: it is a default feature of `cloudwind-shelf-ui` that the
+agent turns off.
+
+### Not verified live
+
+- Display scaling other than 100% and multi-monitor placement (only one 96-DPI display was available).
+- Auto-reveal on a Quick Send arrival, and the idle hide after it. This needs a LocalSend transfer; LocalSend stayed off
+  so that no firewall prompt would appear.
+- Quick Send drops and sends, PIN entry and cancel against a real LocalSend peer.
+- Real Explorer, browser, WhatsApp and Telegram drag sources and targets (the harness used a WinForms source and
+  target).
+- `cloudwind-app.exe` (desktop launcher) as such. It runs the same `daemon()` path as `cloudwind run` but binds
+  `0.0.0.0`. It was skipped to avoid a firewall prompt and a port clash with the installed instance.

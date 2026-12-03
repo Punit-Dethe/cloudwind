@@ -223,12 +223,14 @@ struct FakeSend {
     items_total: u32,
     /// Advances by one on every `send_progress` call: 0..=4 (4 = done).
     step: u64,
+    cancelled: bool,
 }
 
 /// [`ShelfApi`] backed by a [`FakeStore`] full of sample data.
 pub struct FakeShelfApi {
     store: Arc<FakeStore>,
     devices: Mutex<Vec<Device>>,
+    device_subscribers: Mutex<Vec<Sender<()>>>,
     settings: Mutex<ShelfSettings>,
     sends: Mutex<HashMap<String, FakeSend>>,
     calls: Mutex<Vec<FakeCall>>,
@@ -256,6 +258,7 @@ impl FakeShelfApi {
     /// Wrap an existing store (e.g. an empty one for empty-state screenshots).
     pub fn with_store(store: Arc<FakeStore>, devices: Vec<Device>) -> Self {
         let settings = ShelfSettings {
+            localsend_enabled: true,
             trusted_devices: devices
                 .iter()
                 .filter(|d| d.trusted)
@@ -269,6 +272,7 @@ impl FakeShelfApi {
         Self {
             store,
             devices: Mutex::new(devices),
+            device_subscribers: Mutex::new(Vec::new()),
             settings: Mutex::new(settings),
             sends: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
@@ -287,12 +291,17 @@ impl FakeShelfApi {
 
     pub fn set_settings(&self, s: ShelfSettings) {
         *lock(&self.settings) = s;
+        self.notify_devices();
     }
 
-    /// Replace the device list. Subscribers of the store are not notified (the real agent emits
-    /// `DevicesChanged` through its own channel).
+    /// Replace the device list and notify device subscribers.
     pub fn set_devices(&self, d: Vec<Device>) {
         *lock(&self.devices) = d;
+        self.notify_devices();
+    }
+
+    fn notify_devices(&self) {
+        lock(&self.device_subscribers).retain(|subscriber| subscriber.send(()).is_ok());
     }
 
     fn record(&self, c: FakeCall) {
@@ -310,11 +319,20 @@ impl ShelfApi for FakeShelfApi {
     }
 
     fn devices(&self) -> Vec<Device> {
+        if !lock(&self.settings).localsend_enabled {
+            return Vec::new();
+        }
         lock(&self.devices).clone()
     }
 
+    fn subscribe_devices(&self) -> Receiver<()> {
+        let (tx, rx) = channel();
+        lock(&self.device_subscribers).push(tx);
+        rx
+    }
+
     fn send_to_device(&self, dev: &DeviceId, items: &[ItemId]) -> Result<SendHandle> {
-        if !lock(&self.devices).iter().any(|d| &d.id == dev && d.online) {
+        if !self.devices().iter().any(|d| &d.id == dev && d.online) {
             return Err(ShelfError::DeviceNotFound(dev.0.clone()));
         }
         if items.is_empty() {
@@ -337,6 +355,7 @@ impl ShelfApi for FakeShelfApi {
                 bytes_total,
                 items_total: items.len() as u32,
                 step: 0,
+                cancelled: false,
             },
         );
         Ok(h)
@@ -354,11 +373,15 @@ impl ShelfApi for FakeShelfApi {
             };
         };
         let step = s.step.min(4);
-        s.step += 1;
-        let state = match step {
-            0 => SendState::AwaitingAccept,
-            1..=3 => SendState::Sending,
-            _ => SendState::Done,
+        let state = if s.cancelled {
+            SendState::Cancelled
+        } else {
+            s.step += 1;
+            match step {
+                0 => SendState::AwaitingAccept,
+                1..=3 => SendState::Sending,
+                _ => SendState::Done,
+            }
         };
         let frac = |n: u64| n * step / 4;
         SendProgress {
@@ -368,6 +391,39 @@ impl ShelfApi for FakeShelfApi {
             items_done: frac(s.items_total as u64) as u32,
             items_total: s.items_total,
         }
+    }
+
+    fn cancel_send(&self, h: &SendHandle) -> Result<()> {
+        let mut sends = lock(&self.sends);
+        let send = sends
+            .get_mut(&h.0)
+            .filter(|send| send.step <= 4)
+            .ok_or_else(|| ShelfError::InvalidInput("No active transfer".into()))?;
+        send.cancelled = true;
+        Ok(())
+    }
+
+    fn provide_pin(&self, _h: &SendHandle, _pin: String) -> Result<()> {
+        Err(ShelfError::InvalidInput(
+            "The transfer is not waiting for a PIN".into(),
+        ))
+    }
+
+    fn promote(&self, id: &ItemId) -> Result<()> {
+        let mut state = self.store.lock();
+        let item = state.find_mut(id)?;
+        if item.lane != Lane::QuickSend {
+            return Err(ShelfError::InvalidInput(
+                "only Quick Send items can be saved".into(),
+            ));
+        }
+        item.expires_at = None;
+        state.emit(ShelfEvent::Changed(id.clone()));
+        Ok(())
+    }
+
+    fn delete(&self, id: &ItemId) -> Result<()> {
+        self.store.delete(id)
     }
 
     fn settings(&self) -> ShelfSettings {
