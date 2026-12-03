@@ -14,12 +14,16 @@ sqlite = ["dep:rusqlite"]
 # `linkmeta::LinkPreviewer`: opt-in link previews (page title + og:image) fetched over HTTP(S)
 # with `ureq`. Nothing is fetched unless the user enabled link previews.
 linkmeta = ["dep:ureq", "dep:url"]
+# The OS-independent thumbnail cache and image fallback.
+thumbnails = ["dep:image", "dep:tempfile"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"], optional = true }
+tempfile = { version = "3", optional = true }
 # `bundled` compiles SQLite (FTS5 included) into the binary; no default features (no statement
 # cache, no extra crates).
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"], optional = true }

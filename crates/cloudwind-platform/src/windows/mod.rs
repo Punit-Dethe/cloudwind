@@ -4,6 +4,8 @@
 // Some guard types are still stubs.
 #![allow(dead_code)]
 
+mod thumbs;
+
 use std::path::Path;
 
 use crate::{ClipboardSnapshot, Image, PlatformError, Result, ShelfWindowHandle};
@@ -47,8 +49,8 @@ fn last_error(op: &'static str) -> PlatformError {
 
 // (drag, drop target and hot zone live in their own modules)
 
-pub(crate) fn shell_thumbnail(_path: &Path, _max: u32) -> Result<Image> {
-    todo("shell_thumbnail (WP-G)")
+pub(crate) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
+    thumbs::shell_thumbnail(path, max)
 }
 
 pub(crate) fn watch_clipboard(

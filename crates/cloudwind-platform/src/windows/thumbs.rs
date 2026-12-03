@@ -1,0 +1,343 @@
+//! Windows thumbnail extraction through the same registered providers Explorer uses.
+
+use std::{
+    ffi::OsString,
+    fs, io,
+    mem::size_of,
+    os::windows::ffi::OsStrExt,
+    path::{Component, Path, PathBuf, Prefix},
+};
+
+use cloudwind_shelf_core::thumbs::{decode_thumbnail, fit_thumbnail, Thumbnail};
+use windows::{
+    core::{Error, PCWSTR},
+    Win32::{
+        Foundation::{GetLastError, RPC_E_CHANGED_MODE, SIZE},
+        Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+        },
+        System::Com::{CoInitializeEx, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED},
+        UI::Shell::{
+            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
+            SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
+        },
+    },
+};
+
+use crate::{Image, PlatformError, Result};
+
+// BIGGERSIZEOK permits cached bitmaps larger than requested. Bound the intermediate allocation
+// independently of the requested output size.
+const MAX_BITMAP_SIDE: i32 = 4_096;
+
+pub(super) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(PlatformError::InvalidArgument(
+            "expected a regular file for thumbnailing".into(),
+        ));
+    }
+    let shell = ShellItem::open(path);
+    if let Ok(shell) = &shell {
+        if let Ok(image) = shell.image(max, SIIGBF_THUMBNAILONLY) {
+            return Ok(image);
+        }
+    }
+    // A real image is preferable to the file-type icon if Explorer cannot decode it.
+    if let Ok(image) = decode_thumbnail(path, max) {
+        return Ok(image.into());
+    }
+    // Providers are optional. Use Explorer's icon for file types with no thumbnail provider.
+    shell?.image(max, SIIGBF_ICONONLY)
+}
+
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn initialize() -> Result<Self> {
+        // SAFETY: Initialize COM on the calling thread, with the reserved argument null.
+        let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if status == RPC_E_CHANGED_MODE {
+            // The caller already has an apartment of another type. Leave it initialized.
+            return Ok(Self(false));
+        }
+        status
+            .ok()
+            .map_err(|error| os_error("CoInitializeEx", error))?;
+        // Both S_OK and S_FALSE require a matching CoUninitialize.
+        Ok(Self(true))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: The guard is dropped on the same thread as its successful initialization.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct ShellItem {
+    factory: IShellItemImageFactory,
+    // Fields drop in declaration order. Release the interface before uninitializing COM.
+    _apartment: ComApartment,
+}
+
+impl ShellItem {
+    fn open(path: &Path) -> Result<Self> {
+        let path = shell_parsing_path(path)?;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(PlatformError::InvalidArgument(
+                "file path contains a NUL".into(),
+            ));
+        }
+        wide.push(0);
+        let apartment = ComApartment::initialize()?;
+        // SAFETY: The absolute parsing name is NUL-terminated and COM is initialized on this thread.
+        let factory =
+            unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>) }
+                .map_err(|error| os_error("SHCreateItemFromParsingName", error))?;
+        Ok(Self {
+            factory,
+            _apartment: apartment,
+        })
+    }
+
+    fn image(&self, max: u32, flags: SIIGBF) -> Result<Image> {
+        let side = max.min(MAX_BITMAP_SIDE as u32) as i32;
+        let size = SIZE { cx: side, cy: side };
+        // SAFETY: The apartment and factory are alive; the returned bitmap is caller-owned.
+        let bitmap = unsafe { self.factory.GetImage(size, SIIGBF_BIGGERSIZEOK | flags) }
+            .map(Bitmap)
+            .map_err(|error| os_error("IShellItemImageFactory::GetImage", error))?;
+        let rgba = bitmap.read_rgba()?;
+        Ok(fit_thumbnail(rgba, max)?.into())
+    }
+}
+
+fn shell_parsing_path(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Ok(path);
+    };
+    // The Shell rejects the verbatim prefix used by std::fs::canonicalize on ordinary files.
+    let mut conventional = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            PathBuf::from(root)
+        }
+        _ => return Ok(path),
+    };
+    conventional.push(components.as_path());
+
+    // Removing the prefix can change the meaning of a path (e.g. a trailing period).
+    let same_file = fs::canonicalize(&conventional)
+        .ok()
+        .zip(fs::canonicalize(&path).ok())
+        .is_some_and(|(conventional, original)| conventional == original);
+    Ok(if same_file { conventional } else { path })
+}
+
+struct Bitmap(HBITMAP);
+
+impl Bitmap {
+    fn read_rgba(&self) -> Result<Thumbnail> {
+        let mut bitmap = BITMAP::default();
+        // SAFETY: The owned handle is live and the output points at a full BITMAP structure.
+        let bytes = unsafe {
+            GetObjectW(
+                self.0.into(),
+                size_of::<BITMAP>() as i32,
+                Some((&mut bitmap as *mut BITMAP).cast()),
+            )
+        };
+        if bytes != size_of::<BITMAP>() as i32 {
+            return Err(gdi_error("GetObjectW"));
+        }
+        let width = bitmap.bmWidth;
+        let height = bitmap.bmHeight;
+        if !(1..=MAX_BITMAP_SIDE).contains(&width) || !(1..=MAX_BITMAP_SIDE).contains(&height) {
+            return Err(PlatformError::InvalidArgument(
+                "invalid Shell thumbnail dimensions".into(),
+            ));
+        }
+
+        // A positive biHeight requests bottom-up BGRA. A 32-bit pixel needs no row padding.
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let row_bytes = width as usize * 4;
+        let mut pixels = vec![0u8; row_bytes * height as usize];
+        let dc = MemoryDc::new()?;
+        // SAFETY: All handles and the bitmap info are live, the bitmap is not selected into the
+        // DC, and pixels has room for every requested scanline at the declared bit depth.
+        let rows = unsafe {
+            GetDIBits(
+                dc.0,
+                self.0,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            )
+        };
+        if rows != height {
+            return Err(gdi_error("GetDIBits"));
+        }
+
+        // GDI gives 24-bit sources a zero padding byte. Some providers also return 32-bit BGRX.
+        // Nonzero color with an entirely zero alpha plane cannot be premultiplied BGRA.
+        let opaque = bitmap.bmBitsPixel < 32
+            || (pixels.chunks_exact(4).all(|pixel| pixel[3] == 0)
+                && pixels.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]));
+        bgra_to_straight_rgba(&mut pixels, row_bytes, info.bmiHeader.biHeight > 0, opaque);
+        Thumbnail::from_raw(width as u32, height as u32, pixels)
+            .ok_or_else(|| PlatformError::InvalidArgument("invalid Shell thumbnail buffer".into()))
+    }
+}
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        // SAFETY: This handle is caller-owned and was never selected into a DC.
+        let _ = unsafe { DeleteObject(self.0.into()) };
+    }
+}
+
+struct MemoryDc(HDC);
+
+impl MemoryDc {
+    fn new() -> Result<Self> {
+        // SAFETY: A null source DC creates a memory DC compatible with the current display.
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return Err(gdi_error("CreateCompatibleDC"));
+        }
+        Ok(Self(dc))
+    }
+}
+
+impl Drop for MemoryDc {
+    fn drop(&mut self) {
+        // SAFETY: This DC came from CreateCompatibleDC and is still owned by the guard.
+        let _ = unsafe { DeleteDC(self.0) };
+    }
+}
+
+fn os_error(op: &'static str, error: Error) -> PlatformError {
+    PlatformError::Os {
+        op,
+        code: i64::from(error.code().0 as u32),
+    }
+}
+
+fn gdi_error(op: &'static str) -> PlatformError {
+    // SAFETY: Reads the calling thread's error value.
+    PlatformError::Os {
+        op,
+        code: i64::from(unsafe { GetLastError() }.0),
+    }
+}
+
+fn bgra_to_straight_rgba(pixels: &mut [u8], row_bytes: usize, bottom_up: bool, opaque: bool) {
+    if bottom_up {
+        let half = (pixels.len() / row_bytes / 2) * row_bytes;
+        let (top, bottom) = pixels.split_at_mut(half);
+        for (first, last) in top
+            .chunks_exact_mut(row_bytes)
+            .zip(bottom.rchunks_exact_mut(row_bytes))
+        {
+            first.swap_with_slice(last);
+        }
+    }
+    for pixel in pixels.chunks_exact_mut(4) {
+        if opaque {
+            pixel[3] = 255;
+        }
+        let alpha = u16::from(pixel[3]);
+        if alpha == 0 {
+            pixel.fill(0);
+        } else if alpha < 255 {
+            for color in &mut pixel[..3] {
+                *color = ((u16::from(*color) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+        pixel.swap(0, 2);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::COINIT_MULTITHREADED;
+
+    #[test]
+    fn unpremultiplies_and_swaps_red_and_blue() {
+        let mut pixels = [25, 50, 100, 128, 4, 5, 6, 255, 1, 2, 3, 0];
+        bgra_to_straight_rgba(&mut pixels, 12, false, false);
+        assert_eq!(pixels, [199, 100, 50, 128, 6, 5, 4, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn flips_bottom_up_rows_and_fills_opaque_alpha() {
+        let mut pixels = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0];
+        bgra_to_straight_rgba(&mut pixels, 4, true, true);
+        assert_eq!(pixels, [9, 8, 7, 255, 6, 5, 4, 255, 3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn shell_extracts_real_png_within_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shelf - aperçu.png");
+        Thumbnail::from_raw(320, 160, [24, 80, 220, 128].repeat(320 * 160))
+            .unwrap()
+            .save(&path)
+            .unwrap();
+
+        // Exercise the native factory directly so the portable decoder cannot mask a failure.
+        // A test machine can have thumbnails disabled, so also accept the Shell file icon.
+        let canonical = fs::canonicalize(&path).unwrap();
+        let shell = ShellItem::open(&canonical).unwrap();
+        let image = shell
+            .image(63, SIIGBF_THUMBNAILONLY)
+            .or_else(|_| shell.image(63, SIIGBF_ICONONLY))
+            .unwrap();
+        assert!((1..=63).contains(&image.width) && (1..=63).contains(&image.height));
+
+        let image = crate::shell_thumbnail(&path, 63).unwrap();
+        assert!((1..=63).contains(&image.width) && (1..=63).contains(&image.height));
+    }
+
+    #[test]
+    fn accepts_existing_mta_without_uninitializing_it() {
+        let thread = std::thread::spawn(|| {
+            // SAFETY: This new thread owns the successful initialization and balances it below.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                .ok()
+                .unwrap();
+            let _mta = ComApartment(true);
+            let guard = ComApartment::initialize().unwrap();
+            assert!(!guard.0);
+            drop(guard);
+            // STA is still incompatible because the original MTA remains initialized.
+            assert!(!ComApartment::initialize().unwrap().0);
+        });
+        thread.join().unwrap();
+    }
+}

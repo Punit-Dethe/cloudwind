@@ -1,8 +1,8 @@
 //! Cloudwind shelf OS bindings (SHELF_PLAN 4.2).
 //!
-//! The public API is the same on every OS. On Windows the calls go to `src/windows/` (stubs that
-//! return [`PlatformError::NotImplemented`] until WP-S1 fills them in); elsewhere they go to
-//! `src/stub.rs` and return [`PlatformError::Unsupported`].
+//! The public API is the same on every OS. Windows calls dispatch to `src/windows/`. Elsewhere,
+//! thumbnails use the portable decoder in `src/stub.rs` and other calls report
+//! [`PlatformError::Unsupported`].
 //!
 //! Pure, OS-free decision logic lives in [`geometry`] and [`hotkey`] so it can be unit-tested
 //! anywhere.
@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
 };
 
+use cloudwind_shelf_core::thumbs::Thumbnail;
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 use thiserror::Error;
 
@@ -175,6 +176,32 @@ impl Image {
     }
 }
 
+impl From<Thumbnail> for Image {
+    fn from(image: Thumbnail) -> Self {
+        Self {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        }
+    }
+}
+
+impl TryFrom<Image> for Thumbnail {
+    type Error = PlatformError;
+
+    fn try_from(image: Image) -> Result<Self> {
+        let Image { width, height, rgba } = image;
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        let invalid = || PlatformError::InvalidArgument("invalid thumbnail pixel buffer".into());
+        if expected != Some(rgba.len()) {
+            return Err(invalid());
+        }
+        Thumbnail::from_raw(width, height, rgba).ok_or_else(invalid)
+    }
+}
+
 impl fmt::Debug for Image {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Image({}x{})", self.width, self.height)
@@ -310,7 +337,10 @@ pub fn register_global_hotkey(spec: &str, cb: Box<dyn Fn() + Send>) -> Result<Ho
     imp::register_global_hotkey(&spec, cb).map(|i| HotkeyGuard { _inner: i })
 }
 
-/// OS thumbnail for a file (images and video first frames), at most `max` pixels on the long side.
+/// Thumbnail for a file, at most `max` pixels on the long side.
+/// On Windows, use Explorer's thumbnail providers (including video posters), then try image
+/// decoding and finally the Shell file icon. On other platforms, use image decoding alone.
+/// Call from a background thread, as both Shell extraction and decoding can block.
 pub fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
     if max == 0 {
         return Err(PlatformError::InvalidArgument(

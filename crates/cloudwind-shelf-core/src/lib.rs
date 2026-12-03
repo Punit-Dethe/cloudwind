@@ -29,6 +29,8 @@ pub mod fake;
 pub mod linkmeta;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(feature = "thumbnails")]
+pub mod thumbs;
 
 pub use api::{
     Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
