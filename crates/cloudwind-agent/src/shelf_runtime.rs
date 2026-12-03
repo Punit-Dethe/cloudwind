@@ -105,9 +105,13 @@ impl ShelfRuntime {
             state_dir.join("localsend-staging"),
         );
         drops.set_observer(bridge.clone());
+        // WP-M2b: clipboard capture, thumbnails, link previews; stopped with this worker.
+        let services =
+            crate::shelf_services::ShelfServices::start(runtime.clone(), bridge.store().clone());
         let worker = thread::Builder::new()
             .name("shelf-runtime".into())
             .spawn(move || {
+                let _services = services;
                 let mut receiving = false;
                 let mut receiver = None;
                 let mut was_enabled = worker_rt.with_shelf_settings(|s| s.enabled);

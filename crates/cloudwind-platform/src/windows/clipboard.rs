@@ -2,8 +2,12 @@
 //!
 //! Spawns a dedicated thread owning a hidden message-only window (`HWND_MESSAGE`) registered via
 //! `AddClipboardFormatListener`. On `WM_CLIPBOARDUPDATE`:
-//! 1. Ignores updates whose clipboard owner window belongs to our own process (`GetClipboardOwner`
-//!    PID == `GetCurrentProcessId`) so copying from the shelf does not re-capture itself.
+//! 1. Ignores self-originated updates so copying from the shelf does not re-capture itself. The
+//!    primary check is the clipboard sequence number: `clipboard_write.rs` records the sequence
+//!    number its own writes produced (`note_self_written`) and the watcher skips updates whose
+//!    sequence number is in that set. `WM_CLIPBOARDUPDATE` arrives asynchronously, usually after
+//!    the writer's temporary owner window was destroyed, so the owner check (`GetClipboardOwner`
+//!    PID == `GetCurrentProcessId`) alone is not reliable; it is kept as a second signal.
 //! 2. Resolves `source` from the clipboard owner process first (accurately identifying background /
 //!    tray / UWP clipboard producers such as password managers), falling back to `foreground_app()`.
 //! 3. Opens the clipboard with retry backoff if another process temporarily holds it.
@@ -30,7 +34,7 @@ use std::{
     io::Cursor,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    sync::{mpsc, OnceLock},
+    sync::{mpsc, Mutex, OnceLock},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -89,6 +93,52 @@ const MAX_IMAGE_PIXELS: usize = 25_000_000;
 const MAX_CLIPBOARD_FILES: usize = 4096;
 
 static CLASS_REGISTERED: OnceLock<std::result::Result<(), i64>> = OnceLock::new();
+
+/// Clipboard sequence numbers produced by this process's own clipboard writes.
+static SELF_WRITTEN: Mutex<SelfWritten> = Mutex::new(SelfWritten::new());
+
+/// A small ring of recent self-written clipboard sequence numbers (0 is never stored).
+pub(crate) struct SelfWritten {
+    seqs: [u32; 16],
+    next: usize,
+}
+
+impl SelfWritten {
+    pub(crate) const fn new() -> Self {
+        Self {
+            seqs: [0; 16],
+            next: 0,
+        }
+    }
+
+    pub(crate) fn note(&mut self, seq: u32) {
+        if seq == 0 || self.contains(seq) {
+            return;
+        }
+        self.seqs[self.next] = seq;
+        self.next = (self.next + 1) % self.seqs.len();
+    }
+
+    pub(crate) fn contains(&self, seq: u32) -> bool {
+        seq != 0 && self.seqs.contains(&seq)
+    }
+}
+
+/// Record that this process wrote the clipboard content with sequence number `seq`, so the
+/// watcher ignores the matching `WM_CLIPBOARDUPDATE` even when it is delivered late.
+pub(crate) fn note_self_written(seq: u32) {
+    SELF_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note(seq);
+}
+
+fn is_self_written(seq: u32) -> bool {
+    SELF_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(seq)
+}
 
 pub(crate) struct ClipGuardInner {
     hwnd: isize,
@@ -327,10 +377,11 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn handle_clipboard_update(hwnd: HWND, state: &mut WatcherState) {
-    // 1. Identify clipboard owner process; ignore self-originated updates.
+    // 1. Ignore self-originated updates: a sequence number our own writer recorded, or (second
+    //    signal) a clipboard owner window that belongs to this process.
     let owner_pid = clipboard_owner_pid();
-    if is_self_owned(owner_pid, state.current_pid) {
-        let seq = unsafe { GetClipboardSequenceNumber() };
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if is_self_written(seq) || is_self_owned(owner_pid, state.current_pid) {
         if seq != 0 {
             state.last_sequence = Some(seq);
         }
@@ -349,7 +400,7 @@ fn handle_clipboard_update(hwnd: HWND, state: &mut WatcherState) {
     };
 
     let sequence = unsafe { GetClipboardSequenceNumber() };
-    if sequence != 0 && state.last_sequence == Some(sequence) {
+    if sequence != 0 && (state.last_sequence == Some(sequence) || is_self_written(sequence)) {
         drop(open_guard);
         return;
     }
@@ -1012,6 +1063,22 @@ mod tests {
     }
 
     #[test]
+    fn self_written_ring_remembers_recent_sequences() {
+        let mut ring = SelfWritten::new();
+        ring.note(0);
+        assert!(!ring.contains(0));
+        for seq in 1..=16 {
+            ring.note(seq);
+        }
+        assert!((1..=16).all(|seq| ring.contains(seq)));
+        ring.note(16); // already present: nothing is evicted
+        assert!(ring.contains(1));
+        ring.note(17);
+        assert!(!ring.contains(1), "the oldest entry is evicted");
+        assert!(ring.contains(2) && ring.contains(17));
+    }
+
+    #[test]
     fn self_owned_detection() {
         assert!(is_self_owned(Some(1234), 1234));
         assert!(!is_self_owned(Some(5678), 1234));
@@ -1398,6 +1465,62 @@ mod tests {
         let snap = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(snap.text.as_deref(), Some(sentinel));
 
+        drop(guard);
+    }
+
+    /// The shelf's "Copy" path (`set_clipboard_text` / `set_clipboard_files`) destroys its
+    /// temporary owner window before the watcher sees `WM_CLIPBOARDUPDATE`; the recorded
+    /// sequence number must still suppress the update.
+    #[test]
+    #[ignore = "writes to the real Windows clipboard (saves/restores text); run manually with --ignored"]
+    fn windows_watcher_ignores_copy_from_shelf() {
+        use super::super::clipboard_write::{set_clipboard_files, set_clipboard_text};
+
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _backup = ClipboardBackup::capture();
+
+        const BUSY: &str = "external-keeps-watcher-busy";
+        let (tx, rx) = mpsc::channel();
+        let guard = watch_clipboard(Box::new(move |snap| {
+            // Hold the watcher thread so the next update is handled only after the shelf
+            // writer has already destroyed its temporary owner window (the real-world race).
+            let busy = snap.text.as_deref() == Some(BUSY);
+            let _ = tx.send(snap);
+            if busy {
+                thread::sleep(Duration::from_millis(400));
+            }
+        }))
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("from-shelf.txt");
+        std::fs::write(&file, "x").unwrap();
+        for round in 0..3 {
+            set_clipboard_formats(
+                None,
+                &[(u32::from(CF_UNICODETEXT.0), encode_utf16_nul(BUSY))],
+            )
+            .unwrap();
+            let snap = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(snap.text.as_deref(), Some(BUSY));
+            if round == 2 {
+                set_clipboard_files(std::slice::from_ref(&file)).unwrap();
+            } else {
+                set_clipboard_text(&format!("copied-from-shelf-{round}")).unwrap();
+            }
+            if let Ok(snap) = rx.recv_timeout(Duration::from_millis(800)) {
+                panic!("copy from the shelf was captured (sequence {})", snap.sequence);
+            }
+        }
+
+        let sentinel = "external-after-shelf-copy";
+        set_clipboard_formats(
+            None,
+            &[(u32::from(CF_UNICODETEXT.0), encode_utf16_nul(sentinel))],
+        )
+        .unwrap();
+        let snap = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(snap.text.as_deref(), Some(sentinel));
         drop(guard);
     }
 }

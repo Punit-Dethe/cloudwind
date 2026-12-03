@@ -1,0 +1,523 @@
+//! Background Shelf services (WP-M2b): clipboard capture, thumbnails and opt-in link previews.
+//!
+//! [`ShelfServices`] runs one `shelf-services` thread that follows the live Shelf settings:
+//! - **Clipboard capture** (`enabled && clipboard_capture`, off by default): the platform
+//!   clipboard watcher feeds [`execute_capture`] with a [`CapturePolicy`] built from the
+//!   settings and the temporary pause flag. While capture is on, the pause hotkey
+//!   ([`DEFAULT_PAUSE_HOTKEY`]) is registered on this thread, which also pumps its messages.
+//!   Only non-content activity events are recorded (on/off, paused/resumed); clipboard text is
+//!   never logged.
+//! - **Thumbnails**: a [`ThumbCache`] (Windows shell thumbnails) for file-backed items, requested
+//!   on `ShelfEvent::Added` and, bounded, for existing items missing a thumbnail at startup.
+//! - **Link previews** (`link_preview_opt_in`, off by default): a [`LinkPreviewer`] for Link
+//!   items on `Added`; turning the setting off cancels pending fetches. Failures are silent and
+//!   only the link's host may appear in debug output (`CLOUDWIND_DEBUG=1`).
+//!
+//! Dropping [`ShelfServices`] stops the thread and every service it owns.
+
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
+        Arc, Mutex, Weak,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use cloudwind_platform::ClipboardSnapshot;
+use cloudwind_shelf_core::{
+    capture::{execute_capture, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome},
+    linkmeta::{log_host, sqlite_image_writer, LinkEvent, LinkPreviewConfig, LinkPreviewer},
+    now_secs,
+    sqlite::SqliteStore,
+    thumbs::{RequestStatus, ThumbCache, Thumbnail},
+    CapturePolicy, Item, ItemId, ItemStore, Kind, Payload, Query, ShelfEvent, DEFAULT_PAUSE_HOTKEY,
+};
+
+use crate::runtime::Runtime;
+
+/// Existing items checked for a missing thumbnail at startup.
+const STARTUP_THUMB_SCAN: usize = 256;
+/// Recent Link items considered when link previews are switched on.
+const LINK_BACKFILL: usize = 32;
+const TICK: Duration = Duration::from_millis(50);
+
+/// `(source path, max side) -> RGBA thumbnail`.
+pub(crate) type Thumbnailer = Box<dyn FnMut(&Path, u32) -> anyhow::Result<Thumbnail> + Send>;
+
+pub(crate) struct ServiceOptions {
+    pub(crate) thumbnailer: Thumbnailer,
+    pub(crate) link_config: LinkPreviewConfig,
+    /// Run the OS clipboard watcher and pause hotkey (off in tests that feed synthetic input).
+    pub(crate) os_clipboard: bool,
+}
+
+impl Default for ServiceOptions {
+    fn default() -> Self {
+        Self {
+            thumbnailer: Box::new(|path, max| {
+                Ok(Thumbnail::try_from(cloudwind_platform::shell_thumbnail(
+                    path, max,
+                )?)?)
+            }),
+            link_config: LinkPreviewConfig::default(),
+            os_clipboard: cfg!(windows),
+        }
+    }
+}
+
+struct Shared {
+    runtime: Arc<Runtime>,
+    store: Arc<SqliteStore>,
+    capture_paused: AtomicBool,
+    thumbs: Option<ThumbCache>,
+    previewer: Mutex<Option<LinkPreviewer>>,
+    link_config: LinkPreviewConfig,
+}
+
+/// The services registered by the running agent, for [`toggle_capture_pause`].
+static ACTIVE: Mutex<Option<Weak<Shared>>> = Mutex::new(None);
+
+/// Flip the clipboard-capture pause of the running Shelf (tray menu / UI). Returns the new
+/// paused state, or `None` when the Shelf services are not running.
+#[allow(dead_code)] // Wired by the tray / Slint UI (WP-M2a).
+pub(crate) fn toggle_capture_pause() -> Option<bool> {
+    let shared = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    Some(shared.upgrade()?.toggle_pause())
+}
+
+/// Whether clipboard capture is currently paused (`None` when the services are not running).
+#[allow(dead_code)] // Wired by the tray / Slint UI (WP-M2a).
+pub(crate) fn capture_paused() -> Option<bool> {
+    let shared = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    Some(shared.upgrade()?.capture_paused.load(Ordering::SeqCst))
+}
+
+pub(crate) struct ShelfServices {
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ShelfServices {
+    /// Start with the production thumbnailer, link-preview limits and OS clipboard watcher.
+    pub(crate) fn start(runtime: Arc<Runtime>, store: Arc<SqliteStore>) -> Self {
+        Self::start_with(runtime, store, ServiceOptions::default())
+    }
+
+    pub(crate) fn start_with(
+        runtime: Arc<Runtime>,
+        store: Arc<SqliteStore>,
+        options: ServiceOptions,
+    ) -> Self {
+        let thumbs = {
+            let store = Arc::downgrade(&store);
+            ThumbCache::new(
+                store_thumbs_dir(&store),
+                options.thumbnailer,
+                move |id, path| store.upgrade().is_some_and(|s| set_thumb(&s, id, path)),
+            )
+        };
+        let thumbs = match thumbs {
+            Ok(cache) => Some(cache),
+            Err(err) => {
+                runtime.record_error(format!("Shelf thumbnails unavailable: {err}"));
+                None
+            }
+        };
+        let shared = Arc::new(Shared {
+            runtime,
+            store,
+            capture_paused: AtomicBool::new(false),
+            thumbs,
+            previewer: Mutex::new(None),
+            link_config: options.link_config,
+        });
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&shared));
+
+        let events = shared.store.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let shared = shared.clone();
+            let stop = stop.clone();
+            let os_clipboard = options.os_clipboard;
+            thread::Builder::new()
+                .name("shelf-services".into())
+                .spawn(move || run(shared, events, stop, os_clipboard))
+        };
+        let worker = match worker {
+            Ok(worker) => Some(worker),
+            Err(err) => {
+                shared
+                    .runtime
+                    .record_error(format!("Shelf services could not start: {err}"));
+                None
+            }
+        };
+        Self {
+            shared,
+            stop,
+            worker,
+        }
+    }
+
+    /// Flip the clipboard-capture pause; returns the new paused state.
+    #[allow(dead_code)] // Used by tests; the tray goes through `toggle_capture_pause`.
+    pub(crate) fn toggle_capture_pause(&self) -> bool {
+        self.shared.toggle_pause()
+    }
+
+    /// Capture one clipboard update (what the OS watcher calls). Exposed for tests.
+    #[cfg(test)]
+    fn capture(&self, input: &CaptureInput) -> Option<CaptureOutcome> {
+        self.shared.capture(input)
+    }
+}
+
+impl Drop for ShelfServices {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(previewer) = self
+            .shared
+            .previewer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            previewer.set_enabled(false);
+        }
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.shared)))
+        {
+            *active = None;
+        }
+    }
+}
+
+fn store_thumbs_dir(store: &Weak<SqliteStore>) -> PathBuf {
+    store.upgrade().map(|s| s.thumbs_dir()).unwrap_or_default()
+}
+
+fn run(
+    shared: Arc<Shared>,
+    events: Receiver<ShelfEvent>,
+    stop: Arc<AtomicBool>,
+    os_clipboard: bool,
+) {
+    let mut backlog = startup_thumb_backlog(&shared.store);
+    let mut capture_on = false;
+    let mut previews_on = false;
+    #[cfg(windows)]
+    let mut native = native::Capture::default();
+    #[cfg(not(windows))]
+    let _ = os_clipboard;
+
+    while !stop.load(Ordering::SeqCst) && !shared.runtime.is_shutdown() {
+        let (want_capture, want_previews) = shared
+            .runtime
+            .with_shelf_settings(|s| (s.enabled && s.clipboard_capture, s.link_preview_opt_in));
+
+        if want_capture != capture_on {
+            capture_on = want_capture;
+            shared.runtime.record_info(if capture_on {
+                format!("Clipboard capture on ({DEFAULT_PAUSE_HOTKEY} pauses it)")
+            } else {
+                "Clipboard capture off".into()
+            });
+            #[cfg(windows)]
+            if os_clipboard {
+                native.set(&shared, capture_on);
+            }
+        }
+
+        if want_previews != previews_on {
+            previews_on = want_previews;
+            shared.set_link_previews(previews_on);
+        }
+
+        shared.drain_thumb_backlog(&mut backlog);
+
+        #[cfg(windows)]
+        native::pump_messages();
+
+        match events.recv_timeout(TICK) {
+            Ok(ShelfEvent::Added(id)) => shared.on_added(&id, &mut backlog),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(TICK),
+        }
+    }
+    #[cfg(windows)]
+    drop(native);
+}
+
+fn startup_thumb_backlog(store: &SqliteStore) -> VecDeque<(ItemId, PathBuf, Kind)> {
+    store
+        .list(&Query::All, STARTUP_THUMB_SCAN, 0)
+        .into_iter()
+        .filter_map(|item| thumb_job(&item))
+        .collect()
+}
+
+fn thumb_job(item: &Item) -> Option<(ItemId, PathBuf, Kind)> {
+    if !item.kind.is_file_backed() || item.thumb.as_ref().is_some_and(|t| t.is_file()) {
+        return None;
+    }
+    match &item.payload {
+        Payload::File { path, .. } => Some((item.id.clone(), path.clone(), item.kind)),
+        _ => None,
+    }
+}
+
+/// Thumbnail-ready callback: point the item at its new PNG. `false` (item gone) makes the cache
+/// delete the file.
+fn set_thumb(store: &SqliteStore, id: &ItemId, path: &Path) -> bool {
+    let Some(mut item) = store.get(id) else {
+        return false;
+    };
+    item.thumb = Some(path.to_path_buf());
+    store.update_item(&item).is_ok()
+}
+
+impl Shared {
+    fn toggle_pause(&self) -> bool {
+        let paused = !self.capture_paused.fetch_xor(true, Ordering::SeqCst);
+        self.runtime.record_info(if paused {
+            format!("Clipboard capture paused ({DEFAULT_PAUSE_HOTKEY} resumes it)")
+        } else {
+            "Clipboard capture resumed".into()
+        });
+        paused
+    }
+
+    fn policy(&self) -> CapturePolicy {
+        CapturePolicy {
+            enabled: self
+                .runtime
+                .with_shelf_settings(|s| s.enabled && s.clipboard_capture),
+            paused: self.capture_paused.load(Ordering::SeqCst),
+            ..CapturePolicy::default()
+        }
+    }
+
+    /// Store one clipboard update. Never logs content; errors are reported without details.
+    fn capture(&self, input: &CaptureInput) -> Option<CaptureOutcome> {
+        let store: &SqliteStore = &self.store;
+        match execute_capture(store, store, input, &self.policy(), now_secs()) {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                self.runtime
+                    .record_error("Clipboard capture could not save an item".into());
+                debug_log(|| format!("clipboard capture failed: {err}"));
+                None
+            }
+        }
+    }
+
+    fn on_added(&self, id: &ItemId, backlog: &mut VecDeque<(ItemId, PathBuf, Kind)>) {
+        let Some(item) = self.store.get(id) else {
+            return;
+        };
+        if let Some(job) = thumb_job(&item) {
+            backlog.push_front(job);
+            self.drain_thumb_backlog(backlog);
+        }
+        if let (Payload::Url(url), None) = (&item.payload, &item.link_meta) {
+            if let Some(previewer) = self.previewer().as_ref() {
+                previewer.request(item.id.clone(), url);
+            }
+        }
+    }
+
+    fn drain_thumb_backlog(&self, backlog: &mut VecDeque<(ItemId, PathBuf, Kind)>) {
+        let Some(thumbs) = &self.thumbs else {
+            backlog.clear();
+            return;
+        };
+        while let Some((id, path, kind)) = backlog.pop_front() {
+            match thumbs.request(id.clone(), path.clone(), kind) {
+                RequestStatus::Full => {
+                    backlog.push_front((id, path, kind));
+                    return;
+                }
+                RequestStatus::Closed => {
+                    backlog.clear();
+                    return;
+                }
+                RequestStatus::Queued | RequestStatus::InFlight | RequestStatus::Skipped => {}
+            }
+        }
+    }
+
+    fn previewer(&self) -> std::sync::MutexGuard<'_, Option<LinkPreviewer>> {
+        self.previewer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_link_previews(&self, on: bool) {
+        let mut slot = self.previewer();
+        match slot.as_ref() {
+            Some(previewer) => previewer.set_enabled(on),
+            None if on => {
+                *slot = Some(LinkPreviewer::new(
+                    true,
+                    self.link_config.clone(),
+                    sqlite_image_writer(self.store.clone()),
+                    link_event_handler(Arc::downgrade(&self.store)),
+                ));
+            }
+            None => {}
+        }
+        if let (true, Some(previewer)) = (on, slot.as_ref()) {
+            // Backfill the most recent links saved while previews were off.
+            self.store
+                .list(&Query::All, LINK_BACKFILL * 4, 0)
+                .into_iter()
+                .filter_map(|item| match (item.payload, item.link_meta) {
+                    (Payload::Url(url), None) => Some((item.id, url)),
+                    _ => None,
+                })
+                .take(LINK_BACKFILL)
+                .for_each(|(id, url)| {
+                    previewer.request(id, &url);
+                });
+        }
+    }
+}
+
+fn link_event_handler(store: Weak<SqliteStore>) -> Arc<dyn Fn(LinkEvent) + Send + Sync> {
+    Arc::new(move |event| {
+        let LinkEvent::Done {
+            item,
+            result,
+            image_error,
+        } = event
+        else {
+            return;
+        };
+        let Some(store) = store.upgrade() else {
+            return;
+        };
+        let host = || match store.get(&item).map(|i| i.payload) {
+            Some(Payload::Url(url)) => log_host(&url),
+            _ => "?".into(),
+        };
+        match result {
+            Ok(meta) => {
+                if let Some(err) = image_error {
+                    debug_log(|| format!("link preview image for {} skipped: {err}", host()));
+                }
+                let image = meta.image.clone();
+                if store.set_link_meta(&item, Some(meta)).is_err() {
+                    // The item was deleted while fetching: do not leave its image behind.
+                    if let Some(image) = image {
+                        let _ = std::fs::remove_file(image);
+                    }
+                }
+            }
+            Err(err) => debug_log(|| format!("link preview for {} failed: {err}", host())),
+        }
+    })
+}
+
+/// Convert a platform clipboard snapshot into the OS-free capture input.
+pub(crate) fn capture_input(snap: ClipboardSnapshot) -> CaptureInput {
+    CaptureInput {
+        sequence: snap.sequence,
+        text: snap.text,
+        html: snap.html,
+        files: snap.files.into_iter().map(CaptureFile::from_disk).collect(),
+        image: snap.image.map(|image| CaptureImage {
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba,
+        }),
+        source: snap.source,
+        excluded: snap.excluded,
+    }
+}
+
+/// Debug-only diagnostics (`CLOUDWIND_DEBUG` set). Callers never pass clipboard content or full
+/// links.
+fn debug_log(message: impl FnOnce() -> String) {
+    if std::env::var_os("CLOUDWIND_DEBUG").is_some() {
+        eprintln!("[shelf] {}", message());
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use std::{ptr::null_mut, sync::Arc};
+
+    use cloudwind_platform::{register_global_hotkey, watch_clipboard, ClipGuard, HotkeyGuard};
+    use cloudwind_shelf_core::DEFAULT_PAUSE_HOTKEY;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    use super::{capture_input, Shared};
+
+    /// OS registrations owned by the services thread (the hotkey must be dropped there).
+    #[derive(Default)]
+    pub(super) struct Capture {
+        watcher: Option<ClipGuard>,
+        hotkey: Option<HotkeyGuard>,
+    }
+
+    impl Capture {
+        pub(super) fn set(&mut self, shared: &Arc<Shared>, on: bool) {
+            self.hotkey.take();
+            self.watcher.take();
+            if !on {
+                return;
+            }
+            let weak = Arc::downgrade(shared);
+            match watch_clipboard(Box::new(move |snapshot| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.capture(&capture_input(snapshot));
+                }
+            })) {
+                Ok(guard) => self.watcher = Some(guard),
+                Err(err) => {
+                    shared
+                        .runtime
+                        .record_error(format!("Clipboard capture unavailable: {err}"));
+                    return;
+                }
+            }
+            let weak = Arc::downgrade(shared);
+            match register_global_hotkey(
+                DEFAULT_PAUSE_HOTKEY,
+                Box::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.toggle_pause();
+                    }
+                }),
+            ) {
+                Ok(guard) => self.hotkey = Some(guard),
+                Err(err) => shared.runtime.record_error(format!(
+                    "Clipboard pause hotkey {DEFAULT_PAUSE_HOTKEY} unavailable: {err}"
+                )),
+            }
+        }
+    }
+
+    pub(super) fn pump_messages() {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

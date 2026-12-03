@@ -1,0 +1,33 @@
+# cargo-about configuration for the Windows release's THIRD_PARTY_LICENSES.md.
+# Regenerate with packaging/third-party-licenses.ps1 (also run by packaging/package-windows.ps1).
+# Only permissive licenses are accepted. Slint is used under its Royalty-free license.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+    "CC0-1.0",
+    "0BSD",
+    "OpenSSL",
+    "LicenseRef-Slint-Royalty-free-2.0",
+]
+targets = ["x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+workarounds = ["ring", "rustls"]
+
+# webpki 0.22 has no license field. Its LICENSE is ISC-style; the BSD-licensed files under
+# third-party/chromium are test data that is not compiled into Cloudwind.
+[webpki.clarify]
+license = "ISC"
+
+[[webpki.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "5b698ca13897be3afdb7174256fa1574f8c6892b8bea1a66dd6469d3fe27885a"

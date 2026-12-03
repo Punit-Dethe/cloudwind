@@ -6,8 +6,8 @@ use windows::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
         System::{
             DataExchange::{
-                CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
-                SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT},
             Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY},
@@ -21,6 +21,7 @@ use windows::{
     },
 };
 
+use super::clipboard::note_self_written;
 use super::ole::{last_error, os_error};
 use crate::{PlatformError, Result};
 
@@ -171,13 +172,41 @@ fn write_formats<const N: usize>(formats: [(u32, Vec<u8>); N]) -> Result<()> {
     for (id, memory) in formats {
         memory.transfer(id)?;
     }
+    // Remember the sequence number of our own content so this process's clipboard watcher
+    // skips it. WM_CLIPBOARDUPDATE is delivered asynchronously, typically after `owner` is
+    // destroyed, so the watcher cannot rely on GetClipboardOwner.
+    let open_seq = unsafe { GetClipboardSequenceNumber() };
+    note_self_written(open_seq);
+    drop(_open);
+    // Closing synthesizes formats (CF_TEXT, CF_OEMTEXT, CF_LOCALE for text) and advances the
+    // counter by a few steps; the watcher sees that final value.
+    let closed_seq = unsafe { GetClipboardSequenceNumber() };
+    if is_own_close_step(open_seq, closed_seq) {
+        note_self_written(closed_seq);
+    }
     Ok(())
+}
+
+/// Whether `closed` is within the few counter steps `CloseClipboard` adds after our write
+/// (measured: +3 for text, +0 for file lists). A bigger jump means another process wrote in the
+/// moment after we closed; that update must not be suppressed.
+fn is_own_close_step(open: u32, closed: u32) -> bool {
+    open != 0 && closed.wrapping_sub(open) <= 8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    #[test]
+    fn close_step_bound() {
+        assert!(is_own_close_step(10, 10));
+        assert!(is_own_close_step(10, 13));
+        assert!(is_own_close_step(u32::MAX - 1, 1));
+        assert!(!is_own_close_step(10, 40));
+        assert!(!is_own_close_step(0, 3));
+    }
 
     #[test]
     fn unicode_text_and_file_list_use_native_formats() {
