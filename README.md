@@ -166,6 +166,58 @@ Point your photo app at the library folder; Cloudwind writes plain, normal files
 
 Don't put the photo app's own data (database, thumbnails) inside the library folder, or it may index its own thumbnails.
 
+## Shelf (preview, Windows)
+
+The Shelf is a small panel at the top of your screen that holds what you send from your phone and, if you turn it on,
+what you copy on the PC. You can drag a card straight into another app: images, videos and files arrive as real files,
+while text, links and colors arrive as plain text. The Shelf is a preview. It is built only with the `shelf` feature
+(`cargo build --release -p cloudwind-agent --features shelf`) and is not part of the regular download yet. Its settings
+are in the PC dashboard under **Settings → Shelf**.
+
+**Opening it**
+- Press **Ctrl+Shift+V** (you can change the hotkey in the Shelf settings).
+- While dragging a file, image, text or link from any app, move the pointer to the top center of the screen. The Shelf
+  opens in drag mode: drop on a category to keep the item there, or on the **Quick Send** box to send it to your phone.
+- Choose **Open shelf** from the tray icon.
+- It also slides in by itself when something arrives from your phone (turn off **Show when Quick Send arrives** if you
+  prefer). It stays hidden over fullscreen games and videos and never takes keyboard focus from the app you are typing in.
+
+**What stays and for how long**
+- **Quick Send:** items from your phone follow the **Keep Temporary Files** timer (default 24 hours). **Save** keeps one
+  permanently.
+- **Clipboard history:** things you copy on the PC (only when clipboard capture is on). Cloudwind keeps the last
+  **500 items or 15 days**, whichever comes first. You can change both numbers. Favorites are kept.
+- **Categories** (for example Prompts, Colors, Assets): anything you put in a category stays until you delete it.
+
+**LocalSend (send and receive, opt-in).** The Shelf can talk to the free [LocalSend](https://localsend.org) app on your
+phone or other computers on the same Wi-Fi. It is **off by default**. Turn on **Receive with LocalSend** in the Shelf
+settings to show up as **Cloudwind Shelf** in LocalSend. Windows Firewall may ask the first time: allow private
+networks. Files from a device you have not trusted wait for you to **Accept** or **Reject** in the dashboard banner, where
+you can also tick **Always trust this device**. You can require a PIN. Received items land in Quick Send. To send from
+the PC, drop items on the Shelf's **Quick Send** box and pick a device; the phone's LocalSend app asks to accept.
+
+**Privacy: clipboard capture.** Clipboard capture is **off by default** and everything it saves stays on this PC. It is
+never synced or uploaded. When it is on (Shelf settings → **Clipboard capture**), Cloudwind skips copies that apps mark
+as private (the Windows exclusion formats used by password managers and by "don't keep in clipboard history"), ignores
+common password managers (1Password, Bitwarden, KeePass, KeePassXC, LastPass and others), ignores its own **Copy**
+actions, and never writes clipboard text to its logs. Press **Ctrl+Shift+Alt+P** to pause or resume capture. Copied
+images are saved as PNG files in Cloudwind's shelf folder. Copied files up to 50 MB are copied there. Larger files are
+kept as a link to the original.
+
+**Privacy: link previews.** Link previews are **off by default**. If you turn them on (Shelf settings → "Fetch link previews"), Cloudwind makes an outbound HTTP(S) request from your PC to each link saved on the shelf to read its page title and preview image (`og:image`). Requests use a generic User-Agent, send no cookies, follow at most 3 redirects (never from https to http), time out after a few seconds, and read at most 512 KB of the page and 2 MB of the image. Links pointing to your own machine or local network (localhost, private, link-local and similar addresses, checked after DNS lookup) are never fetched. Preview images are stored only in Cloudwind's own shelf folder and are deleted with the item. Failures are silent, and only the host name, never the full link, may appear in debug logs. Turning the setting off immediately cancels any pending fetches.
+
+**Where things are stored.** The Shelf's index is `shelf.db` and its files and thumbnails are in the `shelf` folder,
+both next to your Cloudwind config. Quick Send files stay in your **Received** folder as before.
+
+**Shelf UI built with [Slint](https://slint.dev).**
+
+<a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" height="60"></a>
+
+Slint is used under the
+[Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md).
+Cloudwind's own source code stays under MIT OR Apache-2.0. The Windows release includes `THIRD_PARTY_LICENSES.md` with
+the licenses of every bundled library.
+
 ## Privacy and security
 
 - **Encryption:** every photo is encrypted on the phone with XChaCha20-Poly1305 before upload. File names, sizes and
@@ -237,6 +289,8 @@ Cloudwind is an early, working build.
   - On real hardware: direct sync, Send to PC, and Files Backup from an Android 16 phone to a Windows 11 PC.
   - In automated tests against the live cloud inbox: the cloud path end to end, including big-video resume.
   - Comprehensive Rust (`cargo test`) and Kotlin (`:core:test`, `:app:testDebugUnitTest`) unit test suites.
+- **In progress:**
+  - The [Shelf](#shelf-preview-windows) on Windows (preview build with `--features shelf`).
 - **Not yet:**
   - Finding the PC without internet (mDNS).
   - Linux/macOS prebuilt binaries and guided setup wizard.
@@ -273,7 +327,11 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | Path | What |
 | --- | --- |
 | `crates/cloudwind-core` | Encrypted file format and crypto (Rust). |
-| `crates/cloudwind-agent` | The PC agent: `init`, `pair`, `run`, `sync`, `status`. |
+| `crates/cloudwind-agent` | The PC agent: `init`, `pair`, `run`, `sync`, `status`. The `shelf` feature adds the Shelf. |
+| `crates/cloudwind-shelf-core` | Shelf item model, SQLite store, retention, clipboard capture rules, thumbnails, link previews (no OS code). |
+| `crates/cloudwind-platform` | Shelf OS bindings: window styling, drag and drop, hot zone, hotkeys, clipboard, shell thumbnails. |
+| `crates/cloudwind-shelf-ui` | The Shelf window (Slint). |
+| `crates/cloudwind-localsend` | LocalSend-compatible receiver and sender for the Shelf. |
 | `worker/` | The Cloudflare Worker: R2 inbox and D1 status database. |
 | `android/core` | Plain Kotlin: crypto, file format, cloud and LAN clients. Builds with just a JDK. |
 | `android/app` | The Android app (Compose and WorkManager). |
@@ -281,5 +339,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 **Deeper docs:**
 - [`docs/PLAN.md`](docs/PLAN.md): product plan.
 - [`docs/DIRECT_SYNC.md`](docs/DIRECT_SYNC.md): home-network design and protocol.
-- [`docs/TESTING.md`](docs/TESTING.md): manual test checklist.
+- [`docs/TESTING.md`](docs/TESTING.md): manual test checklist (including the Shelf on Windows).
+- [`docs/SHELF_PLAN.md`](docs/SHELF_PLAN.md): Shelf design and work plan.
 - [`docs/HANDOFF.md`](docs/HANDOFF.md): decisions and context for contributors.

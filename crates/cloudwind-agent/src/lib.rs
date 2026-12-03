@@ -13,6 +13,8 @@ mod shelf_api;
 mod shelf_bridge;
 #[cfg(feature = "shelf")]
 mod shelf_runtime;
+#[cfg(feature = "shelf")]
+mod shelf_services;
 mod state;
 mod sync;
 mod tray;

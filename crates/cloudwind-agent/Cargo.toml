@@ -20,7 +20,7 @@ path = "src/bin/cloudwind-app.rs"
 [features]
 default = []
 # Shelf backend preview (docs/SHELF_PLAN.md).
-shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "dep:cloudwind-platform", "dep:cloudwind-localsend"]
+shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "cloudwind-shelf-core/thumbnails", "cloudwind-shelf-core/linkmeta", "dep:cloudwind-platform", "dep:cloudwind-localsend"]
 
 [dependencies]
 cloudwind-core = { path = "../cloudwind-core" }
