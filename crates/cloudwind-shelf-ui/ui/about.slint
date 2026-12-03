@@ -1,0 +1,159 @@
+// About screen including Slint's required `AboutSlint` widget (Royalty-Free license).
+
+import { AboutSlint } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { CloudwindMark, CloseIcon } from "icons.slint";
+
+export component AboutOverlay inherits Rectangle {
+    in property <string> app-version: "0.1.1";
+    callback close();
+
+    width: 100%;
+    height: 100%;
+    border-radius: Theme.radius-panel;
+    background: transparent;
+
+    // Absorb background clicks
+    TouchArea {
+        width: 100%;
+        height: 100%;
+    }
+
+    HorizontalLayout {
+        padding-left: 26px;
+        padding-right: 52px;
+        padding-top: 20px;
+        padding-bottom: 20px;
+        spacing: 28px;
+        alignment: space-between;
+
+        // Left: Cloudwind identity & license info
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 10px;
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: 11px;
+                alignment: start;
+
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 10px;
+                    background: Theme.accent-tint;
+
+                    CloudwindMark {
+                        x: 7px;
+                        y: 7px;
+                        width: 22px;
+                        height: 22px;
+                        icon-color: Theme.accent;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Cloudwind Shelf";
+                        color: Theme.ink;
+                        font-family: Theme.font-sans;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+
+                    Text {
+                        text: "Version " + root.app-version + "  ·  MIT / Apache-2.0";
+                        color: Theme.ink-2;
+                        font-family: Theme.font-sans;
+                        font-size: 11px;
+                    }
+                }
+            }
+
+            Text {
+                text: "Local clipboard shelf, category organizer, and AirDrop-style Quick Send for your desktop and phone. Clipboard history stays strictly on this PC.";
+                color: Theme.ink-2;
+                font-family: Theme.font-sans;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: start;
+
+                Rectangle {
+                    height: 24px;
+                    width: kbd-row.preferred-width;
+                    border-radius: 7px;
+                    background: Theme.chip-bg;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+
+                    kbd-row := HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        alignment: center;
+                        Text {
+                            text: "←/→ Navigate   ·   Enter Copy   ·   Del Remove   ·   Esc Close";
+                            color: Theme.ink-2;
+                            font-family: Theme.font-sans;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Subtle divider
+        Rectangle {
+            width: 1px;
+            background: Theme.panel-border;
+        }
+
+        // Right: Required Slint Royalty-Free attribution widget
+        VerticalLayout {
+            width: 248px;
+            alignment: center;
+
+            Rectangle {
+                border-radius: 12px;
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.card-border;
+
+                AboutSlint {
+                    preferred-width: 232px;
+                }
+            }
+        }
+    }
+
+    // Close button cleanly anchored top-right inside the panel
+    Rectangle {
+        x: parent.width - 38px;
+        y: 12px;
+        width: 26px;
+        height: 26px;
+        border-radius: 8px;
+        background: close-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        close-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.close(); }
+        }
+
+        CloseIcon {
+            x: 7px;
+            y: 7px;
+            width: 12px;
+            height: 12px;
+            icon-color: Theme.ink;
+        }
+    }
+}
