@@ -23,7 +23,7 @@ fn outbox_wait_defaults_and_clamps() {
     }
 }
 
-/// Real pinned HTTPS and the production LAN, dashboard and Shelf runtimes, isolated from the
+/// Real pinned HTTPS and the production LAN, local API and Shelf runtimes, isolated from the
 /// desktop hotkey and the user's config.
 #[test]
 fn phone_outbox_over_pinned_tls() {
@@ -43,7 +43,7 @@ fn phone_outbox_over_pinned_tls() {
     let identity = load_or_create_identity(&state_dir).unwrap();
     let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
     let web_server = web::start(0).unwrap();
-    let dashboard = format!("http://{}", web_server.addr());
+    let local_api = format!("http://{}", web_server.addr());
     let runtime = Arc::new(Runtime::new(
         Some(config),
         cfg.library.clone(),
@@ -57,7 +57,7 @@ fn phone_outbox_over_pinned_tls() {
         identity.fingerprint.clone(),
         None,
         None,
-        dashboard.clone(),
+        local_api.clone(),
     ));
     let outbox = Arc::new(Outbox::open(&state_dir).unwrap());
     assert!(runtime.outbox.set(outbox.clone()).is_ok());
@@ -259,9 +259,9 @@ fn phone_outbox_over_pinned_tls() {
     let local = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(2))
         .build();
-    let dashboard_items = format!("{dashboard}/api/outbox");
+    let outbox_url = format!("{local_api}/api/outbox");
     let summary = local
-        .get(&dashboard_items)
+        .get(&outbox_url)
         .call()
         .unwrap()
         .into_json::<Value>()
@@ -269,7 +269,7 @@ fn phone_outbox_over_pinned_tls() {
     assert!(summary[0]["bytes_served"].is_null());
     assert_eq!(summary[1]["bytes_served"], text["size"]);
     assert!(summary[1].get("text").is_none());
-    let cancel_url = format!("{dashboard}/api{file_path}/cancel");
+    let cancel_url = format!("{local_api}/api{file_path}/cancel");
     assert!(matches!(
         local
             .post(&cancel_url)
@@ -355,14 +355,14 @@ fn phone_outbox_over_pinned_tls() {
         .unwrap();
     let cancel = api.send_to_device(&phone, &[link.id]).unwrap();
     let summary = local
-        .get(&dashboard_items)
+        .get(&outbox_url)
         .call()
         .unwrap()
         .into_json::<Value>()
         .unwrap();
     let id = summary[0]["id"].as_str().unwrap();
     assert_eq!(summary[0]["kind"], "link");
-    let cancel_url = format!("{dashboard}/api/outbox/{id}/cancel");
+    let cancel_url = format!("{local_api}/api/outbox/{id}/cancel");
     assert_eq!(local.post(&cancel_url).call().unwrap().status(), 204);
     assert_eq!(api.send_progress(&cancel).state, SendState::Cancelled);
     assert!(matches!(
@@ -405,7 +405,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     let identity = load_or_create_identity(&state_dir).unwrap();
     let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
     let web_server = web::start(0).unwrap();
-    let dashboard = format!("http://{}", web_server.addr());
+    let local_api = format!("http://{}", web_server.addr());
     let runtime = Arc::new(Runtime::new(
         Some(config),
         cfg.library.clone(),
@@ -419,9 +419,9 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         identity.fingerprint.clone(),
         None,
         None,
-        dashboard.clone(),
+        local_api.clone(),
     ));
-    runtime.load_identity_prefs(cfg.device_name.clone(), None);
+    runtime.load_identity_prefs(cfg.device_name.clone());
     runtime.set_pairing_source(cfg.pairing_source(&identity, addr.port()));
     let paired_devices = Arc::new(PairedDevices::load(&state_dir, None).unwrap());
     runtime.set_paired_devices(paired_devices.clone());
@@ -473,7 +473,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     // Helper: mint a pairing QR from GET /api/pair, decode pair_token & pc_name, and redeem via POST /lan/v1/pair.
     let pair_phone = |phone_name: &str| -> (String, String) {
         let pair_resp: Value = local
-            .get(&format!("{dashboard}/api/pair"))
+            .get(&format!("{local_api}/api/pair"))
             .call()
             .unwrap()
             .into_json()
@@ -542,7 +542,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
 
     // GET /api/devices lists both phones with updated reported name.
     let devices: Value = local
-        .get(&format!("{dashboard}/api/devices"))
+        .get(&format!("{local_api}/api/devices"))
         .call()
         .unwrap()
         .into_json()
@@ -557,14 +557,14 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     // Origin guard on rename & unpair
     assert!(matches!(
         local
-            .post(&format!("{dashboard}/api/devices/phones/{id_a}/rename"))
+            .post(&format!("{local_api}/api/devices/phones/{id_a}/rename"))
             .set("Origin", "https://evil.example")
             .send_json(json!({ "label": "Hacked" })),
         Err(ureq::Error::Status(403, _))
     ));
     assert!(matches!(
         local
-            .post(&format!("{dashboard}/api/devices/phones/{id_a}/unpair"))
+            .post(&format!("{local_api}/api/devices/phones/{id_a}/unpair"))
             .set("Origin", "https://evil.example")
             .call(),
         Err(ureq::Error::Status(403, _))
@@ -572,7 +572,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
 
     // Rename Phone A on the PC (override), then clear override
     let renamed: Value = local
-        .post(&format!("{dashboard}/api/devices/phones/{id_a}/rename"))
+        .post(&format!("{local_api}/api/devices/phones/{id_a}/rename"))
         .send_json(json!({ "label": "Work Phone" }))
         .unwrap()
         .into_json()
@@ -588,7 +588,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
 
     // Unpair / revoke Phone A via agent API
     let after_unpair: Value = local
-        .post(&format!("{dashboard}/api/devices/phones/{id_a}/unpair"))
+        .post(&format!("{local_api}/api/devices/phones/{id_a}/unpair"))
         .call()
         .unwrap()
         .into_json()
@@ -713,7 +713,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
 
     // Revoking Phone B removes the last paired phone and clears Shelf phone presence
     local
-        .post(&format!("{dashboard}/api/devices/phones/{id_b}/unpair"))
+        .post(&format!("{local_api}/api/devices/phones/{id_b}/unpair"))
         .call()
         .unwrap();
     assert!(api.devices().is_empty());

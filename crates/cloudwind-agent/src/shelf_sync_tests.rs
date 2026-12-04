@@ -326,7 +326,7 @@ fn phone_edits_round_trip_through_the_pc_store() {
     assert_eq!(snap["full"], true);
     assert!(snap["items"].as_array().unwrap().is_empty());
 
-    // Dashboard helpers.
+    // Local API helpers.
     let list: Value = serde_json::from_str(&web_categories(&store)).unwrap();
     assert_eq!(list["categories"][0]["shared"], false);
     assert_eq!(web_set_shared(&store, "priv", br#"{"shared":true}"#).0, 200);

@@ -113,7 +113,7 @@ impl Listing {
     }
 }
 
-/// Dashboard view without the inline payload.
+/// Desktop-app view without the inline payload.
 #[derive(Serialize)]
 pub(crate) struct Summary {
     id: String,

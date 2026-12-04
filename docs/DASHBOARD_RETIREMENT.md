@@ -9,12 +9,12 @@ plain-text note and everything else that isn't an API route is `404`.
 
 Rules applied: "if it is not that useful, drop it"; dark only (no theme or light-mode switch); the cloud is for
 phone backup only, so cloud settings and status live only in **Settings → Phone backup**
-([DIRECTION.md](DIRECTION.md)). LocalSend items are out of scope here (another work package removes LocalSend).
+([DIRECTION.md](DIRECTION.md)). LocalSend items were out of scope here; LocalSend interop was removed by its own work package.
 
 ## Inventory
 
 Status: **ported** = new in the desktop app with this change; **in app** = the desktop app already had it;
-**dropped** = intentionally not carried over; **skipped** = LocalSend, removed separately.
+**dropped** = intentionally not carried over; **skipped** = LocalSend, removed separately (2026-12-05).
 
 ### Sidebar and page chrome
 
@@ -32,7 +32,7 @@ Status: **ported** = new in the desktop app with this change; **in app** = the d
 | Light / dark theme toggle | dropped | Owner: dark only. The desktop app's own Pure Black / Dark / System switch was removed too; the window is always black. |
 | Toast messages | in app | Per-page feedback bar. |
 | Visibility-aware 3 s polling | in app | The desktop app polls only the visible page every 2 s (Library uses the long-poll events endpoint). |
-| LocalSend incoming-transfer banner (Accept / Reject / Always trust) | skipped | LocalSend is being removed. |
+| LocalSend incoming-transfer banner (Accept / Reject / Always trust) | skipped | LocalSend interop is removed. |
 
 ### Overview
 
@@ -83,7 +83,7 @@ Status: **ported** = new in the desktop app with this change; **in app** = the d
 | Received folder | in app | Received files & Quick Send. |
 | Keep temporary files (1 h – 7 d) | in app | Received files & Quick Send. |
 | Shelf: enable, hotkey, hot zone + edge, hover-open + delay, auto-reveal, clipboard capture, retention, link previews | in app | Shelf & clipboard (all apply live, as before). |
-| Receive with LocalSend, LocalSend PIN, trusted LocalSend devices | skipped | LocalSend is being removed. |
+| Receive with LocalSend, LocalSend PIN, trusted LocalSend devices | skipped | LocalSend interop is removed. |
 | Windows App install / update | in app | Startup & system → Windows Start Menu app. |
 | System details: LAN port, config file, running binary, version | in app | Startup & system (long paths are middle-elided with a tooltip). |
 | System details: certificate fingerprint | ported | Startup & system → LAN certificate (it was fetched but not shown). |
@@ -96,7 +96,7 @@ Status: **ported** = new in the desktop app with this change; **in app** = the d
   `code`). The `qrcode` SVG renderer stays for `cloudwind pair --svg`.
 - No other `/api/*` endpoint was dashboard-only: everything left is used by the desktop app, the tests, or
   `crates/cloudwind-agent/tests/shelf_drag_live.ps1` (`/api/settings`, `POST /api/shelf/categories`). The
-  `/api/localsend/*` routes are left for the LocalSend removal.
+  `/api/localsend/*` routes went with the LocalSend removal.
 - Protection: still bound to `127.0.0.1` only. The old checks allowed an `Origin` from any `localhost` /
   `127.0.0.1` port (for the dashboard page) and checked the `Host` header only on Shelf routes. With no page left,
   every request now needs a loopback `Host` (blocks DNS rebinding) and **no** `Origin` header (browsers send one on
@@ -106,7 +106,8 @@ Status: **ported** = new in the desktop app with this change; **in app** = the d
   launch `cloudwind-desktop.exe`. The browser fallback is gone: if the exe is missing or fails to start, a Cloudwind
   message box says so (on its own short-lived thread).
 
-## Left for later
+## Follow-up (2026-12-05)
 
-- The `theme` setting still exists in `config.json` and `/api/settings` but nothing uses it now. Removing it touches
-  `Config` and `cloudwind init` in `lib.rs`, which another work package is changing; drop it after that lands.
+- The unused `theme` setting is gone from `Config`, `cloudwind init` and `/api/settings`. An old `config.json`
+  that still has `"theme"` loads normally and the key is dropped on the next save; a `theme` field sent to
+  `POST /api/settings` is ignored.

@@ -107,7 +107,10 @@ pub fn extension_rgb(ext: &str) -> (u8, u8, u8) {
 
 /// Monogram and badge colour for a source app or device name.
 pub fn badge(name: &str) -> (String, (u8, u8, u8)) {
-    let mut words = name.split_whitespace();
+    // Letters and digits only, so "Phone (Pixel 8)" reads "PP", not "P(".
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
     let first = words.next().unwrap_or("");
     let mut mono = String::new();
     if let Some(c) = first.chars().next() {
@@ -217,6 +220,8 @@ mod tests {
         assert_eq!(extension("Makefile"), "FILE");
         assert_eq!(badge("Visual Studio Code").0, "VS");
         assert_eq!(badge("Notepad").0, "No");
+        assert_eq!(badge("Phone (Test Phone)").0, "PT");
+        assert_eq!(badge("(+)").0, "?");
         assert_eq!(preview("\n\n  hello\nworld  \n", 100), "  hello\nworld");
         assert_eq!(preview("abcdef", 3), "abc…");
         assert_eq!(utc_parts(1_800_000_000), (2027, 1, 15, 8, 0));
