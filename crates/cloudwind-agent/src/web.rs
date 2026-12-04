@@ -685,6 +685,11 @@ mod tests {
         let patch = || ureq::post(&settings_url);
 
         assert_eq!(get(&settings_url)["shelf"]["localsend_enabled"], false);
+        assert_eq!(get(&settings_url)["shelf"]["hover_open_enabled"], true);
+        assert_eq!(
+            get(&settings_url)["shelf"]["hover_open_delay_ms"],
+            cloudwind_shelf_core::DEFAULT_HOVER_OPEN_DELAY_MS
+        );
         assert_eq!(get(&prompts_url), json!([]));
         let forbidden = ureq::post(&settings_url).set("Origin", "https://remote.example")
             .send_json(json!({"shelf": {"localsend_enabled": true}}));
@@ -695,16 +700,38 @@ mod tests {
             "quick_send_ttl_secs": 3600,
             "shelf": {
                 "hotkey": "Alt+Space", "hot_zone_edge": "left", "localsend_enabled": true,
+                "hover_open_enabled": false, "hover_open_delay_ms": 50,
                 "localsend_pin": "1234", "retention": {"clipboard_max_items": 42},
             }
         })).unwrap().into_json::<Value>().unwrap();
         assert_eq!(updated["shelf"]["hot_zone_edge"], "left");
+        assert_eq!(updated["shelf"]["hover_open_enabled"], false);
+        assert_eq!(
+            updated["shelf"]["hover_open_delay_ms"],
+            cloudwind_shelf_core::MIN_HOVER_OPEN_DELAY_MS
+        );
         assert_eq!(updated["shelf"]["retention"]["clipboard_max_items"], 42);
         assert_eq!(updated["shelf"]["retention"]["quick_send_ttl_secs"], 3600);
         assert_eq!(updated["shelf"]["retention"]["clipboard_max_age_secs"], 15 * 86_400);
         assert_eq!(updated["shelf"]["localsend_pin"], Value::Null);
         assert_eq!(updated["localsend_pin_set"], true);
-        assert_eq!(crate::load(&config).unwrap().0.shelf.localsend_pin.as_deref(), Some("1234"));
+        let reloaded = crate::load(&config).unwrap().0.shelf;
+        assert_eq!(reloaded.localsend_pin.as_deref(), Some("1234"));
+        assert!(!reloaded.hover_open_enabled);
+        assert_eq!(
+            reloaded.hover_open_delay_ms,
+            cloudwind_shelf_core::MIN_HOVER_OPEN_DELAY_MS
+        );
+        let clamped_high = patch()
+            .send_json(json!({"shelf": {"hover_open_enabled": true, "hover_open_delay_ms": 5000}}))
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        assert_eq!(clamped_high["shelf"]["hover_open_enabled"], true);
+        assert_eq!(
+            clamped_high["shelf"]["hover_open_delay_ms"],
+            cloudwind_shelf_core::MAX_HOVER_OPEN_DELAY_MS
+        );
 
         let fingerprint = "A".repeat(64);
         let offer = |verified| {

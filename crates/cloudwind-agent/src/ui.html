@@ -2113,6 +2113,15 @@
                   <label class="switch"><input type="checkbox" id="set-shelf-hot-zone"><i></i></label>
                 </div>
               </div>
+              <form class="row" id="shelf-hover-form">
+                <label class="row-label" for="set-shelf-hover-open">Open when the pointer rests at the top center</label>
+                <div class="shelf-fields">
+                  <input class="field mono shelf-number" id="set-shelf-hover-delay" type="number" min="80" max="1000" step="10" aria-label="Hover open delay in milliseconds" required>
+                  <label for="set-shelf-hover-delay">ms</label>
+                  <button class="tinted-btn" type="submit">Save</button>
+                  <label class="switch"><input type="checkbox" id="set-shelf-hover-open"><i></i></label>
+                </div>
+              </form>
               <div class="row">
                 <label class="row-label" for="set-shelf-auto-reveal">Show when Quick Send arrives</label>
                 <label class="switch"><input type="checkbox" id="set-shelf-auto-reveal"><i></i></label>
@@ -3103,6 +3112,7 @@
     const SHELF_SWITCHES = {
       "set-shelf-enabled": "enabled",
       "set-shelf-hot-zone": "hot_zone_enabled",
+      "set-shelf-hover-open": "hover_open_enabled",
       "set-shelf-auto-reveal": "auto_reveal",
       "set-shelf-capture": "clipboard_capture",
       "set-shelf-link-previews": "link_preview_opt_in",
@@ -3117,6 +3127,7 @@
       }
       $("set-shelf-hotkey").value = shelf.hotkey;
       $("set-shelf-edge").value = shelf.hot_zone_edge;
+      $("set-shelf-hover-delay").value = shelf.hover_open_delay_ms;
       $("set-shelf-max-items").value = shelf.retention.clipboard_max_items;
       $("set-shelf-max-days").value = shelf.retention.clipboard_max_age_secs / 86400;
       $("set-localsend-pin").placeholder = pinSet ? "PIN configured" : "Optional";
@@ -3289,6 +3300,10 @@
       $(id).addEventListener("change", e => updateShelf({ [field]: e.target.checked }));
     }
     $("set-shelf-edge").addEventListener("change", e => updateShelf({ hot_zone_edge: e.target.value }));
+    $("shelf-hover-form").addEventListener("submit", e => {
+      e.preventDefault();
+      updateShelf({ hover_open_delay_ms: Math.round($("set-shelf-hover-delay").valueAsNumber) });
+    });
     $("shelf-hotkey-form").addEventListener("submit", e => {
       e.preventDefault();
       updateShelf({ hotkey: $("set-shelf-hotkey").value });

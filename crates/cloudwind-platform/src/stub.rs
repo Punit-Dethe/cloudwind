@@ -7,17 +7,24 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use crate::{
-    ClipboardSnapshot, DragOutcome, DragPayload, DropSink, Edge, HotkeySpec, Image, MonitorChoice,
-    PlatformError, Result, ShelfWindowHandle, Size, SourceApp, StyleOpts,
+    ClipboardSnapshot, DragOutcome, DragPayload, DropSink, Edge, HotkeySpec, HoverZoneConfig,
+    HoverZoneHost, Image, MonitorChoice, PlatformError, Result, ShelfWindowHandle, Size, SourceApp,
+    StyleOpts,
 };
 
 pub(crate) struct DropGuardInner;
 pub(crate) struct HotZoneInner;
 pub(crate) struct HotkeyGuardInner;
 pub(crate) struct ClipGuardInner;
+pub(crate) struct HoverZoneInner;
+
+impl HoverZoneInner {
+    pub(crate) fn set_open_delay(&self, _delay: Duration) {}
+}
 
 fn unsupported<T>(what: &'static str) -> Result<T> {
     Err(PlatformError::Unsupported(what))
@@ -56,6 +63,13 @@ pub(crate) fn create_hot_zone(
     _cb: Box<dyn Fn() + Send>,
 ) -> Result<HotZoneInner> {
     unsupported("create_hot_zone")
+}
+
+pub(crate) fn create_hover_zone(
+    _config: HoverZoneConfig,
+    _host: Arc<dyn HoverZoneHost>,
+) -> Result<HoverZoneInner> {
+    unsupported("create_hover_zone")
 }
 
 pub(crate) fn register_global_hotkey(

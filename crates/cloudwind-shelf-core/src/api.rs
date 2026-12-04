@@ -17,6 +17,17 @@ use crate::{
 
 /// Default global hotkey (SHELF_PLAN 11.2).
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
+/// Default dwell time before resting at the top-center edge opens the shelf.
+pub const DEFAULT_HOVER_OPEN_DELAY_MS: u32 = 220;
+/// Lower bound for the top-center hover dwell delay (avoids accidental fast passes).
+pub const MIN_HOVER_OPEN_DELAY_MS: u32 = 80;
+/// Upper bound for the top-center hover dwell delay.
+pub const MAX_HOVER_OPEN_DELAY_MS: u32 = 1000;
+
+/// Clamp a user-supplied hover-open dwell delay into the supported range.
+pub fn clamp_hover_open_delay_ms(ms: u32) -> u32 {
+    ms.clamp(MIN_HOVER_OPEN_DELAY_MS, MAX_HOVER_OPEN_DELAY_MS)
+}
 
 /// Identifies a send target. For LocalSend peers this is the certificate fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -137,6 +148,10 @@ pub struct ShelfSettings {
     /// Open the shelf when a drag enters the configured screen edge.
     pub hot_zone_enabled: bool,
     pub hot_zone_edge: ShelfEdge,
+    /// Open the shelf in normal mode when the pointer rests at the top center of a monitor.
+    pub hover_open_enabled: bool,
+    /// How long the pointer must rest at the top center before opening, in milliseconds.
+    pub hover_open_delay_ms: u32,
     /// Reveal the shelf when an item arrives from another device.
     pub auto_reveal: bool,
     /// Capture the PC clipboard into the Clipboard lane. Off until the user opts in (privacy).
@@ -157,6 +172,8 @@ impl Default for ShelfSettings {
             hotkey: DEFAULT_HOTKEY.to_owned(),
             hot_zone_enabled: true,
             hot_zone_edge: ShelfEdge::Top,
+            hover_open_enabled: true,
+            hover_open_delay_ms: DEFAULT_HOVER_OPEN_DELAY_MS,
             auto_reveal: true,
             clipboard_capture: false,
             retention: RetentionPolicy::default(),
@@ -203,7 +220,11 @@ mod tests {
     #[test]
     fn settings_defaults_and_partial_deserialize() {
         let s = ShelfSettings::default();
-        assert!(s.enabled && s.hot_zone_enabled && s.auto_reveal);
+        assert!(s.enabled && s.hot_zone_enabled && s.hover_open_enabled && s.auto_reveal);
+        assert_eq!(s.hover_open_delay_ms, DEFAULT_HOVER_OPEN_DELAY_MS);
+        assert_eq!(clamp_hover_open_delay_ms(0), MIN_HOVER_OPEN_DELAY_MS);
+        assert_eq!(clamp_hover_open_delay_ms(220), 220);
+        assert_eq!(clamp_hover_open_delay_ms(9_999), MAX_HOVER_OPEN_DELAY_MS);
         assert!(!s.clipboard_capture && !s.link_preview_opt_in);
         assert_eq!(s.hotkey, "Ctrl+Shift+V");
         assert_eq!(s.retention.clipboard_max_items, 500);
@@ -215,6 +236,8 @@ mod tests {
         assert_eq!(p.retention.clipboard_max_items, 10);
         assert_eq!(p.retention.clipboard_max_age_secs, 15 * 86_400);
         assert!(p.enabled);
+        assert!(p.hover_open_enabled);
+        assert_eq!(p.hover_open_delay_ms, DEFAULT_HOVER_OPEN_DELAY_MS);
         assert_eq!(p.hot_zone_edge, ShelfEdge::Top);
         assert!(!p.localsend_enabled);
         assert_eq!(p.localsend_pin, None);
