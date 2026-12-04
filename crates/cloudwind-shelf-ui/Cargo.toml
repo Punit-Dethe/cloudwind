@@ -34,6 +34,10 @@ slint = { version = "1.19.1", default-features = false, features = ["backend-win
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+# Slint's public platform API has no mouse-cursor or input-method hooks; its own winit backend
+# implements `WindowAdapterInternal` from i-slint-core for both. Pin it to the exact Slint release
+# (slint itself depends on `=1.19.1`), so a Slint upgrade must bump both together.
+i-slint-core = { version = "=1.19.1", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -41,6 +45,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

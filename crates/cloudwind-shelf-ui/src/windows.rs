@@ -24,6 +24,13 @@ use std::{
 };
 
 use anyhow::{anyhow, Context};
+use i_slint_core::{
+    cursor::{MouseCursorHandling, MouseCursorInner},
+    input::{InternalKeyEvent, KeyEventType},
+    items::BuiltInMouseCursor,
+    window::{InputMethodRequest, WindowAdapterInternal},
+    InternalToken,
+};
 use cloudwind_platform::{wait_for_compositor_frame, LayeredSurface, Rect, ShelfWindowHandle, Size};
 use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, Win32WindowHandle,
@@ -37,9 +44,10 @@ use slint::{
         Clipboard, EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, WindowAdapter,
         WindowEvent,
     },
-    ComponentHandle, EventLoopError, LogicalPosition, PhysicalPosition, PhysicalSize, SharedString, Window,
+    ComponentHandle, EventLoopError, LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, SharedString, Window,
     WindowPosition, WindowSize,
 };
+use windows_sys::core::PCWSTR;
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::ScreenToClient,
@@ -52,8 +60,15 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::GetDpiForWindow,
+        Input::Ime::{
+            ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
+            ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM,
+            CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS,
+            GCS_RESULTSTR, HIMC, IACE_DEFAULT, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW,
+            NI_COMPOSITIONSTR,
+        },
         Input::KeyboardAndMouse::{
-            GetCapture, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, TrackMouseEvent,
+            GetCapture, MapVirtualKeyW, ReleaseCapture, SetCapture, TrackMouseEvent,
             MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
             VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F13, VK_F14,
             VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23, VK_F24,
@@ -66,7 +81,10 @@ use windows_sys::Win32::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
             GetWindowRect, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
             PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, SetWindowTextW, SystemParametersInfoW,
-            TranslateMessage, CW_USEDEFAULT, HWND_MESSAGE, HWND_TOPMOST, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG,
+            TranslateMessage, CW_USEDEFAULT, HWND_MESSAGE, HWND_TOPMOST, HTCLIENT, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
+            IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, MSG,
+            GetCursorPos, WindowFromPoint, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+            WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
             MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SPI_GETWHEELSCROLLLINES, SWP_HIDEWINDOW,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNORMAL,
             WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_IME_CHAR, WM_KEYDOWN, WM_KEYUP,
@@ -78,7 +96,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{NotchMotion, ShelfCursor, ShelfWindow};
+use crate::{NotchMotion, ShelfWindow};
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -194,6 +212,35 @@ impl NotchSurface {
         if let Some(adapter) = self.adapter.upgrade() {
             adapter.request_redraw();
         }
+    }
+
+    /// The Win32 cursor the shelf shows over its client area (`"arrow"`, `"hand"`, `"ibeam"`
+    /// or `"other"`). Used by the platform tests.
+    #[doc(hidden)]
+    pub fn cursor_name(&self) -> &'static str {
+        let Some(adapter) = self.adapter.upgrade() else {
+            return "arrow";
+        };
+        match adapter.cursor.get() {
+            id if id == IDC_ARROW => "arrow",
+            id if id == IDC_HAND => "hand",
+            id if id == IDC_IBEAM => "ibeam",
+            _ => "other",
+        }
+    }
+
+    /// Whether the shelf HWND currently has an input-method context attached.
+    #[doc(hidden)]
+    pub fn ime_enabled(&self) -> bool {
+        let Some(adapter) = self.adapter.upgrade() else {
+            return false;
+        };
+        let himc = unsafe { ImmGetContext(adapter.hwnd) };
+        if himc.is_null() {
+            return false;
+        }
+        unsafe { ImmReleaseContext(adapter.hwnd, himc) };
+        true
     }
 
     pub fn release_buffer(&self) {
@@ -505,7 +552,11 @@ struct Win32WindowAdapter {
     redraw_needed: Cell<bool>,
     motion: RefCell<Weak<NotchMotion>>,
     ui: RefCell<slint::Weak<ShelfWindow>>,
-    cursor_hint: Cell<i32>,
+    /// Last cursor Slint requested through `WindowAdapterInternal::set_mouse_cursor`.
+    cursor: Cell<PCWSTR>,
+    /// Caret rectangle of the focused text input, in logical window coordinates.
+    ime_caret: Cell<Option<(LogicalPosition, LogicalSize)>>,
+    ime_composing: Cell<bool>,
     tracking_mouse: Cell<bool>,
     high_surrogate: Cell<u16>,
     pressed_modifiers: Cell<u8>,
@@ -534,6 +585,8 @@ impl Win32WindowAdapter {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error()).context("CreateWindowExW (shelf window)");
         }
+        // No input context until Slint enables one for a focused text input.
+        unsafe { ImmAssociateContextEx(hwnd, ptr::null_mut(), 0) };
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
         let mut rect = RECT::default();
@@ -552,7 +605,9 @@ impl Win32WindowAdapter {
             redraw_needed: Cell::new(true),
             motion: RefCell::new(Weak::new()),
             ui: RefCell::new(slint::Weak::default()),
-            cursor_hint: Cell::new(0),
+            cursor: Cell::new(IDC_ARROW),
+            ime_caret: Cell::new(None),
+            ime_composing: Cell::new(false),
             tracking_mouse: Cell::new(false),
             high_surrogate: Cell::new(0),
             pressed_modifiers: Cell::new(0),
@@ -658,27 +713,136 @@ impl Win32WindowAdapter {
         LogicalPosition::new(x as f32 / scale, y as f32 / scale)
     }
 
-    fn pointer_moved(&self, position: LogicalPosition) {
-        let ui = self.ui.borrow().upgrade();
-        if let Some(ui) = &ui {
-            ui.global::<ShelfCursor>().set_hint(0);
-        }
-        self.window.dispatch_event(WindowEvent::PointerMoved { position });
-        let hint = ui.map_or(0, |ui| {
-            let hint = ui.global::<ShelfCursor>().get_hint();
-            if hint == 0 && ui.invoke_search_cursor_at(position.x, position.y) { 2 } else { hint }
-        });
-        self.cursor_hint.set(hint);
-        self.set_cursor();
+    fn apply_cursor(&self) {
+        unsafe { SetCursor(LoadCursorW(ptr::null_mut(), self.cursor.get())) };
     }
 
-    fn set_cursor(&self) {
-        let id = match self.cursor_hint.get() {
-            1 => IDC_HAND,
-            2 => IDC_IBEAM,
-            _ => IDC_ARROW,
+    /// Whether the pointer is currently over this HWND's client area, so a cursor change from
+    /// Slint may be shown immediately instead of waiting for the next `WM_SETCURSOR`.
+    fn pointer_inside(&self) -> bool {
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return false;
+        }
+        unsafe { WindowFromPoint(point) == self.hwnd || GetCapture() == self.hwnd }
+    }
+
+    fn with_ime_context(&self, f: impl FnOnce(HIMC)) {
+        let himc = unsafe { ImmGetContext(self.hwnd) };
+        if !himc.is_null() {
+            f(himc);
+            unsafe { ImmReleaseContext(self.hwnd, himc) };
+        }
+    }
+
+    /// Keep the IME candidate list next to the search caret instead of the window origin.
+    fn position_ime(&self) {
+        let Some((origin, size)) = self.ime_caret.get() else {
+            return;
         };
-        unsafe { SetCursor(LoadCursorW(ptr::null_mut(), id)) };
+        let scale = self.scale.get();
+        let left = (origin.x * scale).round() as i32;
+        let top = (origin.y * scale).round() as i32;
+        let right = left + (size.width * scale).round().max(1.0) as i32;
+        let bottom = top + (size.height * scale).round().max(1.0) as i32;
+        self.with_ime_context(|himc| unsafe {
+            let composition = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: POINT { x: left, y: top },
+                rcArea: RECT::default(),
+            };
+            ImmSetCompositionWindow(himc, &composition);
+            let candidate = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_EXCLUDE,
+                ptCurrentPos: POINT { x: left, y: bottom },
+                rcArea: RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            };
+            ImmSetCandidateWindow(himc, &candidate);
+        });
+    }
+
+    fn ime_string(&self, himc: HIMC, kind: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
+        let bytes = unsafe { ImmGetCompositionStringW(himc, kind, ptr::null_mut(), 0) };
+        if bytes < 0 {
+            return None;
+        }
+        let mut units = vec![0u16; bytes as usize / 2];
+        if !units.is_empty() {
+            let read = unsafe {
+                ImmGetCompositionStringW(himc, kind, units.as_mut_ptr().cast(), bytes as u32)
+            };
+            if read < 0 {
+                return None;
+            }
+            units.truncate(read as usize / 2);
+        }
+        Some(units)
+    }
+
+    fn dispatch_ime(&self, event: InternalKeyEvent) {
+        self.window.dispatch_event(WindowEvent::internal(event));
+    }
+
+    /// Inline composition: Slint draws the pre-edit text in the focused `TextInput`, and the
+    /// committed result replaces it. Returning without `DefWindowProc` avoids duplicate
+    /// `WM_IME_CHAR` messages for the same result string.
+    fn handle_ime_composition(&self, lparam: LPARAM) {
+        let flags = lparam as u32;
+        let mut result = None;
+        let mut preedit = None;
+        self.with_ime_context(|himc| {
+            if flags & GCS_RESULTSTR != 0 {
+                result = self.ime_string(himc, GCS_RESULTSTR);
+            }
+            if flags & GCS_COMPSTR != 0 {
+                let cursor = if flags & GCS_CURSORPOS != 0 {
+                    unsafe { ImmGetCompositionStringW(himc, GCS_CURSORPOS, ptr::null_mut(), 0) }
+                } else {
+                    -1
+                };
+                preedit = self.ime_string(himc, GCS_COMPSTR).map(|units| (units, cursor));
+            }
+        });
+        if let Some(units) = result {
+            let mut key_event = i_slint_core::input::KeyEvent::default();
+            key_event.text = String::from_utf16_lossy(&units).into();
+            self.ime_composing.set(false);
+            self.dispatch_ime(InternalKeyEvent {
+                event_type: KeyEventType::CommitComposition,
+                key_event,
+                ..Default::default()
+            });
+        }
+        if let Some((units, cursor)) = preedit {
+            let text = String::from_utf16_lossy(&units);
+            let caret = if cursor < 0 {
+                text.len()
+            } else {
+                String::from_utf16_lossy(&units[..(cursor as usize).min(units.len())]).len()
+            } as i32;
+            self.ime_composing.set(!text.is_empty());
+            self.dispatch_ime(InternalKeyEvent {
+                event_type: KeyEventType::UpdateComposition,
+                preedit_text: text.into(),
+                preedit_selection: Some(caret..caret),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn end_ime_composition(&self) {
+        if self.ime_composing.replace(false) {
+            self.dispatch_ime(InternalKeyEvent {
+                event_type: KeyEventType::UpdateComposition,
+                ..Default::default()
+            });
+        }
     }
 
     fn set_modifier(&self, bit: u8, key: Key, down: bool) {
@@ -956,6 +1120,73 @@ impl WindowAdapter for Win32WindowAdapter {
             DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
         })
     }
+
+    fn internal(&self, _: InternalToken) -> Option<&dyn WindowAdapterInternal> {
+        Some(self)
+    }
+}
+
+impl WindowAdapterInternal for Win32WindowAdapter {
+    fn set_mouse_cursor(&self, cursor: MouseCursorInner) -> MouseCursorHandling {
+        let id = match cursor {
+            MouseCursorInner::BuiltIn(cursor) => match cursor {
+                BuiltInMouseCursor::Pointer => IDC_HAND,
+                BuiltInMouseCursor::Text => IDC_IBEAM,
+                BuiltInMouseCursor::Help => IDC_HELP,
+                BuiltInMouseCursor::Progress => IDC_APPSTARTING,
+                BuiltInMouseCursor::Wait => IDC_WAIT,
+                BuiltInMouseCursor::Crosshair => IDC_CROSS,
+                BuiltInMouseCursor::Move | BuiltInMouseCursor::Grabbing => IDC_SIZEALL,
+                BuiltInMouseCursor::NoDrop | BuiltInMouseCursor::NotAllowed => IDC_NO,
+                BuiltInMouseCursor::EwResize
+                | BuiltInMouseCursor::ColResize
+                | BuiltInMouseCursor::EResize
+                | BuiltInMouseCursor::WResize => IDC_SIZEWE,
+                BuiltInMouseCursor::NsResize
+                | BuiltInMouseCursor::RowResize
+                | BuiltInMouseCursor::NResize
+                | BuiltInMouseCursor::SResize => IDC_SIZENS,
+                BuiltInMouseCursor::NeswResize
+                | BuiltInMouseCursor::NeResize
+                | BuiltInMouseCursor::SwResize => IDC_SIZENESW,
+                BuiltInMouseCursor::NwseResize
+                | BuiltInMouseCursor::NwResize
+                | BuiltInMouseCursor::SeResize => IDC_SIZENWSE,
+                _ => IDC_ARROW,
+            },
+            // The shelf only uses built-in cursors.
+            _ => IDC_ARROW,
+        };
+        if self.cursor.replace(id) != id && self.pointer_inside() {
+            self.apply_cursor();
+        }
+        MouseCursorHandling::Platform
+    }
+
+    fn input_method_request(&self, request: InputMethodRequest) {
+        match request {
+            InputMethodRequest::Enable(props) | InputMethodRequest::Update(props) => {
+                if self.ime_caret.get().is_none() {
+                    unsafe { ImmAssociateContextEx(self.hwnd, ptr::null_mut(), IACE_DEFAULT) };
+                }
+                self.ime_caret
+                    .set(Some((props.cursor_rect_origin, props.cursor_rect_size)));
+                self.position_ime();
+            }
+            InputMethodRequest::Disable => {
+                self.ime_caret.set(None);
+                if self.ime_composing.get() {
+                    self.with_ime_context(|himc| unsafe {
+                        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    });
+                    self.end_ime_composition();
+                }
+                // Detach the input context so keystrokes outside a text field never compose.
+                unsafe { ImmAssociateContextEx(self.hwnd, ptr::null_mut(), 0) };
+            }
+            _ => {}
+        }
+    }
 }
 
 fn find_window(hwnd: HWND) -> Option<Rc<Win32WindowAdapter>> {
@@ -1048,7 +1279,7 @@ unsafe extern "system" fn shelf_wnd_proc(
 
     match msg {
         WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
-            win.set_cursor();
+            win.apply_cursor();
             return 1;
         }
         WM_MOUSEMOVE => {
@@ -1062,12 +1293,13 @@ unsafe extern "system" fn shelf_wnd_proc(
                 unsafe { TrackMouseEvent(&mut tme) };
             }
             let (x, y) = lparam_point(lparam);
-            win.pointer_moved(win.logical_pos(x, y));
+            win.window.dispatch_event(WindowEvent::PointerMoved {
+                position: win.logical_pos(x, y),
+            });
             return 0;
         }
         WM_MOUSELEAVE => {
             win.tracking_mouse.set(false);
-            win.cursor_hint.set(0);
             win.window.dispatch_event(WindowEvent::PointerExited);
             return 0;
         }
@@ -1137,8 +1369,25 @@ unsafe extern "system" fn shelf_wnd_proc(
                 return 0;
             }
         }
-        // DefWindowProc keeps the native IME composition and candidate UI. Treat
-        // its committed Unicode units like WM_CHAR, including surrogate pairs.
+        // Composition is drawn inline by Slint; the IME keeps its own candidate list.
+        WM_IME_SETCONTEXT => {
+            let lparam = (lparam as u32 & !ISC_SHOWUICOMPOSITIONWINDOW) as LPARAM;
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_IME_STARTCOMPOSITION => {
+            win.position_ime();
+            return 0;
+        }
+        WM_IME_COMPOSITION => {
+            win.handle_ime_composition(lparam);
+            return 0;
+        }
+        WM_IME_ENDCOMPOSITION => {
+            win.end_ime_composition();
+            return 0;
+        }
+        // WM_IME_CHAR only arrives from IMEs that bypass WM_IME_COMPOSITION results. The emoji
+        // panel and Unicode input send surrogate pairs through WM_CHAR.
         WM_CHAR | WM_IME_CHAR => {
             win.handle_char(wparam, lparam);
             return 0;
@@ -1150,6 +1399,7 @@ unsafe extern "system" fn shelf_wnd_proc(
         }
         WM_KILLFOCUS => {
             win.high_surrogate.set(0);
+            win.end_ime_composition();
             win.release_all_modifiers();
             win.window
                 .dispatch_event(WindowEvent::WindowActiveChanged(false));

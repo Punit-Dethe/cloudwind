@@ -5,7 +5,6 @@
 // TouchArea. Slint keeps `has-hover` on ancestor TouchAreas while the pointer is over a nested
 // one, so moving from the card onto its buttons no longer drops the hover (no flicker).
 
-import { ShelfTouchArea } from "cursor.slint";
 import { CardData, CardKind } from "types.slint";
 import { Theme } from "theme.slint";
 import {
@@ -33,7 +32,7 @@ component OverlayButton inherits Rectangle {
 
     animate background { duration: Theme.anim-fast; }
 
-    ta := ShelfTouchArea {
+    ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
         pointer-event(ev) => {
@@ -427,7 +426,7 @@ export component ShelfCard inherits Rectangle {
     }
 
     // Card interaction TouchArea. The hover overlay is nested inside it (see header comment).
-    card-ta := ShelfTouchArea {
+    card-ta := TouchArea {
         width: 100%;
         height: 100%;
         mouse-cursor: pointer;

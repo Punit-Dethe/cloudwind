@@ -2,14 +2,13 @@
 // Uses vector Path elements from Slint's official MadeWithSlint-logo-dark.svg so no runtime
 // SVG decoder (resvg/usvg/tiny-skia) or std-widgets style needs to be linked.
 
-import { ShelfTouchArea } from "cursor.slint";
 import { Theme } from "theme.slint";
 import { CloudwindMark, CloseIcon } from "icons.slint";
 
 component AboutSlintBadge inherits Rectangle {
     preferred-width: 232px;
 
-    ShelfTouchArea {
+    TouchArea {
         mouse-cursor: pointer;
         clicked => { Platform.open-url("https://slint.dev"); }
     }
@@ -202,7 +201,7 @@ export component AboutOverlay inherits Rectangle {
         border-width: 1px;
         border-color: Theme.card-border;
 
-        close-ta := ShelfTouchArea {
+        close-ta := TouchArea {
             mouse-cursor: pointer;
             clicked => { root.close(); }
         }

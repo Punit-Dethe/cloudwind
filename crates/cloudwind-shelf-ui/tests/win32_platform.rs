@@ -21,9 +21,11 @@ use cloudwind_shelf_ui::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{VK_CONTROL, VK_ESCAPE},
+        Input::KeyboardAndMouse::{
+            VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+        },
         WindowsAndMessaging::{
-            GetWindowLongPtrW, IsWindowVisible, SendMessageW, GWL_EXSTYLE, WM_CHAR, WM_KEYDOWN,
+            GetWindowLongPtrW, IsWindowVisible, SendMessageW, GWL_EXSTYLE, WM_CHAR, WM_IME_CHAR, WM_KEYDOWN,
             WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
             WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         },
@@ -79,12 +81,28 @@ fn native_win32_platform_renders_and_handles_input() {
     });
 
     let scale = ctrl.window().window().scale_factor();
-    let left = (ctrl.window().get_shelf_canvas_width() - ctrl.window().get_shelf_width()) / 2.0;
-    let px = |lx: f32| ((left + lx) * scale).round() as i32;
+    // The notch is centered in the canvas, and its width follows the visible results.
+    let px = |lx: f32| {
+        let left =
+            (ctrl.window().get_shelf_canvas_width() - ctrl.window().get_shelf_width()) / 2.0;
+        ((left + lx) * scale).round() as i32
+    };
     let py = |ly: f32| (ly * scale).round() as i32;
 
-    // 1. Mouse wheel scrolls cards horizontally.
+    // 0. Slint's mouse-cursor reaches the native cursor: hand over cards, I-beam over the search
+    //    field, arrow over the plain notch background.
     let card_lp = pack_coords(px(240.0), py(150.0));
+    let search_lp = pack_coords(px(80.0), py(25.0));
+    let blank_lp = pack_coords(px(4.0), py(4.0));
+    unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, card_lp) };
+    assert_eq!(surface.cursor_name(), "hand", "cards show the hand cursor");
+    unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, search_lp) };
+    assert_eq!(surface.cursor_name(), "ibeam", "search field shows the I-beam");
+    unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, blank_lp) };
+    assert_eq!(surface.cursor_name(), "arrow", "notch background shows the arrow");
+    assert!(!surface.ime_enabled(), "no IME context outside a text field");
+
+    // 1. Mouse wheel scrolls cards horizontally.
     unsafe {
         SendMessageW(hwnd, WM_MOUSEMOVE, 0, card_lp);
         // Send wheel delta -120 (one notch down). Note WM_MOUSEWHEEL takes screen coords, so test
@@ -125,6 +143,38 @@ fn native_win32_platform_renders_and_handles_input() {
         "Café🚀",
         "WM_CHAR must deliver ASCII, non-ASCII, and surrogate-pair emoji to TextInput"
     );
+    // The focused search field enables the input method context (IME and emoji panel), and an
+    // IME that delivers its result as WM_IME_CHAR inserts it too.
+    assert!(surface.ime_enabled(), "focused search must enable the IME context");
+    for unit in "日本".encode_utf16() {
+        unsafe { SendMessageW(hwnd, WM_IME_CHAR, unit as WPARAM, 0) };
+    }
+    assert_eq!(ctrl.window().get_search_query().as_str(), "Café🚀日本");
+    let search_lp = pack_coords(px(80.0), py(25.0));
+    unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, search_lp) };
+    assert_eq!(surface.cursor_name(), "ibeam", "focused search field keeps the I-beam");
+    // Editing keys reach the TextInput: Home, Delete, End, Backspace, Ctrl+A then Backspace.
+    let key = |vk: u16| unsafe {
+        SendMessageW(hwnd, WM_KEYDOWN, vk as WPARAM, 0);
+        SendMessageW(hwnd, WM_KEYUP, vk as WPARAM, 0);
+    };
+    key(VK_HOME);
+    key(VK_DELETE);
+    assert_eq!(ctrl.window().get_search_query().as_str(), "afé🚀日本");
+    key(VK_END);
+    key(VK_BACK);
+    assert_eq!(ctrl.window().get_search_query().as_str(), "afé🚀日");
+    key(VK_LEFT);
+    unsafe { SendMessageW(hwnd, WM_CHAR, 'x' as WPARAM, 0) };
+    assert_eq!(ctrl.window().get_search_query().as_str(), "afé🚀x日");
+    unsafe { SendMessageW(hwnd, WM_KEYDOWN, VK_CONTROL as WPARAM, 0) };
+    key(b'A' as u16);
+    unsafe { SendMessageW(hwnd, WM_KEYUP, VK_CONTROL as WPARAM, 0) };
+    key(VK_BACK);
+    assert_eq!(ctrl.window().get_search_query().as_str(), "", "Ctrl+A selects all");
+    for unit in "Café🚀".encode_utf16() {
+        unsafe { SendMessageW(hwnd, WM_CHAR, unit as WPARAM, 0) };
+    }
 
     // 4. Modifier key tracking (Ctrl down/up) and left-click dismiss.
     unsafe {

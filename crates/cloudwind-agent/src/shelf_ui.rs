@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use cloudwind_platform::{
     client_area_animations, place_notch_top_center, register_drop_target, register_global_hotkey,
     DropGuard, DropSink, HotkeyGuard, HoverWindowState, IncomingDrag, MonitorChoice, Point,

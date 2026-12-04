@@ -1,6 +1,5 @@
 // Cloudwind Shelf main window (WP-E, black notch restyle WP-V2).
 
-import { ShelfCursor, ShelfTouchArea } from "cursor.slint";
 import { Notch } from "notch.slint";
 import {
     ShelfTheme,
@@ -62,7 +61,7 @@ component IconChip inherits Rectangle {
 
     animate background { duration: Theme.anim-fast; }
 
-    ta := ShelfTouchArea {
+    ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -101,7 +100,7 @@ component TextTabChip inherits Rectangle {
 
     animate background { duration: Theme.anim-fast; }
 
-    ta := ShelfTouchArea {
+    ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(tab.id); }
     }
@@ -146,7 +145,7 @@ component MenuRow inherits Rectangle {
     border-radius: 7px;
     background: enabled && ta.has-hover ? (danger ? Theme.red-tint : Theme.popup-hover) : transparent;
 
-    ta := ShelfTouchArea {
+    ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
@@ -368,15 +367,6 @@ export component ShelfWindow inherits Window {
         }
     }
 
-    public function search_cursor_at(x: length, y: length) -> bool {
-        return root.mode == UiShelfMode.normal && !root.show-about && !root.category-menu-open
-            && !root.send-status.needs-pin
-            && x >= search-input.absolute-position.x
-            && x < search-input.absolute-position.x + search-input.width
-            && y >= search-input.absolute-position.y
-            && y < search-input.absolute-position.y + search-input.height;
-    }
-
     public function focus-cards() {
         key-scope.focus();
     }
@@ -594,7 +584,7 @@ export component ShelfWindow inherits Window {
                                 border-radius: 9px;
                                 background: clear-search-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
 
-                                clear-search-ta := ShelfTouchArea {
+                                clear-search-ta := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => {
                                         root.search-query = "";
@@ -625,7 +615,7 @@ export component ShelfWindow inherits Window {
                             animate opacity { duration: Theme.anim-fast; }
                         }
 
-                        if root.native-host && !root.keyboard-active : ShelfTouchArea {
+                        if root.native-host && !root.keyboard-active : TouchArea {
                             mouse-cursor: text;
                             clicked => {
                                 root.request-text-focus();
@@ -687,7 +677,7 @@ export component ShelfWindow inherits Window {
                                 border-radius: 10px;
                                 background: send-pill-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
 
-                                send-pill-ta := ShelfTouchArea {
+                                send-pill-ta := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => { root.dismiss-send-status(); }
                                 }
@@ -713,7 +703,7 @@ export component ShelfWindow inherits Window {
                         width: 26px;
                         height: 26px;
 
-                        about-ta := ShelfTouchArea {
+                        about-ta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.show-about = true; }
                         }
@@ -897,7 +887,7 @@ export component ShelfWindow inherits Window {
                                         border-radius: 10px;
                                         background: confirm-cat-ta.has-hover ? Theme.accent : Theme.accent-tint;
 
-                                        confirm-cat-ta := ShelfTouchArea {
+                                        confirm-cat-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => {
                                                 if root.new-category-name != "" {
@@ -925,7 +915,7 @@ export component ShelfWindow inherits Window {
                                         border-radius: 10px;
                                         background: cancel-cat-ta.has-hover ? Theme.chip-hover : transparent;
 
-                                        cancel-cat-ta := ShelfTouchArea {
+                                        cancel-cat-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => {
                                                 root.adding-category = false;
@@ -1179,7 +1169,7 @@ export component ShelfWindow inherits Window {
                             }
                         }
 
-                        if root.native-host && !root.keyboard-active : ShelfTouchArea {
+                        if root.native-host && !root.keyboard-active : TouchArea {
                             mouse-cursor: text;
                             clicked => { root.request-text-focus(); pin.focus(); }
                         }
@@ -1196,7 +1186,7 @@ export component ShelfWindow inherits Window {
                             border-width: 1px;
                             border-color: Theme.card-border;
 
-                            cancel-pin-ta := ShelfTouchArea {
+                            cancel-pin-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.dismiss-send-status(); }
                             }
@@ -1223,7 +1213,7 @@ export component ShelfWindow inherits Window {
                             opacity: pin.text != "" ? 1.0 : 0.45;
                             background: pin.text != "" && send-pin-ta.has-hover ? #2b94ff : Theme.accent;
 
-                            send-pin-ta := ShelfTouchArea {
+                            send-pin-ta := TouchArea {
                                 enabled: pin.text != "";
                                 mouse-cursor: pin.text != "" ? pointer : default;
                                 clicked => {
@@ -1433,4 +1423,3 @@ export component ShelfWindow inherits Window {
     }
 }
 
-export { ShelfCursor }
