@@ -1,0 +1,167 @@
+package dev.cloudwind.app
+
+import android.app.DownloadManager
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import dev.cloudwind.core.Outbox
+
+/** Intents for acting on something that came from the PC; shared by the notification and the in-app list. */
+object FromPcIntents {
+    /** Open a Downloads file in whatever handles its type; the Downloads screen if nothing does. */
+    fun view(ctx: Context, uri: String, mime: String?): Intent {
+        val direct = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(Uri.parse(uri), mime ?: "application/octet-stream")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (direct.resolveActivity(ctx.packageManager) != null) return direct
+        return Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    fun openLink(url: String): Intent =
+        Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    /** Android 13+ shows its own "copied" confirmation; older versions get a short toast. */
+    fun copy(ctx: Context, text: String) {
+        val cm = ctx.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("From your PC", text))
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+    }
+}
+
+/**
+ * Heads-up notifications for things arriving from the PC. Text → Copy; link → Open + Copy; file → View.
+ * Tapping the body does the first action. Several at once are grouped under a summary.
+ */
+object FromPcNotifications {
+    const val CHANNEL = "from_pc"
+    private const val GROUP = "dev.cloudwind.FROM_PC"
+    private const val SUMMARY_ID = 999
+    private const val FAILURE_ID = 998
+    const val ACTION_COPY = "dev.cloudwind.app.FROM_PC_COPY"
+    const val EXTRA_TEXT = "text"
+    const val EXTRA_NOTIFICATION = "notification"
+
+    /** Notifications are allowed for the app and the "From your PC" channel isn't switched off. */
+    fun enabled(ctx: Context): Boolean {
+        val nmc = NotificationManagerCompat.from(ctx)
+        if (!nmc.areNotificationsEnabled()) return false
+        val ch = ctx.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL) ?: return true
+        return ch.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    private fun copyIntent(ctx: Context, text: String, notifId: Int): PendingIntent = PendingIntent.getBroadcast(
+        ctx, notifId * 4 + 1,
+        Intent(ctx, FromPcActionReceiver::class.java).setAction(ACTION_COPY).putExtra(EXTRA_TEXT, text).putExtra(EXTRA_NOTIFICATION, notifId),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun activityIntent(ctx: Context, intent: Intent, notifId: Int, slot: Int): PendingIntent =
+        PendingIntent.getActivity(ctx, notifId * 4 + slot, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    fun show(ctx: Context, e: ReceivedEntry, alert: Boolean) {
+        try {
+            Notifications.ensureChannel(ctx)
+            val id = OutboxActions.notificationId(e.id)
+            val b = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setPriority(NotificationCompat.PRIORITY_HIGH) // heads-up on Android < 8 style builders; the channel decides on 8+
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setGroup(GROUP)
+                .setSilent(!alert) // a batch drops down once, not once per item
+                .setWhen(e.at * 1000)
+                .setShowWhen(true)
+            val actions = e.actions
+            when (e.kind) {
+                Outbox.FILE -> {
+                    b.setContentTitle("Saved to Downloads").setContentText(e.title)
+                    val view = activityIntent(ctx, FromPcIntents.view(ctx, e.uri.orEmpty(), e.mime), id, 2)
+                    b.setContentIntent(view).addAction(0, FromPcAction.VIEW.label, view)
+                }
+                else -> {
+                    val text = e.text.orEmpty()
+                    val shown = if (text.length > 2000) text.take(2000) + "…" else text
+                    b.setContentTitle(if (e.kind == Outbox.LINK) "Link from your PC" else "Text from your PC")
+                        .setContentText(e.title)
+                        .setStyle(NotificationCompat.BigTextStyle().bigText(shown))
+                    val copy = copyIntent(ctx, text, id)
+                    if (FromPcAction.OPEN in actions) {
+                        val open = activityIntent(ctx, FromPcIntents.openLink(text), id, 3)
+                        b.setContentIntent(open).addAction(0, FromPcAction.OPEN.label, open)
+                    } else {
+                        b.setContentIntent(copy)
+                    }
+                    b.addAction(0, FromPcAction.COPY.label, copy)
+                }
+            }
+            NotificationManagerCompat.from(ctx).notify(id, b.build())
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS not granted: the item is still saved and listed in the app.
+        }
+    }
+
+    /** Group summary while two or more are showing; removed when one or none is left. */
+    fun updateSummary(ctx: Context) {
+        try {
+            val nm = ctx.getSystemService(NotificationManager::class.java)
+            val n = nm.activeNotifications.count { it.notification.group == GROUP && it.id != SUMMARY_ID }
+            if (n < 2) { nm.cancel(SUMMARY_ID); return }
+            val s = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("From your PC")
+                .setContentText("$n items")
+                .setGroup(GROUP)
+                .setGroupSummary(true)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+                .setAutoCancel(true)
+                .build()
+            NotificationManagerCompat.from(ctx).notify(SUMMARY_ID, s)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    /** Shown once per item after repeated failures to save it. */
+    fun showFailure(ctx: Context, noSpace: Boolean) {
+        try {
+            Notifications.ensureChannel(ctx)
+            val n = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("Couldn't save something from your PC")
+                .setContentText(if (noSpace) "Your phone is low on space. Free some up and it will try again." else "It will keep trying while you're on home Wi-Fi.")
+                .setAutoCancel(true)
+                .setSilent(true)
+                .build()
+            NotificationManagerCompat.from(ctx).notify(FAILURE_ID, n)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    fun dismiss(ctx: Context, notifId: Int) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        nm.cancel(notifId)
+        updateSummary(ctx)
+    }
+}
+
+/**
+ * Copy from a notification. A receiver (not an activity trampoline, which Android 12+ blocks) writes the
+ * clipboard and dismisses the notification; it never starts an activity.
+ */
+class FromPcActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != FromPcNotifications.ACTION_COPY) return
+        val text = intent.getStringExtra(FromPcNotifications.EXTRA_TEXT) ?: return
+        FromPcIntents.copy(context, text)
+        val id = intent.getIntExtra(FromPcNotifications.EXTRA_NOTIFICATION, 0)
+        if (id != 0) FromPcNotifications.dismiss(context, id)
+    }
+}

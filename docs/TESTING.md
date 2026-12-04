@@ -235,3 +235,32 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
   Received\Temp to the Received folder. Delete a Quick Send card → its file in Received\Temp is gone.
 - [ ] Task Manager → Details → **Memory (private working set)**. With the Shelf hidden after use, it is under 30 MB.
   With 50 image cards visible, it is under 90 MB.
+
+### Phone receives from the Shelf (Cloudwind Android app)
+Needs the paired phone with the Cloudwind app on the same home Wi-Fi as the PC, and a PC agent with the outbox
+(`/lan/v1/outbox`). Item names and text never appear in logs above debug; `adb logcat -s CloudwindOutbox` shows counts.
+- [ ] **App open = instant:** open Cloudwind on the phone, drop a photo on the Shelf's Quick Send box → within ~2 s a
+  "Saved to Downloads" notification drops down and the photo is listed under **Sync → From your PC**.
+- [ ] **App closed = within ~15 min on Wi-Fi:** swipe Cloudwind away, send a PDF → it arrives within about 15 minutes
+  (sooner if you share something to the PC from the phone, which triggers a check right away). Turn Wi-Fi off and send
+  again → nothing happens until the phone is back on home Wi-Fi.
+- [ ] **Text Copy:** send a sentence → notification titled "Text from your PC" shows it; tap **Copy** (or the body) →
+  the notification goes away and pasting in any app gives the exact text. Android 12 and older show a "Copied" toast;
+  13+ show the system clipboard confirmation.
+- [ ] **Link Open / Copy:** send a web link → **Open** (or tapping the body) opens it in the browser; **Copy** copies it.
+- [ ] **File View:** tap **View** on an image, a video, a PDF and an APK → each opens in a suitable app (APK → the
+  installer prompt). A type with no app opens the Downloads screen instead.
+- [ ] **Downloads location:** the files are in the phone's `Download/` folder (Files app → Downloads) with their
+  original names; sending the same name twice gives `name (1).ext`. Nothing is deleted from Downloads later.
+- [ ] **Several at once:** send 3 items together → one heads-up, then the items are grouped under "From your PC · 3 items".
+- [ ] **Big file resumes:** send a 1 GB video, turn phone Wi-Fi off halfway, back on → it continues (doesn't restart)
+  and only appears in Downloads once complete. While incomplete it is not visible to other apps.
+- [ ] **Duplicate protection:** block the ack (e.g. stop the PC agent right after the phone shows the notification, then
+  start it again) → the item is not saved or notified a second time, and the PC's outbox empties on the next check.
+- [ ] **Notifications off:** Android Settings → Apps → Cloudwind → Notifications off; send a text → no notification, but
+  it is listed under **From your PC** with **Copy**, and the card says notifications are off with a **Turn On** button
+  that opens the notification settings.
+- [ ] **Low space:** fill the phone until under ~64 MB is free and send a big file → it isn't saved and isn't removed
+  from the PC; after 3 tries one "Couldn't save something from your PC" notification appears. Free space → it arrives.
+- [ ] **Cancelled on the PC:** start a big send, cancel it on the PC mid-way → the phone drops it without a notification
+  and leaves no partial file behind.

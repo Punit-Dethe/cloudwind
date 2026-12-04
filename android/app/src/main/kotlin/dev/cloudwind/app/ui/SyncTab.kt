@@ -170,6 +170,9 @@ fun SyncTab(
             )
         }
 
+        // ---- From your PC (things sent from the PC's shelf) ----
+        FromPcCard(ui, a)
+
         // ---- Critical Contextual Notices (only when actually active) ----
         val alerts = buildList {
             if (ui.inboxFull) {

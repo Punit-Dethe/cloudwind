@@ -19,6 +19,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
+    <!-- Lets "View" check whether any app can open a file that arrived from the PC (else: the Downloads screen). -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+
     <application
         android:name=".CloudwindApp"
         android:allowBackup="false"
@@ -80,6 +88,11 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity-alias>
+
+        <!-- "Copy" on a From-your-PC notification: writes the clipboard, starts nothing. -->
+        <receiver
+            android:name=".FromPcActionReceiver"
+            android:exported="false" />
 
         <!-- WorkManager runs long uploads as a data-sync foreground service. -->
         <service

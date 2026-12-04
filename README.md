@@ -131,6 +131,7 @@ That's it. Take a photo: within about a minute it should be in your photo folder
 | **Free up space** | Moves verified photos from your phone's media library to the phone's trash (restorable for about 30 days). Android asks you once. Photos you edited after backup and non-media Files Backup items are never deleted. |
 | **Folders — Media &amp; Files** | Two clean tabs: **Media** auto-discovers Camera, WhatsApp, Telegram, Canva, Screenshots, and more (mapped to clean 1-level PC subfolders); **Files** discovers Documents, Downloads, Music, Recordings, WhatsApp Documents, and custom folders (via All Files Access or **+ Add Folder**), backing up non-media files into a separate **Files Backup** PC folder (default `Documents\Cloudwind`) while preserving nested subfolders. Any folder can be mapped to a custom **PC Folder** and optionally marked **Home Wi-Fi Only**. |
 | **Send to PC (Share menu)** | Share any file, photo, video, link, or text from any Android app to **Save to PC** (saved permanently in `Downloads\Cloudwind` by default) or **Quick Send** (stored in `Downloads\Cloudwind\Temp` and auto-deleted after your chosen timer, default 24h). Transfers go directly over Wi-Fi when home, fall back to the encrypted cloud inbox when away, and can continue in the background. |
+| **From your PC** | Things you send from the PC's Shelf (**Quick Send** box) to the Cloudwind app. **Files** of any type land in the phone's **Downloads** folder (no extra permission needed) and Cloudwind never deletes them. **Text and links** aren't saved as files: they drop down as a notification with **Copy** (links also **Open**), and the last few are listed on the **Sync** tab with Copy / Open / View, so nothing is lost if you swipe the notification away. With the app open they arrive within a second or two; with it closed, within about 15 minutes while the phone is on your home Wi-Fi (and right after you share something to the PC). Always on, with no extra background service. |
 | **History** | 4-column photo grid of backed-up items with compact cached WebP previews (capped at 500 items) that stay viewable even after freeing local phone storage, plus single-item **Remove from Phone**. |
 | **Start Delay** | Optional grace period (Off to 10 min, default 1 min) before uploading brand-new shots so quick deletes or edits aren't uploaded twice. |
 | **Large Files** | Size above which a file counts as "large" (default 50 MB). Small photos and home-network transfers always go right away. |
@@ -200,6 +201,13 @@ settings to show up as **Cloudwind Shelf** in LocalSend. Windows Firewall may as
 networks. Files from a device you have not trusted wait for you to **Accept** or **Reject** in the dashboard banner, where
 you can also tick **Always trust this device**. You can require a PIN. Received items land in Quick Send. To send from
 the PC, drop items on the Shelf's **Quick Send** box and pick a device; the phone's LocalSend app asks to accept.
+
+**Sending to the Cloudwind phone app.** Items dropped on the Quick Send box for your paired phone wait on the PC until
+the phone collects them over your home Wi-Fi (the same pinned, encrypted link it uses for backups; nothing goes through
+the cloud). The PC can't wake the phone: it checks almost continuously while the Cloudwind app is open, and about every
+15 minutes in the background on Wi-Fi. On the phone, files go to **Downloads** (`name (1).ext` if the name is taken) and
+text and links arrive as a heads-up notification you can copy from. Each item is acknowledged only once it is safely on
+the phone and is never delivered twice; large files resume where they stopped.
 
 **Privacy: clipboard capture.** Clipboard capture is **off by default** and everything it saves stays on this PC. It is
 never synced or uploaded. When it is on (Shelf settings → **Clipboard capture**), Cloudwind skips copies that apps mark
