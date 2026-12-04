@@ -254,6 +254,8 @@ private fun SendSheetHost(
                     else -> "Arrives when PC is on"
                 }
                 if (result.remaining > 0) SendScheduler.enqueueBackground(ctx)
+                // The PC was just reachable: pick up anything its shelf queued for this phone.
+                if (result.directCount > 0) OutboxScheduler.checkSoon(ctx)
                 onSettled()
                 SheetPhase.Done(title, caption, viaDirect)
             }

@@ -600,6 +600,7 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             when (val res = runner.sendJobs(shouldStop = { isStopped })) {
                 is SendRunner.Result.Sent -> {
                     val total = res.directCount + res.cloudCount
+                    if (res.directCount > 0) OutboxScheduler.checkSoon(ctx) // the PC is reachable right now
                     if (total > 0) {
                         val route = when {
                             res.directCount > 0 && res.cloudCount == 0 -> "Sent directly over Wi-Fi"

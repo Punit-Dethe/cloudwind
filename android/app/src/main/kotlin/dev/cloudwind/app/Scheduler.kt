@@ -58,6 +58,7 @@ object Scheduler {
                 .build(),
         )
         armTrigger(context)
+        OutboxScheduler.schedule(context) // receiving from the PC runs on its own tiny job, outside backup rules
     }
 
     /**
@@ -119,6 +120,8 @@ object Scheduler {
     fun cancelAll(context: Context) {
         val wm = WorkManager.getInstance(context)
         wm.cancelUniqueWork(PERIODIC); wm.cancelUniqueWork(ON_CHANGE); wm.cancelUniqueWork(NOW); wm.cancelUniqueWork(CONTINUE); wm.cancelUniqueWork(SETTLE)
+        OutboxScheduler.cancel(context)
+        OutboxReceiver.reset()
     }
 }
 

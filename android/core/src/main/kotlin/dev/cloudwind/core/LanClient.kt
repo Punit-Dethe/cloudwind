@@ -3,6 +3,7 @@ package dev.cloudwind.core
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -136,6 +137,95 @@ class LanClient(
                 409 -> LanSend.Conflict(have())
                 422 -> LanSend.BadHash
                 423 -> LanSend.Busy
+                401, 403 -> throw LanUnavailable("PC rejected this phone")
+                else -> throw IOException("PC replied HTTP $code")
+            }
+        } catch (e: javax.net.ssl.SSLException) {
+            throw LanUnavailable("not the paired PC", e)
+        }
+    }
+
+    /**
+     * What the PC has queued for this phone. Long-polls: the PC answers at once if something is waiting,
+     * otherwise after up to [waitSecs] (0..25) seconds. Throws [OutboxUnsupported] on an older PC.
+     */
+    fun outbox(waitSecs: Int): List<OutboxItem> {
+        val w = Outbox.clampWait(waitSecs)
+        val c = open("GET", "/lan/v1/outbox?wait=$w")
+        c.readTimeout = maxOf(readTimeoutMs, (w + 15) * 1000)
+        try {
+            return when (val code = c.responseCode) {
+                200 -> Outbox.parse(c.inputStream.bufferedReader().use { it.readText() })
+                404 -> throw OutboxUnsupported()
+                401, 403 -> throw LanUnavailable("PC rejected this phone")
+                else -> throw IOException("PC replied HTTP $code")
+            }
+        } catch (e: javax.net.ssl.SSLException) {
+            throw LanUnavailable("not the paired PC", e)
+        }
+    }
+
+    /**
+     * Download one outbox file, resuming at [offset] with a `Range` request. [sink] is called once with
+     * `append = true` when the PC resumed (206) or `false` when it sent the whole file (200): the caller must
+     * then truncate. [shouldStop] is checked every chunk; stopping throws [UploadInterrupted] and leaves the
+     * partial in the sink for next time.
+     */
+    fun fetchOutbox(
+        id: String,
+        offset: Long,
+        sink: (append: Boolean) -> OutputStream,
+        shouldStop: () -> Boolean = { false },
+        onBytes: (total: Long) -> Unit = {},
+    ): OutboxFetch {
+        require(Outbox.isValidId(id)) { "bad outbox id" }
+        val c = open("GET", "/lan/v1/outbox/$id")
+        c.setRequestProperty("accept-encoding", "identity") // byte offsets must mean file offsets
+        Outbox.rangeHeader(offset)?.let { c.setRequestProperty("range", it) }
+        try {
+            val append = when (val code = c.responseCode) {
+                206 -> {
+                    if (Outbox.contentRangeStart(c.getHeaderField("content-range")) != offset) {
+                        c.disconnect(); return OutboxFetch.RangeRejected
+                    }
+                    true
+                }
+                200 -> false
+                404, 410 -> return OutboxFetch.Gone
+                416 -> return OutboxFetch.RangeRejected
+                401, 403 -> throw LanUnavailable("PC rejected this phone")
+                else -> throw IOException("PC replied HTTP $code")
+            }
+            var total = if (append) offset else 0L
+            c.inputStream.use { input ->
+                sink(append).use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        if (shouldStop()) { c.disconnect(); throw UploadInterrupted() }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                        onBytes(total)
+                    }
+                }
+            }
+            return OutboxFetch.Done(total)
+        } catch (e: javax.net.ssl.SSLException) {
+            throw LanUnavailable("not the paired PC", e)
+        }
+    }
+
+    /** Tell the PC this item is safely on the phone. Idempotent; true once the PC has let go of it (204, or 404 = already gone). */
+    fun ackOutbox(id: String): Boolean {
+        require(Outbox.isValidId(id)) { "bad outbox id" }
+        val c = open("POST", "/lan/v1/outbox/$id/ack")
+        c.doOutput = true
+        c.setFixedLengthStreamingMode(0)
+        try {
+            c.outputStream.close()
+            return when (val code = c.responseCode) {
+                200, 204, 404 -> true
                 401, 403 -> throw LanUnavailable("PC rejected this phone")
                 else -> throw IOException("PC replied HTTP $code")
             }

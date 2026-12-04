@@ -5,6 +5,8 @@ import app.cash.paparazzi.Paparazzi
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
 import dev.cloudwind.app.ui.AppTab
 import org.junit.Rule
 import org.junit.Test
@@ -282,4 +284,20 @@ class ScreenshotTest {
         dark = true,
         tab = AppTab.HISTORY,
     )
+
+    @Test
+    fun from_pc_card() = paparazzi.snapshot {
+        val items = listOf(
+            ReceivedEntry("1".repeat(32), "link", "https://example.com/recipes/pasta", "https://example.com/recipes/pasta", at = now - 40),
+            ReceivedEntry("2".repeat(32), "file", "Boarding pass.pdf", null, "content://media/external/downloads/7", "application/pdf", 182_000, now - 600),
+            ReceivedEntry("3".repeat(32), "text", "Wi-Fi password for the guest network is on the fridge", "Wi-Fi password for the guest network is on the fridge", at = now - 7200),
+        )
+        CloudwindTheme(dark = false, dynamic = false) {
+            Surface(Modifier.fillMaxSize()) {
+                androidx.compose.foundation.layout.Column(Modifier.padding(16.dp)) {
+                    dev.cloudwind.app.ui.FromPcCard(UiState(nowSecs = now, fromPc = items, notificationsOn = false), HomeActions())
+                }
+            }
+        }
+    }
 }

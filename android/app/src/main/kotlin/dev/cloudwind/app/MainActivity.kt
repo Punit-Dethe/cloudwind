@@ -174,6 +174,10 @@ fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}) {
             }
         }
     }
+    // While the app is on screen, things sent from the PC's shelf arrive within a second or so.
+    LaunchedEffect(lifecycle, ui.paired) {
+        if (ui.paired) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.receiveFromPcWhileVisible() }
+    }
     when {
         !ui.loaded -> Box(Modifier.fillMaxSize().background(CwTheme.colors.bgApp))
         ui.paired -> Home(vm, ui, onToggleTheme)
@@ -342,6 +346,9 @@ data class HomeActions(
     val allFolders: (Boolean) -> Unit = {},
     val batterySettings: () -> Unit = {},
     val phoneSteps: () -> Unit = {},
+    val copyFromPc: (ReceivedEntry) -> Unit = {},
+    val openFromPc: (ReceivedEntry) -> Unit = {},
+    val notificationSettings: () -> Unit = {},
     val unpair: () -> Unit = {},
 )
 
@@ -398,6 +405,18 @@ fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
             batterySettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
             phoneSteps = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com"))) },
             unpair = vm::unpair,
+            copyFromPc = vm::copyFromPc,
+            openFromPc = { e ->
+                val intent = when {
+                    e.uri != null -> FromPcIntents.view(ctx, e.uri, e.mime)
+                    FromPcAction.OPEN in e.actions -> FromPcIntents.openLink(e.text.orEmpty())
+                    else -> null
+                }
+                if (intent != null) try { ctx.startActivity(intent) } catch (_: android.content.ActivityNotFoundException) { vm.message("No app on this phone can open that.") }
+            },
+            notificationSettings = {
+                ctx.startActivity(Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, ctx.packageName))
+            },
         ),
         onToggleTheme = onToggleTheme,
     )
