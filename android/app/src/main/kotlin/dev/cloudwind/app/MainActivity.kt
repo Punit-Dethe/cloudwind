@@ -543,12 +543,12 @@ fun ClipboardFirstHost(
                             ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
                                 val pcLabel = ui.pcName.ifBlank { "PC" }
                                 showToast("Downloading from $pcLabel…")
-                                val file = vm.downloadClipFile(selectedClip)
-                                if (file == null) {
-                                    showToast("Couldn't reach $pcLabel to download file")
-                                } else {
-                                    val saved = copyFileToDownloads(ctx, file, selectedClip.name ?: file.name, selectedClip.mime)
-                                    showToast(if (saved) "Saved to Downloads" else "Downloaded to cache")
+                                when (val res = vm.downloadClipFileResult(selectedClip)) {
+                                    is ShelfFileResult.Failed -> showToast(res.message)
+                                    is ShelfFileResult.Ready -> {
+                                        val saved = copyFileToDownloads(ctx, res.file, selectedClip.name ?: res.file.name, selectedClip.mime)
+                                        showToast(if (saved) "Saved to Downloads" else "Downloaded to cache")
+                                    }
                                 }
                             }
                             else -> {
@@ -579,19 +579,19 @@ fun ClipboardFirstHost(
                         } else {
                             val pcLabel = ui.pcName.ifBlank { "PC" }
                             showToast("Downloading from $pcLabel…")
-                            val file = vm.downloadClipFile(selectedClip)
-                            if (file == null) {
-                                showToast("Couldn't reach $pcLabel to download file")
-                            } else {
-                                val uri = fileUriFor(ctx, file)
-                                val mime = selectedClip.mime ?: "application/octet-stream"
-                                val intent = Intent(Intent.ACTION_VIEW)
-                                    .setDataAndType(uri, mime)
-                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                try {
-                                    ctx.startActivity(intent)
-                                } catch (_: Exception) {
-                                    showToast("No app on this phone can open that")
+                            when (val res = vm.downloadClipFileResult(selectedClip)) {
+                                is ShelfFileResult.Failed -> showToast(res.message)
+                                is ShelfFileResult.Ready -> {
+                                    val uri = fileUriFor(ctx, res.file)
+                                    val mime = selectedClip.mime ?: "application/octet-stream"
+                                    val intent = Intent(Intent.ACTION_VIEW)
+                                        .setDataAndType(uri, mime)
+                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    try {
+                                        ctx.startActivity(intent)
+                                    } catch (_: Exception) {
+                                        showToast("No app on this phone can open that")
+                                    }
                                 }
                             }
                         }
@@ -603,18 +603,18 @@ fun ClipboardFirstHost(
                             ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
                                 val pcLabel = ui.pcName.ifBlank { "PC" }
                                 showToast("Downloading from $pcLabel…")
-                                val file = vm.downloadClipFile(selectedClip)
-                                if (file == null) {
-                                    showToast("Couldn't reach $pcLabel to download file")
-                                } else {
-                                    val uri = fileUriFor(ctx, file)
-                                    val mime = selectedClip.mime ?: "*/*"
-                                    val intent = Intent(Intent.ACTION_SEND).apply {
-                                        type = mime
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                when (val res = vm.downloadClipFileResult(selectedClip)) {
+                                    is ShelfFileResult.Failed -> showToast(res.message)
+                                    is ShelfFileResult.Ready -> {
+                                        val uri = fileUriFor(ctx, res.file)
+                                        val mime = selectedClip.mime ?: "*/*"
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = mime
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        ctx.startActivity(Intent.createChooser(intent, "Share clip"))
                                     }
-                                    ctx.startActivity(Intent.createChooser(intent, "Share clip"))
                                 }
                             }
                             else -> {

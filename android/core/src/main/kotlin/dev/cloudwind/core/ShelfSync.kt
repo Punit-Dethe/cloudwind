@@ -45,6 +45,7 @@ data class ShelfItem(
     val updated: Long = 0,
     val has_file: Boolean = false,
     val has_thumb: Boolean = false,
+    val sha256: String? = null,
 )
 
 @Serializable
@@ -95,7 +96,7 @@ class ShelfOpTransientError(
 
 /** Result of fetching a full clip file (`GET /lan/v1/shelf/items/{id}/file`). */
 sealed interface ShelfFileFetch {
-    data class Done(val total: Long) : ShelfFileFetch
+    data class Done(val total: Long, val sha256: String? = null) : ShelfFileFetch
     data object Gone : ShelfFileFetch
     data object RangeRejected : ShelfFileFetch
 }
@@ -170,7 +171,8 @@ object ShelfSync {
         val items = (root["items"] as? JsonArray)?.mapNotNull { el ->
             try {
                 val item = json.decodeFromJsonElement(ShelfItem.serializer(), el.jsonObject)
-                item.takeIf { it.id.isNotBlank() && it.category.isNotBlank() && it.kind in KINDS && it.size >= 0 }
+                item.takeIf { it.id.isNotBlank() && it.category.isBlank().not() && it.kind in KINDS && it.size >= 0 }
+                    ?.copy(sha256 = Outbox.normalizeSha256(item.sha256))
             } catch (_: Exception) {
                 null
             }
@@ -200,7 +202,7 @@ object ShelfSync {
         if (item.id.isBlank() || item.category.isBlank() || item.kind !in KINDS) {
             throw IOException("malformed shelf item reply")
         }
-        return item
+        return item.copy(sha256 = Outbox.normalizeSha256(item.sha256))
     }
 
     fun parseCategory(body: String): ShelfCategory {
@@ -302,6 +304,9 @@ fun LanClient.fetchShelfFile(
             401, 403 -> throwAuthError(code, r.text())
             else -> throw IOException("PC replied HTTP $code")
         }
+        val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
+            ?: Outbox.normalizeSha256(r.header("etag"))
+        val rangeTotal = if (append) Outbox.contentRangeTotal(r.header("content-range")) else null
         var total = if (append) offset else 0L
         sink(append).use { out ->
             val buf = ByteArray(ShelfSync.BUF)
@@ -314,7 +319,10 @@ fun LanClient.fetchShelfFile(
                 onBytes(total)
             }
         }
-        return ShelfFileFetch.Done(total)
+        if (rangeTotal != null && total != rangeTotal) {
+            throw IOException("shelf file download truncated ($total != $rangeTotal)")
+        }
+        return ShelfFileFetch.Done(total, headerSha)
     }
 }
 

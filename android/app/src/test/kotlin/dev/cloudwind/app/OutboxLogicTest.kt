@@ -120,4 +120,43 @@ class OutboxLogicTest {
         assertTrue(OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Unsupported, 0, 0) >= 5 * 60 * s)
         assertEquals(0L, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Revoked, 10 * s, 0))
     }
+
+    @Test fun download_integrity_verifies_sha256_size_reserve_and_100mb_threshold() {
+        val hundredMb = 100L * 1024L * 1024L
+        assertTrue(DownloadIntegrity.shouldAutoDownloadOutbox(hundredMb))
+        assertFalse(DownloadIntegrity.shouldAutoDownloadOutbox(hundredMb + 1L))
+
+        val reserve = DownloadIntegrity.FREE_SPACE_RESERVE_BYTES
+        assertEquals(128L * 1024L * 1024L, reserve)
+        assertTrue(DownloadIntegrity.hasEnoughSpace(availableBytes = reserve + 10_000L, neededBytes = 10_000L))
+        assertFalse(DownloadIntegrity.hasEnoughSpace(availableBytes = reserve + 9_999L, neededBytes = 10_000L))
+
+        // Simulate a Range-resumed file written in two halves and verify full-file SHA-256 + size.
+        val tmp = java.io.File.createTempFile("cw-verify-", ".bin")
+        val cacheDir = java.nio.file.Files.createTempDirectory("cw-cache-prune").toFile()
+        try {
+            val part1 = ByteArray(4096) { (it * 3 % 251).toByte() }
+            val part2 = ByteArray(4096) { (it * 7 % 251).toByte() }
+            val full = part1 + part2
+            val goodSha = dev.cloudwind.core.Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(full))
+            tmp.writeBytes(part1)
+            java.io.FileOutputStream(tmp, true).use { it.write(part2) }
+
+            assertEquals(DownloadIntegrity.VerifyResult.Ok, DownloadIntegrity.verifyFile(tmp, full.size.toLong(), goodSha))
+            assertTrue(DownloadIntegrity.verifyFile(tmp, full.size.toLong() + 1L, goodSha) is DownloadIntegrity.VerifyResult.SizeMismatch)
+            assertTrue(DownloadIntegrity.verifyFile(tmp, full.size.toLong(), "0".repeat(64)) is DownloadIntegrity.VerifyResult.HashMismatch)
+
+            // Cache pruning evicts oldest complete files and stale >24h .part files, keeping the active file.
+            val oldFile = java.io.File(cacheDir, "old.bin").apply { writeBytes(ByteArray(100)); setLastModified(1_000L) }
+            val freshFile = java.io.File(cacheDir, "fresh.bin").apply { writeBytes(ByteArray(100)); setLastModified(100_000_000L) }
+            val stalePart = java.io.File(cacheDir, "abandoned.part").apply { writeBytes(ByteArray(50)); setLastModified(1_000L) }
+            ShelfCache.pruneDir(cacheDir, maxBytes = 120L, keep = freshFile, nowMs = 200_000_000L)
+            assertFalse(oldFile.exists())
+            assertFalse(stalePart.exists())
+            assertTrue(freshFile.exists())
+        } finally {
+            tmp.delete()
+            cacheDir.deleteRecursively()
+        }
+    }
 }

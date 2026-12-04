@@ -292,6 +292,9 @@ class LanClient(
                 401, 403 -> throwAuthError(code, r.text())
                 else -> throw IOException("PC replied HTTP $code")
             }
+            val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
+                ?: Outbox.normalizeSha256(r.header("etag"))
+            val rangeTotal = if (append) Outbox.contentRangeTotal(r.header("content-range")) else null
             var total = if (append) offset else 0L
             sink(append).use { out ->
                 val buf = ByteArray(BUF)
@@ -304,7 +307,10 @@ class LanClient(
                     onBytes(total)
                 }
             }
-            return OutboxFetch.Done(total)
+            if (rangeTotal != null && total != rangeTotal) {
+                throw IOException("outbox download truncated ($total != $rangeTotal)")
+            }
+            return OutboxFetch.Done(total, headerSha)
         }
     }
 

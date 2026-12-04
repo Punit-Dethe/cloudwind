@@ -453,13 +453,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Downloads full text for a truncated (>64 KiB) clip on demand when opened or copied. */
     suspend fun loadFullText(item: ShelfItem): String? = withContext(Dispatchers.IO) {
         if (!item.has_file || PendingShelfOp.isPendingId(item.id)) return@withContext item.text
-        ShelfCache.fetchFullText(getApplication(), item.id, item.size)
+        ShelfCache.fetchFullText(getApplication(), item.id, item.size, item.sha256)
     }
 
     /** Downloads the full file for a clip on demand (never called in background). */
-    suspend fun downloadClipFile(item: ShelfItem): File? = withContext(Dispatchers.IO) {
-        if (PendingShelfOp.isPendingId(item.id)) return@withContext null
-        ShelfCache.fetchFullFile(getApplication(), item.id, item.name, item.size)
+    suspend fun downloadClipFile(item: ShelfItem): File? =
+        (downloadClipFileResult(item) as? ShelfFileResult.Ready)?.file
+
+    /** Downloads the full file for a clip on demand, preserving a user-facing error reason on failure. */
+    suspend fun downloadClipFileResult(item: ShelfItem): ShelfFileResult = withContext(Dispatchers.IO) {
+        if (PendingShelfOp.isPendingId(item.id)) return@withContext ShelfFileResult.Failed("Item hasn't synced yet")
+        ShelfCache.fetchFullFileResult(getApplication(), item.id, item.name, item.size, item.sha256)
     }
 
     /** Fast FTS4 search across synced items plus in-memory matching for pending optimistic items. */

@@ -17,7 +17,7 @@ import java.util.UUID
  * Follows the same zero-dependency [SQLiteOpenHelper] pattern as [PhotoDb].
  */
 class ShelfDb(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "shelf.db", null, 2),
+    SQLiteOpenHelper(context.applicationContext, "shelf.db", null, 3),
     ShelfOpStore {
 
     private val appCtx = context.applicationContext
@@ -55,7 +55,8 @@ class ShelfDb(context: Context) :
                 created INTEGER NOT NULL DEFAULT 0,
                 updated INTEGER NOT NULL DEFAULT 0,
                 has_file INTEGER NOT NULL DEFAULT 0,
-                has_thumb INTEGER NOT NULL DEFAULT 0
+                has_thumb INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT
             )""",
         )
         db.execSQL("CREATE INDEX items_category ON items(category)")
@@ -107,6 +108,9 @@ class ShelfDb(context: Context) :
             db.execSQL("ALTER TABLE pending_ops ADD COLUMN quarantine_reason TEXT")
             db.execSQL("ALTER TABLE pending_ops ADD COLUMN error_message TEXT")
             db.execSQL("ALTER TABLE pending_ops ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE items ADD COLUMN sha256 TEXT")
         }
     }
 
@@ -209,7 +213,7 @@ class ShelfDb(context: Context) :
         val items = LinkedHashMap<String, ShelfItem>()
         db.rawQuery(
             """SELECT id, category, kind, text, title, url, color, name, mime, size, favorite,
-                      source, created, updated, has_file, has_thumb
+                      source, created, updated, has_file, has_thumb, sha256
                FROM items
                ORDER BY created DESC, updated DESC""",
             null,
@@ -314,6 +318,7 @@ class ShelfDb(context: Context) :
             put("updated", item.updated)
             put("has_file", if (item.has_file) 1 else 0)
             put("has_thumb", if (item.has_thumb) 1 else 0)
+            if (item.sha256 != null) put("sha256", item.sha256) else putNull("sha256")
         }
         db.insertWithOnConflict("items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -359,6 +364,7 @@ class ShelfDb(context: Context) :
         updated = c.getLong(13),
         has_file = c.getInt(14) == 1,
         has_thumb = c.getInt(15) == 1,
+        sha256 = if (c.isNull(16)) null else c.getString(16),
     )
 
     // ==================== Pending Operations Queue ====================
