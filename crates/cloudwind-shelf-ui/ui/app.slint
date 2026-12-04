@@ -1,6 +1,7 @@
 // Cloudwind Shelf main window (WP-E, black notch restyle WP-V2).
 
-import { LineEdit, Button, Palette } from "std-widgets.slint";
+import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { Notch } from "notch.slint";
 import {
     ShelfTheme,
     UiShelfMode,
@@ -205,19 +206,33 @@ component MenuSeparator inherits Rectangle {
 
 export component ShelfWindow inherits Window {
     title: "Cloudwind Shelf";
-    preferred-width: 920px;
-    preferred-height: 206px;
-    min-width: 680px;
-    min-height: 204px;
+    preferred-width: root.shelf-canvas-width;
+    preferred-height: root.shelf-canvas-height;
+    min-width: 360px;
+    min-height: root.shelf-height;
     background: transparent;
-    no-frame: root.native-host;
-    always-on-top: root.native-host;
+    no-frame: root.native-host || root.layered-preview;
+    always-on-top: root.native-host || root.layered-preview;
 
     // Mode & top-level overlays
     in-out property <UiShelfMode> mode: UiShelfMode.normal;
     in-out property <bool> show-about: false;
     in property <string> app-version: "0.1.1";
     in property <bool> native-host: false;
+    in property <bool> layered-preview: false;
+    out property <length> shelf-height: 222px;
+    out property <length> shelf-canvas-width: 992px;
+    out property <length> shelf-canvas-height: root.shelf-height + 16px;
+    out property <length> shelf-extra-spacing: root.shelf-height - 206px;
+    out property <length> shelf-width: root.mode == UiShelfMode.drag || root.total-card-count > 4
+        ? 920px : 4 * root.card-width + 3 * root.card-gap + 2 * root.list-pad + 24px;
+    in property <float> notch-reveal: 1;
+    in property <float> notch-opacity: 1;
+    in property <length> notch-width: root.shelf-width;
+    out property <length> visible-notch-width: panel.notch-width;
+    out property <length> visible-notch-height: panel.notch-height;
+    callback shelf-width-changed();
+    changed shelf-width => { root.shelf-width-changed(); }
     in property <bool> keyboard-active: false;
     in property <string> arriving-item: "";
     in property <bool> arrival-pending: false;
@@ -487,15 +502,13 @@ export component ShelfWindow inherits Window {
             reject
         }
 
-        // Main shelf panel (black body)
-        panel := Rectangle {
+        panel := Notch {
             width: 100%;
             height: 100%;
-            border-radius: Theme.radius-panel;
-            background: Theme.panel-bg;
-            border-width: 1px;
-            border-color: Theme.panel-border;
-            clip: true;
+            body-width: root.notch-width;
+            body-height: root.shelf-height;
+            reveal: root.notch-reveal;
+            surface-opacity: root.notch-opacity;
 
             // Normal mode layout
             VerticalLayout {
@@ -1098,7 +1111,7 @@ export component ShelfWindow inherits Window {
             }
 
             if root.send-status.needs-pin : Rectangle {
-                background: Theme.panel-bg;
+                background: #000;
                 width: 100%;
                 height: 100%;
                 TouchArea {}

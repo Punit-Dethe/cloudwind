@@ -14,7 +14,12 @@ use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 pub mod adapter;
 pub mod format;
+mod notch_motion;
 pub mod placeholder;
+#[cfg(windows)]
+pub mod windows;
+
+pub use notch_motion::NotchMotion;
 
 use adapter::{
     build_category_options, build_device_chips, build_send_status, build_tab_chips,

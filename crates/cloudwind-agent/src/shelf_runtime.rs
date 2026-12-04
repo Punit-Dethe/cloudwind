@@ -1,7 +1,7 @@
 //! Shelf lifetime and native input registration. The UI handle can queue work on any UI loop.
 
 #[cfg(windows)]
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicIsize, AtomicU64};
 use std::{
     path::Path,
     sync::{
@@ -54,6 +54,7 @@ pub(crate) struct HoverStateSnapshot {
     opened_by_hover: AtomicBool,
     engaged: AtomicBool,
     hwnd: AtomicIsize,
+    notch_size: AtomicU64,
 }
 
 #[cfg(windows)]
@@ -64,6 +65,7 @@ impl HoverStateSnapshot {
             opened_by_hover: AtomicBool::new(false),
             engaged: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
+            notch_size: AtomicU64::new(0),
         }
     }
 
@@ -84,13 +86,24 @@ impl HoverStateSnapshot {
         self.engaged.store(engaged, Ordering::Release);
     }
 
+    pub(crate) fn set_notch_size(&self, size: cloudwind_platform::Size) {
+        let packed = (u64::from(size.width) << 32) | u64::from(size.height);
+        self.notch_size.store(packed, Ordering::Release);
+    }
+
     pub(crate) fn read(&self) -> cloudwind_platform::HoverWindowState {
+        let visible = self.visible.load(Ordering::Acquire);
         let raw_hwnd = self.hwnd.load(Ordering::Acquire);
+        let packed = self.notch_size.load(Ordering::Acquire);
         cloudwind_platform::HoverWindowState {
-            visible: self.visible.load(Ordering::Acquire),
+            visible,
             opened_by_hover: self.opened_by_hover.load(Ordering::Acquire),
             engaged: self.engaged.load(Ordering::Acquire),
             hwnd: (raw_hwnd != 0).then_some(raw_hwnd),
+            notch_size: (packed != 0).then_some(cloudwind_platform::Size {
+                width: (packed >> 32) as u32,
+                height: packed as u32,
+            }),
         }
     }
 }
@@ -337,13 +350,22 @@ mod windows {
     }
 
     impl NativeInputs {
-        pub(crate) fn refresh(&mut self, runtime: &Arc<Runtime>, ui: &Arc<dyn ShelfUiHandle>) {
+        pub(crate) fn refresh(
+            &mut self,
+            runtime: &Arc<Runtime>,
+            ui: &Arc<dyn ShelfUiHandle>,
+            notch_mapped: bool,
+        ) {
             let (hotkey_change, edge, hover_enabled, hover_delay_ms) =
                 runtime.with_shelf_settings(|s| {
                     let hotkey = s.enabled.then_some(s.hotkey.as_str());
                     let hotkey_change =
                         (hotkey != self.hotkey_spec.as_deref()).then(|| hotkey.map(str::to_owned));
-                    let edge = (s.enabled && s.hot_zone_enabled).then_some(s.hot_zone_edge);
+                    // The top OLE strip has its own native hit area. While the
+                    // notch is mapped, only its alpha mask should hit-test there.
+                    let edge = (s.enabled && s.hot_zone_enabled
+                        && !(notch_mapped && s.hot_zone_edge == ShelfEdge::Top))
+                        .then_some(s.hot_zone_edge);
                     let hover_enabled = s.enabled && s.hover_open_enabled;
                     let hover_delay_ms = clamp_hover_open_delay_ms(s.hover_open_delay_ms);
                     (hotkey_change, edge, hover_enabled, hover_delay_ms)

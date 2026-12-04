@@ -30,15 +30,15 @@ All bands are computed in physical screen pixels (`crates/cloudwind-platform/src
 multiplied by each monitor's effective DPI scale (`GetDpiForMonitor(..., MDT_EFFECTIVE_DPI) / 96.0`), supporting
 100% / 125% / 150% / 175% / 200% scaling and negative monitor origins (monitors left of or above primary):
 
-- **Activation band:** horizontally centered on `rcMonitor`, `±150` logical px (`300` logical px total width, matching the
-  collapsed notch pill), `3` logical px tall (minimum `2` physical px) flush with `rcMonitor.top`.
+- **Activation band:** horizontally centered on `rcMonitor`, `±150` logical px (`300` logical px total width),
+  `3` logical px tall (minimum `2` physical px) flush with `rcMonitor.top`.
 - **Exit hysteresis band:** widens the activation band by `10` logical px left/right/down (`320 × 13` logical px at 100%)
   so micro-tremor at the edge after a click, Snap release, or Esc dismissal cannot spuriously re-arm hover.
 - **Approach zone:** full monitor width, `120` logical px deep from `rcMonitor.top`. Entering this zone shifts polling
   from `80–150 ms` to `16 ms` (~60 Hz), keeping dwell entry latency under one frame on normal pointer approach.
-- **Keep-open auto-close bounds:** the Shelf window's live on-screen physical rect (`DWMWA_EXTENDED_FRAME_BOUNDS` with
-  `GetWindowRect` fallback) expanded by `24` logical px (DPI-scaled) on left, right, and bottom, with its top extended to
-  `min(shelf.top - margin, monitor.top)` so moving down from `y = 0` across a top taskbar never triggers premature close.
+- **Keep-open auto-close bounds:** the notch's current physical width and height, centered at the top of the native
+  window rectangle. Expand these bounds by `24` logical px (DPI-scaled) on left, right, and bottom. The top extends to
+  `min(shelf.top - margin, monitor.top)`.
 
 ## 3. State Machines & False-Open Prevention
 
@@ -91,8 +91,8 @@ fn hover_window_state(&self) -> cloudwind_platform::HoverWindowState {
 }
 ```
 
-`SlintShelfUi` publishes `(visible, opened_by_hover, engaged, hwnd)` via a lock-free `HoverStateSnapshot` (atomic loads
-from the hover watcher thread) with minimal, isolated hooks in `crates/cloudwind-agent/src/shelf_ui.rs`.
+`SlintShelfUi` publishes visibility, open origin, engagement, the HWND, and the visible notch's physical size
+via a lock-free `HoverStateSnapshot` read by the hover watcher thread.
 
 ## 4. Measured Idle Cost (Windows 11)
 

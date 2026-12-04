@@ -298,3 +298,74 @@ agent turns off.
   target).
 - `cloudwind-app.exe` (desktop launcher) as such. It runs the same `daemon()` path as `cloudwind run` but binds
   `0.0.0.0`. It was skipped to avoid a firewall prompt and a port clash with the installed instance.
+
+## Windows notch (WP-V1)
+
+The shelf keeps its winit HWND and Slint software renderer. A winit redraw hook takes the
+software frame, converts straight RGBA to premultiplied BGRA in a reusable DIB, and submits it
+using `WS_EX_LAYERED` and `UpdateLayeredWindow`. The same HWND keeps its non-activating tool
+window style, native focus routing, and OLE drop target. Windows uses the alpha channel for hit
+testing. The black body and antialiased flares have one shared Slint path in browse, drag and
+About. DWM material, corner rounding and border are disabled. Placement uses the destination
+display rectangle so the notch sits flush with the top edge. The top OLE strip is suspended
+while the notch is mapped so its independent hit area cannot intercept clicks through the alpha
+mask. The shelf's own OLE target stays registered.
+
+We chose per-pixel layering because it gives native click-through and antialiasing with the
+software renderer. Slint's stock winit software presenter uses an ordinary GDI blit. We retained
+it for Slint redraw bookkeeping and use the separate layered frame for composition. That costs a
+second rasterization on dirty frames and keeps the public Slint platform API in use. The earlier
+renderer spike found substantially higher memory with FemtoVG and Skia. Those paths would still
+need a native hit mask. A window region or color key would clip hard at the edges. This work
+adds no dependencies.
+
+The reveal and width springs use the analytic damped oscillator with preserved position and
+velocity on retarget. Open uses damping ratio 0.76 and about 2.5% overshoot. Close is critically
+damped and the HWND hides after it settles. The short opacity fade uses the Windows client-area
+animation preference. The motion timer stops after the state settles. With the merged content
+layout, the browse body is 652 logical px for up to four cards (four 148 px cards, three 12 px
+gaps and 24 px padding) and 920 px otherwise. The drag layout uses 920 px to preserve space for
+its fixed Quick Send box. The body is 222 px tall. The HWND is a larger transparent canvas so the
+spring never needs to resize the HWND per frame. The hover watcher uses the current physical size
+of the notch for its keep-open bounds.
+
+### Windows 11 measurements
+
+The release builds used the same disposable configuration, loopback ports, and SQLite shelf
+with 33 images (256 × 256 thumbnails) and 17 text items. LocalSend, link previews and clipboard
+capture were off. The desktop fixture ran on one 1920 × 1080 monitor at 100%.
+`GetProcessMemoryInfo` supplied private working set. The hidden sample was taken 2 s after
+close and working-set trim.
+
+| Release build | Cold private WS | Visible private WS | Hidden private WS | `cloudwind.exe` |
+|---|---:|---:|---:|---:|
+| Base (`d103508`) | 1.34 MiB | 5.04 MiB | 0.34 MiB | 18,425,344 bytes |
+| Notch before integration | 1.23 MiB | 5.79 MiB | 0.45 MiB | 18,432,512 bytes |
+| Notch after merging WP-V2, WP-V3 and WP-V4 | 1.27 MiB | 5.97 MiB | 0.50 MiB | 18,547,200 bytes |
+
+The desktop captures measured about 58–61 distinct geometry updates/s during expansion.
+The fixture saw a 10 px initial pill and a 227 px peak before the body settled at 222 px.
+Visible idle CPU was 0 ms over 2 s in the merged build's normal-motion run and one 15.6 ms
+process CPU quantum in the base and pre-integration runs. The notch adds no animation wakeups
+after settling.
+
+The Windows harness used the real release agent with an alternate hotkey
+(`Ctrl+Alt+Shift+K`) and a separate test window under the shelf. It used screen pixels and
+`WindowFromPoint` to confirm the black body, antialiased edge, and click-through at the
+concave top and rounded bottom corners. The test window kept foreground focus on reveal,
+received a click through the transparent canvas, and regained focus after Ctrl+F, search,
+and Esc. Filtering 50 cards to four resized the merged body from 920 to 652 px. A rapid
+focus/close/reopen hotkey sequence reversed the close and returned to a fully visible shelf.
+The normal close took 280–284 ms. With the Windows animation setting temporarily off, the
+desktop capture saw an opacity change at the final dimensions, with a 132–135 ms close.
+
+A separate STA WinForms fixture received a real image file and exact Unicode text from
+the shelf. Its file drag crossed the inset hot zone, entered the layered drag view, and landed
+in **Work** without changing focus. Esc cancelled the next drag and hid the shelf. Posting
+the tray's **Open shelf** command also exercised show, reversal during close, and hide.
+The layered gallery opened and closed in the 500-card light preview, drag view, and About.
+With hover enabled, dwelling at the top played the same reveal. Moving into the transparent
+part of the HWND beyond the margin of the four-card notch triggered auto-close. Active search
+and an open card menu each kept the notch open while the pointer left it.
+Multi-monitor placement and mixed DPI, real browser or Explorer drops, and Quick Send to a
+real device still need live coverage.

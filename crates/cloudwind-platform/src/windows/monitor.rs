@@ -25,6 +25,24 @@ pub(crate) fn place_top_center(
     size: Size,
     choice: MonitorChoice,
 ) -> Result<()> {
+    place(h, size, choice, false)
+}
+
+/// Place the notch flush with the display edge, even if the work area has a top app bar.
+pub fn place_notch_top_center(
+    h: &ShelfWindowHandle,
+    size: Size,
+    choice: MonitorChoice,
+) -> Result<()> {
+    place(h, size, choice, true)
+}
+
+fn place(
+    h: &ShelfWindowHandle,
+    size: Size,
+    choice: MonitorChoice,
+    display_edge: bool,
+) -> Result<()> {
     let hwnd = hwnd(h)?;
     let monitor = select_monitor(choice)?;
     let mut info = MONITORINFO {
@@ -44,7 +62,12 @@ pub(crate) fn place_top_center(
         });
     }
 
-    let placed = top_center_rect(physical_rect(info.rcWork), size, x_dpi as f32 / 96.0);
+    let bounds = if display_edge {
+        info.rcMonitor
+    } else {
+        info.rcWork
+    };
+    let placed = top_center_rect(physical_rect(bounds), size, x_dpi as f32 / 96.0);
     if unsafe {
         SetWindowPos(
             hwnd,

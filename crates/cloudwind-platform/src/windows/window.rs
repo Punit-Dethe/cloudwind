@@ -4,8 +4,8 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, SetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     },
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -18,7 +18,7 @@ use windows_sys::Win32::{
             GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW,
             SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, STYLESTRUCT,
             SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_MOUSEACTIVATE,
-            WM_NCDESTROY, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW,
+            WM_NCDESTROY, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED,
             WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         },
     },
@@ -30,6 +30,26 @@ use crate::{Backdrop, Result, ShelfWindowHandle, SourceApp, StyleOpts};
 /// Apply on the HWND's owning thread, before its first show. Backdrop and corner hints are
 /// best effort. The UI supplies a tinted, rounded panel if the compositor cannot draw them.
 pub(crate) fn apply_shelf_window_style(h: &ShelfWindowHandle, opts: StyleOpts) -> Result<()> {
+    apply_style(h, opts, false)
+}
+
+pub(super) fn apply_layered_style(h: &ShelfWindowHandle) -> Result<()> {
+    apply_style(
+        h,
+        StyleOpts {
+            backdrop: Backdrop::None,
+            rounded_corners: false,
+            ..StyleOpts::default()
+        },
+        true,
+    )?;
+    // With a frameless layered HWND DWM has no frame to shadow or color.
+    // Also suppress the Windows 11 border for active-window tracking and focus.
+    set_dwm_attribute(hwnd(h)?, DWMWA_BORDER_COLOR as u32, DWMWA_COLOR_NONE as i32);
+    Ok(())
+}
+
+fn apply_style(h: &ShelfWindowHandle, opts: StyleOpts, layered: bool) -> Result<()> {
     let hwnd = hwnd(h)?;
     unsafe {
         SetLastError(0);
@@ -43,6 +63,9 @@ pub(crate) fn apply_shelf_window_style(h: &ShelfWindowHandle, opts: StyleOpts) -
         }
         if opts.tool_window {
             wanted |= WS_EX_TOOLWINDOW;
+        }
+        if layered {
+            wanted |= WS_EX_LAYERED;
         }
         if wanted == 0 {
             RemoveWindowSubclass(hwnd, Some(shelf_subclass), 0);

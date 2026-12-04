@@ -47,6 +47,8 @@ pub use hover::{
 mod win;
 #[cfg(windows)]
 use win as imp;
+#[cfg(windows)]
+pub use win::{client_area_animations, place_notch_top_center, LayeredSurface};
 
 #[cfg(not(windows))]
 mod stub;
@@ -315,6 +317,8 @@ pub struct HoverWindowState {
     pub engaged: bool,
     /// Native window handle (Win32 `HWND` as `isize`), if created.
     pub hwnd: Option<isize>,
+    /// Physical size of the visible notch, centered on and flush with the HWND's top edge.
+    pub notch_size: Option<Size>,
 }
 
 /// Host callbacks for [`create_hover_zone`]. Methods are called from the hover watcher thread and

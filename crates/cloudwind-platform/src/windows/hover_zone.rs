@@ -52,7 +52,7 @@ use crate::{
         HoverAutoCloseMachine, HoverSample, HoverState, HoverTriggerMachine, SuppressContext,
         POLL_IDLE_FAR,
     },
-    HoverZoneConfig, HoverZoneHost, Point, Rect, Result,
+    top_center_rect, HoverZoneConfig, HoverZoneHost, Point, Rect, Result, Size,
 };
 
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -178,7 +178,9 @@ fn run_loop(
         if hover_open {
             let (shelf_rect, shelf_monitor, shelf_scale) = window_state
                 .hwnd
-                .map(|raw| shelf_bounds_and_monitor(raw as HWND, cached_monitor))
+                .map(|raw| {
+                    shelf_bounds_and_monitor(raw as HWND, window_state.notch_size, cached_monitor)
+                })
                 .unwrap_or((None, None, monitor.map_or(1.0, |m| m.scale)));
             if auto_close.step(
                 AutoCloseSample {
@@ -362,12 +364,14 @@ fn monitor_info(handle: HMONITOR) -> Option<(Rect, f32)> {
 
 fn shelf_bounds_and_monitor(
     hwnd: HWND,
+    notch_size: Option<Size>,
     cached_cursor_monitor: Option<CachedMonitor>,
 ) -> (Option<Rect>, Option<Rect>, f32) {
     if hwnd.is_null() || unsafe { IsWindowVisible(hwnd) } == 0 {
         return (None, None, cached_cursor_monitor.map_or(1.0, |m| m.scale));
     }
-    let shelf_rect = extended_or_window_rect(hwnd);
+    let shelf_rect = extended_or_window_rect(hwnd)
+        .map(|canvas| notch_size.map_or(canvas, |size| top_center_rect(canvas, size, 1.0)));
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
     if let Some(cached) = cached_cursor_monitor {
         if cached.handle == hmon {
@@ -504,6 +508,7 @@ mod tests {
                 opened_by_hover: self.opened_by_hover.load(Ordering::Relaxed),
                 engaged: self.engaged.load(Ordering::Relaxed),
                 hwnd: None,
+                notch_size: None,
             }
         }
 

@@ -25,17 +25,11 @@ use slint::{
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
         Platform, PlatformError, WindowAdapter,
     },
-    ComponentHandle, PhysicalSize, WindowSize,
+    ComponentHandle, LogicalSize,
 };
 
-const LOGICAL_W: u32 = 920;
-// The notch host (WP-V1) adds ~16px to the 206px base height; render at that size.
-const LOGICAL_H: u32 = 222;
 const SCALE: f32 = 2.0;
-const PHYS_W: u32 = (LOGICAL_W as f32 * SCALE) as u32;
-const PHYS_H: u32 = (LOGICAL_H as f32 * SCALE) as u32;
 const PAD_X: u32 = 36;
-const PAD_TOP: u32 = 20;
 const PAD_BOTTOM: u32 = 36;
 const FIXED_NOW: u64 = 1_800_000_000;
 
@@ -48,13 +42,21 @@ struct HeadlessPlatform;
 impl Platform for HeadlessPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        win.set_size(WindowSize::Physical(PhysicalSize::new(PHYS_W, PHYS_H)));
         win.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
             scale_factor: SCALE,
         });
         CURRENT_WINDOW.with(|slot| *slot.borrow_mut() = Some(win.clone()));
         Ok(win)
     }
+}
+
+fn screenshot_window() -> anyhow::Result<ShelfWindow> {
+    let ui = ShelfWindow::new()?;
+    ui.window().set_size(LogicalSize::new(
+        ui.get_shelf_canvas_width(),
+        ui.get_shelf_canvas_height(),
+    ));
+    Ok(ui)
 }
 
 fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()> {
@@ -64,6 +66,7 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
     let win = CURRENT_WINDOW
         .with(|slot| slot.borrow().clone())
         .expect("headless software window must exist");
+    let panel = win.size();
 
     // Ensure full redraw on every capture.
     win.request_redraw();
@@ -74,22 +77,22 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
             green: 0,
             blue: 0,
         };
-        (PHYS_W * PHYS_H) as usize
+        (panel.width * panel.height) as usize
     ];
     win.draw_if_needed(|renderer| {
-        renderer.render(&mut panel_buf, PHYS_W as usize);
+        renderer.render(&mut panel_buf, panel.width as usize);
     });
 
-    // Composite the floating translucent shelf panel over a clean wallpaper backdrop with soft shadow.
-    let out_w = PHYS_W + PAD_X * 2;
-    let out_h = PHYS_H + PAD_TOP + PAD_BOTTOM;
+    // Composite the notch against a desktop backdrop, flush with its top edge.
+    let out_w = panel.width + PAD_X * 2;
+    let out_h = panel.height + PAD_BOTTOM;
     let mut out_rgba = vec![0u8; (out_w * out_h * 4) as usize];
 
     for y in 0..out_h {
         let ny = y as f32 / out_h as f32;
         for x in 0..out_w {
             let nx = x as f32 / out_w as f32;
-            let (mut r, mut g, mut b) = if light_backdrop {
+            let (r, g, b) = if light_backdrop {
                 // Soft daylight desktop gradient
                 let t = (nx * 0.45 + ny * 0.65).clamp(0.0, 1.0);
                 (
@@ -98,7 +101,7 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
                     238.0 + (228.0 - 238.0) * t,
                 )
             } else {
-                // Subtle midnight slate gradient so translucent panel & hairline border pop
+                // Slate desktop backdrop with enough contrast to show the flares.
                 let t = (nx * 0.5 + ny * 0.7).clamp(0.0, 1.0);
                 (
                     24.0 + (14.0 - 24.0) * t,
@@ -106,31 +109,6 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
                     44.0 + (28.0 - 44.0) * t,
                 )
             };
-
-            // Subtle ambient drop shadow beneath the floating island
-            let sx = x as f32 - PAD_X as f32;
-            let sy = y as f32 - (PAD_TOP as f32 + 8.0);
-            let dx = if sx < 0.0 {
-                -sx
-            } else if sx > PHYS_W as f32 {
-                sx - PHYS_W as f32
-            } else {
-                0.0
-            };
-            let dy = if sy < 0.0 {
-                -sy
-            } else if sy > PHYS_H as f32 {
-                sy - PHYS_H as f32
-            } else {
-                0.0
-            };
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < 26.0 {
-                let shadow = (1.0 - dist / 26.0).powi(2) * if light_backdrop { 0.22 } else { 0.48 };
-                r *= 1.0 - shadow;
-                g *= 1.0 - shadow;
-                b *= 1.0 - shadow;
-            }
 
             let idx = ((y * out_w + x) * 4) as usize;
             out_rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
@@ -141,14 +119,14 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
     }
 
     // Alpha-blend premultiplied panel pixels onto the backdrop
-    for y in 0..PHYS_H {
-        for x in 0..PHYS_W {
-            let p = panel_buf[(y * PHYS_W + x) as usize];
+    for y in 0..panel.height {
+        for x in 0..panel.width {
+            let p = panel_buf[(y * panel.width + x) as usize];
             if p.alpha == 0 {
                 continue;
             }
             let ox = x + PAD_X;
-            let oy = y + PAD_TOP;
+            let oy = y;
             let idx = ((oy * out_w + ox) * 4) as usize;
             let inv_a = 255u16 - p.alpha as u16;
             let blend = |fg_pm: u8, bg: u8| -> u8 {
@@ -195,7 +173,7 @@ fn main() -> anyhow::Result<()> {
     fs::create_dir_all(&out_dir)?;
 
     let api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
-    let window = ShelfWindow::new()?;
+    let window = screenshot_window()?;
     let ctrl =
         ShelfController::attach_deterministic(window, api.clone() as Arc<dyn ShelfApi>, FIXED_NOW);
     ctrl.set_reduced_motion(true);
@@ -385,22 +363,25 @@ fn main() -> anyhow::Result<()> {
     // 22-24. Real pointer events (not forced state) to verify the interaction fixes.
     {
         use slint::{platform::PointerEventButton, platform::WindowEvent, LogicalPosition};
-        let win = ctrl.window().window();
+        let ui = ctrl.window();
+        let win = ui.window();
+        let left = (ui.get_shelf_canvas_width() - ui.get_shelf_width()) / 2.0;
+        let at = |x, y| LogicalPosition::new(left + x, y);
         // Card slot 1 spans x 172..320; cards start ~16px below the tab row at this height.
         let card_y = 94.0 + 56.0;
         win.dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(240.0, card_y),
+            position: at(240.0, card_y),
         });
         // Move onto the "more" button of the overlay (top-right of the card).
         win.dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(302.0, 94.0 + 18.0),
+            position: at(302.0, 94.0 + 18.0),
         });
         render_window_to_png(&out_dir.join("22_pointer_on_overlay_button.png"), false)?;
 
         // Wheel: three vertical notches scroll the card row horizontally.
         for _ in 0..3 {
             win.dispatch_event(WindowEvent::PointerScrolled {
-                position: LogicalPosition::new(240.0, card_y),
+                position: at(240.0, card_y),
                 delta_x: 0.0,
                 delta_y: -60.0,
             });
@@ -419,22 +400,22 @@ fn main() -> anyhow::Result<()> {
         ctrl.window()
             .on_card_drag_started(move |id| *d.borrow_mut() = id.to_string());
         win.dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(400.0, card_y),
+            position: at(400.0, card_y),
         });
         win.dispatch_event(WindowEvent::PointerPressed {
-            position: LogicalPosition::new(400.0, card_y),
+            position: at(400.0, card_y),
             button: PointerEventButton::Left,
         });
         for step in 1..=10 {
             win.dispatch_event(WindowEvent::PointerMoved {
-                position: LogicalPosition::new(
+                position: at(
                     400.0 - step as f32 * 20.0,
                     card_y + step as f32 * 3.0,
                 ),
             });
         }
         win.dispatch_event(WindowEvent::PointerReleased {
-            position: LogicalPosition::new(200.0, card_y + 30.0),
+            position: at(200.0, card_y + 30.0),
             button: PointerEventButton::Left,
         });
         let after = ctrl.window().get_card_scroll_target();
@@ -450,11 +431,11 @@ fn main() -> anyhow::Result<()> {
 
         // Right-click opens the card menu at the pointer.
         win.dispatch_event(WindowEvent::PointerPressed {
-            position: LogicalPosition::new(560.0, card_y),
+            position: at(560.0, card_y),
             button: PointerEventButton::Right,
         });
         win.dispatch_event(WindowEvent::PointerReleased {
-            position: LogicalPosition::new(560.0, card_y),
+            position: at(560.0, card_y),
             button: PointerEventButton::Right,
         });
         assert!(
@@ -464,11 +445,11 @@ fn main() -> anyhow::Result<()> {
         render_window_to_png(&out_dir.join("24_right_click_menu.png"), false)?;
         // Outside click dismisses it.
         win.dispatch_event(WindowEvent::PointerPressed {
-            position: LogicalPosition::new(60.0, 30.0),
+            position: at(60.0, 30.0),
             button: PointerEventButton::Left,
         });
         win.dispatch_event(WindowEvent::PointerReleased {
-            position: LogicalPosition::new(60.0, 30.0),
+            position: at(60.0, 30.0),
             button: PointerEventButton::Left,
         });
         assert!(
@@ -480,7 +461,7 @@ fn main() -> anyhow::Result<()> {
 
     // 21. Empty shelf state (truly empty store)
     let empty_api = Arc::new(FakeShelfApi::with_store(Arc::new(FakeStore::new()), vec![]));
-    let empty_win = ShelfWindow::new()?;
+    let empty_win = screenshot_window()?;
     let empty_ctrl =
         ShelfController::attach_deterministic(empty_win, empty_api as Arc<dyn ShelfApi>, FIXED_NOW);
     empty_ctrl.set_reduced_motion(true);
