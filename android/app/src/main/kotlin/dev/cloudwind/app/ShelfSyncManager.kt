@@ -325,7 +325,9 @@ object SyncNowStatus {
             }
             ShelfSyncManager.Outcome.Busy -> "Already syncing"
             ShelfSyncManager.Outcome.OffNetwork -> "Connect to Wi-Fi to sync"
-            ShelfSyncManager.Outcome.PcNotFound -> "Couldn't reach $pc"
+            // Only reported while on Wi-Fi, so the likely causes are a sleeping PC, another network,
+            // or Windows Firewall (Public profile) / router client isolation blocking the port.
+            ShelfSyncManager.Outcome.PcNotFound -> "Couldn't reach $pc. Check it's on this Wi-Fi and its firewall allows Cloudwind."
             ShelfSyncManager.Outcome.Unsupported -> "Update Cloudwind on $pc"
             ShelfSyncManager.Outcome.Unpaired, ShelfSyncManager.Outcome.Revoked -> "Pair your PC to sync"
         }

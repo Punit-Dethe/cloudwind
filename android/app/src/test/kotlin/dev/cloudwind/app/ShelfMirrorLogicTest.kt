@@ -481,7 +481,7 @@ class ShelfMirrorLogicTest {
         assertEquals("Synced with Studio PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.Synced(1, true, 0, 0), "Studio PC"))
         assertEquals("Up to date with Studio PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.Synced(1, false, 0, 0), "Studio PC"))
         assertEquals("Connect to Wi-Fi to sync", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.OffNetwork, "Studio PC"))
-        assertEquals("Couldn't reach PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.PcNotFound, ""))
+        assertEquals("Couldn't reach PC. Check it's on this Wi-Fi and its firewall allows Cloudwind.", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.PcNotFound, ""))
     }
 
     @Test
