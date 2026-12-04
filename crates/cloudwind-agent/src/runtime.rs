@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +26,7 @@ use {
     cloudwind_shelf_core::{
         clamp_hover_open_delay_ms, ShelfEdge, ShelfSettings, TrustedDevice,
     },
-    std::sync::{Arc, MutexGuard, OnceLock},
+    std::sync::MutexGuard,
 };
 
 const MAX_RECENT: usize = 50;
@@ -225,6 +225,15 @@ struct Live {
     shelf: ShelfSettings,
 }
 
+#[derive(Clone)]
+pub struct PairingSource {
+    pub key_b64: String,
+    pub worker_url: String,
+    pub phone_token: String,
+    pub lan_port: u16,
+    pub cert_fingerprint: String,
+}
+
 pub struct Runtime {
     pub started_at: u64,
     pub config_path: Option<PathBuf>,
@@ -242,6 +251,8 @@ pub struct Runtime {
     wake_lock: Mutex<bool>,
     wake_cv: Condvar,
     shutdown: AtomicBool,
+    pub(crate) paired_devices: OnceLock<Arc<crate::paired_devices::PairedDevices>>,
+    pairing_source: OnceLock<PairingSource>,
     #[cfg(feature = "shelf")]
     settings_lock: Mutex<()>,
     #[cfg(feature = "shelf")]
@@ -338,6 +349,8 @@ impl Runtime {
             wake_lock: Mutex::new(false),
             wake_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            paired_devices: OnceLock::new(),
+            pairing_source: OnceLock::new(),
             #[cfg(feature = "shelf")]
             settings_lock: Mutex::new(()),
             #[cfg(feature = "shelf")]
@@ -351,6 +364,44 @@ impl Runtime {
             #[cfg(feature = "shelf")]
             localsend_prompts: PromptQueue::default(),
         }
+    }
+
+    pub fn set_paired_devices(&self, devices: Arc<crate::paired_devices::PairedDevices>) {
+        let _ = self.paired_devices.set(devices);
+    }
+
+    pub fn paired_devices(&self) -> Option<&Arc<crate::paired_devices::PairedDevices>> {
+        self.paired_devices.get()
+    }
+
+    pub fn set_pairing_source(&self, source: PairingSource) {
+        let _ = self.pairing_source.set(source);
+    }
+
+    pub fn has_pairing_code(&self) -> bool {
+        self.pairing_source.get().is_some() || self.pairing_code.is_some()
+    }
+
+    /// Build a fresh pairing code with a single-use `pair_token` (when `PairingSource` is set),
+    /// current PC name, and current LAN addresses.
+    pub fn generate_pairing_code(&self) -> Option<String> {
+        if let Some(src) = self.pairing_source.get() {
+            let pair_token = self
+                .paired_devices
+                .get()
+                .and_then(|pd| pd.create_offer(crate::paired_devices::now_secs()).ok());
+            return Some(crate::encode_pairing_code(
+                &src.key_b64,
+                &src.cert_fingerprint,
+                src.lan_port,
+                &src.worker_url,
+                &src.phone_token,
+                pair_token.as_deref(),
+                Some(&self.device_name()),
+                &crate::local_addrs(),
+            ));
+        }
+        self.pairing_code.clone()
     }
 
     pub fn register_tray_thread(&self, tid: u32) {
@@ -524,7 +575,7 @@ impl Runtime {
             lan_ips,
             cert_fingerprint: self.cert_fingerprint.clone(),
             worker_url: self.worker_url.clone(),
-            has_pairing_code: self.pairing_code.is_some(),
+            has_pairing_code: self.has_pairing_code(),
             total_stored,
             backed_off,
             session_direct: g.session_direct,

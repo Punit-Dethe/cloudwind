@@ -27,8 +27,10 @@ import dev.cloudwind.core.Outbox
 fun FromPcCard(ui: UiState, a: HomeActions, maxRows: Int = 5) {
     val col = CwTheme.colors
     val now = if (ui.nowSecs > 0) ui.nowSecs else System.currentTimeMillis() / 1000
+    val fromTitle = if (ui.pcName.isNotBlank()) "From ${ui.pcName}" else "From your PC"
+    val fromFoot = if (ui.pcName.isNotBlank()) "Things you send from ${ui.pcName}'s shelf land in Downloads." else "Things you send from your PC's shelf land in Downloads."
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel("From your PC")
+        SectionLabel(fromTitle)
         InsetCard {
             val rows = ui.fromPc.take(maxRows)
             if (rows.isEmpty()) {
@@ -61,7 +63,7 @@ fun FromPcCard(ui: UiState, a: HomeActions, maxRows: Int = 5) {
                 }
             }
         }
-        SectionFootnote("Things you send from your PC's shelf land in Downloads.")
+        SectionFootnote(fromFoot)
     }
 }
 

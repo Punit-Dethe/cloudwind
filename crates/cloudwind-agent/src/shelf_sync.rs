@@ -54,6 +54,8 @@ pub(crate) struct SyncRequest<'a> {
     pub content_type: Option<&'a str>,
     pub content_length: Option<u64>,
     pub range: Option<&'a str>,
+    /// Optional authenticated device display name override for `Origin`.
+    pub device_name: Option<&'a str>,
     pub body: &'a mut dyn Read,
 }
 
@@ -597,8 +599,13 @@ impl ShelfSync {
         }
     }
 
-    fn origin(&self) -> Origin {
-        Origin::device(match self.device_name() {
+    fn origin(&self, override_name: Option<&str>) -> Origin {
+        let name = override_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.device_name());
+        Origin::device(match name {
             Some(n) => format!("Phone ({n})"),
             None => "Phone".to_owned(),
         })
@@ -614,9 +621,10 @@ impl ShelfSync {
         let is_json = req
             .content_type
             .is_some_and(|c| c.trim().to_ascii_lowercase().starts_with("application/json"));
+        let device_name = req.device_name;
         if is_json {
             match read_json(req) {
-                Ok(v) => self.add_text_item(&v),
+                Ok(v) => self.add_text_item(&v, device_name),
                 Err(r) => r,
             }
         } else {
@@ -634,7 +642,7 @@ impl ShelfSync {
         }
     }
 
-    fn add_text_item(&self, v: &Value) -> SyncReply {
+    fn add_text_item(&self, v: &Value, device_name: Option<&str>) -> SyncReply {
         let str_of = |k: &str| v.get(k).and_then(Value::as_str);
         let (Some(client_id), Some(category), Some(kind)) =
             (str_of("client_id"), str_of("category"), str_of("kind"))
@@ -672,7 +680,7 @@ impl ShelfSync {
             kind,
             lane: Lane::QuickSend,
             payload,
-            origin: self.origin(),
+            origin: self.origin(device_name),
             created_at: cloudwind_shelf_core::now_secs(),
             expires_at: None,
             favorite: false,
@@ -726,7 +734,7 @@ impl ShelfSync {
             len,
             mime,
             Some(sha),
-            self.origin(),
+            self.origin(req.device_name),
             cloudwind_shelf_core::now_secs(),
         )
         .in_category(Some(category));
@@ -903,7 +911,12 @@ fn file_reply(path: &Path, mime: String, range: Option<&str>) -> SyncReply {
 
 /// Serve one `/lan/v1/shelf/...` request (`suffix` = path after `/lan/v1/shelf`). The caller has
 /// already checked the `Authorization` token.
-pub(crate) fn serve_lan(sync: &ShelfSync, req: &mut crate::lan_http::Request<'_>, suffix: &str) {
+pub(crate) fn serve_lan(
+    sync: &ShelfSync,
+    req: &mut crate::lan_http::Request<'_>,
+    suffix: &str,
+    device_name: Option<&str>,
+) {
     let method = req.method.to_ascii_uppercase();
     let query = req.query.clone();
     let content_type = req.header("Content-Type").map(str::to_owned);
@@ -918,6 +931,7 @@ pub(crate) fn serve_lan(sync: &ShelfSync, req: &mut crate::lan_http::Request<'_>
         content_type: content_type.as_deref(),
         content_length,
         range: range.as_deref(),
+        device_name,
         body: req,
     });
     match reply {

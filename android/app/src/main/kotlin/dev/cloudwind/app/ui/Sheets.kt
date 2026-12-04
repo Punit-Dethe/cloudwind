@@ -442,8 +442,9 @@ private fun HomePcSheetContent(
         else -> "Offline · Using Encrypted Cloud Relay"
     }
 
+    val pcTitle = ui.pcName.ifBlank { "Home PC" }
     CenteredSheetHeader(
-        title = "Home PC",
+        title = pcTitle,
         subtitle = statusSub,
         icon = { SheetIconBadge(col.slateTile) { PcTileIcon(Color.White, Modifier.size(30.dp)) } },
     )
@@ -457,7 +458,7 @@ private fun HomePcSheetContent(
     if (confirmDisconnect) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Backups will stop and this phone will forget its encryption key. Photos already on your PC are untouched.",
+                text = "Backups will stop and this phone will forget its encryption key. Photos already on ${ui.pcName.ifBlank { "your PC" }} are untouched.",
                 fontSize = 13.5.sp,
                 lineHeight = 18.5.sp,
                 color = col.ink2,

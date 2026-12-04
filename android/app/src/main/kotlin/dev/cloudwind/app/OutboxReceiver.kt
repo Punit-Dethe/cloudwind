@@ -24,7 +24,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import dev.cloudwind.core.LanClient
-import dev.cloudwind.core.LanHint
+import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Outbox
 import dev.cloudwind.core.OutboxFetch
 import dev.cloudwind.core.OutboxItem
@@ -200,6 +200,8 @@ class OutboxReceiver(context: Context) {
 
     sealed interface Outcome {
         data object Unpaired : Outcome
+        /** The PC explicitly unpaired / revoked this phone. Credentials cleared, local data kept. */
+        data object Revoked : Outcome
         /** Not on Wi-Fi/Ethernet: nothing was attempted. */
         data object OffNetwork : Outcome
         data object PcNotFound : Outcome
@@ -224,6 +226,8 @@ class OutboxReceiver(context: Context) {
                 lan.outbox(waitSecs)
             } catch (e: OutboxUnsupported) {
                 throw e
+            } catch (e: LanRevoked) {
+                throw e
             } catch (_: IOException) {
                 LanSession.invalidate(lan)
                 lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
@@ -231,6 +235,9 @@ class OutboxReceiver(context: Context) {
             }
             dropOrphanPartials(items)
             return process(lan, items, shouldStop, onLargeDownload)
+        } catch (_: LanRevoked) {
+            RevocationHandler.handleRevoked(ctx)
+            return Outcome.Revoked
         } catch (e: OutboxUnsupported) {
             return Outcome.Unsupported
         } catch (e: UploadInterrupted) {
@@ -276,6 +283,8 @@ class OutboxReceiver(context: Context) {
                         else -> null // unknown kinds are filtered by the parser; never acked
                     }
                 } catch (e: UploadInterrupted) {
+                    throw e
+                } catch (e: LanRevoked) {
                     throw e
                 } catch (e: Exception) { // IOException, or MediaStore refusing something: try again next time
                     store.noteFailure(item.id)
@@ -432,6 +441,9 @@ class OutboxWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             )
         } finally {
             if (fgStart != 0L) budget.record(fgStart, System.currentTimeMillis())
+        }
+        if (outcome == OutboxReceiver.Outcome.Revoked || outcome == OutboxReceiver.Outcome.Unpaired) {
+            return@withContext Result.success()
         }
         // Piggyback a single cheap shelf sync + pending-op replay on Wi-Fi (no thumbnails or files).
         if (!isStopped && Device.onLocalNetwork(ctx)) {

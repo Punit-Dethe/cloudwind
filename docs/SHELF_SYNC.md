@@ -13,13 +13,16 @@ PC code: `crates/cloudwind-shelf-core/src/sqlite/sync.rs` (store: revisions, tom
 
 ## Transport
 
-Same as `/lan/v1/hello`: HTTPS with the pinned PC certificate and `Authorization: Bearer <LAN token>` on every request
-(401 otherwise). Bodies are JSON (`Content-Type: application/json`) unless noted; both sides ignore unknown fields.
-Errors are `{"error":"<code>"}`.
+Same as `/lan/v1/hello`: HTTPS with the pinned PC certificate and `Authorization: Bearer <per-device LAN token>` on every
+request (or the legacy shared-key HMAC token for pre-upgrade phones; `401 {"error":"unauthorized"}` for unknown tokens,
+`401 {"error":"device_revoked"}` for unpaired phones). Bodies are JSON (`Content-Type: application/json`) unless noted;
+both sides ignore unknown fields. Errors are `{"error":"<code>"}`.
 
-The phone sends `X-Cloudwind-Device-Name: <URL-encoded name>` on **every** LAN request. The PC keeps the latest value
-(control characters removed, at most 64 characters) in `shelf.db` and shows it on the shelf's phone chip and as the
-source of phone-added items.
+The phone sends `X-Cloudwind-Device-Name: <URL-encoded name>` on **every** LAN request. The PC records the latest value
+(control characters removed, at most 64 characters) on that phone's pairing record (and `shelf.db`), applying any
+PC-side label override, and shows it on the Devices page, the shelf's phone chip, and as the source of phone-added items.
+Authenticated LAN responses include `X-Cloudwind-Pc-Name: <URL-encoded PC name>` so PC renames reach the phone without
+extra round trips.
 
 ## Objects
 

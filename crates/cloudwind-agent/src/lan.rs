@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     drops::{DropMode, DropStore},
+    paired_devices::{AuthOutcome, PairedDevices},
     runtime::Runtime,
     state::State,
     sync,
@@ -30,6 +31,7 @@ use crate::{
 
 pub const DEFAULT_PORT: u16 = 47615;
 const MAX_JSON_BODY: u64 = 8 << 20;
+const MAX_PAIR_BODY: u64 = 4096;
 
 /// What the receiver needs from the cloud route (so it can be faked in tests).
 pub trait CloudLink: Send + Sync {
@@ -158,6 +160,7 @@ pub struct Lan {
     stale_after: Duration,
     cloud_cache: Mutex<Option<(Instant, HashSet<String>)>>,
     runtime: Option<Arc<Runtime>>,
+    paired_devices: Option<Arc<PairedDevices>>,
     drops: Option<Arc<DropStore>>,
     receive_dir: Option<PathBuf>,
     files_dir: Option<PathBuf>,
@@ -194,6 +197,7 @@ impl Lan {
             stale_after: Duration::from_secs(15),
             cloud_cache: Mutex::new(None),
             runtime: None,
+            paired_devices: None,
             drops: None,
             receive_dir: None,
             files_dir: None,
@@ -219,6 +223,11 @@ impl Lan {
 
     pub fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_paired_devices(mut self, paired_devices: Arc<PairedDevices>) -> Self {
+        self.paired_devices = Some(paired_devices);
         self
     }
 
@@ -505,30 +514,164 @@ impl Lan {
 
     // ---- HTTP -----------------------------------------------------------------------------
 
-    fn authorized(&self, req: &crate::lan_http::Request<'_>) -> bool {
-        let want = format!("Bearer {}", self.token);
-        req.header("Authorization").is_some_and(|v| constant_time_eq(v.as_bytes(), want.as_bytes()))
+    fn authenticate(&self, req: &crate::lan_http::Request<'_>) -> AuthOutcome {
+        let Some(auth) = req.header("Authorization") else {
+            return AuthOutcome::Unauthorized;
+        };
+        let Some(bearer) = auth.strip_prefix("Bearer ") else {
+            return AuthOutcome::Unauthorized;
+        };
+        if let Some(pd) = &self.paired_devices {
+            pd.authenticate(bearer, &self.token, crate::paired_devices::now_secs())
+        } else if constant_time_eq(bearer.as_bytes(), self.token.as_bytes()) {
+            AuthOutcome::Authorized {
+                device_id: crate::paired_devices::LEGACY_DEVICE_ID.to_string(),
+                display_name: String::new(),
+                legacy: true,
+            }
+        } else {
+            AuthOutcome::Unauthorized
+        }
+    }
+
+    fn pc_name(&self) -> String {
+        self.runtime
+            .as_ref()
+            .map(|rt| rt.device_name())
+            .unwrap_or_else(crate::runtime::default_device_name)
+    }
+
+    fn handle_pair(&self, req: &mut crate::lan_http::Request<'_>) {
+        #[derive(Deserialize)]
+        struct PairReq {
+            pair_token: String,
+            #[serde(default)]
+            device_name: Option<String>,
+        }
+        let Some(pd) = &self.paired_devices else {
+            req.close_after();
+            req.respond_json(404, r#"{"error":"not_found"}"#);
+            return;
+        };
+        let mut buf = String::new();
+        let Ok(parsed) = req
+            .take(MAX_PAIR_BODY)
+            .read_to_string(&mut buf)
+            .ok()
+            .and_then(|_| serde_json::from_str::<PairReq>(&buf).ok())
+            .ok_or(())
+        else {
+            req.close_after();
+            req.respond_json(400, r#"{"error":"bad_request"}"#);
+            return;
+        };
+        let header_name = req.header("X-Cloudwind-Device-Name").map(percent_decode);
+        let reported_name = parsed
+            .device_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(header_name.as_deref());
+        let now = crate::paired_devices::now_secs();
+        match pd.redeem_offer(&parsed.pair_token, reported_name, now) {
+            Ok(Some((dev, lan_token))) => {
+                req.trust();
+                let pc_name = self.pc_name();
+                req.set_response_header("X-Cloudwind-Pc-Name", percent_encode_header(&pc_name));
+                #[cfg(feature = "shelf")]
+                {
+                    if let Some(outbox) = &self.outbox {
+                        outbox.record_seen(now);
+                    }
+                    if let Some(sync) = &self.shelf_sync {
+                        if let Some(n) = dev.reported_name.as_deref() {
+                            sync.record_device_name(&percent_encode_header(n));
+                        }
+                    }
+                    if let Some(api) = self.runtime.as_ref().and_then(|rt| rt.shelf_api()) {
+                        api.notify_devices();
+                    }
+                }
+                let reply = serde_json::json!({
+                    "v": 1,
+                    "device_id": dev.id,
+                    "lan_token": lan_token,
+                    "pc_name": pc_name,
+                })
+                .to_string();
+                req.respond_json(200, &reply);
+            }
+            Ok(None) => {
+                req.close_after();
+                req.respond_json(401, r#"{"error":"invalid_pair_token"}"#);
+            }
+            Err(_) => {
+                req.close_after();
+                req.respond_json(500, r#"{"error":"internal"}"#);
+            }
+        }
     }
 
     pub fn handle(&self, req: &mut crate::lan_http::Request<'_>) {
         let (path, query) = (req.path.clone(), req.query.clone());
-        if !self.authorized(req) {
-            req.close_after();
-            req.respond_json(401, r#"{"error":"unauthorized"}"#);
+        if req.method == "POST" && path == "/lan/v1/pair" {
+            self.handle_pair(req);
             return;
         }
+        let device_id = match self.authenticate(req) {
+            AuthOutcome::Authorized { device_id, .. } => device_id,
+            AuthOutcome::Revoked => {
+                req.close_after();
+                req.respond_json(401, r#"{"error":"device_revoked"}"#);
+                return;
+            }
+            AuthOutcome::Unauthorized => {
+                req.close_after();
+                req.respond_json(401, r#"{"error":"unauthorized"}"#);
+                return;
+            }
+        };
         req.trust();
+        if let Some(rt) = &self.runtime {
+            req.set_response_header("X-Cloudwind-Pc-Name", percent_encode_header(&rt.device_name()));
+        }
+        let raw_header_name = req.header("X-Cloudwind-Device-Name").map(str::to_owned);
+        let mut name_changed = false;
+        if let (Some(pd), Some(raw)) = (&self.paired_devices, raw_header_name.as_deref()) {
+            let decoded = percent_decode(raw);
+            name_changed = pd.record_reported_name(&device_id, &decoded);
+        }
+        // Only pass a per-request device display name if the device has an explicit label or reported name.
+        let explicit_device_name = self.paired_devices.as_ref().and_then(|pd| {
+            pd.list()
+                .into_iter()
+                .find(|d| d.id == device_id)
+                .and_then(|d| {
+                    d.label
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| d.reported_name.filter(|s| !s.trim().is_empty()))
+                })
+        });
         #[cfg(feature = "shelf")]
         {
             if let Some(outbox) = &self.outbox {
                 outbox.record_seen(crate::outbox::now_secs());
             }
+            if name_changed {
+                if let Some(api) = self.runtime.as_ref().and_then(|rt| rt.shelf_api()) {
+                    api.notify_devices();
+                }
+            }
             if let Some(sync) = &self.shelf_sync {
-                if let Some(name) = req.header("X-Cloudwind-Device-Name") {
+                if let Some(name) = raw_header_name.as_deref() {
                     sync.record_device_name(name);
                 }
                 if let Some(suffix) = path.strip_prefix("/lan/v1/shelf/") {
-                    crate::shelf_sync::serve_lan(sync, req, &format!("/{suffix}"));
+                    crate::shelf_sync::serve_lan(
+                        sync,
+                        req,
+                        &format!("/{suffix}"),
+                        explicit_device_name.as_deref(),
+                    );
                     return;
                 }
             }
@@ -544,8 +687,22 @@ impl Lan {
                 return;
             }
         }
+        #[cfg(not(feature = "shelf"))]
+        let _ = (name_changed, explicit_device_name);
+
         let (status, body) = match (req.method.as_str(), path.as_str()) {
-            ("GET", "/lan/v1/hello") => (200, HELLO.to_string()),
+            ("GET", "/lan/v1/hello") => {
+                let mut obj = serde_json::json!({
+                    "v": 2,
+                    "service": "cloudwind",
+                    "keepalive": true,
+                    "pc_name": self.pc_name(),
+                });
+                if self.paired_devices.is_some() {
+                    obj["device_id"] = serde_json::Value::String(device_id);
+                }
+                (200, obj.to_string())
+            }
             ("POST", "/lan/v1/plan") => {
                 let mut buf = String::new();
                 match req.take(MAX_JSON_BODY).read_to_string(&mut buf).ok().and_then(|_| serde_json::from_str::<PlanRequest>(&buf).ok()) {
@@ -583,8 +740,21 @@ impl Lan {
     }
 }
 
-/// `v` 2: keep-alive server with TCP_NODELAY (docs/LAN_SPEED.md). Old phones ignore extra fields.
-const HELLO: &str = r#"{"v":2,"service":"cloudwind","keepalive":true}"#;
+pub(crate) fn percent_encode_header(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
 
 #[cfg(feature = "shelf")]
 fn outbox_wait(query: &str) -> Duration {

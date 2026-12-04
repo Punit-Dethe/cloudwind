@@ -20,6 +20,7 @@ import dev.cloudwind.core.HttpError
 import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanHint
 import dev.cloudwind.core.LanPlanItem
+import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.LanSend
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.Meta
@@ -389,7 +390,13 @@ class SendRunner(private val context: Context) {
         val client = WorkerClient(pairing.url, pairing.token)
         val internet = Device.conditions(context, false).internet
         var lan: LanClient? = if (settings.directEnabled && Device.onLocalNetwork(context)) {
-            findPc(pairing, client, internet)
+            try {
+                findPc(pairing, client, internet)
+            } catch (_: LanRevoked) {
+                RevocationHandler.handleRevoked(context)
+                val pc = settings.revokedPcName ?: "your PC"
+                return Result.Failed("This phone was unpaired from $pc. Open Cloudwind to pair again.")
+            }
         } else {
             null
         }
@@ -441,6 +448,10 @@ class SendRunner(private val context: Context) {
                 val offsets: Map<String, Long>? = try {
                     direct.plan(ready.map { LanPlanItem(it.job.id, it.sha, it.size, delivery = it.job.delivery.wire) })
                         .want.associate { it.id to it.offset }
+                } catch (_: LanRevoked) {
+                    RevocationHandler.handleRevoked(context)
+                    val pc = settings.revokedPcName ?: "your PC"
+                    return Result.Failed("This phone was unpaired from $pc. Open Cloudwind to pair again.")
                 } catch (_: LanUnavailable) {
                     null
                 } catch (_: IOException) {
@@ -450,6 +461,11 @@ class SendRunner(private val context: Context) {
                     lan = null
                 } else {
                     val out = sendDirectAll(direct, ready, offsets, report, shouldStop)
+                    if (out.revoked) {
+                        RevocationHandler.handleRevoked(context)
+                        val pc = settings.revokedPcName ?: "your PC"
+                        return Result.Failed("This phone was unpaired from $pc. Open Cloudwind to pair again.")
+                    }
                     delivered += out.delivered
                     directCount = out.delivered.size
                     interrupted = out.interrupted
@@ -522,7 +538,7 @@ class SendRunner(private val context: Context) {
 
     private class Ready(val index: Int, val job: SendJob, val file: File, val sha: String, val size: Long)
 
-    private class DirectOutcome(val delivered: Set<String>, val interrupted: Boolean, val lanLost: Boolean)
+    private class DirectOutcome(val delivered: Set<String>, val interrupted: Boolean, val lanLost: Boolean, val revoked: Boolean = false)
 
     /**
      * Upload [ready] over [DIRECT_STREAMS] parallel connections. Many small files are bound by per-file round
@@ -540,9 +556,10 @@ class SendRunner(private val context: Context) {
         val delivered = ConcurrentHashMap.newKeySet<String>()
         val interrupted = AtomicBoolean(false)
         val lost = AtomicBoolean(false)
-        val stop = { interrupted.get() || shouldStop() }
+        val revoked = AtomicBoolean(false)
+        val stop = { interrupted.get() || revoked.get() || shouldStop() }
         val worker = Runnable {
-            while (!interrupted.get() && !lost.get()) {
+            while (!interrupted.get() && !lost.get() && !revoked.get()) {
                 val i = next.getAndIncrement()
                 if (i >= ready.size) return@Runnable
                 val r = ready[i]
@@ -556,6 +573,8 @@ class SendRunner(private val context: Context) {
                     }
                 } catch (_: UploadInterrupted) {
                     interrupted.set(true)
+                } catch (_: LanRevoked) {
+                    revoked.set(true)
                 } catch (_: IOException) {
                     lost.set(true) // the PC went away; what is left goes through the cloud
                 } catch (_: InterruptedException) {
@@ -566,14 +585,14 @@ class SendRunner(private val context: Context) {
         val extra = (1 until minOf(DIRECT_STREAMS, ready.size)).map { Thread(worker, "cloudwind-send-$it").apply { start() } }
         worker.run()
         extra.forEach { it.join() }
-        return DirectOutcome(delivered, interrupted.get(), lost.get())
+        return DirectOutcome(delivered, interrupted.get(), lost.get(), revoked.get())
     }
 
     private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
         val fp = pairing.lanFingerprint ?: return null
-        val token = dev.cloudwind.core.lanAuthToken(pairing.key)
         val candidates = mutableListOf<String>()
         settings.lastLanHost?.let { candidates += it }
+        candidates += pairing.lanAddrs
         var hintPort: Int? = null
         if (internet) {
             try {
@@ -585,13 +604,44 @@ class SendRunner(private val context: Context) {
         }
         val port = hintPort ?: pairing.lanPort ?: return null
         val devName = settings.effectiveDeviceName()
+        val onPcName: (String) -> Unit = { name -> settings.pcName = name }
+        val pendingOffer = pairing.pairToken?.takeIf { pairing.lanToken.isNullOrEmpty() }
+        val token = pairing.effectiveLanToken()
         for (host in candidates.distinct()) {
-            val c = LanClient(host, port, fp, token, deviceName = devName)
-            if (c.hello()) {
-                settings.lastLanHost = host
-                return c
+            if (pendingOffer != null) {
+                val probe = LanClient(host, port, fp, "", deviceName = devName, onPcName = onPcName)
+                try {
+                    val reply = probe.pair(pendingOffer, devName)
+                    probe.close()
+                    val updated = pairing.copy(
+                        pairToken = null,
+                        deviceId = reply.device_id,
+                        lanToken = reply.lan_token,
+                        pcName = reply.pc_name?.trim()?.takeIf { it.isNotEmpty() } ?: pairing.pcName,
+                    )
+                    store.savePairing(updated)
+                    updated.pcName?.let { settings.pcName = it }
+                    settings.lastLanHost = host
+                    return LanClient(host, port, fp, reply.lan_token, deviceName = devName, onPcName = onPcName)
+                } catch (e: LanRevoked) {
+                    probe.close()
+                    throw e
+                } catch (_: IOException) {
+                    probe.close()
+                }
+            } else {
+                val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName)
+                try {
+                    if (c.hello()) {
+                        settings.lastLanHost = host
+                        return c
+                    }
+                } catch (e: LanRevoked) {
+                    c.close()
+                    throw e
+                }
+                c.close()
             }
-            c.close()
         }
         return null
     }
@@ -634,6 +684,8 @@ class SendRunner(private val context: Context) {
                 }
             } catch (e: UploadInterrupted) {
                 throw e
+            } catch (e: LanRevoked) {
+                throw e
             } catch (e: LanUnavailable) {
                 throw e
             } catch (e: IOException) {
@@ -669,6 +721,10 @@ object SendScheduler {
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.REPLACE, req)
+    }
+
+    fun cancel(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
     }
 }
 

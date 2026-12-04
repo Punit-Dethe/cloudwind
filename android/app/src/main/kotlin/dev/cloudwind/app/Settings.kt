@@ -252,6 +252,29 @@ class Settings(context: Context) {
 
     fun effectiveDeviceName(): String = deviceName ?: Device.defaultName()
 
+    /** Friendly name of the paired PC, learned from QR, pair response, hello, or X-Cloudwind-Pc-Name. */
+    var pcName: String?
+        get() = sp.getString("pc_name", null)?.trim()?.takeIf { it.isNotEmpty() }
+        set(v) {
+            val clean = v?.trim()?.take(64)?.takeIf { it.isNotEmpty() }
+            if (clean == null) sp.edit().remove("pc_name").apply()
+            else sp.edit().putString("pc_name", clean).apply()
+        }
+
+    /** True when the paired PC explicitly revoked this phone's access (local data was preserved). */
+    var revokedByPc: Boolean
+        get() = sp.getBoolean("revoked_by_pc", false)
+        set(v) = sp.edit().putBoolean("revoked_by_pc", v).apply()
+
+    /** Remembered PC name for the post-revocation re-pair prompt. */
+    var revokedPcName: String?
+        get() = sp.getString("revoked_pc_name", null)?.trim()?.takeIf { it.isNotEmpty() }
+        set(v) {
+            val clean = v?.trim()?.take(64)?.takeIf { it.isNotEmpty() }
+            if (clean == null) sp.edit().remove("revoked_pc_name").apply()
+            else sp.edit().putString("revoked_pc_name", clean).apply()
+        }
+
     /** Dark OLED shelf theme by default; user can switch to Light in Settings. */
     var darkTheme: Boolean
         get() = sp.getBoolean("dark_theme", true)

@@ -266,6 +266,7 @@ fn phone_edits_round_trip_through_the_pc_store() {
             content_type: None,
             content_length: len,
             range: None,
+            device_name: None,
             body: &mut &body[..],
         })
         .status()

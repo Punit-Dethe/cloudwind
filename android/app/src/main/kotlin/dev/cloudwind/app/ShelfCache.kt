@@ -2,6 +2,7 @@ package dev.cloudwind.app
 
 import android.content.Context
 import dev.cloudwind.core.LanClient
+import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.ShelfFileFetch
 import dev.cloudwind.core.ShelfThumbFetch
 import dev.cloudwind.core.fetchShelfFile
@@ -62,6 +63,9 @@ object ShelfCache {
                 }
                 ShelfThumbFetch.NotFound -> null
             }
+        } catch (_: LanRevoked) {
+            RevocationHandler.handleRevoked(ctx)
+            return null
         } catch (_: IOException) {
             return null
         } finally {
@@ -86,7 +90,12 @@ object ShelfCache {
             dst.setLastModified(System.currentTimeMillis())
             return dst
         }
-        val lan = LanSession.obtain(ctx) ?: return null
+        val lan = try {
+            LanSession.obtain(ctx) ?: return null
+        } catch (_: LanRevoked) {
+            RevocationHandler.handleRevoked(ctx)
+            return null
+        }
         val part = File(fileDir(ctx), "${safeKey(itemId)}.part")
         var offset = if (part.exists()) part.length() else 0L
         if (expectedSize > 0L && offset > expectedSize) {
@@ -101,10 +110,20 @@ object ShelfCache {
                 shouldStop = shouldStop,
             )
 
-        var res = download(lan, offset)
+        var res = try {
+            download(lan, offset)
+        } catch (_: LanRevoked) {
+            RevocationHandler.handleRevoked(ctx)
+            return null
+        }
         if (res == ShelfFileFetch.RangeRejected) {
             part.delete()
-            res = download(lan, 0L)
+            res = try {
+                download(lan, 0L)
+            } catch (_: LanRevoked) {
+                RevocationHandler.handleRevoked(ctx)
+                return null
+            }
         }
         return when (res) {
             is ShelfFileFetch.Done -> {

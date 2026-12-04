@@ -88,9 +88,10 @@ object FromPcNotifications {
                     b.setContentIntent(view).addAction(0, FromPcAction.VIEW.label, view)
                 }
                 else -> {
+                    val pcLabel = Settings(ctx).pcName ?: "your PC"
                     val text = e.text.orEmpty()
                     val shown = if (text.length > 2000) text.take(2000) + "…" else text
-                    b.setContentTitle(if (e.kind == Outbox.LINK) "Link from your PC" else "Text from your PC")
+                    b.setContentTitle(if (e.kind == Outbox.LINK) "Link from $pcLabel" else "Text from $pcLabel")
                         .setContentText(e.title)
                         .setStyle(NotificationCompat.BigTextStyle().bigText(shown))
                     val copy = copyIntent(ctx, text, id)
@@ -115,9 +116,10 @@ object FromPcNotifications {
             val nm = ctx.getSystemService(NotificationManager::class.java)
             val n = nm.activeNotifications.count { it.notification.group == GROUP && it.id != SUMMARY_ID }
             if (n < 2) { nm.cancel(SUMMARY_ID); return }
+            val pcLabel = Settings(ctx).pcName ?: "your PC"
             val s = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("From your PC")
+                .setContentTitle("From $pcLabel")
                 .setContentText("$n items")
                 .setGroup(GROUP)
                 .setGroupSummary(true)
@@ -133,9 +135,10 @@ object FromPcNotifications {
     fun showFailure(ctx: Context, noSpace: Boolean) {
         try {
             Notifications.ensureChannel(ctx)
+            val pcLabel = Settings(ctx).pcName ?: "your PC"
             val n = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("Couldn't save something from your PC")
+                .setContentTitle("Couldn't save something from $pcLabel")
                 .setContentText(if (noSpace) "Your phone is low on space. Free some up and it will try again." else "It will keep trying while you're on home Wi-Fi.")
                 .setAutoCancel(true)
                 .setSilent(true)

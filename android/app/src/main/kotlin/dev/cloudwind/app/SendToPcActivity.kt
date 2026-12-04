@@ -285,16 +285,17 @@ private fun SendSheetHost(
                 SheetPhase.NotPaired
             }
             is SendRunner.Result.Sent -> {
+                val pcLabel = Settings(ctx).pcName ?: "PC"
                 val viaDirect = result.directCount > 0 && result.cloudCount == 0
                 val title = when {
                     viaDirect && delivery == SendDelivery.QUICK -> "Quick Sent"
-                    viaDirect -> "Saved to PC"
+                    viaDirect -> "Saved to $pcLabel"
                     else -> "Sent via Cloud"
                 }
                 val caption = when {
-                    viaDirect && delivery == SendDelivery.QUICK -> "Temporary on PC"
+                    viaDirect && delivery == SendDelivery.QUICK -> "Temporary on $pcLabel"
                     viaDirect -> "In Received folder"
-                    else -> "Arrives when PC is on"
+                    else -> "Arrives when $pcLabel is on"
                 }
                 if (result.remaining > 0) SendScheduler.enqueueBackground(ctx)
                 // The PC was just reachable: pick up anything its shelf queued for this phone.
@@ -486,14 +487,15 @@ private fun SendSheetHost(
                     },
                     label = "copy",
                 ) { state ->
+                    val pcLabel = remember { Settings(ctx).pcName ?: "PC" }
                     val (title, caption, titleColor) = when (state) {
                         SheetPhase.Preparing -> Triple(
-                            if (delivery == SendDelivery.QUICK) "Quick Sending" else "Sending to PC",
+                            if (delivery == SendDelivery.QUICK) "Quick Sending" else "Sending to $pcLabel",
                             "Preparing…",
                             col.ink1,
                         )
                         is SheetPhase.Sending -> Triple(
-                            if (delivery == SendDelivery.QUICK) "Quick Sending" else "Sending to PC",
+                            if (delivery == SendDelivery.QUICK) "Quick Sending" else "Sending to $pcLabel",
                             state.caption,
                             col.ink1,
                         )
@@ -707,6 +709,10 @@ private fun AddToCloudwindSheetHost(
                         db.enqueueAddTextItem(categoryId, kind, sharedText)
                     }
                     val replay = ShelfSyncManager(ctx).replayPendingNow()
+                    if (replay.revoked) {
+                        val pc = Settings(ctx).revokedPcName ?: "your PC"
+                        return@withContext Result.failure(IllegalStateException("This phone was unpaired from $pc. Open Cloudwind to pair again."))
+                    }
                     if (replay.remaining > 0) OutboxScheduler.checkSoon(ctx)
                     Result.success(replay.remaining == 0)
                 } catch (e: Exception) {
@@ -714,10 +720,11 @@ private fun AddToCloudwindSheetHost(
                 }
             }
             if (result.isSuccess) {
+                val pcLabel = Settings(ctx).pcName ?: "your PC"
                 val synced = result.getOrDefault(false)
                 phase = AddPhase.Done(
                     title = if (synced) "Added to $categoryName" else "Queued for $categoryName",
-                    caption = if (synced) "Synced with your PC" else "Will sync when on home Wi-Fi",
+                    caption = if (synced) "Synced with $pcLabel" else "Will sync when on home Wi-Fi",
                     syncedNow = synced,
                 )
                 delay(if (synced) 1000L else 1400L)

@@ -244,9 +244,9 @@ fun LanClient.shelfChanges(since: String? = null, waitSecs: Int = 0): ShelfChang
     )
     val text = r.text()
     return when (val code = r.code) {
-        200 -> ShelfSync.parseChanges(text)
+        200 -> { observePcNameHeader(r); ShelfSync.parseChanges(text) }
         404 -> throw ShelfSyncUnsupported()
-        401, 403 -> throw LanUnavailable("PC rejected this phone")
+        401, 403 -> throwAuthError(code, text)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -269,13 +269,14 @@ fun LanClient.fetchShelfFile(
     r.use {
         val append = when (val code = r.code) {
             206 -> {
+                observePcNameHeader(r)
                 if (Outbox.contentRangeStart(r.header("content-range")) != offset) return ShelfFileFetch.RangeRejected
                 true
             }
-            200 -> false
+            200 -> { observePcNameHeader(r); false }
             404, 410 -> return ShelfFileFetch.Gone
             416 -> return ShelfFileFetch.RangeRejected
-            401, 403 -> throw LanUnavailable("PC rejected this phone")
+            401, 403 -> throwAuthError(code, r.text())
             else -> throw IOException("PC replied HTTP $code")
         }
         var total = if (append) offset else 0L
@@ -300,12 +301,15 @@ fun LanClient.fetchShelfThumb(id: String): ShelfThumbFetch {
     val r = http.exchange("GET", "/lan/v1/shelf/items/${ShelfSync.urlEncode(id)}/thumb", auth)
     r.use {
         return when (val code = r.code) {
-            200 -> ShelfThumbFetch.Found(
-                bytes = r.body.readBytes(),
-                contentType = r.header("content-type"),
-            )
+            200 -> {
+                observePcNameHeader(r)
+                ShelfThumbFetch.Found(
+                    bytes = r.body.readBytes(),
+                    contentType = r.header("content-type"),
+                )
+            }
             404, 410 -> ShelfThumbFetch.NotFound
-            401, 403 -> throw LanUnavailable("PC rejected this phone")
+            401, 403 -> throwAuthError(code, r.text())
             else -> throw IOException("PC replied HTTP $code")
         }
     }
@@ -332,10 +336,10 @@ fun LanClient.addShelfTextItem(
     ) { it.write(payload) }
     val body = r.text()
     return when (val code = r.code) {
-        200, 201 -> ShelfSync.parseItem(body)
+        200, 201 -> { observePcNameHeader(r); ShelfSync.parseItem(body) }
         404 -> throw ShelfCategoryNotFound()
         403 -> throw ShelfCategoryPrivate()
-        401 -> throw LanUnavailable("PC rejected this phone")
+        401 -> throwAuthError(code, body)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -375,10 +379,10 @@ fun LanClient.addShelfFileItem(
     }
     val body = r.text()
     return when (val code = r.code) {
-        200, 201 -> ShelfSync.parseItem(body)
+        200, 201 -> { observePcNameHeader(r); ShelfSync.parseItem(body) }
         404 -> throw ShelfCategoryNotFound()
         403 -> throw ShelfCategoryPrivate()
-        401 -> throw LanUnavailable("PC rejected this phone")
+        401 -> throwAuthError(code, body)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -401,10 +405,10 @@ fun LanClient.updateShelfItem(
     ) { it.write(payload) }
     val body = r.text()
     return when (val code = r.code) {
-        200 -> ShelfSync.parseItem(body)
+        200 -> { observePcNameHeader(r); ShelfSync.parseItem(body) }
         404 -> throw ShelfItemGone()
         403 -> throw ShelfCategoryPrivate()
-        401 -> throw LanUnavailable("PC rejected this phone")
+        401 -> throwAuthError(code, body)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -412,10 +416,11 @@ fun LanClient.updateShelfItem(
 /** Deletes a shelf item on the PC (idempotent: 204, 200, or 404 all count as deleted). */
 fun LanClient.deleteShelfItem(id: String): Boolean {
     val r = http.exchange("POST", "/lan/v1/shelf/items/${ShelfSync.urlEncode(id)}/delete", auth, 0)
-    r.close()
-    return when (val code = r.code) {
-        200, 204, 404 -> true
-        401, 403 -> throw LanUnavailable("PC rejected this phone")
+    val code = r.code
+    val text = if (code == 401 || code == 403) r.text() else { r.close(); "" }
+    return when (code) {
+        200, 204, 404 -> { observePcNameHeader(r); true }
+        401, 403 -> throwAuthError(code, text)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -439,8 +444,8 @@ fun LanClient.createShelfCategory(
     ) { it.write(payload) }
     val body = r.text()
     return when (val code = r.code) {
-        200, 201 -> ShelfSync.parseCategory(body)
-        401, 403 -> throw LanUnavailable("PC rejected this phone")
+        200, 201 -> { observePcNameHeader(r); ShelfSync.parseCategory(body) }
+        401, 403 -> throwAuthError(code, body)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -463,10 +468,10 @@ fun LanClient.updateShelfCategory(
     ) { it.write(payload) }
     val body = r.text()
     return when (val code = r.code) {
-        200 -> ShelfSync.parseCategory(body)
+        200 -> { observePcNameHeader(r); ShelfSync.parseCategory(body) }
         404 -> throw ShelfCategoryNotFound()
         403 -> throw ShelfCategoryPrivate()
-        401 -> throw LanUnavailable("PC rejected this phone")
+        401 -> throwAuthError(code, body)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -474,10 +479,11 @@ fun LanClient.updateShelfCategory(
 /** Deletes a shared category on the PC (idempotent: 204, 200, or 404 all count as deleted). */
 fun LanClient.deleteShelfCategory(id: String): Boolean {
     val r = http.exchange("POST", "/lan/v1/shelf/categories/${ShelfSync.urlEncode(id)}/delete", auth, 0)
-    r.close()
-    return when (val code = r.code) {
-        200, 204, 404 -> true
-        401, 403 -> throw LanUnavailable("PC rejected this phone")
+    val code = r.code
+    val text = if (code == 401 || code == 403) r.text() else { r.close(); "" }
+    return when (code) {
+        200, 204, 404 -> { observePcNameHeader(r); true }
+        401, 403 -> throwAuthError(code, text)
         else -> throw IOException("PC replied HTTP $code")
     }
 }

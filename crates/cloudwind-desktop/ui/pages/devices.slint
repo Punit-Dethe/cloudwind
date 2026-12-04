@@ -11,6 +11,16 @@ import {
     FeedbackBar,
 } from "../settings/controls.slint";
 
+export struct PairedPhoneView {
+    id: string,
+    name: string,
+    reported-name: string,
+    label: string,
+    legacy: bool,
+    online: bool,
+    last-seen: string,
+}
+
 export struct NearbyPeerView {
     id: string,
     alias: string,
@@ -40,6 +50,10 @@ export global DevicesState {
     in-out property <string> phone-last-seen: "Never connected";
     in-out property <string> phone-channel-note: "";
     in-out property <bool> unpair-supported: false;
+    in-out property <[PairedPhoneView]> paired-phones: [];
+    in-out property <string> renaming-phone-id: "";
+    in-out property <string> renaming-phone-input: "";
+    in-out property <string> confirm-unpair-id: "";
 
     // Pairing QR flow
     in-out property <bool> pair-panel-open: false;
@@ -63,7 +77,14 @@ export global DevicesState {
     callback refresh();
     callback save-pc-name(string);
     callback toggle-pair-panel();
+    callback regenerate-pair-qr();
     callback copy-pair-code();
+    callback start-rename-phone(string, string);
+    callback cancel-rename-phone();
+    callback save-phone-name(string, string);
+    callback request-unpair-phone(string);
+    callback cancel-unpair-phone();
+    callback confirm-unpair-phone(string);
     callback set-localsend-enabled(bool);
     callback save-localsend-pin(string);
     callback clear-localsend-pin();
@@ -212,10 +233,15 @@ export component DevicesPage inherits Rectangle {
                 }
             }
 
-            // 2. Paired Cloudwind phone
+            // 2. Paired Cloudwind phones
             VerticalLayout {
                 spacing: 10px;
-                SectionHeader { title: "PAIRED CLOUDWIND PHONE"; }
+                SectionHeader {
+                    title: "PAIRED CLOUDWIND PHONES";
+                    badge: DevicesState.paired-phones.length > 0 ? ("" + DevicesState.paired-phones.length) : "";
+                    badge-fg: DevicesState.phone-online ? Theme.green : Theme.ink-2;
+                    badge-bg: DevicesState.phone-online ? Theme.green-tint : Theme.chip-bg;
+                }
 
                 SurfaceCard {
                     VerticalLayout {
@@ -226,70 +252,28 @@ export component DevicesPage inherits Rectangle {
                             alignment: space-between;
                             spacing: 12px;
 
-                            HorizontalLayout {
-                                spacing: 12px;
-
-                                Rectangle {
-                                    width: 40px;
-                                    height: 40px;
-                                    border-radius: 12px;
-                                    background: DevicesState.phone-online ? Theme.green-tint : Theme.chip-bg;
-                                    border-width: 1px;
-                                    border-color: DevicesState.phone-online ? #30d15844 : #ffffff18;
-                                    // Crisp vector phone silhouette
-                                    Rectangle {
-                                        width: 14px;
-                                        height: 22px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: 3.5px;
-                                        border-width: 1.5px;
-                                        border-color: DevicesState.phone-online ? Theme.green : Theme.ink-2;
-                                        background: transparent;
-                                        Rectangle {
-                                            width: 5px;
-                                            height: 1.5px;
-                                            x: (parent.width - self.width) / 2;
-                                            y: parent.height - 4.5px;
-                                            border-radius: 1px;
-                                            background: DevicesState.phone-online ? Theme.green : Theme.ink-2;
-                                        }
-                                    }
+                            VerticalLayout {
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: DevicesState.paired-phones.length > 0
+                                        ? "Connected phones"
+                                        : "No paired phones yet";
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    overflow: elide;
                                 }
-
-                                VerticalLayout {
-                                    spacing: 3px;
-                                    alignment: center;
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        Text {
-                                            text: DevicesState.phone-name;
-                                            color: Theme.ink;
-                                            font-family: Theme.font-sans;
-                                            font-size: 15px;
-                                            font-weight: 600;
-                                            vertical-alignment: center;
-                                        }
-                                        StatusPill {
-                                            text: DevicesState.phone-online ? "Online"
-                                                : DevicesState.phone-known ? "Offline · queues ready"
-                                                : DevicesState.phone-paired ? "Paired · waiting"
-                                                : "Not paired";
-                                            tone: DevicesState.phone-online ? "green"
-                                                : DevicesState.phone-known ? "orange"
-                                                : "neutral";
-                                            show-dot: true;
-                                            y: (parent.height - self.height) / 2;
-                                        }
-                                    }
-                                    Text {
-                                        text: "Last seen: " + DevicesState.phone-last-seen
-                                            + (DevicesState.phone-channel-note != "" ? (" · " + DevicesState.phone-channel-note) : "");
-                                        color: Theme.ink-2;
-                                        font-family: Theme.font-sans;
-                                        font-size: 12px;
-                                    }
+                                Text {
+                                    text: DevicesState.paired-phones.length > 0
+                                        ? "Each phone gets its own LAN credential and can be renamed or unpaired individually."
+                                        : "Scan the pairing QR code from the Cloudwind Android app to connect over Wi-Fi.";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
                             }
 
@@ -301,6 +285,176 @@ export component DevicesPage inherits Rectangle {
                                         label: DevicesState.pair-panel-open ? "Hide QR" : "Pair phone / QR";
                                         variant: DevicesState.pair-panel-open ? "default" : "primary";
                                         clicked => { DevicesState.toggle-pair-panel(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if DevicesState.paired-phones.length > 0: VerticalLayout {
+                            spacing: 8px;
+
+                            for phone in DevicesState.paired-phones: Rectangle {
+                                border-radius: 11px;
+                                background: Theme.card-surface-subtle;
+                                border-width: 1px;
+                                border-color: DevicesState.confirm-unpair-id == phone.id ? #ff453a55
+                                    : phone.online ? #30d15830
+                                    : #ffffff0e;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 10px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 12px;
+
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            horizontal-stretch: 1;
+
+                                            Rectangle {
+                                                width: 36px;
+                                                height: 36px;
+                                                border-radius: 10px;
+                                                background: phone.online ? Theme.green-tint : Theme.chip-bg;
+                                                border-width: 1px;
+                                                border-color: phone.online ? #30d15844 : #ffffff18;
+                                                // Crisp vector phone silhouette
+                                                Rectangle {
+                                                    width: 13px;
+                                                    height: 20px;
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 3px;
+                                                    border-width: 1.5px;
+                                                    border-color: phone.online ? Theme.green : Theme.ink-2;
+                                                    background: transparent;
+                                                    Rectangle {
+                                                        width: 4.5px;
+                                                        height: 1.5px;
+                                                        x: (parent.width - self.width) / 2;
+                                                        y: parent.height - 4px;
+                                                        border-radius: 1px;
+                                                        background: phone.online ? Theme.green : Theme.ink-2;
+                                                    }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                spacing: 3px;
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    Text {
+                                                        text: phone.name;
+                                                        color: Theme.ink;
+                                                        font-family: Theme.font-sans;
+                                                        font-size: 14px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    StatusPill {
+                                                        text: phone.online ? "Online" : "Offline";
+                                                        tone: phone.online ? "green" : "neutral";
+                                                        show-dot: true;
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+                                                    if phone.legacy: StatusPill {
+                                                        text: "Legacy";
+                                                        tone: "orange";
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "Last seen: " + phone.last-seen
+                                                        + (phone.label != "" && phone.reported-name != "" ? (" · Phone: " + phone.reported-name) : "")
+                                                        + (phone.legacy ? " · Shared-key pairing" : "");
+                                                    color: Theme.ink-2;
+                                                    font-family: Theme.font-sans;
+                                                    font-size: 11.5px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+
+                                        if DevicesState.renaming-phone-id != phone.id && DevicesState.confirm-unpair-id != phone.id: VerticalLayout {
+                                            alignment: center;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                PillButton {
+                                                    label: "Rename";
+                                                    variant: "default";
+                                                    btn-height: 26px;
+                                                    clicked => { DevicesState.start-rename-phone(phone.id, phone.label != "" ? phone.label : phone.name); }
+                                                }
+                                                PillButton {
+                                                    label: "Unpair";
+                                                    variant: "danger";
+                                                    btn-height: 26px;
+                                                    clicked => { DevicesState.request-unpair-phone(phone.id); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Inline rename override form
+                                    if DevicesState.renaming-phone-id == phone.id: HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+                                        DarkInput {
+                                            horizontal-stretch: 1;
+                                            text <=> DevicesState.renaming-phone-input;
+                                            placeholder: phone.reported-name != "" ? ("Leave blank to use \"" + phone.reported-name + "\"") : "Custom name for this PC…";
+                                            accepted(val) => { DevicesState.save-phone-name(phone.id, val); }
+                                        }
+                                        PillButton {
+                                            label: "Save";
+                                            variant: "primary";
+                                            btn-height: 32px;
+                                            clicked => { DevicesState.save-phone-name(phone.id, DevicesState.renaming-phone-input); }
+                                        }
+                                        PillButton {
+                                            label: "Cancel";
+                                            variant: "ghost";
+                                            btn-height: 32px;
+                                            clicked => { DevicesState.cancel-rename-phone(); }
+                                        }
+                                    }
+
+                                    // Inline confirm unpair step
+                                    if DevicesState.confirm-unpair-id == phone.id: HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: space-between;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: phone.legacy
+                                                ? "Unpair \"" + phone.name + "\"? This revokes the legacy shared-key LAN link immediately."
+                                                : "Unpair \"" + phone.name + "\"? Its LAN access will be revoked immediately.";
+                                            color: Theme.orange;
+                                            font-family: Theme.font-sans;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            PillButton {
+                                                label: "Confirm Unpair";
+                                                variant: "danger";
+                                                btn-height: 28px;
+                                                clicked => { DevicesState.confirm-unpair-phone(phone.id); }
+                                            }
+                                            PillButton {
+                                                label: "Cancel";
+                                                variant: "default";
+                                                btn-height: 28px;
+                                                clicked => { DevicesState.cancel-unpair-phone(); }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -353,7 +507,7 @@ export component DevicesPage inherits Rectangle {
                                         font-weight: 600;
                                     }
                                     Text {
-                                        text: "Contains your private library encryption key and pinned certificate fingerprint. Do not share screenshots of this QR code.";
+                                        text: "Issues a single-use pairing credential for one phone plus your library encryption key for cloud fallback. Do not share screenshots of this QR code.";
                                         color: Theme.orange;
                                         font-family: Theme.font-sans;
                                         font-size: 12px;
@@ -385,6 +539,11 @@ export component DevicesPage inherits Rectangle {
                                             label: "Copy pairing code";
                                             variant: "default";
                                             clicked => { DevicesState.copy-pair-code(); }
+                                        }
+                                        PillButton {
+                                            label: "New QR";
+                                            variant: "ghost";
+                                            clicked => { DevicesState.regenerate-pair-qr(); }
                                         }
                                     }
                                 }

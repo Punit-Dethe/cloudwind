@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Pairing
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfItem
@@ -108,6 +109,9 @@ data class UiState(
     val deviceName: String = "",
     val darkTheme: Boolean = true,
     val pcHost: String? = null,
+    val pcName: String = "",
+    val revokedByPc: Boolean = false,
+    val revokedPcName: String = "",
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -140,7 +144,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val replayNudge = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var fromPcStamp = -1L
 
-    init { refresh() }
+    init {
+        viewModelScope.launch {
+            RevocationHandler.events.collect { seq ->
+                if (seq > 0L) onRevokedInUi()
+            }
+        }
+        refresh()
+    }
+
+    private fun onRevokedInUi() {
+        cachedPairing = null
+        pairingChecked = true
+        _state.update {
+            it.copy(
+                loaded = true,
+                paired = false,
+                pcOnNetwork = false,
+                revokedByPc = settings.revokedByPc,
+                revokedPcName = settings.revokedPcName.orEmpty(),
+            )
+        }
+    }
 
     /** Cheap: re-reads the received list only when its file changed. */
     private fun refreshFromPc() {
@@ -179,7 +204,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 deviceName = settings.effectiveDeviceName(),
                 darkTheme = settings.darkTheme,
                 pcHost = settings.lastLanHost,
+                pcName = settings.pcName.orEmpty(),
                 pcOnNetwork = settings.pcOnNetwork,
+                revokedByPc = settings.revokedByPc,
+                revokedPcName = settings.revokedPcName.orEmpty(),
             )
         }
     }
@@ -201,6 +229,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val r = withContext(Dispatchers.IO + NonCancellable) {
                     receiver.check(Outbox.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
                 }
+                if (r == OutboxReceiver.Outcome.Revoked) {
+                    onRevokedInUi()
+                    return@launch
+                }
                 if (r is OutboxReceiver.Outcome.Checked && r.received > 0) refreshFromPc()
                 if (r == OutboxReceiver.Outcome.Stopped) {
                     OutboxScheduler.checkSoon(app)
@@ -220,6 +252,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val r = withContext(Dispatchers.IO + NonCancellable) {
                     shelfSync.syncOnce(ShelfSync.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
                 }
+                if (r == ShelfSyncManager.Outcome.Revoked) {
+                    onRevokedInUi()
+                    return@launch
+                }
                 if (r is ShelfSyncManager.Outcome.Synced || r == ShelfSyncManager.Outcome.Unsupported || r == ShelfSyncManager.Outcome.PcNotFound) {
                     withContext(Dispatchers.IO) { refreshShelf() }
                 }
@@ -232,6 +268,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         launch {
             for (unit in replayNudge) {
                 val summary = withContext(Dispatchers.IO) { shelfSync.replayPendingNow() }
+                if (summary.revoked) {
+                    onRevokedInUi()
+                    return@launch
+                }
                 withContext(Dispatchers.IO) { refreshShelf() }
                 if (summary.remaining > 0) OutboxScheduler.checkSoon(app)
             }
@@ -247,17 +287,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun syncShelfNow() {
         viewModelScope.launch(Dispatchers.IO) {
-            shelfSync.syncOnce(waitSecs = 0)
-            refreshShelf()
+            val r = shelfSync.syncOnce(waitSecs = 0)
+            if (r == ShelfSyncManager.Outcome.Revoked) {
+                onRevokedInUi()
+            } else {
+                refreshShelf()
+            }
         }
     }
 
     fun setDeviceName(name: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
             settings.deviceName = name
             LanSession.invalidate()
             refreshShelf()
-            shelfSync.syncOnce(waitSecs = 0)
+            // Immediately propagate the new X-Cloudwind-Device-Name via a lightweight LAN hello,
+            // even while the foreground long-poll holds ShelfSyncManager.syncLock.
+            try {
+                LanSession.obtain(app)
+            } catch (_: LanRevoked) {
+                RevocationHandler.handleRevoked(app)
+                onRevokedInUi()
+                return@launch
+            }
             refreshShelf()
         }
     }
@@ -367,11 +420,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             refreshFromPc()
             refreshShelf()
             val app = getApplication<Application>()
-            // Avoid repeating 5 hardware Keystore decrypts every 4s poll; only re-read on first load or pair/unpair.
-            val pairing = if (pairingChecked) {
+            // Avoid repeating Keystore decrypts every 4s poll, while still reacting immediately if
+            // a background worker cleared credentials on revocation.
+            val hasStored = store.hasPairing()
+            val pairing = if (!hasStored) {
+                cachedPairing = null
+                pairingChecked = true
+                null
+            } else if (pairingChecked && cachedPairing != null) {
                 cachedPairing
             } else {
-                val p = if (store.hasPairing()) store.loadPairing() else null
+                val p = store.loadPairing()
                 cachedPairing = p
                 pairingChecked = true
                 p
@@ -418,6 +477,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         lastRunAt = settings.lastRunAt, pairedAt = settings.pairedAt,
                         nowSecs = System.currentTimeMillis() / 1000,
                         batteryUnrestricted = batteryUnrestricted,
+                        pcName = settings.pcName.orEmpty(),
+                        revokedByPc = settings.revokedByPc,
+                        revokedPcName = settings.revokedPcName.orEmpty(),
                     )
                 }
             }
@@ -525,6 +587,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     lastRunAt = settings.lastRunAt, pairedAt = settings.pairedAt,
                     nowSecs = System.currentTimeMillis() / 1000,
                     batteryUnrestricted = batteryUnrestricted,
+                    pcName = settings.pcName.orEmpty(),
+                    revokedByPc = settings.revokedByPc,
+                    revokedPcName = settings.revokedPcName.orEmpty(),
                 )
             }
 
@@ -574,10 +639,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(busy = false, message = "Couldn't reach the inbox with that code. Check your connection and try again.") }
                 return@launch
             }
+            val app = getApplication<Application>()
+            val enrolled = try {
+                withContext(Dispatchers.IO) {
+                    LanSession.tryEnrollAtPair(app, p, settings.effectiveDeviceName())
+                }
+            } catch (_: LanRevoked) {
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        message = "That pairing code has already been used or expired. Open a new QR code on your PC and try again.",
+                    )
+                }
+                return@launch
+            }
             withContext(Dispatchers.IO) {
-                val app = getApplication<Application>()
-                store.savePairing(p)
-                cachedPairing = p
+                val preserveDeviceName = settings.deviceName
+                store.savePairing(enrolled)
+                cachedPairing = enrolled
                 pairingChecked = true
                 db.clear()
                 shelfDb.clearAll()
@@ -585,8 +664,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 LanSession.reset()
                 File(app.filesDir, "staging").deleteRecursively()
                 ThumbCache.clearAll(app)
-                settings.lastLanHost = null
-                settings.pcOnNetwork = false
+                if (enrolled.lanToken == null) {
+                    settings.lastLanHost = null
+                    settings.pcOnNetwork = false
+                }
+                settings.pcName = enrolled.pcName
+                settings.revokedByPc = false
+                settings.revokedPcName = null
+                if (preserveDeviceName != null) settings.deviceName = preserveDeviceName
                 // Default: back up photos taken from now on. "Back up older photos" opts into the rest.
                 settings.since = System.currentTimeMillis() / 1000
                 settings.pairedAt = settings.since
@@ -604,6 +689,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
             Scheduler.cancelAll(app)
+            SendScheduler.cancel(app)
             OutboxStore(app).clearAll()
             shelfDb.clearAll()
             ShelfCache.clearAll(app)

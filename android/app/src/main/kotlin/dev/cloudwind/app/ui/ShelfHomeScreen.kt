@@ -173,7 +173,7 @@ fun ShelfHomeScreen(
             }
             HomeListRow(
                 icon = { ReceiveTrayIcon(col.blue, Modifier.size(19.dp)) },
-                label = "From your PC",
+                label = if (ui.pcName.isNotBlank()) "From ${ui.pcName}" else "From your PC",
                 count = fromPcCount,
                 onClick = { onOpenClips(ClipsFilter.FromPc) },
             )
@@ -189,7 +189,7 @@ fun ShelfHomeScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = "Update Cloudwind on your PC",
+                        text = if (ui.pcName.isNotBlank()) "Update Cloudwind on ${ui.pcName}" else "Update Cloudwind on your PC",
                         fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = col.ink1,
@@ -314,10 +314,11 @@ fun ShelfHomeScreen(
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
             InsetCard {
+                val pcShort = ui.pcName.ifBlank { "PC" }
                 val backupSubtitle = when {
-                    ui.counts.pending > 0 -> "${ui.counts.synced} on PC · ${ui.counts.pending} waiting"
-                    ui.counts.synced > 0 -> "${ui.counts.synced} backed up to PC"
-                    else -> "Optional · Back up photos & folders to PC"
+                    ui.counts.pending > 0 -> "${ui.counts.synced} on $pcShort · ${ui.counts.pending} waiting"
+                    ui.counts.synced > 0 -> "${ui.counts.synced} backed up to $pcShort"
+                    else -> "Optional · Back up photos & folders to $pcShort"
                 }
                 Row(
                     modifier = Modifier
@@ -386,15 +387,15 @@ private fun ConnectionStatusPill(
     onSyncNow: () -> Unit,
 ) {
     val col = CwTheme.colors
-    val pcTitle = "Home PC"
+    val pcTitle = ui.pcName.ifBlank { "Home PC" }
     val (dotColor, statusText) = when {
-        ui.shelfUnsupported -> col.amberSolid to "Update Cloudwind on your PC"
+        ui.shelfUnsupported -> col.amberSolid to (if (ui.pcName.isNotBlank()) "Update Cloudwind on ${ui.pcName}" else "Update Cloudwind on your PC")
         ui.pcOnNetwork && ui.shelfPendingCount > 0 -> col.blue to "Syncing ${ui.shelfPendingCount} edit(s)…"
         ui.pcOnNetwork && ui.shelfLastSyncedAtMs > 0L -> col.greenSolid to "Connected · synced ${relativeTimeAgo(ui.shelfLastSyncedAtMs, nowMs)}"
         ui.pcOnNetwork -> col.greenSolid to "Connected on home Wi-Fi"
-        ui.shelfPendingCount > 0 -> col.amberSolid to "PC offline · ${ui.shelfPendingCount} pending"
+        ui.shelfPendingCount > 0 -> col.amberSolid to (if (ui.pcName.isNotBlank()) "${ui.pcName} offline · ${ui.shelfPendingCount} pending" else "PC offline · ${ui.shelfPendingCount} pending")
         ui.shelfLastSyncedAtMs > 0L -> col.ink3 to "Offline · synced ${relativeTimeAgo(ui.shelfLastSyncedAtMs, nowMs)}"
-        else -> col.ink3 to "Waiting for PC on home Wi-Fi"
+        else -> col.ink3 to (if (ui.pcName.isNotBlank()) "Waiting for ${ui.pcName} on home Wi-Fi" else "Waiting for PC on home Wi-Fi")
     }
 
     Row(

@@ -137,7 +137,7 @@ fun SettingsScreen(
 
         // ---- Paired PC ----
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            SectionLabel("Home PC")
+            SectionLabel(ui.pcName.ifBlank { "Home PC" })
             InsetCard {
                 val pcState = when {
                     !ui.directAvailable -> "Cloud Only"
@@ -155,7 +155,7 @@ fun SettingsScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         IosIconTile(col.slateTile) { PcTileIcon(Color.White) }
-                        Text("PC Pairing", fontSize = 16.sp, color = col.ink1)
+                        Text(ui.pcName.ifBlank { "PC Pairing" }, fontSize = 16.sp, color = col.ink1)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
