@@ -114,6 +114,7 @@ internal class LanHttp(
         headers: List<Pair<String, String>> = emptyList(),
         length: Long = -1,
         readTimeoutMs: Int = this.readTimeoutMs,
+        onSocket: ((Socket) -> Unit)? = null,
         body: ((OutputStream) -> Unit)? = null,
     ): Response {
         val head = buildString {
@@ -129,6 +130,7 @@ internal class LanHttp(
             var wroteBody = false
             try {
                 c.socket.soTimeout = readTimeoutMs
+                onSocket?.invoke(c.socket)
                 c.output.write(head)
                 try {
                     if (body != null) { wroteBody = true; body(c.output) }

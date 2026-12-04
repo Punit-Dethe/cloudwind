@@ -469,8 +469,8 @@ fun ClipboardFirstHost(
                 onOpenSettings = { route = MainRoute.Settings },
                 onOpenBackup = { route = MainRoute.Backup },
                 onSyncNow = {
-                    vm.syncShelfNow()
                     showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
+                    vm.syncShelfNow { msg -> showToast(msg) }
                 },
                 onMoveQuarantined = { q -> movingQuarantined = q },
                 onQuickSendQuarantined = { q ->
@@ -500,8 +500,8 @@ fun ClipboardFirstHost(
                     showToast("Device name updated")
                 },
                 onSyncNow = {
-                    vm.syncShelfNow()
                     showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
+                    vm.syncShelfNow { msg -> showToast(msg) }
                 },
                 onOpenHomePc = { homePcSheetOpen = true },
                 onOpenNotifications = homeActions.notificationSettings,

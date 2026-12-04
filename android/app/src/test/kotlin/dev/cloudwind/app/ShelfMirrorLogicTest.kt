@@ -441,6 +441,16 @@ class ShelfMirrorLogicTest {
         assertTrue(ShelfShareLimits.isTextTooLarge("a".repeat(1024 * 1024 + 1)))
     }
 
+    @Test
+    fun sync_now_status_surfaces_busy_and_actual_sync_outcomes() {
+        assertEquals("Already syncing", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.Busy, "Studio PC"))
+        assertEquals("Synced 2 edit(s) with Studio PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.Synced(1, true, 2, 0), "Studio PC"))
+        assertEquals("Synced with Studio PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.Synced(1, true, 0, 0), "Studio PC"))
+        assertEquals("Up to date with Studio PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.Synced(1, false, 0, 0), "Studio PC"))
+        assertEquals("Connect to Wi-Fi to sync", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.OffNetwork, "Studio PC"))
+        assertEquals("Couldn't reach PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.PcNotFound, ""))
+    }
+
     private class FakeOpStore : ShelfOpStore {
         private val ops = mutableListOf<PendingShelfOp>()
         private val quarantined = mutableListOf<QuarantinedShelfOp>()

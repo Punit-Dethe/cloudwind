@@ -19,6 +19,10 @@ import dev.cloudwind.core.updateShelfCategory
 import dev.cloudwind.core.updateShelfItem
 import java.io.File
 import java.io.IOException
+import java.net.Socket
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -79,11 +83,52 @@ class ShelfSyncManager(context: Context) {
     }
 
     /**
+     * Interrupts any idle foreground long-poll (`wait > 0`) so a manual "Sync now" can acquire
+     * [syncLock] immediately without returning [Outcome.Busy].
+     */
+    fun interruptLongPoll(): Boolean {
+        val sock = activeLongPollSocket.getAndSet(null) ?: return false
+        longPollInterrupted.set(true)
+        try { sock.close() } catch (_: IOException) {}
+        return true
+    }
+
+    /**
+     * Manual "Sync now" entry point: interrupts any parked foreground long-poll so we don't
+     * silently fail with [Outcome.Busy], waits briefly for the lock, and runs an immediate
+     * replay + pull (`waitSecs = 0`). Returns [Outcome.Busy] only if an active transfer/sync is
+     * genuinely running right now.
+     */
+    fun syncNow(shouldStop: () -> Boolean = { false }): Outcome {
+        interruptLongPoll()
+        val acquired = try {
+            syncLock.tryLock(MANUAL_SYNC_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!acquired) return Outcome.Busy
+        return try {
+            syncOnceLocked(waitSecs = 0, shouldStop = shouldStop)
+        } finally {
+            syncLock.unlock()
+        }
+    }
+
+    /**
      * One sync cycle: replay pending edits (if any), then pull `/lan/v1/shelf/changes` (following `more:true`).
      * Safe to call from both the foreground long-poll loop (`waitSecs = 25`) and `OutboxWorker` (`waitSecs = 0`).
      */
     fun syncOnce(waitSecs: Int, shouldStop: () -> Boolean = { false }): Outcome {
         if (!syncLock.tryLock()) return Outcome.Busy
+        return try {
+            syncOnceLocked(waitSecs, shouldStop)
+        } finally {
+            syncLock.unlock()
+        }
+    }
+
+    private fun syncOnceLocked(waitSecs: Int, shouldStop: () -> Boolean): Outcome {
         try {
             if (!secure.hasPairing()) return Outcome.Unpaired
             if (!Device.onLocalNetwork(ctx)) return Outcome.OffNetwork
@@ -108,13 +153,17 @@ class ShelfSyncManager(context: Context) {
 
             while (!shouldStop() && pages < MAX_PAGES_PER_SYNC) {
                 val res = try {
-                    lan.shelfChanges(since = db.cursor, waitSecs = currentWait)
+                    fetchChangesTracked(lan, db.cursor, currentWait)
                 } catch (_: ShelfSyncUnsupported) {
                     db.pcUnsupported = true
                     return Outcome.Unsupported
                 } catch (e: LanRevoked) {
                     throw e
                 } catch (e: IOException) {
+                    if (currentWait > 0 && longPollInterrupted.getAndSet(false)) {
+                        // Interrupted intentionally by manual Sync now: yield syncLock cleanly without dropping LanSession.
+                        return Outcome.Busy
+                    }
                     LanSession.invalidate(lan)
                     if (pages > 0) {
                         return Outcome.Synced(pages, changed, replayed.applied, db.pendingCount())
@@ -127,13 +176,16 @@ class ShelfSyncManager(context: Context) {
                     }
                     lan = retryLan
                     try {
-                        lan.shelfChanges(since = db.cursor, waitSecs = currentWait)
+                        fetchChangesTracked(lan, db.cursor, currentWait)
                     } catch (_: ShelfSyncUnsupported) {
                         db.pcUnsupported = true
                         return Outcome.Unsupported
                     } catch (e2: LanRevoked) {
                         throw e2
                     } catch (_: IOException) {
+                        if (currentWait > 0 && longPollInterrupted.getAndSet(false)) {
+                            return Outcome.Busy
+                        }
                         LanSession.invalidate(lan)
                         settings.pcOnNetwork = false
                         return Outcome.PcNotFound
@@ -183,10 +235,22 @@ class ShelfSyncManager(context: Context) {
             LanSession.invalidate()
             Log.w(TAG, "shelf sync error: ${e.javaClass.simpleName}")
             return Outcome.PcNotFound
-        } finally {
-            syncLock.unlock()
         }
     }
+
+    private fun fetchChangesTracked(lan: LanClient, since: String?, waitSecs: Int) =
+        if (waitSecs > 0) {
+            longPollInterrupted.set(false)
+            try {
+                lan.shelfChanges(since = since, waitSecs = waitSecs) { sock ->
+                    activeLongPollSocket.set(sock)
+                }
+            } finally {
+                activeLongPollSocket.set(null)
+            }
+        } else {
+            lan.shelfChanges(since = since, waitSecs = 0)
+        }
 
     private fun replayLocked(lan: LanClient, shouldStop: () -> Boolean): ReplaySummary {
         if (!replayLock.tryLock()) return ReplaySummary(remaining = db.pendingCount())
@@ -241,8 +305,30 @@ class ShelfSyncManager(context: Context) {
     companion object {
         private const val TAG = "CloudwindShelf"
         private const val MAX_PAGES_PER_SYNC = 50
+        private const val MANUAL_SYNC_WAIT_MS = 1500L
         private val syncLock = ReentrantLock()
         private val replayLock = ReentrantLock()
+        private val activeLongPollSocket = AtomicReference<Socket?>(null)
+        private val longPollInterrupted = AtomicBoolean(false)
+    }
+}
+
+/** User-facing status text for manual "Sync now" actions (pure, JVM-tested). */
+object SyncNowStatus {
+    fun messageFor(outcome: ShelfSyncManager.Outcome, pcName: String): String {
+        val pc = pcName.trim().ifEmpty { "PC" }
+        return when (outcome) {
+            is ShelfSyncManager.Outcome.Synced -> when {
+                outcome.replayed > 0 -> "Synced ${outcome.replayed} edit(s) with $pc"
+                outcome.changed -> "Synced with $pc"
+                else -> "Up to date with $pc"
+            }
+            ShelfSyncManager.Outcome.Busy -> "Already syncing"
+            ShelfSyncManager.Outcome.OffNetwork -> "Connect to Wi-Fi to sync"
+            ShelfSyncManager.Outcome.PcNotFound -> "Couldn't reach $pc"
+            ShelfSyncManager.Outcome.Unsupported -> "Update Cloudwind on $pc"
+            ShelfSyncManager.Outcome.Unpaired, ShelfSyncManager.Outcome.Revoked -> "Pair your PC to sync"
+        }
     }
 }
 

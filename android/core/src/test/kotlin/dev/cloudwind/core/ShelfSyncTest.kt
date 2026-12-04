@@ -479,4 +479,30 @@ class ShelfSyncClientTest {
             assertTrue(opened.single().keepAlive, "SO_KEEPALIVE must be enabled on bound LAN sockets")
         }
     }
+
+    @Test
+    fun parked_shelf_long_poll_can_be_interrupted_via_onSocket_without_waiting_25s() {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val pc = startPc { ex, _ ->
+            // Simulate a 25-second parked long-poll on the PC.
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            ex.reply(200, """{"v":1,"cursor":"c1","full":false,"more":false,"categories":[],"items":[]}""".toByteArray())
+        }
+        val activeSock = java.util.concurrent.atomic.AtomicReference<java.net.Socket?>(null)
+        val started = System.nanoTime()
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val killer = Thread {
+                while (activeSock.get() == null) Thread.sleep(10)
+                Thread.sleep(60)
+                activeSock.get()?.close()
+            }.apply { start() }
+            assertFailsWith<java.io.IOException> {
+                lan.shelfChanges(since = "c0", waitSecs = 25) { s -> activeSock.set(s) }
+            }
+            killer.join(1000)
+            gate.countDown()
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        assertTrue(elapsedMs < 3_000L, "Long-poll interrupt must unblock immediately (took ${elapsedMs}ms)")
+    }
 }

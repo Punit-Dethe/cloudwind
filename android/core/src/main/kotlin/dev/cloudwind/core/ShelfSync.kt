@@ -255,7 +255,11 @@ object ShelfSync {
  * Pulls shared categories and items since [since] (omit or pass null/blank for a full snapshot).
  * Long-polls up to [waitSecs] (0..25 s). Throws [ShelfSyncUnsupported] on 404 (older PC).
  */
-fun LanClient.shelfChanges(since: String? = null, waitSecs: Int = 0): ShelfChanges {
+fun LanClient.shelfChanges(
+    since: String? = null,
+    waitSecs: Int = 0,
+    onSocket: ((java.net.Socket) -> Unit)? = null,
+): ShelfChanges {
     val w = ShelfSync.clampWait(waitSecs)
     val q = buildString {
         append("?wait=$w")
@@ -266,6 +270,7 @@ fun LanClient.shelfChanges(since: String? = null, waitSecs: Int = 0): ShelfChang
         path = "/lan/v1/shelf/changes$q",
         headers = auth,
         readTimeoutMs = maxOf(readTimeoutMs, (w + 15) * 1000),
+        onSocket = onSocket,
     )
     val text = r.text()
     return when (val code = r.code) {

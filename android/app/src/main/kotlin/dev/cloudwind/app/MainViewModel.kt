@@ -147,6 +147,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val shelfDb = ShelfDb(app)
     private val shelfSync = ShelfSyncManager(app)
     private val replayNudge = Channel<Unit>(Channel.CONFLATED)
+    private val manualSyncRunning = AtomicBoolean(false)
     @Volatile private var fromPcStamp = -1L
 
     init {
@@ -306,13 +307,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Two-way shelf actions (optimistic local overlay + queued replay) ----
 
-    fun syncShelfNow() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = shelfSync.syncOnce(waitSecs = 0)
-            if (r == ShelfSyncManager.Outcome.Revoked) {
-                onRevokedInUi()
-            } else {
-                refreshShelf()
+    fun syncShelfNow(onResult: (String) -> Unit = {}) {
+        if (!manualSyncRunning.compareAndSet(false, true)) {
+            onResult("Already syncing")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val r = withContext(Dispatchers.IO) {
+                    val outcome = shelfSync.syncNow()
+                    if (outcome == ShelfSyncManager.Outcome.Revoked) {
+                        outcome
+                    } else {
+                        // Also piggyback a non-blocking outbox check unless Instant Receive already owns it.
+                        if (!InstantReceiveService.listening.value) {
+                            val outboxOutcome = OutboxReceiver(app).check(waitSecs = 0)
+                            if (outboxOutcome is OutboxReceiver.Outcome.Checked && outboxOutcome.received > 0) {
+                                refreshFromPc()
+                            }
+                        }
+                        refreshShelf()
+                        outcome
+                    }
+                }
+                if (r == ShelfSyncManager.Outcome.Revoked) {
+                    onRevokedInUi()
+                }
+                onResult(SyncNowStatus.messageFor(r, settings.pcName.orEmpty()))
+            } finally {
+                manualSyncRunning.set(false)
             }
         }
     }
