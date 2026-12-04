@@ -379,10 +379,18 @@ fn ten_thousand_history_rows_prune_in_bounded_batches() {
 
     let dir = tempfile::tempdir().unwrap();
     let store = mem(dir.path());
-    let text = "x".repeat(1024);
+    let text = "    let value = compute(); // repeated statement\n".repeat(76);
     for n in 0..10_000 {
-        store.insert(clip(&format!("{n} {text}"), NOW - n)).unwrap();
+        store
+            .insert(clip(&format!("fn fixture_{n}() {{\n{text}}}"), NOW - n))
+            .unwrap();
     }
+    let code = crate::library::LibraryFilter {
+        kind: Some(crate::library::TypeFilter::Code),
+        ..Default::default()
+    };
+    let page = store.library_page(&code, 60, 0).unwrap();
+    assert_eq!((page.total, page.items.len()), (10_000, 60));
     let policy = RetentionPolicy::default();
     let baseline = {
         let conn = store.lock();
@@ -925,10 +933,10 @@ fn full_disk_after_partial_write_discards_staging() {
 }
 
 #[test]
-fn capture_insert_failure_discards_owned_blob() {
+fn capture_rejected_or_locked_insert_discards_owned_blob() {
     use crate::capture::{execute_capture, CaptureImage, CaptureInput, CapturePolicy};
     let d = tempfile::tempdir().unwrap();
-    let s = mem(d.path());
+    let s = on_disk(d.path());
     s.lock()
         .execute_batch(
             "CREATE TRIGGER fail BEFORE INSERT ON items
@@ -949,6 +957,15 @@ fn capture_insert_failure_discards_owned_blob() {
     };
     assert!(execute_capture(&s, &s, &input, &policy, NOW).is_err());
     assert_eq!(fs::read_dir(s.shelf_dir()).unwrap().count(), 1);
+
+    s.lock().execute_batch("DROP TRIGGER fail").unwrap();
+    s.lock().busy_timeout(std::time::Duration::ZERO).unwrap();
+    let writer = Connection::open(d.path().join(DB_FILE_NAME)).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(execute_capture(&s, &s, &input, &policy, NOW).is_err());
+    assert_eq!(fs::read_dir(s.shelf_dir()).unwrap().count(), 1);
+    assert!(s.is_empty());
+    writer.execute_batch("ROLLBACK").unwrap();
 }
 
 #[test]

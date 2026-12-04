@@ -363,9 +363,10 @@ mod tests {
         assert_eq!(bridge.drop_id_for(&item.id).as_deref(), Some(q.id.as_str()));
         assert_eq!(rx.try_iter().next(), Some(ShelfEvent::Added(item.id.clone())));
 
-        // User favorites it on the shelf, then hits Save: permanent, favorite kept, same item.
+        // An older agent could persist the favorite without protecting the file.
         bridge.store().set_favorite(&item.id, true).unwrap();
-        let p = drops.promote_at(&q.id, &e.recv, 1100).unwrap();
+        bridge.recover_protected_drops(&drops, &e.recv).unwrap();
+        let p = drops.items().remove(0);
         let after = bridge.item_for_drop(&q.id).unwrap();
         assert_eq!(after.id, item.id);
         assert_eq!(after.expires_at, None);
