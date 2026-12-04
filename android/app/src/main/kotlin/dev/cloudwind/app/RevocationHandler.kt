@@ -28,6 +28,8 @@ object RevocationHandler {
         settings.revokedPcName = rememberedPc
         settings.revokedByPc = true
         settings.pcOnNetwork = false
+        settings.clearLanHosts()
+        settings.clearDiscoveryRateLimit()
 
         SecureStore(app).clear()
         InstantReceiveService.disable(app)

@@ -2,6 +2,7 @@ package dev.cloudwind.app
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -10,6 +11,9 @@ import android.os.Build
 import androidx.work.Constraints
 import androidx.work.NetworkType
 import dev.cloudwind.core.Conditions
+import dev.cloudwind.core.Ipv4Subnet
+import dev.cloudwind.core.LanDiscovery
+import java.net.Inet4Address
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -22,6 +26,7 @@ internal object LocalNetworkMonitor {
     private val lock = Any()
     private val registered = AtomicBoolean(false)
     private val networks = LinkedHashSet<Network>()
+    private val subnetKeys = HashMap<Long, String>()
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -29,13 +34,54 @@ internal object LocalNetworkMonitor {
                 networks.remove(network)
                 networks.add(network)
             }
-            if (changed) LanSession.invalidate()
+            if (changed) LanSession.onNetworkChanged()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val subnet = extractLocalSubnet(linkProperties)
+            val key = subnet?.let { "${LanDiscovery.formatIpv4(it.localAddr)}/${it.prefixLength}" } ?: ""
+            val changed = synchronized(lock) {
+                val prev = subnetKeys.put(network.networkHandle, key)
+                prev != null && prev != key
+            }
+            if (changed) LanSession.onNetworkChanged()
         }
 
         override fun onLost(network: Network) {
-            val removed = synchronized(lock) { networks.remove(network) }
-            if (removed) LanSession.invalidate()
+            val removed = synchronized(lock) {
+                subnetKeys.remove(network.networkHandle)
+                networks.remove(network)
+            }
+            if (removed) LanSession.onNetworkChanged()
         }
+    }
+
+    internal fun extractLocalSubnet(linkProperties: LinkProperties?): Ipv4Subnet? {
+        val addrs = linkProperties?.linkAddresses ?: return null
+        val raw = addrs.mapNotNull { la ->
+            val v4 = la.address as? Inet4Address ?: return@mapNotNull null
+            v4.address to la.prefixLength
+        }
+        return selectLocalIpv4Subnet(raw)
+    }
+
+    /** Pure IPv4 subnet picker: skips loopback/public/non-v4 and prefers RFC1918 over 169.254 link-local. */
+    internal fun selectLocalIpv4Subnet(addresses: List<Pair<ByteArray, Int>>): Ipv4Subnet? {
+        var fallback: Ipv4Subnet? = null
+        for ((bytes, rawPrefix) in addresses) {
+            if (bytes.size != 4) continue
+            val ip = ((bytes[0].toInt() and 0xFF) shl 24) or
+                ((bytes[1].toInt() and 0xFF) shl 16) or
+                ((bytes[2].toInt() and 0xFF) shl 8) or
+                (bytes[3].toInt() and 0xFF)
+            if (!LanDiscovery.isPrivateLanIpv4(ip)) continue
+            val prefix = rawPrefix.coerceIn(1, 32)
+            val subnet = Ipv4Subnet(ip, prefix)
+            val firstOctet = (ip ushr 24) and 0xFF
+            if (firstOctet != 169) return subnet
+            if (fallback == null) fallback = subnet
+        }
+        return fallback
     }
 
     fun ensureRegistered(ctx: Context) {
@@ -102,6 +148,21 @@ object Device {
     /** Per-socket factory bound to the active non-VPN Wi-Fi/Ethernet [Network] so VPNs don't hijack LAN traffic. */
     fun localSocketFactory(ctx: Context): (() -> Socket)? =
         localNetwork(ctx)?.let { net -> { net.socketFactory.createSocket() } }
+
+    /** Current private IPv4 address + prefix on [network] (Wi-Fi/Ethernet) for bounded LAN recovery. */
+    fun localIpv4Subnet(ctx: Context, network: Network? = localNetwork(ctx)): Ipv4Subnet? {
+        val net = network ?: return null
+        val cm = ctx.applicationContext.getSystemService(ConnectivityManager::class.java)
+        return try {
+            LocalNetworkMonitor.extractLocalSubnet(cm.getLinkProperties(net))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Stable per-network identity for discovery rate limiting (changes on Wi-Fi switch or DHCP IP change). */
+    fun networkDiscoveryKey(network: Network, subnet: Ipv4Subnet): String =
+        "${network.networkHandle}:${LanDiscovery.formatIpv4(subnet.localAddr)}/${subnet.prefixLength}"
 
     /** Wi-Fi or Ethernet: somewhere the PC could be. Cellular can't be "the same network". */
     fun onLocalNetwork(ctx: Context): Boolean = localNetwork(ctx) != null

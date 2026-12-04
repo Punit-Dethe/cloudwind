@@ -1,6 +1,8 @@
 package dev.cloudwind.app
 
 import dev.cloudwind.core.Gates
+import dev.cloudwind.core.LanDiscovery
+import dev.cloudwind.core.LanDiscoveryRateLimiter
 import dev.cloudwind.core.Policy
 import dev.cloudwind.core.folderPolicy
 
@@ -80,6 +82,66 @@ class Settings(context: Context) {
     var lastLanHost: String?
         get() = sp.getString("last_lan_host", null)
         set(v) = sp.edit().putString("last_lan_host", v).apply()
+
+    /** Ordered MRU list of recently working LAN addresses for the paired PC (capped at 8). */
+    var lastLanHosts: List<String>
+        get() {
+            val saved = sp.getString("last_lan_hosts", null)
+                ?.lineSequence()
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.distinct()
+                ?.toList()
+                .orEmpty()
+            if (saved.isNotEmpty()) return saved
+            return listOfNotNull(lastLanHost?.trim()?.takeIf { it.isNotEmpty() })
+        }
+        set(v) {
+            val clean = v.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(LanDiscovery.MAX_LAST_GOOD_HOSTS)
+            sp.edit().apply {
+                if (clean.isEmpty()) {
+                    remove("last_lan_hosts")
+                    remove("last_lan_host")
+                } else {
+                    putString("last_lan_hosts", clean.joinToString("\n"))
+                    putString("last_lan_host", clean.first())
+                }
+            }.apply()
+        }
+
+    /** Records a verified PC LAN address at the front of the MRU list alongside any PC-advertised addresses. */
+    fun recordLanHost(host: String, advertisedAddrs: List<String> = emptyList()) {
+        val updated = LanDiscovery.recordGoodHost(lastLanHosts, host, advertisedAddrs)
+        if (updated.isNotEmpty()) lastLanHosts = updated
+    }
+
+    /** Replaces the known-good LAN host list (e.g. immediately after pairing a new PC). */
+    fun replaceLanHosts(host: String, advertisedAddrs: List<String> = emptyList()) {
+        val updated = LanDiscovery.recordGoodHost(emptyList(), host, advertisedAddrs)
+        lastLanHosts = updated
+    }
+
+    fun clearLanHosts() {
+        sp.edit().remove("last_lan_hosts").remove("last_lan_host").apply()
+    }
+
+    fun loadDiscoveryRateLimit(): LanDiscoveryRateLimiter.Snapshot = LanDiscoveryRateLimiter.Snapshot(
+        networkKey = sp.getString("lan_scan_net", null),
+        consecutiveMisses = sp.getInt("lan_scan_misses", 0),
+        lastFinishedAtMs = sp.getLong("lan_scan_at_ms", 0L),
+    )
+
+    fun saveDiscoveryRateLimit(snapshot: LanDiscoveryRateLimiter.Snapshot) {
+        sp.edit().apply {
+            if (snapshot.networkKey == null) remove("lan_scan_net") else putString("lan_scan_net", snapshot.networkKey)
+            putInt("lan_scan_misses", snapshot.consecutiveMisses)
+            putLong("lan_scan_at_ms", snapshot.lastFinishedAtMs)
+        }.apply()
+    }
+
+    fun clearDiscoveryRateLimit() {
+        sp.edit().remove("lan_scan_net").remove("lan_scan_misses").remove("lan_scan_at_ms").apply()
+    }
 
     /** The last pass found the PC on this network. */
     var pcOnNetwork: Boolean

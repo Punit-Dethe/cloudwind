@@ -109,7 +109,7 @@ class ShelfSyncManager(context: Context) {
         }
         if (!acquired) return Outcome.Busy
         return try {
-            syncOnceLocked(waitSecs = 0, shouldStop = shouldStop)
+            syncOnceLocked(waitSecs = 0, shouldStop = shouldStop, forceDiscovery = true)
         } finally {
             syncLock.unlock()
         }
@@ -137,6 +137,7 @@ class ShelfSyncManager(context: Context) {
         waitSecs: Int,
         shouldStop: () -> Boolean,
         connection: LanClient? = null,
+        forceDiscovery: Boolean = false,
     ): Outcome {
         try {
             if (!secure.hasPairing()) return Outcome.Unpaired
@@ -145,7 +146,7 @@ class ShelfSyncManager(context: Context) {
                 db.pcUnsupported = true
                 return Outcome.Unsupported
             }
-            var lan = connection ?: LanSession.obtain(ctx) ?: return Outcome.PcNotFound
+            var lan = connection ?: LanSession.obtain(ctx, forceDiscovery = forceDiscovery, shouldStop = shouldStop) ?: return Outcome.PcNotFound
             val replayed = replayLocked(lan, shouldStop)
             if (replayed.revoked) {
                 RevocationHandler.handleRevoked(ctx)

@@ -425,6 +425,7 @@ fun RulesTab(
 
             val pcVal = when {
                 !ui.directAvailable -> "Cloud Only"
+                ui.pcOnNetwork && !ui.pcHost.isNullOrBlank() -> ui.pcHost
                 ui.pcOnNetwork -> "Online"
                 else -> "Offline"
             }

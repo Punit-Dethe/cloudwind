@@ -475,6 +475,115 @@ class LanEndToEndTest {
             assertFailsWith<LanRevoked> { lan.hello() }
         }
     }
+
+    @Test
+    fun ip_change_recovery_against_live_agent() {
+        if (bin.isNullOrEmpty()) return
+        dir = File.createTempFile("cwrec", "").also { it.delete(); it.mkdirs() }
+        val cfg = File(dir, "config.json")
+        val recvDir = File(dir, "received").apply { mkdirs() }
+        val libDir = File(dir, "photos").apply { mkdirs() }
+        val inboxDir = File(dir, "inbox").apply { mkdirs() }
+
+        fun runAgent(vararg args: String): ProcessBuilder = ProcessBuilder(bin, *args).apply {
+            environment()["USERPROFILE"] = dir.absolutePath
+            environment()["HOME"] = dir.absolutePath
+            redirectErrorStream(true)
+        }
+
+        check(runAgent("--config", cfg.path, "init", "--library", libDir.path, "--inbox", inboxDir.path).start().waitFor() == 0)
+        val rawCfg = cfg.readText().trimEnd()
+        val escapedRecv = recvDir.absolutePath.replace("\\", "\\\\")
+        cfg.writeText(rawCfg.removeSuffix("}") + """, "receive_dir": "$escapedRecv"}""")
+
+        val lanPort = 49815
+        val uiPort = 49816
+        proc = runAgent(
+            "--config", cfg.path, "run",
+            "--bind", "127.0.0.1",
+            "--port", lanPort.toString(),
+            "--ui-port", uiPort.toString(),
+            "--no-tray",
+            "--interval", "3600",
+        ).start()
+
+        val reader = proc!!.inputStream.bufferedReader()
+        var fp: String? = null
+        val deadline = System.currentTimeMillis() + 15_000L
+        while (System.currentTimeMillis() < deadline && fp == null) {
+            val line = reader.readLine() ?: break
+            val m = Regex("listening on 127\\.0\\.0\\.1:$lanPort \\(certificate ([0-9a-f]{64})\\)").find(line)
+            if (m != null) fp = m.groupValues[1]
+        }
+        val pin = checkNotNull(fp) { "agent did not report listening certificate on port $lanPort" }
+        Thread { while (reader.readLine() != null) {} }.apply { isDaemon = true; start() }
+
+        var pairCode: String? = null
+        for (i in 0 until 20) {
+            try {
+                val conn = java.net.URL("http://127.0.0.1:$uiPort/api/pair").openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    pairCode = Regex("\"code\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+                    if (pairCode != null) break
+                }
+            } catch (_: Exception) {}
+            Thread.sleep(150)
+        }
+        val pairing = checkNotNull(Pairing.parse(checkNotNull(pairCode) { "failed to fetch /api/pair" }))
+        val pairReply = LanClient("127.0.0.1", lanPort, pin, "", deviceName = "Recovery Phone").use {
+            it.pair(checkNotNull(pairing.pairToken), "Recovery Phone")
+        }
+
+        // Verify /lan/v1/hello returns valid private IPv4 addrs (if any) and passes pinned TLS + token auth.
+        val hello = LanClient("127.0.0.1", lanPort, pin, pairReply.lan_token, deviceName = "Recovery Phone").use {
+            checkNotNull(it.helloInfo())
+        }
+        for (addr in hello.addrs) {
+            val parsed = checkNotNull(LanDiscovery.parseIpv4(addr)) { "invalid addr in /hello: $addr" }
+            assertTrue(LanDiscovery.isPrivateLanIpv4(parsed), "non-private addr in /hello: $addr")
+        }
+
+        // Simulate DHCP IP change: scan candidates where only 192.168.77.88 routes to the live release agent.
+        val routedSocket: () -> java.net.Socket = {
+            object : java.net.Socket() {
+                override fun connect(endpoint: java.net.SocketAddress, timeout: Int) {
+                    val inet = endpoint as java.net.InetSocketAddress
+                    if (inet.hostString != "192.168.77.88") throw java.io.IOException("no host at ${inet.hostString}")
+                    super.connect(java.net.InetSocketAddress("127.0.0.1", lanPort), timeout)
+                }
+            }
+        }
+        val subnet = Ipv4Subnet(LanDiscovery.parseIpv4("192.168.77.40")!!, 24)
+        val candidates = subnet.scanCandidates(
+            preferredLastOctets = listOf(42),
+            exclude = setOf(LanDiscovery.parseIpv4("192.168.77.42")!!),
+        ).map(LanDiscovery::formatIpv4)
+
+        val discovered = LanSubnetScanner.scanForVerifiedPc(
+            hosts = candidates,
+            port = lanPort,
+            pinSha256Hex = pin,
+            token = pairReply.lan_token,
+            deviceName = "Recovery Phone",
+            openSocket = routedSocket,
+        )
+        assertNotNull(discovered)
+        assertEquals("192.168.77.88", discovered.host)
+        assertEquals(pairReply.device_id, discovered.hello.device_id)
+
+        // Wrong pin must NOT match the live release agent.
+        val wrongPin = LanSubnetScanner.scanForVerifiedPc(
+            hosts = listOf("192.168.77.88"),
+            port = lanPort,
+            pinSha256Hex = "00".repeat(32),
+            token = pairReply.lan_token,
+            openSocket = routedSocket,
+        )
+        assertNull(wrongPin)
+    }
 }
 
 /**

@@ -102,7 +102,12 @@ class InstantReceiveService : Service() {
                     disable(this)
                     return
                 }
-                val lan = LanSession.obtain(this, wifi::openSocket) ?: throw IOException("PC unavailable")
+                val lan = LanSession.obtain(
+                    this,
+                    openSocket = wifi::openSocket,
+                    network = wifi.network,
+                    shouldStop = { !job.isActive || !Settings(this).instantReceive },
+                ) ?: throw IOException("PC unavailable")
                 lan.use {
                     receiveLanEvents(
                         poll = { args ->
