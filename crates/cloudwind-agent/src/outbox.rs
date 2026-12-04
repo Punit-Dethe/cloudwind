@@ -1019,7 +1019,7 @@ impl Outbox {
         let worker_inner = inner.clone();
         let worker = thread::Builder::new()
             .name("outbox-stage".into())
-            .stack_size(128 * 1024)
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let mut buf = vec![0u8; STAGE_BUF_SIZE];
                 loop {
@@ -1044,7 +1044,7 @@ impl Outbox {
                         let memory = job.memory;
                         worker_inner.run_staging_job(job, &mut buf);
                         let mut state = worker_inner.lock();
-                        state.staging_memory -= memory;
+                        state.staging_memory = state.staging_memory.saturating_sub(memory);
                         state.active_jobs = state.active_jobs.saturating_sub(1);
                         worker_inner.worker_cv.notify_all();
                     }
@@ -1073,7 +1073,7 @@ impl Outbox {
                 p.0 = Delivery::Cancelled;
             }
             let queued_memory = state.jobs.iter().map(|job| job.memory).sum::<u64>();
-            state.staging_memory -= queued_memory;
+            state.staging_memory = state.staging_memory.saturating_sub(queued_memory);
             state.jobs.clear();
             state.revoked_epoch = state.revoked_epoch.wrapping_add(1);
         }
@@ -1319,7 +1319,9 @@ impl Outbox {
                 || after.is_some_and(|a| s.generation_for(device) != a),
                 |a| s.generation_seed.wrapping_add(s.outbox_generation_for(device)) != a,
             );
-            outbox_changed || since_shelf.is_some_and(|c| s.shelf_cursor.as_deref() != Some(c))
+            outbox_changed
+                || since_shelf
+                    .is_some_and(|c| s.shelf_cursor.as_deref().is_some_and(|cur| cur != c))
         };
 
         let already_changed = !is_snapshot && has_changed(&state);
@@ -1381,7 +1383,7 @@ impl Outbox {
                 .map_or(outbox_generation != start_outbox_gen, |a| a != outbox_token);
             let mut shelf_changed = since_shelf.map_or(
                 state.shelf_generation != start_shelf_gen,
-                |c| shelf_cursor.as_deref() != Some(c),
+                |c| shelf_cursor.as_deref().is_some_and(|cur| cur != c),
             );
             // If the change already occurred before we entered `event()` and `since_shelf` wasn't
             // supplied, attribute using the most recent plane timestamps / pending queue state.
@@ -1967,7 +1969,7 @@ impl Outbox {
 fn format_cap_bytes(bytes: u64) -> String {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
-    if bytes >= GIB && bytes % GIB == 0 {
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
         format!("{} GiB", bytes / GIB)
     } else if bytes >= MIB {
         format!("{} MiB", bytes / MIB)
@@ -2511,5 +2513,35 @@ mod tests {
         assert!(outbox
             .enqueue_for(&dev("dev-a"), vec![Outgoing::Text("after".into())])
             .is_err());
+    }
+
+    #[test]
+    fn event_does_not_spin_when_since_shelf_sent_without_shelf_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::open(dir.path()).unwrap();
+        let snap = outbox
+            .event("dev-a", None, None, None, Duration::ZERO, || true)
+            .unwrap();
+        assert!(snap.shelf_cursor.is_none());
+        let outbox_gen: u64 = snap.outbox_generation.parse().unwrap();
+
+        let started = Instant::now();
+        let reply = outbox
+            .event(
+                "dev-a",
+                None,
+                Some(outbox_gen),
+                Some("stale.42"),
+                Duration::from_millis(80),
+                || true,
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "should wait until timeout instead of spinning when shelf_cursor is unavailable"
+        );
+        assert_eq!(reply.kind, "none");
+        assert!(reply.kinds.is_empty());
+        assert!(reply.shelf_cursor.is_none());
     }
 }

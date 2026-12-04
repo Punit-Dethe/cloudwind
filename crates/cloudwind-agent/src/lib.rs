@@ -878,24 +878,35 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             }
         })?;
 
+    let mut sync_handle = Some(sync_handle);
     if opts.no_tray {
-        let _ = sync_handle.join();
+        if let Some(h) = sync_handle.take() {
+            let _ = h.join();
+        }
     } else if let Err(e) = tray::run(rt.clone(), ui_server.is_some()) {
         eprintln!("warning: system tray unavailable ({e:#}); continuing without tray");
-        let _ = sync_handle.join();
-    } else {
-        #[cfg(all(windows, feature = "shelf"))]
-        drop(desktop_shelf);
-        rt.request_shutdown();
-        #[cfg(feature = "shelf")]
+        if let Some(h) = sync_handle.take() {
+            let _ = h.join();
+        }
+    }
+    #[cfg(all(windows, feature = "shelf"))]
+    drop(desktop_shelf);
+    rt.request_shutdown();
+    #[cfg(feature = "shelf")]
+    {
         if let Some(outbox) = rt.outbox.get() {
             outbox.shutdown();
         }
-        lan_server.unblock();
-        if let Some(srv) = &ui_server {
-            srv.unblock();
+        if let Some(shelf) = &shelf {
+            shelf.sync().wake_all();
         }
-        let _ = sync_handle.join();
+    }
+    lan_server.unblock();
+    if let Some(srv) = &ui_server {
+        srv.unblock();
+    }
+    if let Some(h) = sync_handle.take() {
+        let _ = h.join();
     }
     Ok(())
 }

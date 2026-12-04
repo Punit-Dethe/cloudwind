@@ -632,14 +632,14 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     assert_eq!(after_unpair["paired_phones"].as_array().unwrap().len(), 1);
     assert_eq!(after_unpair["paired_phones"][0]["id"], id_b);
     assert!(
-        serde_json::to_value(&outbox.list(&id_a, Duration::ZERO).unwrap()).unwrap()["items"]
+        serde_json::to_value(outbox.list(&id_a, Duration::ZERO).unwrap()).unwrap()["items"]
             .as_array()
             .unwrap()
             .is_empty(),
         "unpairing Phone A must purge Phone A's outbox items"
     );
     assert_eq!(
-        serde_json::to_value(&outbox.list(&id_b, Duration::ZERO).unwrap()).unwrap()["items"]
+        serde_json::to_value(outbox.list(&id_b, Duration::ZERO).unwrap()).unwrap()["items"]
             .as_array()
             .unwrap()
             .len(),
@@ -898,19 +898,19 @@ fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
         let client = lan_client.clone();
         let url = format!("{lan_base}/outbox/events?after={ev_gen}&wait=30");
         let auth = auth.clone();
-        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call().map_err(Box::new))
     };
     let t_outbox = {
         let client = lan_client.clone();
         let url = format!("{lan_base}/outbox?wait=25");
         let auth = auth.clone();
-        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call().map_err(Box::new))
     };
     let t_shelf = {
         let client = lan_client.clone();
         let url = format!("{lan_base}/shelf/changes?since={shelf_cursor}&wait=25");
         let auth = auth.clone();
-        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call().map_err(Box::new))
     };
 
     let sync = shelf.sync();
@@ -977,13 +977,17 @@ fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
         .unwrap();
     allow_second_chunk.store(true, std::sync::atomic::Ordering::Release);
 
-    let assert_revoked = |res: std::result::Result<ureq::Response, ureq::Error>, label: &str| {
-        let Err(ureq::Error::Status(401, resp)) = res else {
-            panic!("{label}: expected 401 device_revoked, got {res:?}");
+    let assert_revoked =
+        |res: std::result::Result<ureq::Response, Box<ureq::Error>>, label: &str| {
+            let Err(err) = res else {
+                panic!("{label}: expected 401 device_revoked, got {res:?}");
+            };
+            let ureq::Error::Status(401, resp) = *err else {
+                panic!("{label}: expected 401 device_revoked, got {err:?}");
+            };
+            let v: Value = resp.into_json().unwrap();
+            assert_eq!(v["error"], "device_revoked", "{label}: body={v}");
         };
-        let v: Value = resp.into_json().unwrap();
-        assert_eq!(v["error"], "device_revoked", "{label}: body={v}");
-    };
 
     assert_revoked(t_events.join().unwrap(), "/outbox/events");
     assert_revoked(t_outbox.join().unwrap(), "/outbox?wait=25");
