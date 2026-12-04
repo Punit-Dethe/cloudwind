@@ -14,6 +14,27 @@ fn on_disk(dir: &Path) -> SqliteStore {
     SqliteStore::open_in_state_dir(dir).unwrap()
 }
 
+#[test]
+fn reopens_legacy_lan_items() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = on_disk(temp.path());
+    let id = store
+        .insert(NewItem::from_text(
+            Lane::QuickSend,
+            "old transfer",
+            Origin::device("localsend"),
+            NOW,
+        ))
+        .unwrap()
+        .id;
+    drop(store);
+
+    let item = on_disk(temp.path()).get(&id).unwrap();
+    assert_eq!(item.origin.device, "LAN");
+    assert_eq!(item.lane, Lane::QuickSend);
+    assert_eq!(item.payload, Payload::Text("old transfer".into()));
+}
+
 fn clip(text: &str, at: u64) -> NewItem {
     NewItem::from_text(Lane::Clipboard, text, Origin::pc(None), at)
 }

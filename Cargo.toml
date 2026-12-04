@@ -6,7 +6,6 @@ members = [
     "crates/cloudwind-shelf-core",
     "crates/cloudwind-platform",
     "crates/cloudwind-shelf-ui",
-    "crates/cloudwind-localsend",
     "crates/cloudwind-desktop",
 ]
 

@@ -1,10 +1,9 @@
-// Devices page: This PC identity, paired Cloudwind phone, pairing QR, LocalSend peers & trust (WP-D2).
+// Devices page: This PC identity, paired Cloudwind phones and pairing QR (WP-D2).
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
 import {
     SectionHeader,
     SurfaceCard,
     Hairline,
-    ToggleSwitch,
     PillButton,
     StatusPill,
     DarkInput,
@@ -19,20 +18,6 @@ export struct PairedPhoneView {
     legacy: bool,
     online: bool,
     last-seen: string,
-}
-
-export struct NearbyPeerView {
-    id: string,
-    alias: string,
-    detail: string,
-    online: bool,
-    trusted: bool,
-}
-
-export struct TrustedPeerView {
-    id: string,
-    alias: string,
-    short-id: string,
 }
 
 export global DevicesState {
@@ -62,14 +47,6 @@ export global DevicesState {
     in-out property <image> pair-qr;
     in-out property <string> pair-error: "";
 
-    // LocalSend
-    in-out property <bool> shelf-available: true;
-    in-out property <bool> localsend-enabled: false;
-    in-out property <bool> localsend-pin-set: false;
-    in-out property <string> localsend-pin-input: "";
-    in-out property <[NearbyPeerView]> nearby-peers: [];
-    in-out property <[TrustedPeerView]> trusted-devices: [];
-
     in-out property <string> feedback: "";
     in-out property <bool> feedback-error: false;
     in property <string> load-error;
@@ -85,11 +62,6 @@ export global DevicesState {
     callback request-unpair-phone(string);
     callback cancel-unpair-phone();
     callback confirm-unpair-phone(string);
-    callback set-localsend-enabled(bool);
-    callback save-localsend-pin(string);
-    callback clear-localsend-pin();
-    callback scan-nearby();
-    callback remove-trusted(string);
 }
 
 export component DevicesPage inherits Rectangle {
@@ -122,7 +94,7 @@ export component DevicesPage inherits Rectangle {
                     }
                     Text {
                         wrap: word-wrap;
-                        text: "Manage this PC's name, your paired Cloudwind phone, and LocalSend peers";
+                        text: "Manage this PC’s name and paired Cloudwind phones";
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
                         font-size: 12.5px;
@@ -165,7 +137,7 @@ export component DevicesPage inherits Rectangle {
                                 }
                                 Text {
                                     wrap: word-wrap;
-                                    text: "Used as your LocalSend alias on Wi-Fi and shown to your paired phone.";
+                                    text: "Shown on your paired phones.";
                                     color: Theme.ink-2;
                                     font-family: Theme.font-sans;
                                     font-size: 12px;
@@ -568,259 +540,7 @@ export component DevicesPage inherits Rectangle {
                 }
             }
 
-            // 3. LocalSend
-            VerticalLayout {
-                spacing: 10px;
-                SectionHeader {
-                    title: "LOCALSEND";
-                    badge: DevicesState.localsend-enabled ? "ON" : "OFF";
-                    badge-fg: DevicesState.localsend-enabled ? Theme.green : Theme.ink-3;
-                    badge-bg: DevicesState.localsend-enabled ? Theme.green-tint : Theme.chip-bg;
-                }
 
-                if !DevicesState.shelf-available: SurfaceCard {
-                    HorizontalLayout {
-                        padding: 16px;
-                        Text {
-                            text: "LocalSend requires the agent built with `--features shelf`.";
-                            color: Theme.ink-2;
-                            font-family: Theme.font-sans;
-                            font-size: 12.5px;
-                        }
-                    }
-                }
-
-                if DevicesState.shelf-available: SurfaceCard {
-                    VerticalLayout {
-                        // Enable toggle
-                        HorizontalLayout {
-                            padding: 16px;
-                            alignment: space-between;
-                            VerticalLayout {
-                                spacing: 2px;
-                                horizontal-stretch: 1;
-                                Text {
-                                    text: "Enable LocalSend";
-                                    color: Theme.ink;
-                                    font-family: Theme.font-sans;
-                                    font-size: 13.5px;
-                                    font-weight: 500;
-                                }
-                                Text {
-                                    text: "Announces this PC on local Wi-Fi so any LocalSend app can send or receive files.";
-                                    color: Theme.ink-2;
-                                    font-family: Theme.font-sans;
-                                    font-size: 12px;
-                                }
-                            }
-                            ToggleSwitch {
-                                checked: DevicesState.localsend-enabled;
-                                y: (parent.height - self.height) / 2;
-                                toggled(on) => { DevicesState.set-localsend-enabled(on); }
-                            }
-                        }
-
-                        Hairline { }
-
-                        // PIN row
-                        HorizontalLayout {
-                            padding: 16px;
-                            spacing: 12px;
-                            alignment: space-between;
-                            VerticalLayout {
-                                spacing: 3px;
-                                horizontal-stretch: 1;
-                                alignment: center;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: start;
-                                    Text {
-                                        text: "Require PIN";
-                                        color: Theme.ink;
-                                        font-family: Theme.font-sans;
-                                        font-size: 13.5px;
-                                        font-weight: 500;
-                                        vertical-alignment: center;
-                                    }
-                                    StatusPill {
-                                        text: DevicesState.localsend-pin-set ? "PIN set" : "No PIN";
-                                        tone: DevicesState.localsend-pin-set ? "blue" : "neutral";
-                                        y: (parent.height - self.height) / 2;
-                                    }
-                                }
-                                Text {
-                                    text: "Ask unknown LocalSend senders for a PIN before accepting transfers.";
-                                    color: Theme.ink-2;
-                                    font-family: Theme.font-sans;
-                                    font-size: 12px;
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    DarkInput {
-                                        width: 150px;
-                                        text <=> DevicesState.localsend-pin-input;
-                                        placeholder: DevicesState.localsend-pin-set ? "New PIN…" : "Set PIN…";
-                                        password: true;
-                                        mono: true;
-                                        accepted(p) => { DevicesState.save-localsend-pin(p); }
-                                    }
-                                    PillButton {
-                                        label: "Save PIN";
-                                        variant: "default";
-                                        btn-height: 32px;
-                                        enabled: DevicesState.localsend-pin-input != "";
-                                        clicked => { DevicesState.save-localsend-pin(DevicesState.localsend-pin-input); }
-                                    }
-                                    if DevicesState.localsend-pin-set: PillButton {
-                                        label: "Clear";
-                                        variant: "danger";
-                                        btn-height: 32px;
-                                        clicked => { DevicesState.clear-localsend-pin(); }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Nearby LocalSend devices
-                        if DevicesState.localsend-enabled: VerticalLayout {
-                            Hairline { }
-                            VerticalLayout {
-                                padding: 16px;
-                                spacing: 10px;
-                                HorizontalLayout {
-                                    alignment: space-between;
-                                    Text {
-                                        text: "Nearby devices on Wi-Fi";
-                                        color: Theme.ink;
-                                        font-family: Theme.font-sans;
-                                        font-size: 13px;
-                                        font-weight: 500;
-                                        vertical-alignment: center;
-                                    }
-                                    PillButton {
-                                        label: "Scan now";
-                                        btn-height: 26px;
-                                        clicked => { DevicesState.scan-nearby(); }
-                                    }
-                                }
-                                if DevicesState.nearby-peers.length == 0: Text {
-                                    text: "No LocalSend peers detected right now. Open LocalSend on another device on the same Wi-Fi.";
-                                    color: Theme.ink-3;
-                                    font-family: Theme.font-sans;
-                                    font-size: 12px;
-                                }
-                                for peer in DevicesState.nearby-peers: Rectangle {
-                                    height: 42px;
-                                    border-radius: 10px;
-                                    background: Theme.card-surface-subtle;
-                                    border-width: 1px;
-                                    border-color: #ffffff0e;
-                                    HorizontalLayout {
-                                        padding-left: 12px;
-                                        padding-right: 12px;
-                                        alignment: space-between;
-                                        HorizontalLayout {
-                                            spacing: 9px;
-                                            Rectangle {
-                                                width: 7px;
-                                                height: 7px;
-                                                y: (parent.height - self.height) / 2;
-                                                border-radius: 3.5px;
-                                                background: peer.online ? Theme.green : Theme.ink-3;
-                                            }
-                                            Text {
-                                                text: peer.alias;
-                                                color: Theme.ink;
-                                                font-family: Theme.font-sans;
-                                                font-size: 12.5px;
-                                                font-weight: 500;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                wrap: word-wrap;
-                                                text: peer.detail;
-                                                color: Theme.ink-3;
-                                                font-family: Theme.font-sans;
-                                                font-size: 11.5px;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        if peer.trusted: StatusPill {
-                                            text: "Trusted";
-                                            tone: "green";
-                                            y: (parent.height - self.height) / 2;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Hairline { }
-
-                        // Trusted devices list
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
-
-                            Text {
-                                text: "Trusted devices";
-                                color: Theme.ink;
-                                font-family: Theme.font-sans;
-                                font-size: 13px;
-                                font-weight: 500;
-                            }
-
-                            if DevicesState.trusted-devices.length == 0: Text {
-                                text: "No trusted LocalSend devices yet. Tick \"Always trust this device\" when accepting a transfer.";
-                                color: Theme.ink-3;
-                                font-family: Theme.font-sans;
-                                font-size: 12px;
-                            }
-
-                            for dev in DevicesState.trusted-devices: Rectangle {
-                                height: 46px;
-                                border-radius: 10px;
-                                background: Theme.card-surface-subtle;
-                                border-width: 1px;
-                                border-color: #ffffff0e;
-                                HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 12px;
-                                    alignment: space-between;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        spacing: 2px;
-                                        Text {
-                                            text: dev.alias;
-                                            color: Theme.ink;
-                                            font-family: Theme.font-sans;
-                                            font-size: 13px;
-                                            font-weight: 500;
-                                        }
-                                        Text {
-                                            overflow: elide;
-                                            text: "Fingerprint " + dev.short-id;
-                                            color: Theme.ink-3;
-                                            font-family: Theme.font-mono;
-                                            font-size: 11px;
-                                        }
-                                    }
-                                    PillButton {
-                                        label: "Remove";
-                                        variant: "danger";
-                                        btn-height: 26px;
-                                        y: (parent.height - self.height) / 2;
-                                        clicked => { DevicesState.remove-trusted(dev.id); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

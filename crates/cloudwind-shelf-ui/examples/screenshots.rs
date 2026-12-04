@@ -326,9 +326,9 @@ fn main() -> anyhow::Result<()> {
     };
     let long_name = "Living Room Samsung Galaxy S24 Ultra (Work Profile)";
     let long_error = SendState::Failed(
-        "connection refused by 192.168.1.42:53317 (os error 10061) while uploading \
+        "connection refused by 192.168.1.42:47615 (os error 10061) while uploading \
          IMG_20261204_181502_HDR_final_edit.jpg after 3 retries; the device may have \
-         left the network or LocalSend was closed"
+         left the network"
             .into(),
     );
     ctrl.set_mode(ShelfMode::Drag);

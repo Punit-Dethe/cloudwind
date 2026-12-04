@@ -79,7 +79,7 @@ States: `Disarmed` → `Watching` ↔ `Leaving { left_at }` → `CloseRequested`
   - Search or text input focused (`keyboard_active`)
   - Context menu or overlay open (`category_menu_open`, `adding_category`, `show_about`)
   - Drag active in or out (`UiShelfMode::Drag`, `controller.is_dragging()`, `drop_pending`, `drag_position.is_some()`)
-  - LocalSend transfer active or awaiting PIN/dismissal (`send_status.active`)
+  - Quick Send active or awaiting dismissal (`send_status.active`)
 
 ### UI handle contract
 

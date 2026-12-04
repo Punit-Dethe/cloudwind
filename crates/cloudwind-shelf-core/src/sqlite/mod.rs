@@ -170,6 +170,7 @@ fn row_to_item_at(r: &Row<'_>, o: usize) -> rusqlite::Result<Item> {
         "hex" => Payload::Hex(text.unwrap_or_default()),
         _ => return Err(bad_column(o + 3, "payload type")),
     };
+    let origin_device: String = r.get(o + 10)?;
     let app_name: Option<String> = r.get(o + 11)?;
     let link_present: bool = r.get(o + 18)?;
     Ok(Item {
@@ -178,7 +179,11 @@ fn row_to_item_at(r: &Row<'_>, o: usize) -> rusqlite::Result<Item> {
         lane: lane_from_str(&lane).ok_or_else(|| bad_column(o + 2, "lane"))?,
         payload,
         origin: Origin {
-            device: r.get(o + 10)?,
+            device: if origin_device == "localsend" {
+                "LAN".into()
+            } else {
+                origin_device
+            },
             app: app_name
                 .map(|name| -> rusqlite::Result<SourceApp> {
                     Ok(SourceApp {

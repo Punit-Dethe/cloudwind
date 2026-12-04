@@ -222,8 +222,7 @@ The agent now runs the real Slint shelf when it is built with `--features shelf`
   (`SlintShelfUi::{show, hide, toggle, enter_drag_mode}`).
 - The shelf window is created on first use. Before its first show it gets `apply_shelf_window_style` (blur backdrop,
   no-activate tool window), its native OLE drop target, and its `ShelfController`. Every reveal places it at the top
-  center of the monitor under the cursor (SHELF_PLAN open question 4: cursor monitor) and calls `scan_now()` when
-  LocalSend is on. Later shows and hides use `SetWindowPos(SWP_NOACTIVATE)`.
+  center of the monitor under the cursor (SHELF_PLAN open question 4: cursor monitor). Later shows and hides use `SetWindowPos(SWP_NOACTIVATE)`.
 - Hiding releases the card model and thumbnail cache (`ShelfController::suspend`) and calls `runtime::trim_memory()`.
 - Tray **Quit** calls `slint::quit_event_loop`; `daemon()` then drops the desktop shelf, requests shutdown and joins
   the workers as before. The no-shelf build keeps the old `GetMessageW` loop.
@@ -240,7 +239,7 @@ About screen before closing the shelf.
 
 ### Live verification (2026-12-04)
 
-Release `cloudwind.exe run --bind 127.0.0.1` with a throwaway config and state dir, LocalSend off, 50 seeded History
+Release `cloudwind.exe run --bind 127.0.0.1` with a throwaway config and state dir, 50 seeded History
 cards and a **Work** category. The test hotkey was Ctrl+Alt+Shift+V because an installed Cloudwind already held
 Ctrl+Shift+V. Display: one 1920×1080 monitor at 96 DPI. A WinForms text box stood in for Notepad. A STA harness drove
 `SendInput` and checked `GetForegroundWindow`, `IsWindowVisible` and OLE data. **33/33 checks passed:**
@@ -284,16 +283,15 @@ thumbnails (TESTING.md).
 | `cloudwind.exe` | 4,378,624 | 18,425,344 | +14.0 MB |
 | `cloudwind-app.exe` | 3,936,256 | 17,986,048 | +14.0 MB |
 
-Slint (winit + software renderer + text stack), the SQLite store, thumbnails, link previews and LocalSend now ship in
+Slint (winit + software renderer + text stack), the SQLite store, thumbnails, and link previews now ship in
 the shelf build. FemtoVG is no longer compiled into the agent: it is a default feature of `cloudwind-shelf-ui` that the
 agent turns off.
 
 ### Not verified live
 
 - Display scaling other than 100% and multi-monitor placement (only one 96-DPI display was available).
-- Auto-reveal on a Quick Send arrival, and the idle hide after it. This needs a LocalSend transfer; LocalSend stayed off
-  so that no firewall prompt would appear.
-- Quick Send drops and sends, PIN entry and cancel against a real LocalSend peer.
+- Auto-reveal on a Quick Send arrival, and the idle hide after it.
+- Quick Send drops, sends, and cancellation with a paired phone.
 - Real Explorer, browser, WhatsApp and Telegram drag sources and targets (the harness used a WinForms source and
   target).
 - `cloudwind-app.exe` (desktop launcher) as such. It runs the same `daemon()` path as `cloudwind run` but binds
@@ -332,7 +330,7 @@ of the notch for its keep-open bounds.
 ### Windows 11 measurements
 
 The release builds used the same disposable configuration, loopback ports, and SQLite shelf
-with 33 images (256 × 256 thumbnails) and 17 text items. LocalSend, link previews and clipboard
+with 33 images (256 × 256 thumbnails) and 17 text items. Link previews and clipboard
 capture were off. The desktop fixture ran on one 1920 × 1080 monitor at 100%.
 `GetProcessMemoryInfo` supplied private working set. The hidden sample was taken 2 s after
 close and working-set trim.

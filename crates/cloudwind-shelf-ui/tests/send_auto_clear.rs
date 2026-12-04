@@ -83,7 +83,7 @@ fn success_clears_itself_and_errors_stay_until_dismissed() {
     // 2. A send that fails: sticky until dismissed.
     ctrl.track_send(
         "Pixel 8".into(),
-        Err(ShelfError::Unsupported("LocalSend is unavailable".into())),
+        Err(ShelfError::Unsupported("Sending is unavailable".into())),
     );
     let status = ctrl.window().get_send_status();
     assert!(status.active && status.is_error);

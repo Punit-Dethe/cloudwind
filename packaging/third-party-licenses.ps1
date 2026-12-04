@@ -4,7 +4,7 @@
 #   .\packaging\third-party-licenses.ps1 [-Output <path>]
 #
 # Covers every crate the workspace compiles for x86_64-pc-windows-msvc with the agent's `shelf`
-# feature on (agent, Shelf UI, LocalSend), so it is a superset of what any single release build
+# feature on (agent and Shelf UI), so it is a superset of what any single release build
 # contains. Only the permissive licenses accepted in packaging/about.toml pass; anything else
 # fails the run. cargo-about cannot read Slint's own license file (LicenseRef-*.md), so the Slint
 # Royalty-free License 2.0 section is appended here from packaging/licenses/ (the "has no license

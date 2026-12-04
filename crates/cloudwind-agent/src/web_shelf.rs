@@ -317,7 +317,7 @@ pub(crate) fn handle(
                     let can_send = d.can_send();
                     json!({
                         "id": d.id.0, "alias": d.alias, "device_type": d.device_type,
-                        "online": d.online, "can_send": can_send, "trusted": d.trusted,
+                        "online": d.online, "can_send": can_send,
                     })
                 })
                 .collect();

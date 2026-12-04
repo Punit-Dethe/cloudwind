@@ -6,7 +6,7 @@ Cloudwind pairs your Android phone and Windows PC once over your local network (
 
 - **Drop into a pure-black top-edge Shelf** on Windows for clipboard history, favorites, Quick Send arrivals, and organized categories.
 - **Sync shared categories two ways** between PC and phone over home Wi-Fi — add a clip on your phone and it appears on your PC Shelf; organize on your PC and it appears on your phone.
-- **Send files, text, and links both ways at LocalSend speeds** (plus built-in optional LocalSend compatibility to exchange files with other nearby devices).
+- **Send files, text, and links both ways at LocalSend speeds**.
 - **Optionally back up your phone's photos, videos, and files** straight to your PC on Wi-Fi, with your own encrypted Cloudflare inbox as an away-from-home waiting room.
 
 ---
@@ -38,15 +38,9 @@ Launched on demand from the system tray — stays at **0 MB** when closed so the
 </p>
 
 <details>
-  <summary>More Desktop views — Item Inspector, Send, Devices &amp; QR Pairing, and Settings</summary>
+  <summary>More Desktop views — Item Inspector and Settings</summary>
   <p>
     <img src="docs/screenshots/desktop/library-detail-image.png" width="796" alt="Desktop Library detail inspector showing image preview, metadata, Open, Show in folder, Send to, and Copy to clipboard">
-  </p>
-  <p>
-    <img src="docs/screenshots/desktop/01_send.png" width="796" alt="Desktop Send page: incoming LocalSend request banner, paired phone and LocalSend targets, drag-and-drop zone, outgoing queue, and received temporary/saved files">
-  </p>
-  <p>
-    <img src="docs/screenshots/desktop/03_devices.png" width="796" alt="Desktop Devices page: PC device name, compact LAN QR pairing code, and LocalSend settings and trusted devices">
   </p>
   <p>
     <img src="docs/screenshots/desktop/05_settings_viewport.png" width="796" alt="Desktop Settings page: Shelf hotkey, drag hot zone, hover-open delay, clipboard capture, retention limits, and Pure Black / Dark / System theme">
@@ -69,7 +63,7 @@ Launched on demand from the system tray — stays at **0 MB** when closed so the
 Cloudwind started as a phone-to-PC photo backup tool and is now evolving into a **clipboard-first shelf with fast two-way phone ↔ PC transfer**, with full phone backup as an optional add-on (see [`docs/DIRECTION.md`](docs/DIRECTION.md) for the full design decisions):
 
 1. **Clipboard and Shelf first.** The top-edge Shelf (History, Quick Send, Favorites, and custom categories) and the on-demand native desktop Library are the heart of Cloudwind.
-2. **LocalSend-fast two-way transfer over LAN.** Pair once with a compact QR code (no cloud required) and name each device. Transfers between paired devices are accepted automatically over pinned keep-alive TLS at LocalSend-beating speeds, and optional LocalSend protocol support lets you share with any nearby LocalSend device too.
+2. **LocalSend-fast two-way transfer over LAN.** Pair once with a compact QR code (no cloud required) and name each device. Transfers between paired devices are accepted automatically over pinned keep-alive TLS at LocalSend-beating speeds.
 3. **Shared categories by default, private when you want.** Shelf categories mirror two ways between PC and phone over home Wi-Fi with the PC as the single source of truth. Mark any category **private** to keep it strictly on the PC. Raw PC clipboard **History** is never synced.
 4. **The cloud is for backup only.** Clipboard items, Shelf categories, shared-category sync, Quick Send, and PC ↔ phone sends are **100% LAN-only** — they never touch a cloud server. If the PC is unreachable on Wi-Fi, they queue or show a clear message instead of falling back to the cloud.
 5. **Simple, privacy-respecting phone input — no IME, no clipboard snooping, no FCM.** Cloudwind will never ship an Android keyboard or read your phone's clipboard in the background. Items enter from the Android **Share sheet** with two direct actions: **Quick Send to PC** and **Add to category**. For background PC → phone delivery while the app is closed, turn on the opt-in **Instant receive** toggle (a lightweight `connectedDevice` foreground service holding a single LAN connection, off by default, with a 15-minute fallback check and zero cloud push).
@@ -87,14 +81,13 @@ The Shelf is a pure-black panel anchored to the top of your monitor that holds i
 - **Opening the Shelf:**
   - **Top-center hover:** Rest the pointer at the top center of any monitor (default `220 ms`) to drop the Shelf down; move away and it tucks back automatically. Fast passes, maximized browser tabs, Aero Snap drags, fullscreen games/videos, and the lock screen are ignored.
   - **Global hotkey:** Press `Ctrl+Shift+V` (customizable in Settings). Never steals focus from the app you are typing in.
-  - **Drag Mode:** Drag a file, image, text, or link from any app to the top center of the screen to open Drag Mode — drop onto a category tile to save permanently, or onto the **Quick Send** square to send straight to your phone or a nearby LocalSend device.
+  - **Drag Mode:** Drag a file, image, text, or link from any app to the top center of the screen to open Drag Mode — drop onto a category tile to save permanently, or onto the **Quick Send** square to send straight to your phone.
   - **Auto-reveal on arrival:** Slides in briefly when a Quick Send arrives from your phone (toggleable).
   - **Drag cards to file:** Drag any existing card directly onto a category or star pill to organize it.
 - **Retention:**
   - **Quick Send:** Follows **Keep Temporary Files** (`1h` to `7d`, default `24h`). Click **Save** to keep permanently.
   - **Clipboard history (opt-in):** Keeps the last **500 items or 15 days** (configurable); favorites are kept.
   - **Categories:** Stay until you delete them. Shared with your paired phone by default; mark any category **private** to keep it PC-only.
-- **LocalSend send & receive (opt-in):** Off by default. Enable **Receive with LocalSend** in **Devices** to appear as your PC's name in any [LocalSend](https://localsend.org) app on Wi-Fi, with optional PIN protection and per-device **Always trust** approval.
 - **Privacy — clipboard capture:** **Off by default** and strictly local to your PC (never synced or uploaded). When enabled, Cloudwind respects Windows private/exclusion clipboard formats, ignores common password managers (1Password, Bitwarden, KeePass, KeePassXC, LastPass, and others), ignores its own **Copy** actions, and never logs clipboard text. Press `Ctrl+Shift+Alt+P` to pause/resume capture at any time.
 - **Privacy — link previews:** **Off by default.** When enabled, fetches page titles and `og:image` thumbnails with no cookies, a generic User-Agent, strict size/redirect/timeout caps, and DNS-checked blocking of localhost and private/link-local addresses.
 
@@ -105,8 +98,8 @@ The Shelf is a pure-black panel anchored to the top of your monitor that holds i
 Click the tray icon (or choose **Open Cloudwind** / **Send…**) to launch the on-demand native Slint desktop app (falls back to the local browser dashboard at `http://127.0.0.1:47616` if `cloudwind-desktop.exe` is not present):
 
 - **Library:** Full-window search, type filters (Text, Code, Links, Images, Files, Colors), shared & private categories, drag-to-category, and a right-hand detail inspector (**Open**, **Show in folder**, **Send to…**, **Copy to clipboard**).
-- **Send:** Drag-and-drop or **Paste & send** to your paired phone or nearby LocalSend devices, monitor outgoing progress, handle incoming LocalSend requests, and **Save** / **Open** / **Delete** received files.
-- **Devices:** Rename this PC, view the compact LAN pairing QR code, manage per-phone pairing records (rename or revoke access), and configure LocalSend trust and PIN settings.
+- **Send:** Drag-and-drop or **Paste & send** to your paired phone, monitor outgoing progress, and **Save** / **Open** / **Delete** received files.
+- **Devices:** Rename this PC, view the compact LAN pairing QR code, and manage per-phone pairing records (rename or revoke access).
 - **Settings:** Configure Shelf triggers, clipboard capture & retention, theme (**Pure Black**, **Dark**, **System**), folders, autostart, and optional phone backup.
 
 ### Shared categories & two-way Android app
@@ -240,10 +233,10 @@ Cloudwind is an active, working build on Windows and Android.
 
 - **Done:**
   - Pure-black Windows top-edge **Shelf** (`--features shelf`): hover-open at top center, global hotkey (`Ctrl+Shift+V`), Drag Mode with category tiles & Quick Send square, drag cards out into any app or onto category pills, opt-in clipboard capture, opt-in link previews, and thumbnails.
-  - On-demand native **Desktop app** (`cloudwind-desktop.exe` in Slint): **Library** (grid, search, type filters, detail inspector, drag-to-category, private categories), **Send**, **Devices** (compact LAN v2 QR pairing, per-phone tokens, rename & revoke, LocalSend trust & PIN), and **Settings**.
+  - On-demand native **Desktop app** (`cloudwind-desktop.exe` in Slint): **Library** (grid, search, type filters, detail inspector, drag-to-category, private categories), **Send**, **Devices** (compact LAN v2 QR pairing, per-phone tokens, rename & revoke), and **Settings**.
   - **Shared-category two-way LAN sync** between PC Shelf and Android app (PC source of truth, private categories stay PC-only).
   - **Clipboard-first Android app** (OLED dark mode): Home, All Clips grid, Clip Detail, Android Share sheet (**Quick Send to PC** & **Add to category**), **From your PC** feed, and opt-in **Instant receive** (`connectedDevice` foreground service over LAN, no FCM).
-  - **LocalSend-level LAN transfer speed** (keep-alive `rustls` server + `LanHttp` client, on-the-fly hashing, batched planning) plus built-in opt-in **LocalSend** receiver and sender.
+  - **LocalSend-level LAN transfer speed** (keep-alive `rustls` server + `LanHttp` client, on-the-fly hashing, batched planning).
   - **Event-driven low-footprint agent** (~3 MiB idle RAM, ~11–40 idle wakeups/s).
   - **Optional Phone Backup add-on:** encrypted cloud inbox + direct Wi-Fi sync, resumable large-file transfers, Media & Files backup with nested subfolder preservation, Start Delay, edit detection, persistent History cache, and trash-safe **Free up space**.
 - **Tested:**
@@ -296,7 +289,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | `crates/cloudwind-platform` | Native Windows Shelf bindings: no-focus notch window, OLE drag-and-drop, hot zone, hover trigger, hotkeys, clipboard listener, and shell thumbnails. |
 | `crates/cloudwind-shelf-ui` | The top-edge Shelf window (Slint). |
 | `crates/cloudwind-desktop` | On-demand native desktop app (Slint): Library, Send, Devices, and Settings. |
-| `crates/cloudwind-localsend` | LocalSend-compatible LAN receiver and sender. |
 | `worker/` | Optional Cloudflare Worker (R2 inbox + D1 status DB) for away-from-home phone backup. |
 | `android/core` | Plain Kotlin: crypto, file format, keep-alive `LanHttp`, shelf sync, outbox, and cloud clients. |
 | `android/app` | Clipboard-first Android app (Jetpack Compose, WorkManager, and optional Backup add-on). |

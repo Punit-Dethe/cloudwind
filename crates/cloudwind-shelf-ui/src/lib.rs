@@ -160,7 +160,6 @@ impl ControllerState {
 
     fn sync_devices(&mut self, window: &ShelfWindow) {
         let devices = self.api.devices();
-        window.set_localsend_enabled(self.api.settings().localsend_enabled);
         let has_sendable = devices.iter().any(|d| d.can_send());
         let (chips, resolved, alias) = build_device_chips(&devices, self.selected_device.as_ref());
         let awaits_checkin = devices.iter().any(|d| {
@@ -224,14 +223,7 @@ impl ControllerState {
             }
             st.sync_devices(window);
             let Some(dev_id) = st.selected_device.clone() else {
-                st.show_toast(
-                    window,
-                    if window.get_localsend_enabled() {
-                        "No device available"
-                    } else {
-                        "Turn on LocalSend in Shelf settings"
-                    },
-                );
+                st.show_toast(window, "Pair your phone to send");
                 return;
             };
             let alias = window.get_selected_device_alias().to_string();
@@ -1223,25 +1215,6 @@ impl ShelfController {
                             if let Err(err) = s.api.cancel_send(&transfer.handle) {
                                 s.show_toast(&w, err.to_string());
                             }
-                        }
-                    }
-                }
-            });
-        }
-        {
-            let st = Rc::clone(state);
-            let weak = window.as_weak();
-            window.on_submit_pin(move |pin| {
-                if let Some(w) = weak.upgrade() {
-                    let s = st.borrow();
-                    if let Some(transfer) = &s.active_transfer {
-                        match s.api.provide_pin(&transfer.handle, pin.to_string()) {
-                            Ok(()) => {
-                                let mut status = w.get_send_status();
-                                status.needs_pin = false;
-                                w.set_send_status(status);
-                            }
-                            Err(err) => s.show_toast(&w, err.to_string()),
                         }
                     }
                 }

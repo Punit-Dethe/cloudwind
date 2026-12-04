@@ -1,6 +1,5 @@
-//! Throughput benchmark for the direct (LAN) receiver with a Rust client (rustls via ureq, like the
-//! LocalSend sender in `cloudwind-localsend/examples/bench.rs`), so both PC servers are measured with
-//! the same client stack. Used for docs/LAN_SPEED.md.
+//! Throughput benchmark for the direct (LAN) receiver with a Rust client (rustls via ureq).
+//! Used for docs/LAN_SPEED.md.
 //!
 //! ```text
 //! cargo run --release -p cloudwind-agent --example lan_bench -- <cloudwind.exe> <folder> [--ip 127.0.0.1] [--parallel 1]

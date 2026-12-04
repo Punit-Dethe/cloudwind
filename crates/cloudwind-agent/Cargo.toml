@@ -20,13 +20,12 @@ path = "src/bin/cloudwind-app.rs"
 [features]
 default = []
 # Shelf backend and Windows desktop UI (docs/SHELF_PLAN.md).
-shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "cloudwind-shelf-core/thumbnails", "cloudwind-shelf-core/linkmeta", "dep:cloudwind-platform", "dep:cloudwind-localsend", "dep:cloudwind-shelf-ui", "dep:rand"]
+shelf = ["dep:cloudwind-shelf-core", "cloudwind-shelf-core/sqlite", "cloudwind-shelf-core/thumbnails", "cloudwind-shelf-core/linkmeta", "dep:cloudwind-platform", "dep:cloudwind-shelf-ui", "dep:rand"]
 
 [dependencies]
 cloudwind-core = { path = "../cloudwind-core" }
 cloudwind-shelf-core = { path = "../cloudwind-shelf-core", optional = true }
 cloudwind-platform = { path = "../cloudwind-platform", optional = true }
-cloudwind-localsend = { path = "../cloudwind-localsend", optional = true }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 ureq = { version = "2", features = ["native-certs", "json"] }
 serde = { version = "1", features = ["derive"] }

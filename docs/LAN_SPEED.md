@@ -32,15 +32,12 @@ real-world gap.
 |---|---|
 | `android/core/src/test/kotlin/dev/cloudwind/core/LanBench.kt` | The real `LanClient` (phone code, on the JVM) against the real agent binary: the old share flow (hash, plan, PUT per file), the new flow (one plan, 2 streams), and outbox downloads (`GET /lan/v1/outbox/{id}`). |
 | `crates/cloudwind-agent/examples/lan_bench.rs` | A Rust client (rustls 0.23 via ureq) PUTting files into an agent binary, 1 or 2 streams. |
-| `crates/cloudwind-localsend/examples/bench.rs` | This repo's LocalSend sender into its LocalSend receiver, 1 or 2 streams (the yardstick). |
 
-Re-run:
+Re-run the Cloudwind measurements below. The LocalSend figures are historical comparisons from the same machine.
 
 ```powershell
 cargo build --release -p cloudwind-agent --features shelf --example lan_bench
-cargo build --release -p cloudwind-localsend --example bench
 target\release\examples\lan_bench.exe target\release\cloudwind.exe <folder> [--ip 192.168.x.y] [--parallel 2]
-target\release\examples\bench.exe <folder> [--ip 192.168.x.y] [--parallel 2]
 # JVM (phone code); CLOUDWIND_BENCH_DATA has big/ mid/ small/ subfolders
 $env:CLOUDWIND_BENCH_BIN="...\cloudwind.exe"; $env:CLOUDWIND_BENCH_DATA="..."; $env:CLOUDWIND_BENCH_OUT="bench.txt"
 cd android; .\gradlew :core:cleanTest :core:test --tests dev.cloudwind.core.LanBench
@@ -56,8 +53,8 @@ The LocalSend receiver limits a sender to 300 requests a minute, so its small-fi
 | 2 | PC: tiny_http 0.12 + rustls 0.20 | 10–25 ms per PUT on a kept-alive connection; 1.7 ms per small GET; responses written in pieces. | `lan_http.rs`: per-connection thread on rustls 0.23 (the workspace's TLS stack), keep-alive, `TCP_NODELAY`, single-write responses, 256 KiB body reads. |
 | 3 | PC: re-hash after receive | One full extra read of every file (1 GiB ≈ 0.6 s). | Hash while receiving. A resumed upload hashes only the prefix already on disk. |
 | 4 | PC: `trim_memory()` after every file | Emptied the working set between back-to-back files, so the next request faulted it back in (several ms each). | Trim once, 3 s after the last transfer. |
-| 5 | PC: Shelf index (SQLite, rollback journal, `synchronous=FULL`) | ~4 ms per received file (several fsyncs). LocalSend receives pay it too. | WAL + `synchronous=NORMAL`: 0.2–0.7 ms. |
-| 6 | PC: `drops.json` overwrite + temp delete | 0.6 ms normally, up to 20 ms when files arrive back to back. LocalSend receives pay it too. | Atomic rename; the old overwrite stays as a fallback. |
+| 5 | PC: Shelf index (SQLite, rollback journal, `synchronous=FULL`) | ~4 ms per received file (several fsyncs). | WAL + `synchronous=NORMAL`: 0.2–0.7 ms. |
+| 6 | PC: `drops.json` overwrite + temp delete | 0.6 ms normally, up to 20 ms when files arrive back to back. | Atomic rename; the old overwrite stays as a fallback. |
 | 7 | Phone share flow | Each file read 3× (stage copy, hash, upload); one plan round trip per file; strictly sequential. | Hash while staging (stored in the queue), one plan per batch, 2 parallel uploads. |
 
 Things that were **not** bottlenecks:
@@ -69,7 +66,7 @@ Things that were **not** bottlenecks:
 - **Scheduling of user sends.** The share sheet sends immediately in the sheet's own coroutine. WorkManager
   (expedited, network constraint) only picks up leftovers and hand-offs. Backups wait out the 60 s new-photo
   grace period on purpose ("Back Up Now" skips it). The foreground-service budget only limits multi-hour
-  backlogs. Backups never go through LocalSend.
+  backlogs. Backups keep their existing transfer path.
 
 ## Results
 

@@ -149,18 +149,13 @@ pub fn build_device_chips(
             DeviceChipData {
                 id: d.id.0.as_str().into(),
                 alias: d.alias.as_str().into(),
-                model: d.model.as_deref().unwrap_or("").into(),
                 device_type: match d.device_type {
                     DeviceType::Mobile => "mobile",
                     DeviceType::Desktop => "desktop",
-                    DeviceType::Web => "web",
-                    DeviceType::Headless => "headless",
-                    DeviceType::Server => "server",
                 }
                 .into(),
                 online: d.online,
                 sendable: d.can_send(),
-                trusted: d.trusted,
                 selected: is_selected,
             }
         })
@@ -182,7 +177,7 @@ pub const SEND_SUCCESS_LINGER: std::time::Duration = std::time::Duration::from_m
 /// What the UI does with a send status in a given state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendStatusLifetime {
-    /// Still working (or waiting for the receiver, a PIN or the phone): keep showing progress.
+    /// Still working or waiting for the phone: keep showing progress.
     InProgress,
     /// Finished without needing attention: show briefly, then clear automatically.
     AutoClear,
@@ -193,14 +188,10 @@ pub enum SendStatusLifetime {
 pub fn send_status_lifetime(state: &SendState) -> SendStatusLifetime {
     match state {
         SendState::Done | SendState::Cancelled => SendStatusLifetime::AutoClear,
-        SendState::Rejected | SendState::Expired | SendState::Failed(_) => {
-            SendStatusLifetime::Sticky
+        SendState::Expired | SendState::Failed(_) => SendStatusLifetime::Sticky,
+        SendState::Queued | SendState::Sending => {
+            SendStatusLifetime::InProgress
         }
-        SendState::Pending
-        | SendState::Queued
-        | SendState::AwaitingAccept
-        | SendState::NeedsPin
-        | SendState::Sending => SendStatusLifetime::InProgress,
     }
 }
 
@@ -216,14 +207,10 @@ fn with_alias(prefix: &str, alias: &str, bare: &str) -> String {
 /// One- or two-word state for the square Quick Send box.
 fn send_verb(state: &SendState) -> &'static str {
     match state {
-        SendState::Pending => "Connecting…",
         SendState::Queued => "Queued",
-        SendState::AwaitingAccept => "Waiting…",
-        SendState::NeedsPin => "Enter PIN",
         SendState::Sending => "Sending…",
         SendState::Done => "Sent",
         SendState::Cancelled => "Cancelled",
-        SendState::Rejected => "Declined",
         SendState::Expired | SendState::Failed(_) => "Couldn't send",
     }
 }
@@ -236,19 +223,15 @@ pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendSta
     let alias = elide_one_line(&full_alias, SEND_ALIAS_MAX_CHARS);
     let headline = |prefix: &str, a: &str, bare: &str| with_alias(prefix, a, bare);
     let (state_label, reason, is_error, is_done) = match &progress.state {
-        SendState::Pending => (headline("Connecting to", &alias, "Connecting") + "…", "", false, false),
         SendState::Queued => ("Waiting for phone…".to_owned(), "", false, false),
-        SendState::AwaitingAccept => (headline("Waiting for", &alias, "Waiting") + "…", "", false, false),
-        SendState::NeedsPin => (headline("Enter PIN for", &alias, "Enter receiver PIN"), "", false, false),
-        SendState::Sending => (headline("Sending to", &alias, "Sending") + "…", "", false, false),
-        SendState::Done => (headline("Sent to", &alias, "Sent"), "", false, true),
-        SendState::Cancelled => ("Send cancelled".to_owned(), "", false, false),
-        SendState::Rejected => (
-            headline("Declined by", &alias, "Declined"),
-            "The receiver declined the transfer",
-            true,
+        SendState::Sending => (
+            headline("Sending to", &alias, "Sending") + "…",
+            "",
+            false,
             false,
         ),
+        SendState::Done => (headline("Sent to", &alias, "Sent"), "", false, true),
+        SendState::Cancelled => ("Send cancelled".to_owned(), "", false, false),
         SendState::Expired => (
             headline("Couldn't send to", &alias, "Couldn't send"),
             "The transfer expired",
@@ -264,10 +247,7 @@ pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendSta
     };
     let reason = reason.trim();
     let full_text = if is_error {
-        let head = match &progress.state {
-            SendState::Rejected => with_alias("Declined by", &full_alias, "Declined"),
-            _ => with_alias("Couldn't send to", &full_alias, "Couldn't send"),
-        };
+        let head = with_alias("Couldn't send to", &full_alias, "Couldn't send");
         if reason.is_empty() {
             head
         } else {
@@ -292,7 +272,6 @@ pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendSta
         is_error,
         is_done,
         finished: progress.state.is_finished(),
-        needs_pin: progress.state == SendState::NeedsPin,
         queued: progress.state == SendState::Queued,
     }
 }
@@ -309,7 +288,6 @@ pub fn empty_send_status() -> SendStatusData {
         is_error: false,
         is_done: false,
         finished: false,
-        needs_pin: false,
         queued: false,
     }
 }
@@ -717,15 +695,8 @@ mod send_status_tests {
         assert_eq!(send_status_lifetime(&SendState::Done), AutoClear);
         assert_eq!(send_status_lifetime(&SendState::Cancelled), AutoClear);
         assert_eq!(send_status_lifetime(&SendState::Failed("x".into())), Sticky);
-        assert_eq!(send_status_lifetime(&SendState::Rejected), Sticky);
         assert_eq!(send_status_lifetime(&SendState::Expired), Sticky);
-        for s in [
-            SendState::Pending,
-            SendState::Queued,
-            SendState::AwaitingAccept,
-            SendState::NeedsPin,
-            SendState::Sending,
-        ] {
+        for s in [SendState::Queued, SendState::Sending] {
             assert_eq!(send_status_lifetime(&s), InProgress);
         }
         assert!(SEND_SUCCESS_LINGER >= std::time::Duration::from_millis(1500));

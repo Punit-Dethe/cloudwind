@@ -4,7 +4,6 @@ import {
     SectionHeader,
     SurfaceCard,
     Hairline,
-    ToggleSwitch,
     PillButton,
     StatusPill,
     DarkInput,
@@ -17,26 +16,18 @@ export struct SendTarget {
     name: string,
     subtitle: string,
     online: bool,
-    is-phone: bool,
-    trusted: bool,
     can-send: bool,
 }
 
 export struct OutgoingItemView {
     id: string,
-    // "outbox" | "localsend"
-    channel: string,
     kind-label: string,
     title: string,
     target-name: string,
     size-text: string,
     status-text: string,
-    // "queued" | "sending" | "awaiting" | "needs_pin" | "done" | "error"
-    status-tone: string,
+    sending: bool,
     progress: float,
-    can-cancel: bool,
-    needs-pin: bool,
-    finished: bool,
 }
 
 export struct ReceivedItemView {
@@ -50,30 +41,18 @@ export struct ReceivedItemView {
     age-text: string,
 }
 
-export struct IncomingPromptView {
-    id: int,
-    alias: string,
-    summary: string,
-    files-detail: string,
-    can-always-trust: bool,
-}
-
 export global SendState {
     in-out property <[SendTarget]> targets: [];
     in-out property <string> selected-target-id: "";
     in-out property <string> selected-target-name: "";
     in-out property <string> selected-target-hint: "";
     in-out property <bool> has-selected-target: false;
-    in-out property <bool> localsend-enabled: false;
     in-out property <bool> phone-paired: false;
     in-out property <bool> drag-active: false;
     in-out property <string> drag-label: "";
 
     in-out property <string> compose-text: "";
-    in-out property <string> pin-input: "";
 
-    in-out property <[IncomingPromptView]> incoming-prompts: [];
-    in-out property <bool> prompt-always-trust: false;
 
     in-out property <[OutgoingItemView]> outgoing: [];
     in-out property <[ReceivedItemView]> received: [];
@@ -89,16 +68,11 @@ export global SendState {
     callback choose-files();
     callback paste-and-send();
     callback send-compose(string);
-    callback scan-nearby();
     callback refresh();
     callback open-devices();
 
-    callback cancel-outgoing(string, string);
-    callback dismiss-outgoing(string);
-    callback submit-pin(string, string);
+    callback cancel-outgoing(string);
 
-    callback accept-prompt(int, bool);
-    callback reject-prompt(int);
 
     callback set-received-filter(string);
     callback save-drop(string);
@@ -133,8 +107,7 @@ component DeviceChip inherits Rectangle {
             y: (parent.height - self.height) / 2;
             border-radius: 4px;
             background: root.target.online ? Theme.green
-                : root.target.is-phone ? Theme.orange
-                : Theme.ink-3;
+                : Theme.orange;
         }
 
         VerticalLayout {
@@ -194,7 +167,7 @@ export component SendPage inherits Rectangle {
                     }
                     Text {
                         wrap: word-wrap;
-                        text: "Fast two-way transfer between this PC, your phone, and nearby LocalSend devices";
+                        text: "Fast two-way transfer between this PC and your phone";
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
                         font-size: 12.5px;
@@ -203,10 +176,6 @@ export component SendPage inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
-                    if SendState.localsend-enabled: PillButton {
-                        label: "Scan nearby";
-                        clicked => { SendState.scan-nearby(); }
-                    }
                     PillButton {
                         label: "Refresh";
                         clicked => { SendState.refresh(); }
@@ -217,98 +186,6 @@ export component SendPage inherits Rectangle {
             if SendState.feedback != "": FeedbackBar {
                 message: SendState.feedback;
                 is-error: SendState.feedback-error;
-            }
-
-            // Incoming LocalSend approval banners
-            for prompt in SendState.incoming-prompts: Rectangle {
-                background: #0a84ff16;
-                border-radius: 14px;
-                border-width: 1px;
-                border-color: #0a84ff55;
-
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 12px;
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                StatusPill {
-                                    text: "Incoming LocalSend";
-                                    tone: "blue";
-                                    show-dot: true;
-                                    y: (parent.height - self.height) / 2;
-                                }
-                                Text {
-                                    overflow: elide;
-                                    text: prompt.alias;
-                                    color: Theme.ink;
-                                    font-family: Theme.font-sans;
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            Text {
-                                wrap: word-wrap;
-                                text: prompt.summary;
-                                color: Theme.ink-2;
-                                font-family: Theme.font-sans;
-                                font-size: 12.5px;
-                            }
-                            if prompt.files-detail != "": Text {
-                                text: prompt.files-detail;
-                                color: Theme.ink-3;
-                                font-family: Theme.font-mono;
-                                font-size: 11.5px;
-                                overflow: elide;
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        if prompt.can-always-trust: HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            ToggleSwitch {
-                                checked <=> SendState.prompt-always-trust;
-                                y: (parent.height - self.height) / 2;
-                            }
-                            Text {
-                                text: "Always trust this device";
-                                color: Theme.ink-2;
-                                font-family: Theme.font-sans;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                        }
-                        if !prompt.can-always-trust: Text {
-                            text: "Unverified device — accept once only";
-                            color: Theme.ink-3;
-                            font-family: Theme.font-sans;
-                            font-size: 11.5px;
-                            vertical-alignment: center;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            PillButton {
-                                label: "Reject";
-                                variant: "danger";
-                                clicked => { SendState.reject-prompt(prompt.id); }
-                            }
-                            PillButton {
-                                label: "Accept";
-                                variant: "success";
-                                clicked => { SendState.accept-prompt(prompt.id, SendState.prompt-always-trust); }
-                            }
-                        }
-                    }
-                }
             }
 
             // Target device selector strip
@@ -350,8 +227,8 @@ export component SendPage inherits Rectangle {
                             Text {
                                 wrap: word-wrap;
                                 text: SendState.phone-paired
-                                    ? "Open Cloudwind on your phone once on home Wi-Fi, or turn on LocalSend in Devices."
-                                    : "Pair your Android phone or enable LocalSend in Devices to start sending.";
+                                    ? "Open Cloudwind on your phone on the same Wi-Fi."
+                                    : "Pair your Android phone in Devices to start sending.";
                                 color: Theme.ink-2;
                                 font-family: Theme.font-sans;
                                 font-size: 12px;
@@ -478,7 +355,7 @@ export component SendPage inherits Rectangle {
                 }
             }
 
-            // Outgoing Queue (Phone outbox + LocalSend transfers)
+            // Outgoing queue
             if SendState.outgoing.length > 0: VerticalLayout {
                 spacing: 10px;
                 SectionHeader {
@@ -504,7 +381,7 @@ export component SendPage inherits Rectangle {
 
                                         StatusPill {
                                             text: item.kind-label;
-                                            tone: item.channel == "localsend" ? "blue" : "neutral";
+                                            tone: "neutral";
                                             y: (parent.height - self.height) / 2;
                                         }
 
@@ -520,17 +397,10 @@ export component SendPage inherits Rectangle {
                                                 overflow: elide;
                                             }
                                             Text {
-                                                // Success is just "Sent to <device>"; errors wrap so the full reason stays readable.
-                                                text: item.status-tone == "done" || item.status-tone == "cancelled" ? item.status-text
-                                                    : item.target-name + " · " + item.size-text + " · " + item.status-text;
-                                                color: item.status-tone == "error" ? Theme.red
-                                                    : item.status-tone == "done" ? Theme.green
-                                                    : item.status-tone == "needs_pin" ? Theme.orange
-                                                    : Theme.ink-2;
+                                                text: item.target-name + " · " + item.size-text + " · " + item.status-text;
+                                                color: Theme.ink-2;
                                                 font-family: Theme.font-sans;
                                                 font-size: 11.5px;
-                                                wrap: item.status-tone == "error" ? word-wrap : no-wrap;
-                                                overflow: item.status-tone == "error" ? clip : elide;
                                             }
                                         }
                                     }
@@ -539,24 +409,18 @@ export component SendPage inherits Rectangle {
                                         alignment: center;
                                         HorizontalLayout {
                                             spacing: 8px;
-                                            if item.can-cancel: PillButton {
+                                            PillButton {
                                                 label: "Cancel";
                                                 variant: "danger";
                                                 btn-height: 26px;
-                                                clicked => { SendState.cancel-outgoing(item.channel, item.id); }
-                                            }
-                                            if item.finished && item.status-tone == "error" && item.channel == "localsend": PillButton {
-                                                label: "Dismiss";
-                                                variant: "ghost";
-                                                btn-height: 26px;
-                                                clicked => { SendState.dismiss-outgoing(item.id); }
+                                                clicked => { SendState.cancel-outgoing(item.id); }
                                             }
                                         }
                                     }
                                 }
 
                                 // Progress track when active
-                                if item.status-tone == "sending" || item.status-tone == "queued": Rectangle {
+                                Rectangle {
                                     height: 4px;
                                     border-radius: 2px;
                                     background: #ffffff12;
@@ -565,24 +429,7 @@ export component SendPage inherits Rectangle {
                                         width: parent.width * max(0.04, min(1.0, item.progress));
                                         height: 4px;
                                         border-radius: 2px;
-                                        background: item.status-tone == "sending" ? Theme.accent : Theme.orange;
-                                    }
-                                }
-
-                                // PIN prompt when LocalSend receiver requires a PIN
-                                if item.needs-pin: HorizontalLayout {
-                                    spacing: 8px;
-                                    DarkInput {
-                                        horizontal-stretch: 1;
-                                        text <=> SendState.pin-input;
-                                        placeholder: "Enter receiver PIN…";
-                                        password: true;
-                                        accepted(p) => { SendState.submit-pin(item.id, p); }
-                                    }
-                                    PillButton {
-                                        label: "Submit PIN";
-                                        variant: "primary";
-                                        clicked => { SendState.submit-pin(item.id, SendState.pin-input); }
+                                        background: item.sending ? Theme.accent : Theme.orange;
                                     }
                                 }
                             }
@@ -591,7 +438,7 @@ export component SendPage inherits Rectangle {
                 }
             }
 
-            // Received from phone / LocalSend
+            // Received files
             VerticalLayout {
                 spacing: 10px;
 
@@ -652,7 +499,7 @@ export component SendPage inherits Rectangle {
                         }
                         Text {
                             wrap: word-wrap;
-                            text: "Files shared from your phone (Quick Send or Save to PC) and LocalSend land here.";
+                            text: "Files shared from your phone with Quick Send or Save to PC appear here.";
                             color: Theme.ink-3;
                             font-family: Theme.font-sans;
                             font-size: 12px;

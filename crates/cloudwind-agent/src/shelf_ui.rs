@@ -427,7 +427,6 @@ impl DesktopWindow {
                 },
                 monitor_choice,
             )?;
-            self.api.scan_now();
         }
         if !was_shown {
             self.controller.resume();
@@ -766,11 +765,7 @@ impl DesktopWindow {
                     return;
                 }
                 let Some(device) = self.controller.selected_device() else {
-                    self.show_drop_error(if self.ui().get_localsend_enabled() {
-                        "No device available"
-                    } else {
-                        "Turn on LocalSend in Shelf settings"
-                    });
+                    self.show_drop_error("Pair your phone to send");
                     return;
                 };
                 DropAction::Send(device, self.ui().get_selected_device_alias().to_string())

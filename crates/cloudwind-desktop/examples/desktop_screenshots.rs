@@ -131,80 +131,29 @@ fn screenshots_dir() -> PathBuf {
 
 fn populate_send_fake(w: &MainWindow) {
     let s = w.global::<SendState>();
-    s.set_localsend_enabled(true);
     s.set_phone_paired(true);
-    s.set_targets(ModelRc::new(VecModel::from(vec![
-        SendTarget {
-            id: "cloudwind-phone".into(),
-            name: "Your phone".into(),
-            subtitle: "Cloudwind · Online".into(),
-            online: true,
-            is_phone: true,
-            trusted: true,
-            can_send: true,
-        },
-        SendTarget {
-            id: "peer-pixel9".into(),
-            name: "Pixel 9 Pro".into(),
-            subtitle: "LocalSend · Android".into(),
-            online: true,
-            is_phone: false,
-            trusted: true,
-            can_send: true,
-        },
-        SendTarget {
-            id: "peer-macbook".into(),
-            name: "Studio MacBook".into(),
-            subtitle: "LocalSend · macOS".into(),
-            online: false,
-            is_phone: false,
-            trusted: false,
-            can_send: false,
-        },
-    ])));
+    s.set_targets(ModelRc::new(VecModel::from(vec![SendTarget {
+        id: "cloudwind-phone".into(),
+        name: "Your phone".into(),
+        subtitle: "Cloudwind · Online".into(),
+        online: true,
+        can_send: true,
+    }])));
     s.set_selected_target_id("cloudwind-phone".into());
     s.set_selected_target_name("Your phone".into());
     s.set_selected_target_hint("Online on Wi-Fi".into());
     s.set_has_selected_target(true);
 
-    s.set_incoming_prompts(ModelRc::new(VecModel::from(vec![IncomingPromptView {
-        id: 1,
-        alias: "iPad Pro".into(),
-        summary: "Wants to send 2 files (18.4 MB)".into(),
-        files_detail: "wireframes-v4.fig, release-notes.pdf".into(),
-        can_always_trust: true,
+    s.set_outgoing(ModelRc::new(VecModel::from(vec![OutgoingItemView {
+        id: "out-1".into(),
+        kind_label: "FILE".into(),
+        title: "Q4-architecture-deck.pdf".into(),
+        target_name: "Your phone".into(),
+        size_text: "14.2 MB".into(),
+        status_text: "Downloading to phone · 64%".into(),
+        sending: true,
+        progress: 0.64,
     }])));
-
-    s.set_outgoing(ModelRc::new(VecModel::from(vec![
-        OutgoingItemView {
-            id: "out-1".into(),
-            channel: "outbox".into(),
-            kind_label: "FILE".into(),
-            title: "Q4-architecture-deck.pdf".into(),
-            target_name: "Your phone".into(),
-            size_text: "14.2 MB".into(),
-            status_text: "Downloading to phone · 64%".into(),
-            status_tone: "sending".into(),
-            progress: 0.64,
-            can_cancel: true,
-            needs_pin: false,
-            finished: false,
-        },
-        OutgoingItemView {
-            id: "ls-1".into(),
-            channel: "localsend".into(),
-            kind_label: "LOCALSEND".into(),
-            title: "demo-clip.mp4".into(),
-            target_name: "Pixel 9 Pro".into(),
-            size_text: "42.8 MB".into(),
-            status_text: "Receiver requires a PIN".into(),
-            status_tone: "needs_pin".into(),
-            progress: 0.0,
-            can_cancel: true,
-            needs_pin: true,
-            finished: false,
-        },
-    ])));
 
     s.set_quick_count(2);
     s.set_saved_count(2);
@@ -223,7 +172,7 @@ fn populate_send_fake(w: &MainWindow) {
             id: "drop-2".into(),
             name: "IMG_4821.jpg".into(),
             size_text: "4.6 MB".into(),
-            source_label: "LocalSend".into(),
+            source_label: "Direct Wi-Fi".into(),
             is_quick: true,
             expiry_text: "18h left".into(),
             age_text: "1 h ago".into(),
@@ -270,38 +219,6 @@ fn populate_devices_fake(w: &MainWindow) {
     d.set_pair_code(sample_code.into());
     d.set_pair_qr(render_qr_image(sample_code, 4));
     d.set_pair_error("".into());
-
-    d.set_shelf_available(true);
-    d.set_localsend_enabled(true);
-    d.set_localsend_pin_set(true);
-    d.set_nearby_peers(ModelRc::new(VecModel::from(vec![
-        NearbyPeerView {
-            id: "fp1".into(),
-            alias: "Pixel 9 Pro".into(),
-            detail: "mobile · Google Pixel 9 Pro".into(),
-            online: true,
-            trusted: true,
-        },
-        NearbyPeerView {
-            id: "fp2".into(),
-            alias: "iPad Pro".into(),
-            detail: "mobile · Apple iPadOS".into(),
-            online: true,
-            trusted: false,
-        },
-    ])));
-    d.set_trusted_devices(ModelRc::new(VecModel::from(vec![
-        TrustedPeerView {
-            id: "A1B2C3D4E5F60718293A".into(),
-            alias: "Pixel 9 Pro".into(),
-            short_id: "A1B2C3…18293A".into(),
-        },
-        TrustedPeerView {
-            id: "F0E1D2C3B4A596877869".into(),
-            alias: "Studio MacBook".into(),
-            short_id: "F0E1D2…877869".into(),
-        },
-    ])));
 }
 
 fn populate_settings_fake(w: &MainWindow) {
@@ -379,13 +296,12 @@ fn main() -> anyhow::Result<()> {
 
     // 2. Send page during active drag-over
     let send = window.global::<SendState>();
-    send.set_incoming_prompts(ModelRc::new(VecModel::from(Vec::new())));
     send.set_drag_active(true);
     send.set_drag_label("Release to send 2 files".into());
     render_window_to_png(&window, 1100.0, 760.0, &out.join("02_send_drag_hover.png"))?;
     send.set_drag_active(false);
 
-    // 3. Devices page (full capture showing This PC, Paired Phone + QR, LocalSend + Trusted devices)
+    // 3. Devices page
     window.set_page("devices".into());
     render_window_to_png(&window, 1100.0, 1160.0, &out.join("03_devices.png"))?;
 

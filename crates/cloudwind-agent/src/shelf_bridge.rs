@@ -81,11 +81,11 @@ pub(crate) fn mime_for_name(name: &str) -> &'static str {
     }
 }
 
-/// Who sent the drop: the paired phone for the existing transports, otherwise the source label
-/// (e.g. `"localsend"`; WP-S2 may pass a peer alias later).
+/// Sender label for incoming files, including legacy drops.
 fn origin_for(source: &str) -> Origin {
     match source {
         "direct" | "cloud" | "" => Origin::device("Phone"),
+        "localsend" => Origin::device("LAN"),
         other => Origin::device(other),
     }
 }
@@ -342,7 +342,7 @@ mod tests {
             .place_at(&e.recv, &e.tmp("c", b"doc"), "notes.txt", DropMode::Quick, "localsend", None, "ff", None, 1300)
             .unwrap();
         let fi = bridge.item_for_drop(&f.id).unwrap();
-        assert_eq!((fi.kind, fi.origin.device.as_str()), (Kind::File, "localsend"));
+        assert_eq!((fi.kind, fi.origin.device.as_str()), (Kind::File, "LAN"));
 
         // Delete removes the item; the shelf store never touched the receive dir file itself.
         assert!(drops.delete_quick(&f.id).unwrap());

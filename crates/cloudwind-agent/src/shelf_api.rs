@@ -2,10 +2,9 @@
 
 use std::{
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex, MutexGuard},
+    sync::{mpsc, Arc, Mutex},
 };
 
-use cloudwind_localsend::{OutgoingItem, SendId, SendState as LocalSendState, Sender};
 use cloudwind_shelf_core::{
     detect_kind, CategoryId, Device, DeviceId, DeviceType, ItemId, ItemStore, Kind, Lane, Payload,
     Result, SendHandle, SendProgress, SendState, ShelfApi, ShelfError, ShelfSettings,
@@ -20,50 +19,11 @@ use crate::{
 
 const OUTBOX_HANDLE: &str = "outbox:";
 
-fn summarize_outgoing(items: &[Outgoing]) -> String {
-    match items {
-        [] => "Transfer".into(),
-        [Outgoing::File { name, .. }] => name.clone(),
-        #[cfg(windows)]
-        [Outgoing::Png(_)] => "Image".into(),
-        [Outgoing::Link(_)] => "Link".into(),
-        [Outgoing::Text(_)] => "Text message".into(),
-        many => format!("{} items", many.len()),
-    }
-}
-
 pub(crate) struct AgentShelfApi {
     runtime: Arc<Runtime>,
     drops: Arc<DropStore>,
     bridge: Arc<ShelfBridge>,
-    sending: Mutex<Sending>,
-}
-
-#[derive(Default)]
-struct Sending {
-    sender: Option<Sender>,
-    generation: u64,
-    active: Vec<SendId>,
-    tracked: Vec<TrackedSend>,
-    subscribers: Vec<mpsc::SyncSender<()>>,
-}
-
-struct TrackedSend {
-    handle: String,
-    device_id: String,
-    device_alias: String,
-    label: String,
-    started_at: u64,
-}
-
-#[derive(serde::Serialize, Clone, Debug)]
-pub(crate) struct TransferSnapshot {
-    pub handle: String,
-    pub device_id: String,
-    pub device_alias: String,
-    pub label: String,
-    pub started_at: u64,
-    pub progress: SendProgress,
+    device_subscribers: Mutex<Vec<mpsc::SyncSender<()>>>,
 }
 
 impl AgentShelfApi {
@@ -76,79 +36,15 @@ impl AgentShelfApi {
             runtime,
             drops,
             bridge,
-            sending: Mutex::default(),
+            device_subscribers: Mutex::default(),
         }
-    }
-
-    fn sending(&self) -> MutexGuard<'_, Sending> {
-        self.sending.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
-    pub(crate) fn set_sender(&self, sender: Option<Sender>) {
-        let mut sending = self.sending();
-        if let Some(previous) = sending.sender.take() {
-            for id in sending.active.drain(..) {
-                previous.cancel(id);
-            }
-        }
-        sending.generation += 1;
-        sending.sender = sender;
-        drop(sending);
-        self.notify_devices();
     }
 
     pub(crate) fn notify_devices(&self) {
-        self.sending()
-            .subscribers
+        self.device_subscribers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
             .retain(|tx| !matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_))));
-    }
-
-    pub(crate) fn scan_now(&self) {
-        if self.runtime.localsend_enabled() {
-            if let Some(sender) = &self.sending().sender {
-                sender.scan_now();
-            }
-        }
-    }
-
-    pub(crate) fn send_transfers(&self) -> Vec<TransferSnapshot> {
-        let tracked: Vec<(String, String, String, String, u64)> = {
-            let sending = self.sending();
-            sending
-                .tracked
-                .iter()
-                .map(|t| {
-                    (
-                        t.handle.clone(),
-                        t.device_id.clone(),
-                        t.device_alias.clone(),
-                        t.label.clone(),
-                        t.started_at,
-                    )
-                })
-                .collect()
-        };
-        tracked
-            .into_iter()
-            .map(|(handle, device_id, device_alias, label, started_at)| {
-                let progress = self.send_progress(&SendHandle(handle.clone()));
-                TransferSnapshot {
-                    handle,
-                    device_id,
-                    device_alias,
-                    label,
-                    started_at,
-                    progress,
-                }
-            })
-            .collect()
-    }
-
-    pub(crate) fn dismiss_transfer(&self, handle: &str) -> bool {
-        let mut sending = self.sending();
-        let before = sending.tracked.len();
-        sending.tracked.retain(|t| t.handle != handle);
-        sending.tracked.len() != before
     }
 
     pub(crate) fn send_items(
@@ -159,78 +55,21 @@ impl AgentShelfApi {
         if items.is_empty() {
             return Err(ShelfError::InvalidInput("Nothing to send".into()));
         }
-        if dev.0 == PHONE_ID {
-            let outbox = self.runtime.outbox.get()
-                .filter(|outbox| outbox.phone_at(outbox::now_secs()).is_some())
-                .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
-            let id = outbox.enqueue(items)?;
-            return Ok(SendHandle(format!("{OUTBOX_HANDLE}{id}")));
+        if dev.0 != PHONE_ID {
+            return Err(ShelfError::DeviceNotFound(dev.0.clone()));
         }
-        let _settings = self.runtime.lock_settings();
-        if !self.runtime.localsend_enabled() {
-            return Err(ShelfError::Unsupported(
-                "Turn on LocalSend in Shelf settings".into(),
-            ));
-        }
-        let mut sending = self.sending();
-        let sender = sending
-            .sender
-            .clone()
-            .ok_or_else(|| ShelfError::Unsupported("LocalSend is unavailable".into()))?;
-        let peer = sender
-            .peers()
-            .into_iter()
-            .find(|peer| peer.online && peer.fingerprint == dev.0)
+        let outbox = self
+            .runtime
+            .outbox
+            .get()
+            .filter(|outbox| outbox.phone_at(outbox::now_secs()).is_some())
             .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
-        let label = summarize_outgoing(&items);
-        let items = items
-            .into_iter()
-            .map(|item| match item {
-                Outgoing::File { path, name, mime } => OutgoingItem::File { path, name, mime },
-                #[cfg(windows)]
-                Outgoing::Png(bytes) => OutgoingItem::Bytes {
-                    bytes: bytes.into(),
-                    name: "image.png".into(),
-                    mime: "image/png".into(),
-                },
-                Outgoing::Link(text) | Outgoing::Text(text) => OutgoingItem::Text(text),
-            })
-            .collect();
-        let id = sender.send(&peer, items);
-        sending
-            .active
-            .retain(|id| sender.progress(*id).is_some_and(|p| !p.state.is_finished()));
-        sending.active.push(id);
-        let handle = format!("{}:{id}", sending.generation);
-        sending.tracked.push(TrackedSend {
-            handle: handle.clone(),
-            device_id: peer.fingerprint.clone(),
-            device_alias: peer.alias.clone(),
-            label,
-            started_at: outbox::now_secs(),
-        });
-        if sending.tracked.len() > 24 {
-            let overflow = sending.tracked.len() - 24;
-            sending.tracked.drain(0..overflow);
-        }
-        Ok(SendHandle(handle))
+        let id = outbox.enqueue(items)?;
+        Ok(SendHandle(format!("{OUTBOX_HANDLE}{id}")))
     }
 
     pub(crate) fn phone_online(&self) -> Option<bool> {
         self.runtime.outbox.get()?.phone_at(outbox::now_secs())
-    }
-
-    fn with_transfer<T>(
-        &self,
-        handle: &SendHandle,
-        f: impl FnOnce(&Sender, SendId) -> T,
-    ) -> Option<T> {
-        let (generation, id) = handle.0.split_once(':')?;
-        let sending = self.sending();
-        if generation.parse::<u64>().ok()? != sending.generation {
-            return None;
-        }
-        Some(f(sending.sender.as_ref()?, id.parse().ok()?))
     }
 
     /// Where a file item's bytes are now (Quick Send files move when saved). `None` for text items.
@@ -365,7 +204,6 @@ impl ShelfApi for AgentShelfApi {
     }
 
     fn devices(&self) -> Vec<Device> {
-        let settings = self.settings();
         let mut devices = Vec::new();
         if let Some(online) = self.phone_online() {
             let alias = self
@@ -378,54 +216,19 @@ impl ShelfApi for AgentShelfApi {
                 id: DeviceId(PHONE_ID.into()),
                 alias,
                 device_type: DeviceType::Mobile,
-                model: None,
                 online,
                 queues_offline: true,
-                trusted: true,
             });
         }
-        if !settings.localsend_enabled {
-            return devices;
-        }
-        let Some(sender) = self.sending().sender.clone() else {
-            return devices;
-        };
-        devices.extend(sender
-            .peers()
-            .into_iter()
-            .map(|peer| {
-                let id = DeviceId(peer.fingerprint);
-                let trusted = settings
-                    .trusted_devices
-                    .iter()
-                    .any(|device| device.id.0.eq_ignore_ascii_case(&id.0));
-                Device {
-                    id,
-                    alias: peer.alias,
-                    device_type: match peer
-                        .device_type
-                        .as_deref()
-                        .map(str::to_ascii_lowercase)
-                        .as_deref()
-                    {
-                        Some("mobile") => DeviceType::Mobile,
-                        Some("web") => DeviceType::Web,
-                        Some("headless") => DeviceType::Headless,
-                        Some("server") => DeviceType::Server,
-                        _ => DeviceType::Desktop,
-                    },
-                    model: peer.device_model,
-                    online: peer.online,
-                    queues_offline: false,
-                    trusted,
-                }
-            }));
         devices
     }
 
     fn subscribe_devices(&self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.sending().subscribers.push(tx);
+        self.device_subscribers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(tx);
         rx
     }
 
@@ -461,30 +264,12 @@ impl ShelfApi for AgentShelfApi {
                 return progress;
             }
         }
-        let Some(progress) = self.with_transfer(handle, Sender::progress).flatten() else {
-            return SendProgress {
-                state: SendState::Failed("The transfer is no longer available".into()),
-                bytes_sent: 0,
-                bytes_total: 0,
-                items_done: 0,
-                items_total: 0,
-            };
-        };
         SendProgress {
-            state: match progress.state {
-                LocalSendState::Pending => SendState::Pending,
-                LocalSendState::AwaitingAccept => SendState::AwaitingAccept,
-                LocalSendState::NeedsPin => SendState::NeedsPin,
-                LocalSendState::Sending => SendState::Sending,
-                LocalSendState::Done => SendState::Done,
-                LocalSendState::Rejected => SendState::Rejected,
-                LocalSendState::Cancelled => SendState::Cancelled,
-                LocalSendState::Failed(error) => SendState::Failed(error),
-            },
-            bytes_sent: progress.bytes_sent,
-            bytes_total: progress.bytes_total,
-            items_done: progress.items_done,
-            items_total: progress.items_total,
+            state: SendState::Failed("The transfer is no longer available".into()),
+            bytes_sent: 0,
+            bytes_total: 0,
+            items_done: 0,
+            items_total: 0,
         }
     }
 
@@ -495,22 +280,8 @@ impl ShelfApi for AgentShelfApi {
                     return Ok(());
                 }
             }
-            return Err(ShelfError::InvalidInput("No active transfer".into()));
         }
-        self.with_transfer(handle, Sender::cancel)
-            .filter(|cancelled| *cancelled)
-            .map(|_| ())
-            .ok_or_else(|| ShelfError::InvalidInput("No active transfer".into()))
-    }
-
-    fn provide_pin(&self, handle: &SendHandle, pin: String) -> Result<()> {
-        if pin.is_empty() {
-            return Err(ShelfError::InvalidInput("Enter the receiver's PIN".into()));
-        }
-        self.with_transfer(handle, |sender, id| sender.provide_pin(id, pin))
-            .filter(|sent| *sent)
-            .map(|_| ())
-            .ok_or_else(|| ShelfError::InvalidInput("The transfer is not waiting for a PIN".into()))
+        Err(ShelfError::InvalidInput("No active transfer".into()))
     }
 
     fn settings(&self) -> ShelfSettings {
@@ -635,7 +406,7 @@ mod tests {
                 &DeviceId("test".into()),
                 vec![Outgoing::Text("hello".into())]
             ),
-            Err(ShelfError::Unsupported(_))
+            Err(ShelfError::DeviceNotFound(id)) if id == "test"
         ));
     }
 }
