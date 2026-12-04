@@ -35,8 +35,19 @@ fun lanAuthToken(key: ByteArray): String {
 )
 @Serializable data class LanWant(val id: String, val offset: Long = 0)
 @Serializable data class LanPlan(val have: List<String> = emptyList(), val cloud: List<String> = emptyList(), val want: List<LanWant> = emptyList())
-@Serializable data class LanHelloInfo(val v: Int = 1, val pc_name: String? = null, val device_id: String? = null)
-@Serializable data class LanPairReply(val v: Int = 1, val device_id: String, val lan_token: String, val pc_name: String? = null)
+@Serializable data class LanHelloInfo(
+    val v: Int = 1,
+    val pc_name: String? = null,
+    val device_id: String? = null,
+    val addrs: List<String> = emptyList(),
+)
+@Serializable data class LanPairReply(
+    val v: Int = 1,
+    val device_id: String,
+    val lan_token: String,
+    val pc_name: String? = null,
+    val addrs: List<String> = emptyList(),
+)
 @Serializable private data class LanPairRequest(val pair_token: String, val device_name: String? = null)
 @Serializable data class LanEvent(
     val v: Int = 1,
@@ -95,8 +106,8 @@ class OutboxUnavailable(message: String = "PC outbox is temporarily unavailable"
  * pairing QR. No certificate authority is involved, so a look-alike PC on the same Wi-Fi is rejected.
  */
 class LanClient(
-    private val host: String,
-    private val port: Int,
+    val host: String,
+    val port: Int,
     pinSha256Hex: String,
     private val token: String,
     private val connectTimeoutMs: Int = 1500,
@@ -104,9 +115,10 @@ class LanClient(
     val deviceName: String? = null,
     private val onPcName: ((String) -> Unit)? = null,
     openSocket: () -> java.net.Socket = { java.net.Socket() },
+    sslFactory: SSLSocketFactory? = null,
 ) : java.io.Closeable {
     private val json = Json { ignoreUnknownKeys = true }
-    internal val http = LanHttp(host, port, pinnedFactory(pinSha256Hex.lowercase()), connectTimeoutMs, readTimeoutMs, openSocket)
+    internal val http = LanHttp(host, port, sslFactory ?: pinnedSslSocketFactory(pinSha256Hex), connectTimeoutMs, readTimeoutMs, openSocket)
     internal val auth: List<Pair<String, String>> = buildList {
         add("Authorization" to "Bearer $token")
         deviceName?.let { ShelfSync.encodeDeviceName(it) }?.takeIf { it.isNotEmpty() }?.let {
@@ -474,25 +486,30 @@ class LanClient(
         }
     }
 
-    private fun pinnedFactory(pin: String): SSLSocketFactory {
-        val tm = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = throw CertificateException("no client auth")
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-                val got = Crypto.hex(MessageDigest.getInstance("SHA-256").digest(chain[0].encoded))
-                if (!MessageDigest.isEqual(got.toByteArray(), pin.toByteArray())) throw CertificateException("certificate does not match the paired PC")
-            }
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
-        val ctx = SSLContext.getInstance("TLS")
-        ctx.init(null, arrayOf(tm), SecureRandom())
-        return ctx.socketFactory
-    }
-
     companion object {
         const val HEADER_PC_NAME = "x-cloudwind-pc-name"
         const val DEFAULT_EVENT_WAIT_SECS = 45
         const val MAX_EVENT_WAIT_SECS = 60
         private const val BUF = 256 * 1024
+
+        /** Builds a pinned-certificate TLS [SSLSocketFactory] that trusts only [pinSha256Hex] (reusable across probes). */
+        fun pinnedSslSocketFactory(pinSha256Hex: String): SSLSocketFactory {
+            val pin = pinSha256Hex.lowercase()
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
+                    throw CertificateException("no client auth")
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    val got = Crypto.hex(MessageDigest.getInstance("SHA-256").digest(chain[0].encoded))
+                    if (!MessageDigest.isEqual(got.toByteArray(), pin.toByteArray())) {
+                        throw CertificateException("certificate does not match the paired PC")
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf(tm), SecureRandom())
+            return ctx.socketFactory
+        }
 
         /** Matches LAN_PROTOCOL.md: 1–128 printable ASCII bytes (`0x21..=0x7E`, no whitespace). */
         fun isValidClientId(raw: String): Boolean =

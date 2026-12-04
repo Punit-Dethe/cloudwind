@@ -2,6 +2,11 @@
 
 The phone connects over HTTPS with the PC certificate fingerprint pinned from the pairing QR. The routes below are relative to `/lan/v1` and use `Authorization: Bearer <lan_token>` (except `POST /pair`). Use the same paired token for planning, transfers, acknowledgements, and event cursors. Shelf and Outbox routes require a Shelf-enabled PC build.
 
+## Identity and address discovery
+
+- `POST /pair` redeems a single-use QR `pair_token` over pinned TLS (`{"pair_token":"…","device_name":"…"}`) and returns `200 {"v":1,"device_id":"…","lan_token":"…","pc_name":"…","addrs":["<ipv4>",…]}`. `addrs` lists the PC's current filtered private IPv4 addresses (default-route physical NIC first) and is optional for backward compatibility with older agents.
+- `GET /hello` verifies the pinned TLS certificate and per-device token and returns `200 {"v":2,"service":"cloudwind","keepalive":true,"pc_name":"…","device_id":"…","addrs":["<ipv4>",…]}`. Clients update their persisted "last good" LAN address list from the connected host and `addrs` so multi-NIC or interface changes recover without scanning. If all known addresses fail on Wi-Fi/Ethernet, the phone performs a rate-limited, bounded `/24` subnet scan on the paired LAN port and accepts only a host that passes pinned TLS verification and `GET /hello` (or `POST /pair` while enrollment is pending).
+
 ## Phone to PC
 
 For Quick Send (`delivery=quick`) and Save to PC (`delivery=save`), generate a job ID once and persist it with the job.

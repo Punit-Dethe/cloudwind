@@ -503,6 +503,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
             .into_json()
             .unwrap();
         assert_eq!(enrolled["pc_name"], "Studio PC");
+        assert!(enrolled["addrs"].is_array(), "pair reply must include addrs array");
         (
             enrolled["device_id"].as_str().unwrap().to_string(),
             enrolled["lan_token"].as_str().unwrap().to_string(),
@@ -574,6 +575,15 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     let hello_json: Value = hello_resp.into_json().unwrap();
     assert_eq!(hello_json["pc_name"], "Studio PC");
     assert_eq!(hello_json["device_id"], id_a);
+    let addrs = hello_json["addrs"].as_array().expect("hello must include addrs array");
+    for addr in addrs {
+        let ip: std::net::Ipv4Addr = addr
+            .as_str()
+            .expect("hello addr must be a string")
+            .parse()
+            .expect("hello addr must be valid IPv4");
+        assert!(ip.is_private(), "hello addr must be a private LAN IPv4, got {ip}");
+    }
 
     // GET /api/devices lists both phones with updated reported name.
     let devices: Value = local

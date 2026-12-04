@@ -659,6 +659,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         lastRunAt = settings.lastRunAt, pairedAt = settings.pairedAt,
                         nowSecs = System.currentTimeMillis() / 1000,
                         batteryUnrestricted = batteryUnrestricted,
+                        pcHost = settings.lastLanHost,
                         pcName = settings.pcName.orEmpty(),
                         revokedByPc = settings.revokedByPc,
                         revokedPcName = settings.revokedPcName.orEmpty(),
@@ -771,6 +772,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     lastRunAt = settings.lastRunAt, pairedAt = settings.pairedAt,
                     nowSecs = System.currentTimeMillis() / 1000,
                     batteryUnrestricted = batteryUnrestricted,
+                    pcHost = settings.lastLanHost,
                     pcName = settings.pcName.orEmpty(),
                     revokedByPc = settings.revokedByPc,
                     revokedPcName = settings.revokedPcName.orEmpty(),
@@ -851,10 +853,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 shelfDb.clearAll()
                 ShelfCache.clearAll(app)
                 LanSession.reset()
+                settings.clearDiscoveryRateLimit()
                 File(app.filesDir, "staging").deleteRecursively()
                 ThumbCache.clearAll(app)
                 if (enrolled.lanToken == null) {
-                    settings.lastLanHost = null
+                    settings.clearLanHosts()
                     settings.pcOnNetwork = false
                 }
                 settings.pcName = enrolled.pcName

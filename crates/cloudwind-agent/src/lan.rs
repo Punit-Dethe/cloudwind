@@ -866,6 +866,7 @@ impl Lan {
                     "device_id": dev.id,
                     "lan_token": lan_token,
                     "pc_name": pc_name,
+                    "addrs": crate::local_addrs(),
                 })
                 .to_string();
                 req.respond_json(200, &reply);
@@ -1011,6 +1012,7 @@ impl Lan {
                     "service": "cloudwind",
                     "keepalive": true,
                     "pc_name": self.pc_name(),
+                    "addrs": crate::local_addrs(),
                 });
                 if self.paired_devices.is_some() {
                     obj["device_id"] = serde_json::Value::String(device_id);

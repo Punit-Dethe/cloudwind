@@ -10,7 +10,6 @@ import dev.cloudwind.core.Decision
 import dev.cloudwind.core.FileInfo
 import dev.cloudwind.core.HttpError
 import dev.cloudwind.core.LanClient
-import dev.cloudwind.core.LanFinder
 import dev.cloudwind.core.LanHint
 import dev.cloudwind.core.LanPlanItem
 import dev.cloudwind.core.LanRevoked
@@ -153,6 +152,7 @@ class SyncRunner(private val context: Context) {
             } catch (e: IOException) {
                 // Any network failure talking to the PC (not only TLS problems): the rest of this pass falls
                 // back to the cloud, or waits if Home-only.
+                LanSession.invalidate(lan)
                 lan = null
                 settings.pcOnNetwork = false
             }
@@ -239,7 +239,7 @@ class SyncRunner(private val context: Context) {
 
     // ============================== direct route ==============================
 
-    /** Find an enrolled PC for backup, using the encrypted Worker address hint when available. */
+    /** Find an enrolled PC for backup, using the encrypted Worker address hint plus phone-side LAN recovery. */
     private fun findPc(
         pairing: dev.cloudwind.core.Pairing,
         key: ByteArray,
@@ -248,35 +248,22 @@ class SyncRunner(private val context: Context) {
     ): LanClient? {
         // LanSession handles pending enrollment using QR addresses.
         if (pairing.pairToken != null && pairing.lanToken.isNullOrEmpty()) return null
-        val fp = pairing.lanFingerprint ?: return null
-        val candidates = mutableListOf<String>()
-        settings.lastLanHost?.let { candidates += it }
-        candidates += pairing.lanAddrs
+        if (pairing.lanFingerprint == null) return null
+        val hintAddrs = mutableListOf<String>()
         var hintPort: Int? = null
         if (internet) {
             try {
-                client.lanHint()?.let { LanHint.decode(it, key) }?.let { h -> candidates += h.addrs; hintPort = h.port.takeIf { it > 0 } }
-            } catch (e: IOException) { /* the hint is optional */ }
-        }
-        val port = hintPort ?: pairing.lanPort ?: return null
-        val devName = settings.effectiveDeviceName()
-        val onPcName: (String) -> Unit = { name -> settings.pcName = name }
-        val token = pairing.effectiveLanToken() ?: return null
-        val socketFactory = Device.localSocketFactory(context) ?: return null
-        for (host in candidates.distinct()) {
-            val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName, openSocket = socketFactory)
-            try {
-                if (c.hello()) {
-                    settings.lastLanHost = host
-                    return c
+                client.lanHint()?.let { LanHint.decode(it, key) }?.let { h ->
+                    hintAddrs += h.addrs
+                    hintPort = h.port.takeIf { it > 0 }
                 }
-            } catch (e: LanRevoked) {
-                c.close()
-                throw e
-            }
-            c.close()
+            } catch (_: IOException) { /* the hint is optional */ }
         }
-        return null
+        return LanSession.obtain(
+            context,
+            extraHints = hintAddrs,
+            hintPort = hintPort,
+        )
     }
 
     private fun ensureHash(p: Photo): Pair<String, Long>? {

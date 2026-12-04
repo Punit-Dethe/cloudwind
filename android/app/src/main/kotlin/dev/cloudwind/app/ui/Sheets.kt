@@ -439,7 +439,8 @@ private fun HomePcSheetContent(
     val statusSub = when {
         !ui.directAvailable -> "Cloud Relay Only"
         ui.pcOnNetwork -> "Online on Home Network"
-        else -> "Offline · Using Encrypted Cloud Relay"
+        ui.server.isNotBlank() -> "Offline · Using Encrypted Cloud Relay"
+        else -> "Offline on Home Network"
     }
 
     val pcTitle = ui.pcName.ifBlank { "Home PC" }
@@ -450,8 +451,14 @@ private fun HomePcSheetContent(
     )
 
     InsetCard(containerColor = col.sheetSurface) {
-        SheetKvRow("Inbox", ui.server.removePrefix("https://").removePrefix("http://"))
-        Hairline()
+        if (ui.server.isNotBlank()) {
+            SheetKvRow("Inbox", ui.server.removePrefix("https://").removePrefix("http://"))
+            Hairline()
+        }
+        if (ui.directAvailable && !ui.pcHost.isNullOrBlank()) {
+            SheetKvRow("Address", ui.pcHost)
+            Hairline()
+        }
         SheetKvRow("Direct Sync", if (ui.directAvailable && ui.directEnabled) "Enabled" else "Off")
     }
 

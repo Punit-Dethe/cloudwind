@@ -538,4 +538,35 @@ class LogicTest {
             ksDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun local_subnet_picker_prefers_rfc1918_and_ignores_public_loopback_and_ipv6() {
+        fun b(a: Int, b: Int, c: Int, d: Int) = byteArrayOf(a.toByte(), b.toByte(), c.toByte(), d.toByte())
+        val picked = LocalNetworkMonitor.selectLocalIpv4Subnet(
+            listOf(
+                ByteArray(16) to 64,         // IPv6 ignored
+                b(127, 0, 0, 1) to 8,        // loopback ignored
+                b(8, 8, 8, 8) to 24,         // public IP ignored
+                b(169, 254, 10, 5) to 16,    // link-local fallback only
+                b(192, 168, 1, 42) to 24,    // RFC1918 preferred
+            ),
+        )
+        assertEquals(
+            dev.cloudwind.core.Ipv4Subnet(dev.cloudwind.core.LanDiscovery.parseIpv4("192.168.1.42")!!, 24),
+            picked,
+        )
+
+        val linkLocalOnly = LocalNetworkMonitor.selectLocalIpv4Subnet(
+            listOf(b(8, 8, 4, 4) to 24, b(169, 254, 10, 5) to 16),
+        )
+        assertEquals(
+            dev.cloudwind.core.Ipv4Subnet(dev.cloudwind.core.LanDiscovery.parseIpv4("169.254.10.5")!!, 16),
+            linkLocalOnly,
+        )
+
+        assertEquals(
+            null,
+            LocalNetworkMonitor.selectLocalIpv4Subnet(listOf(b(127, 0, 0, 1) to 8, b(1, 1, 1, 1) to 24)),
+        )
+    }
 }
