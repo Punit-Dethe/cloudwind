@@ -12,7 +12,7 @@ use slint::{Color, Image, SharedString};
 use crate::{
     format::{
         extract_domain, file_extension_badge, format_relative_time, format_size,
-        format_ttl_countdown, item_primary_text, parse_hex_rgba, source_badge_info,
+        elide_one_line, format_ttl_countdown, item_primary_text, parse_hex_rgba, source_badge_info,
         use_dark_text_on_color,
     },
     placeholder::ThumbnailCache,
@@ -169,47 +169,126 @@ pub fn build_device_chips(
     (chips, resolved_selected, selected_alias)
 }
 
-/// Convert a [`SendProgress`] snapshot into a Slint [`SendStatusData`].
-pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendStatusData {
-    let (state_label, is_error, is_done) = match &progress.state {
-        SendState::Pending => (format!("Connecting to {target_alias}..."), false, false),
-        SendState::Queued => ("Waiting for phone".to_owned(), false, false),
-        SendState::AwaitingAccept => (format!("Waiting for {target_alias}..."), false, false),
-        SendState::NeedsPin => (format!("Enter PIN for {target_alias}"), false, false),
-        SendState::Sending => (format!("Sending to {target_alias}..."), false, false),
-        SendState::Done => (format!("Sent to {target_alias}"), false, true),
-        SendState::Rejected => (format!("{target_alias} declined"), true, false),
-        SendState::Cancelled => ("Transfer cancelled".to_owned(), false, false),
-        SendState::Expired => ("Transfer expired".to_owned(), false, false),
-        SendState::Failed(err) => (format!("Failed: {err}"), true, false),
-    };
+/// Longest device name shown in a send status before it is cut with `…` (Slint elides further
+/// to the real pixel width).
+const SEND_ALIAS_MAX_CHARS: usize = 28;
+/// Longest error reason kept for the status line; the unabridged text stays in `full-text`.
+const SEND_REASON_MAX_CHARS: usize = 140;
 
-    let detail = if progress.bytes_total > 0 {
-        format!(
-            "{} / {}  ·  {}/{} items",
-            format_size(progress.bytes_sent),
-            format_size(progress.bytes_total),
-            progress.items_done,
-            progress.items_total.max(1)
-        )
+/// How long a successful (or cancelled) send stays visible before the shelf returns to its
+/// normal state on its own.
+pub const SEND_SUCCESS_LINGER: std::time::Duration = std::time::Duration::from_millis(1600);
+
+/// What the UI does with a send status in a given state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendStatusLifetime {
+    /// Still working (or waiting for the receiver, a PIN or the phone): keep showing progress.
+    InProgress,
+    /// Finished without needing attention: show briefly, then clear automatically.
+    AutoClear,
+    /// Finished with an error: stays until dismissed or replaced by the next send.
+    Sticky,
+}
+
+pub fn send_status_lifetime(state: &SendState) -> SendStatusLifetime {
+    match state {
+        SendState::Done | SendState::Cancelled => SendStatusLifetime::AutoClear,
+        SendState::Rejected | SendState::Expired | SendState::Failed(_) => {
+            SendStatusLifetime::Sticky
+        }
+        SendState::Pending
+        | SendState::Queued
+        | SendState::AwaitingAccept
+        | SendState::NeedsPin
+        | SendState::Sending => SendStatusLifetime::InProgress,
+    }
+}
+
+/// `"<prefix> <alias>"`, or `bare` when there is no device name.
+fn with_alias(prefix: &str, alias: &str, bare: &str) -> String {
+    if alias.is_empty() {
+        bare.to_owned()
     } else {
-        format!(
-            "{}/{} items",
-            progress.items_done,
-            progress.items_total.max(1)
-        )
+        format!("{prefix} {alias}")
+    }
+}
+
+/// One- or two-word state for the square Quick Send box.
+fn send_verb(state: &SendState) -> &'static str {
+    match state {
+        SendState::Pending => "Connecting…",
+        SendState::Queued => "Queued",
+        SendState::AwaitingAccept => "Waiting…",
+        SendState::NeedsPin => "Enter PIN",
+        SendState::Sending => "Sending…",
+        SendState::Done => "Sent",
+        SendState::Cancelled => "Cancelled",
+        SendState::Rejected => "Declined",
+        SendState::Expired | SendState::Failed(_) => "Couldn't send",
+    }
+}
+
+/// Convert a [`SendProgress`] snapshot into a compact Slint [`SendStatusData`]: a one-line
+/// headline ("Sending to Pixel 8…", "Sent to Pixel 8", "Couldn't send to Pixel 8"), a short
+/// reason for errors, and the unabridged text for the tooltip. What was sent is never listed.
+pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendStatusData {
+    let full_alias = target_alias.split_whitespace().collect::<Vec<_>>().join(" ");
+    let alias = elide_one_line(&full_alias, SEND_ALIAS_MAX_CHARS);
+    let headline = |prefix: &str, a: &str, bare: &str| with_alias(prefix, a, bare);
+    let (state_label, reason, is_error, is_done) = match &progress.state {
+        SendState::Pending => (headline("Connecting to", &alias, "Connecting") + "…", "", false, false),
+        SendState::Queued => ("Waiting for phone…".to_owned(), "", false, false),
+        SendState::AwaitingAccept => (headline("Waiting for", &alias, "Waiting") + "…", "", false, false),
+        SendState::NeedsPin => (headline("Enter PIN for", &alias, "Enter receiver PIN"), "", false, false),
+        SendState::Sending => (headline("Sending to", &alias, "Sending") + "…", "", false, false),
+        SendState::Done => (headline("Sent to", &alias, "Sent"), "", false, true),
+        SendState::Cancelled => ("Send cancelled".to_owned(), "", false, false),
+        SendState::Rejected => (
+            headline("Declined by", &alias, "Declined"),
+            "The receiver declined the transfer",
+            true,
+            false,
+        ),
+        SendState::Expired => (
+            headline("Couldn't send to", &alias, "Couldn't send"),
+            "The transfer expired",
+            true,
+            false,
+        ),
+        SendState::Failed(err) => (
+            headline("Couldn't send to", &alias, "Couldn't send"),
+            err.as_str(),
+            true,
+            false,
+        ),
+    };
+    let reason = reason.trim();
+    let full_text = if is_error {
+        let head = match &progress.state {
+            SendState::Rejected => with_alias("Declined by", &full_alias, "Declined"),
+            _ => with_alias("Couldn't send to", &full_alias, "Couldn't send"),
+        };
+        if reason.is_empty() {
+            head
+        } else {
+            format!("{head}: {reason}")
+        }
+    } else {
+        state_label.clone()
     };
 
     SendStatusData {
         active: true,
         state_label: state_label.into(),
-        target_alias: target_alias.into(),
+        verb: send_verb(&progress.state).into(),
+        target_alias: alias.into(),
         progress: if progress.state == SendState::Queued && progress.bytes_total == 0 {
             0.0
         } else {
             progress.fraction()
         },
-        detail: detail.into(),
+        detail: elide_one_line(reason, SEND_REASON_MAX_CHARS).into(),
+        full_text: full_text.into(),
         is_error,
         is_done,
         finished: progress.state.is_finished(),
@@ -222,9 +301,11 @@ pub fn empty_send_status() -> SendStatusData {
     SendStatusData {
         active: false,
         state_label: SharedString::default(),
+        verb: SharedString::default(),
         target_alias: SharedString::default(),
         progress: 0.0,
         detail: SharedString::default(),
+        full_text: SharedString::default(),
         is_error: false,
         is_done: false,
         finished: false,
@@ -577,5 +658,77 @@ impl SelectionState {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod send_status_tests {
+    use super::*;
+
+    fn progress(state: SendState) -> SendProgress {
+        SendProgress {
+            state,
+            bytes_sent: 1_000,
+            bytes_total: 4_000,
+            items_done: 1,
+            items_total: 3,
+        }
+    }
+
+    #[test]
+    fn success_is_just_sent_to_device_without_listing_items() {
+        let s = build_send_status("Pixel 8", &progress(SendState::Done));
+        assert_eq!(s.state_label.as_str(), "Sent to Pixel 8");
+        assert_eq!(s.verb.as_str(), "Sent");
+        assert!(s.is_done && s.finished && !s.is_error);
+        assert_eq!(s.detail.as_str(), "", "no item or byte listing");
+        let bare = build_send_status("  ", &progress(SendState::Done));
+        assert_eq!(bare.state_label.as_str(), "Sent");
+    }
+
+    #[test]
+    fn in_progress_is_compact() {
+        let s = build_send_status("Pixel 8", &progress(SendState::Sending));
+        assert_eq!(s.state_label.as_str(), "Sending to Pixel 8…");
+        assert_eq!(s.detail.as_str(), "");
+        assert!((s.progress - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn long_names_and_errors_are_capped_but_full_text_is_kept() {
+        let name = "Living Room Samsung Galaxy S24 Ultra (Work Profile)";
+        let sent = build_send_status(name, &progress(SendState::Done));
+        assert!(sent.state_label.chars().count() <= "Sent to ".len() + 28);
+        assert!(sent.state_label.ends_with('…'));
+
+        let reason = "connection refused\n".repeat(20);
+        let failed = build_send_status(name, &progress(SendState::Failed(reason.clone())));
+        assert!(failed.is_error && failed.finished);
+        assert!(failed.state_label.starts_with("Couldn't send to Living Room"));
+        assert!(failed.detail.chars().count() <= 140);
+        assert!(!failed.detail.contains('\n'));
+        assert!(failed.full_text.contains(name), "tooltip names the device in full");
+        assert!(failed.full_text.ends_with(reason.trim()));
+    }
+
+    #[test]
+    fn lifetimes_auto_clear_success_and_keep_errors() {
+        use SendStatusLifetime::*;
+        assert_eq!(send_status_lifetime(&SendState::Done), AutoClear);
+        assert_eq!(send_status_lifetime(&SendState::Cancelled), AutoClear);
+        assert_eq!(send_status_lifetime(&SendState::Failed("x".into())), Sticky);
+        assert_eq!(send_status_lifetime(&SendState::Rejected), Sticky);
+        assert_eq!(send_status_lifetime(&SendState::Expired), Sticky);
+        for s in [
+            SendState::Pending,
+            SendState::Queued,
+            SendState::AwaitingAccept,
+            SendState::NeedsPin,
+            SendState::Sending,
+        ] {
+            assert_eq!(send_status_lifetime(&s), InProgress);
+        }
+        assert!(SEND_SUCCESS_LINGER >= std::time::Duration::from_millis(1500));
+        assert!(SEND_SUCCESS_LINGER <= std::time::Duration::from_millis(2000));
     }
 }

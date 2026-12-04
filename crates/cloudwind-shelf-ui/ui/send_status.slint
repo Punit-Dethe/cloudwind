@@ -1,0 +1,207 @@
+// Compact Quick Send status pieces shared by the normal-mode header pill and the drag-mode
+// Quick Send box. Rules (owner feedback): one-line headline ("Sending to Pixel 8…",
+// "Sent to Pixel 8", "Couldn't send to Pixel 8"), never grows past its container, successes
+// clear themselves (Rust side), errors keep a dismiss control that is always visible.
+
+import { SendStatusData } from "types.slint";
+import { Theme } from "theme.slint";
+import { SendIcon, CheckIcon, CloseIcon } from "icons.slint";
+
+// Determinate progress ring. Below a sliver it still shows a short arc so waiting/connecting
+// reads as "working" without a continuously ticking spinner.
+export component SendRing inherits Rectangle {
+    in property <float> progress: 0;
+    in property <color> ring-color: Theme.accent;
+    in property <length> stroke: 2px;
+
+    private property <float> shown: clamp(max(progress, 0.08), 0.0, 0.999);
+    private property <angle> sweep: shown * 360deg;
+    private property <float> end-x: round((12 + 10 * sin(sweep)) * 100) / 100;
+    private property <float> end-y: round((12 - 10 * cos(sweep)) * 100) / 100;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: Theme.chip-hover;
+        stroke-width: root.stroke;
+        commands: "M 12 2 A 10 10 0 1 1 12 22 A 10 10 0 1 1 12 2";
+    }
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.ring-color;
+        stroke-width: root.stroke;
+        stroke-line-cap: round;
+        commands: "M 12 2 A 10 10 0 " + (root.shown > 0.5 ? "1" : "0") + " 1 " + root.end-x + " " + root.end-y;
+    }
+}
+
+// Round status glyph: progress ring around the send arrow, a check for success, "!" for errors.
+export component SendStatusGlyph inherits Rectangle {
+    in property <SendStatusData> status;
+    in property <length> size: 16px;
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background:
+        status.is-error ? Theme.red-tint :
+        status.is-done ? Theme.green-tint :
+        transparent;
+
+    if !status.is-done && !status.is-error : SendRing {
+        width: 100%;
+        height: 100%;
+        progress: status.progress;
+        stroke: root.size >= 24px ? 1.6px : 2.4px;
+    }
+    if !status.is-done && !status.is-error : SendIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.size * 0.5;
+        height: root.size * 0.5;
+        icon-color: Theme.accent;
+    }
+    if status.is-done : CheckIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.size * 0.66;
+        height: root.size * 0.66;
+        icon-color: Theme.green;
+    }
+    if status.is-error : Text {
+        width: 100%;
+        height: 100%;
+        text: "!";
+        color: Theme.red;
+        font-family: Theme.font-sans;
+        font-size: root.size * 0.62;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Small round icon button (dismiss / cancel).
+export component StatusCloseButton inherits Rectangle {
+    in property <length> size: 18px;
+    callback clicked();
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: ta.pressed ? Theme.overlay-button-active : ta.has-hover ? Theme.chip-hover : transparent;
+    animate background { duration: Theme.anim-fast; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    CloseIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.size * 0.55;
+        height: root.size * 0.55;
+        icon-color: Theme.ink-2;
+    }
+}
+
+// Full-text bubble for an elided error. Positioned by the caller.
+export component StatusTooltip inherits Rectangle {
+    in property <string> text;
+    in property <length> limit-width: 300px;
+
+    width: min(tip-text.preferred-width + 20px, limit-width);
+    height: tip-layout.preferred-height;
+    border-radius: Theme.radius-input;
+    background: Theme.popup-bg;
+    border-width: 1px;
+    border-color: Theme.popup-border;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: #00000080;
+
+    tip-layout := VerticalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
+        tip-text := Text {
+            text: root.text;
+            color: Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// Normal-mode header pill. Fixed footprint in every state so nothing in the header jumps.
+export component SendStatusPill inherits Rectangle {
+    in property <SendStatusData> status;
+    callback dismiss();
+
+    // Width is fixed: success, progress and error all occupy the same space.
+    width: 210px;
+    height: 26px;
+    border-radius: 13px;
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color:
+        status.is-error ? #ff453a66 :
+        status.is-done ? #30d15866 :
+        Theme.card-border;
+    animate border-color { duration: Theme.anim-fast; }
+
+    // Errors and in-progress sends get a close control (dismiss / cancel); successes don't.
+    private property <bool> closable: status.is-error || !status.finished;
+
+    hover-ta := TouchArea {}
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: root.closable ? 4px : 10px;
+        spacing: 6px;
+        alignment: start;
+
+        SendStatusGlyph {
+            y: (parent.height - self.height) / 2;
+            size: 16px;
+            status: root.status;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.status.state-label;
+            color: root.status.is-error ? Theme.red : Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.closable : StatusCloseButton {
+            y: (parent.height - self.height) / 2;
+            size: 18px;
+            clicked => { root.dismiss(); }
+        }
+    }
+
+    // Full error text on hover, dropping down over the cards (the pill sits in the top row).
+    if root.status.is-error && hover-ta.has-hover : StatusTooltip {
+        x: parent.width - self.width;
+        y: parent.height + 6px;
+        text: root.status.full-text;
+    }
+}

@@ -77,9 +77,13 @@ export struct DeviceChipData {
 export struct SendStatusData {
     active: bool,
     state-label: string,
+    // One-word state for tight spots ("Sending…", "Sent", "Couldn't send").
+    verb: string,
     target-alias: string,
     progress: float,
     detail: string,
+    // Unabridged status text (error reason included) for the tooltip.
+    full-text: string,
     is-error: bool,
     is-done: bool,
     finished: bool,

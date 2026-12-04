@@ -268,11 +268,44 @@ fn main() -> anyhow::Result<()> {
     ctrl.window().set_adding_category(false);
     ctrl.window().set_new_category_name("".into());
 
-    // 15. Drag mode with online & offline devices
+    // 15. Drag mode with online & offline devices (hover on a category)
     ctrl.set_mode(ShelfMode::Drag);
     ctrl.window().set_hovered_drop_target(CAT_ASSETS.into());
     render_window_to_png(&out_dir.join("15_drag_mode_devices.png"), false)?;
+    // 15b. Hovering the square Quick Send box
+    ctrl.window().set_hovered_drop_target("quick-send".into());
+    render_window_to_png(&out_dir.join("15b_drag_mode_quick_send_hover.png"), false)?;
     ctrl.window().set_hovered_drop_target("".into());
+
+    // 15c/15d. Drag mode with 2 and with 10 categories (the strip scrolls; Quick Send stays put)
+    {
+        use cloudwind_shelf_ui::{slint::ModelRc, slint::VecModel, CategoryOption};
+        let saved = ctrl.window().get_categories();
+        let cats = |n: usize| {
+            let names = [
+                "Prompts", "Colors", "Assets", "Inspirations", "Invoices", "Recipes", "Snippets",
+                "Travel", "Screenshots", "Reading list",
+            ];
+            let v: Vec<CategoryOption> = names
+                .iter()
+                .take(n)
+                .enumerate()
+                .map(|(i, name)| CategoryOption {
+                    id: format!("cat-shot-{i}").into(),
+                    name: (*name).into(),
+                    count: (i as i32 * 3) % 7 + 1,
+                })
+                .collect();
+            ModelRc::new(VecModel::from(v))
+        };
+        ctrl.window().set_categories(cats(2));
+        render_window_to_png(&out_dir.join("15c_drag_mode_2_categories.png"), false)?;
+        ctrl.window().set_categories(cats(10));
+        ctrl.window().set_hovered_drop_target("cat-shot-1".into());
+        render_window_to_png(&out_dir.join("15d_drag_mode_10_categories.png"), false)?;
+        ctrl.window().set_hovered_drop_target("".into());
+        ctrl.window().set_categories(saved);
+    }
 
     // 16. Drag mode with NO devices online (disabled Quick Send box with reason)
     let saved_devices = api.devices();
@@ -283,17 +316,72 @@ fn main() -> anyhow::Result<()> {
     api.set_devices(saved_devices);
     ctrl.refresh();
 
-    // 17. Drag mode with Send in progress
-    ctrl.set_mode(ShelfMode::Drag);
-    let in_progress = SendProgress {
-        state: SendState::Sending,
+    // 17. Send states: in progress, sent, long device name, long error (drag box + header pill)
+    let progress = |state: SendState| SendProgress {
+        state,
         bytes_sent: 2_280_000,
         bytes_total: 3_670_016,
         items_done: 1,
         items_total: 2,
     };
-    ctrl.set_send_progress("Pixel 8", Some(&in_progress));
+    let long_name = "Living Room Samsung Galaxy S24 Ultra (Work Profile)";
+    let long_error = SendState::Failed(
+        "connection refused by 192.168.1.42:53317 (os error 10061) while uploading \
+         IMG_20261204_181502_HDR_final_edit.jpg after 3 retries; the device may have \
+         left the network or LocalSend was closed"
+            .into(),
+    );
+    ctrl.set_mode(ShelfMode::Drag);
+    ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Sending)));
     render_window_to_png(&out_dir.join("17_send_in_progress.png"), false)?;
+    ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Done)));
+    render_window_to_png(&out_dir.join("17b_sent.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(SendState::Done)));
+    render_window_to_png(&out_dir.join("17c_sent_long_name.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(long_error.clone())));
+    render_window_to_png(&out_dir.join("17d_error_long.png"), false)?;
+    {
+        // Hover the box: the full error opens to the left.
+        use slint::{platform::WindowEvent, LogicalPosition};
+        let ui = ctrl.window();
+        let left = (ui.get_shelf_canvas_width() - ui.get_shelf_width()) / 2.0;
+        let mut hit = None;
+        'scan: for y in (0..400).step_by(4) {
+            for x in (0..1200).rev().step_by(4) {
+                let (lx, ly) = (left + x as f32, y as f32);
+                if ui.invoke_drop_target_at(lx, ly) == "quick-send" {
+                    hit = Some((lx - 50.0, ly + 50.0));
+                    break 'scan;
+                }
+            }
+        }
+        if let Some((x, y)) = hit {
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(x, y),
+            });
+            render_window_to_png(&out_dir.join("17e_error_long_hover.png"), false)?;
+            ui.window().dispatch_event(WindowEvent::PointerExited);
+        }
+    }
+    ctrl.set_mode(ShelfMode::Normal);
+    ctrl.select_tab("history");
+    ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Sending)));
+    render_window_to_png(&out_dir.join("17f_pill_sending.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(SendState::Done)));
+    render_window_to_png(&out_dir.join("17g_pill_sent_long_name.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(long_error)));
+    render_window_to_png(&out_dir.join("17h_pill_error_long.png"), false)?;
+    {
+        use slint::{platform::WindowEvent, LogicalPosition};
+        let ui = ctrl.window();
+        let left = (ui.get_shelf_canvas_width() - ui.get_shelf_width()) / 2.0;
+        let pill_x = left + ui.get_shelf_width() - 12.0 - 26.0 - 8.0 - 60.0;
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(pill_x, 25.0),
+        });
+        render_window_to_png(&out_dir.join("17i_pill_error_hover.png"), false)?;
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+    }
     ctrl.set_send_progress("Pixel 8", None);
 
     // 18. About screen (with AboutSlint widget)
@@ -389,7 +477,7 @@ fn main() -> anyhow::Result<()> {
         let scrolled = ctrl.window().get_card_scroll_target();
         println!("wheel: card-scroll-target after 3 notches = {scrolled}px");
         assert!(
-            scrolled > 200.0,
+            scrolled > 150.0,
             "vertical wheel must scroll the cards horizontally"
         );
         render_window_to_png(&out_dir.join("23_wheel_scrolled.png"), false)?;

@@ -1,19 +1,12 @@
 // Drag-mode layout (SHELF_PLAN 2.2):
 // Left: horizontally scrollable row of category drop targets (History first).
-// Right: fixed Quick Send box with device chips, send-progress state, and disabled state when
-// no device is online.
+// Right: a fixed, square Quick Send box with its own accent look, compact device picker and a
+// compact send status (progress ring, "Sent", or an error with a dismiss control).
 
 import { CategoryOption, DeviceChipData, SendStatusData } from "types.slint";
 import { Theme } from "theme.slint";
-import {
-    HistoryIcon,
-    FolderIcon,
-    SendIcon,
-    PhoneIcon,
-    LaptopIcon,
-    CheckIcon,
-    CloseIcon,
-} from "icons.slint";
+import { HistoryIcon, FolderIcon, SendIcon, PhoneIcon, LaptopIcon } from "icons.slint";
+import { SendStatusGlyph, StatusCloseButton, StatusTooltip } from "send_status.slint";
 
 component DropTargetSlot inherits Rectangle {
     in property <string> slot-id;
@@ -30,12 +23,13 @@ component DropTargetSlot inherits Rectangle {
     width: 124px;
     height: 116px;
     border-radius: Theme.radius-card;
-    background: active ? Theme.accent-tint : Theme.drop-zone-bg;
-    border-width: active ? 2px : 1px;
-    border-color: active ? Theme.accent : Theme.drop-zone-border;
+    // Subtle but clear: a faint accent wash and an accent hairline. The border width never
+    // changes, so nothing inside moves.
+    background: active ? #0a84ff1c : Theme.drop-zone-bg;
+    border-width: 1px;
+    border-color: active ? #0a84ffcc : Theme.drop-zone-border;
 
-    animate background { duration: Theme.anim-fast; }
-    animate border-color { duration: Theme.anim-fast; }
+    animate background, border-color { duration: Theme.anim-med; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -49,7 +43,8 @@ component DropTargetSlot inherits Rectangle {
         width: count-row.preferred-width;
         height: 18px;
         border-radius: 9px;
-        background: active ? Theme.accent : Theme.chip-bg;
+        background: active ? #0a84ff40 : Theme.chip-bg;
+        animate background { duration: Theme.anim-med; }
 
         count-row := HorizontalLayout {
             padding-left: 6px;
@@ -57,7 +52,7 @@ component DropTargetSlot inherits Rectangle {
             alignment: center;
             Text {
                 text: root.count;
-                color: active ? #ffffff : Theme.ink-2;
+                color: active ? Theme.ink : Theme.ink-2;
                 font-family: Theme.font-sans;
                 font-size: 9.5px;
                 font-weight: 600;
@@ -87,6 +82,7 @@ component DropTargetSlot inherits Rectangle {
                 background: active
                     ? Theme.accent
                     : (is-history ? Theme.accent-tint : Theme.chip-bg);
+                animate background { duration: Theme.anim-med; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
 
                 if is-history : HistoryIcon {
                     x: 8.5px;
@@ -122,7 +118,7 @@ component DropTargetSlot inherits Rectangle {
                 color: active ? Theme.accent : Theme.ink-2;
                 font-family: Theme.font-sans;
                 font-size: 9.5px;
-                font-weight: active ? 600 : 400;
+                font-weight: 600;
                 horizontal-alignment: center;
                 overflow: elide;
             }
@@ -130,20 +126,25 @@ component DropTargetSlot inherits Rectangle {
     }
 }
 
-component DeviceChip inherits Rectangle {
+// Compact device picker inside the square Quick Send box: one round icon per device, the
+// selected one filled with the accent, a small presence dot bottom-right.
+component DeviceDot inherits Rectangle {
     in property <DeviceChipData> device;
     callback clicked(id: string);
     callback drag-hovered(id: string);
 
-    height: 24px;
-    border-radius: 12px;
-    opacity: device.sendable ? 1.0 : 0.48;
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    opacity: device.sendable ? 1.0 : 0.45;
     background:
-        device.selected && device.sendable ? Theme.chip-active-bg :
+        device.selected && device.sendable ? Theme.accent :
         ta.has-hover && device.sendable ? Theme.chip-hover :
         Theme.chip-bg;
-    border-width: device.selected && device.sendable ? 0px : 1px;
-    border-color: Theme.card-border;
+    animate background { duration: Theme.anim-fast; }
+
+    accessible-role: button;
+    accessible-label: device.alias;
 
     ta := TouchArea {
         enabled: device.sendable;
@@ -154,42 +155,31 @@ component DeviceChip inherits Rectangle {
         }
     }
 
-    HorizontalLayout {
-        padding-left: 7px;
-        padding-right: 8px;
-        spacing: 5px;
-        alignment: center;
+    if device.device-type == "mobile" : PhoneIcon {
+        x: 5px;
+        y: 5px;
+        width: 10px;
+        height: 10px;
+        icon-color: device.selected && device.sendable ? #ffffff : Theme.ink;
+    }
 
-        Rectangle {
-            y: 9px;
-            width: 6px;
-            height: 6px;
-            border-radius: 3px;
-            background: device.online ? Theme.green : Theme.ink-3;
-        }
+    if device.device-type != "mobile" : LaptopIcon {
+        x: 5px;
+        y: 5px;
+        width: 10px;
+        height: 10px;
+        icon-color: device.selected && device.sendable ? #ffffff : Theme.ink;
+    }
 
-        if device.device-type == "mobile" : PhoneIcon {
-            y: 6px;
-            width: 11px;
-            height: 11px;
-            icon-color: device.selected && device.sendable ? Theme.chip-active-fg : Theme.ink;
-        }
-
-        if device.device-type != "mobile" : LaptopIcon {
-            y: 6px;
-            width: 11px;
-            height: 11px;
-            icon-color: device.selected && device.sendable ? Theme.chip-active-fg : Theme.ink;
-        }
-
-        Text {
-            text: device.alias;
-            color: device.selected && device.sendable ? Theme.chip-active-fg : Theme.ink;
-            font-family: Theme.font-sans;
-            font-size: 10.5px;
-            font-weight: 600;
-            vertical-alignment: center;
-        }
+    Rectangle {
+        x: parent.width - 7px;
+        y: parent.height - 7px;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        border-width: 1.5px;
+        border-color: Theme.card-bg;
+        background: device.online ? Theme.green : Theme.ink-3;
     }
 }
 
@@ -242,50 +232,55 @@ export component DragModeView inherits VerticalLayout {
         }
     }
 
+    private property <bool> qs-hot: (root.hovered-drop-target == "quick-send" || qs-ta.has-hover)
+        && root.has-sendable-device && !root.send-status.active;
+    private property <length> quick-size: 116px;
+
     padding: 12px;
     spacing: 8px;
 
     // Header bar (same 30px rhythm as Normal mode search row)
     HorizontalLayout {
         height: 30px;
-        alignment: space-between;
+        spacing: 8px;
 
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
+        Rectangle {
+            horizontal-stretch: 0;
+            y: 5px;
+            width: mode-row.preferred-width;
+            height: 20px;
+            border-radius: 10px;
+            background: Theme.accent-tint;
 
-            Rectangle {
-                y: 5px;
-                height: 20px;
-                border-radius: 10px;
-                background: Theme.accent-tint;
-
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    alignment: center;
-                    Text {
-                        text: "DRAG MODE";
-                        color: Theme.accent;
-                        font-family: Theme.font-sans;
-                        font-size: 9.5px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
+            mode-row := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                alignment: center;
+                Text {
+                    text: "DRAG MODE";
+                    color: Theme.accent;
+                    font-family: Theme.font-sans;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    vertical-alignment: center;
                 }
-            }
-
-            Text {
-                text: "Drop on a category to save permanently, or onto Quick Send to transfer";
-                color: Theme.ink-2;
-                font-family: Theme.font-sans;
-                font-size: 11.5px;
-                vertical-alignment: center;
             }
         }
 
+        Text {
+            horizontal-stretch: 1;
+            text: "Drop on a category to keep it, or on Quick Send to send it";
+            color: Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
         Rectangle {
+            horizontal-stretch: 0;
             y: 4px;
+            width: cancel-row.preferred-width;
             height: 22px;
             border-radius: 11px;
             background: cancel-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
@@ -295,10 +290,9 @@ export component DragModeView inherits VerticalLayout {
                 clicked => { root.cancel-drag-mode(); }
             }
 
-            HorizontalLayout {
+            cancel-row := HorizontalLayout {
                 padding-left: 8px;
                 padding-right: 8px;
-                spacing: 4px;
                 alignment: center;
 
                 Text {
@@ -346,23 +340,20 @@ export component DragModeView inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        Text {
             horizontal-stretch: 0;
-            width: 274px;
-            alignment: start;
-
-            Text {
-                text: "SEND TO DEVICE";
-                color: Theme.ink-3;
-                font-family: Theme.font-sans;
-                font-size: 9.5px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
+            width: root.quick-size;
+            text: "SEND";
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: 9.5px;
+            font-weight: 700;
+            vertical-alignment: center;
+            horizontal-alignment: center;
         }
     }
 
-    // Main split: clipped & faded category drop targets on the left, gap, fixed Quick Send box on the right
+    // Main split: scrollable category drop targets on the left, fixed square Quick Send right
     HorizontalLayout {
         spacing: 14px;
         vertical-stretch: 0;
@@ -441,302 +432,140 @@ export component DragModeView inherits VerticalLayout {
             }
         }
 
-        // Right: fixed Quick Send drop box
+        // Right: fixed square Quick Send drop box. Its accent fill and send glyph set it apart
+        // from the grey category tiles. Every state uses the same footprint.
         quick-box := Rectangle {
-            width: 274px;
-            height: 116px;
+            horizontal-stretch: 0;
+            width: root.quick-size;
+            height: root.quick-size;
             border-radius: Theme.radius-card;
             background:
-                send-status.active ? Theme.card-bg :
-                !has-sendable-device ? Theme.card-surface-subtle :
-                (hovered-drop-target == "quick-send" || qs-ta.has-hover) ? Theme.accent-tint :
-                Theme.drop-zone-bg;
-            border-width: (hovered-drop-target == "quick-send" || qs-ta.has-hover) && has-sendable-device ? 2px : 1.5px;
+                root.send-status.active ? Theme.card-bg :
+                !root.has-sendable-device ? Theme.card-surface-subtle :
+                root.qs-hot ? #0a84ff47 :
+                #0a84ff1f;
+            border-width: 1px;
             border-color:
-                send-status.is-error ? Theme.red :
-                send-status.is-done ? Theme.green :
-                send-status.active ? Theme.accent :
-                has-sendable-device ? Theme.accent :
-                Theme.drop-zone-border;
+                root.send-status.is-error ? #ff453a99 :
+                root.send-status.is-done ? #30d15899 :
+                root.send-status.active ? #0a84ff66 :
+                !root.has-sendable-device ? Theme.drop-zone-border :
+                root.qs-hot ? Theme.accent :
+                #0a84ff66;
 
-            animate background { duration: Theme.anim-fast; }
-            animate border-color { duration: Theme.anim-fast; }
+            animate background, border-color { duration: Theme.anim-med; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+
+            accessible-role: button;
+            accessible-label: root.send-status.active ? root.send-status.full-text : "Quick Send";
 
             qs-ta := TouchArea {
-                enabled: has-sendable-device && !send-status.active;
-                mouse-cursor: has-sendable-device && !send-status.active ? pointer : default;
-                clicked => { root.drop-on-quick-send(); }
+                enabled: root.has-sendable-device || root.send-status.active;
+                mouse-cursor: root.has-sendable-device && !root.send-status.active ? pointer : default;
+                clicked => {
+                    if root.has-sendable-device && !root.send-status.active { root.drop-on-quick-send(); }
+                }
             }
 
-            // State A: Send in progress / completed / failed
-            if send-status.active : VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-                alignment: space-between;
+            VerticalLayout {
+                padding: 10px;
+                padding-top: 12px;
+                spacing: 4px;
+                alignment: center;
 
                 HorizontalLayout {
-                    alignment: space-between;
+                    alignment: center;
 
-                    HorizontalLayout {
-                        spacing: 7px;
-                        alignment: start;
-
-                        Rectangle {
-                            width: 22px;
-                            height: 22px;
-                            border-radius: 11px;
-                            background:
-                                send-status.is-error ? Theme.red-tint :
-                                send-status.is-done ? Theme.green-tint :
-                                Theme.accent-tint;
-
-                            if send-status.is-done : CheckIcon {
-                                x: 5px;
-                                y: 5px;
-                                width: 12px;
-                                height: 12px;
-                                icon-color: Theme.green;
-                            }
-                            if !send-status.is-done : SendIcon {
-                                x: 4px;
-                                y: 4px;
-                                width: 14px;
-                                height: 14px;
-                                icon-color: send-status.is-error ? Theme.red : Theme.accent;
-                            }
-                        }
-
-                        Text {
-                            text: send-status.state-label;
-                            color: Theme.ink;
-                            font-family: Theme.font-sans;
-                            font-size: 11.5px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
+                    if root.send-status.active : SendStatusGlyph {
+                        size: 32px;
+                        status: root.send-status;
                     }
 
-                    Rectangle {
-                        width: 20px;
-                        height: 20px;
-                        border-radius: 10px;
-                        background: dismiss-ta.has-hover ? Theme.chip-hover : transparent;
+                    if !root.send-status.active : Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 16px;
+                        background: root.has-sendable-device ? Theme.accent : Theme.chip-bg;
 
-                        dismiss-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.dismiss-send-status(); }
-                        }
-
-                        CloseIcon {
-                            x: 4px;
-                            y: 4px;
-                            width: 12px;
-                            height: 12px;
-                            icon-color: Theme.ink-2;
+                        SendIcon {
+                            x: 8px;
+                            y: 8.5px;
+                            width: 16px;
+                            height: 16px;
+                            icon-color: root.has-sendable-device ? #ffffff : Theme.ink-3;
                         }
                     }
                 }
 
                 Text {
+                    text: root.send-status.active ? root.send-status.verb : "Quick Send";
+                    color:
+                        root.send-status.is-error ? Theme.red :
+                        root.has-sendable-device || root.send-status.active ? Theme.ink :
+                        Theme.ink-2;
+                    font-family: Theme.font-sans;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+
+                // Errors: up to two lines of reason, elided. Everything else: one line.
+                Text {
+                    height: root.send-status.is-error ? 26px : 13px;
                     text:
-                        send-status.queued ? "Delivers when your phone checks in" :
-                        send-status.is-error ? "Check that the target device is reachable" :
-                        send-status.is-done ? "Transfer complete" :
-                        send-status.finished ? "" :
-                        "Transferring over local network";
-                    color: Theme.ink-2;
+                        root.send-status.active ? (
+                            root.send-status.is-error ? root.send-status.detail :
+                            root.send-status.queued ? "when phone checks in" :
+                            root.send-status.target-alias == "" ? "" :
+                            "to " + root.send-status.target-alias
+                        ) :
+                        !root.has-sendable-device ? (root.localsend-enabled ? "No device online" : "LocalSend is off") :
+                        root.qs-hot ? "Drop to send" :
+                        root.selected-device-awaits-checkin ? "when phone checks in" :
+                        "to " + root.selected-device-alias;
+                    color: root.qs-hot ? Theme.accent : Theme.ink-2;
                     font-family: Theme.font-sans;
                     font-size: 10px;
+                    font-weight: root.qs-hot ? 600 : 400;
+                    horizontal-alignment: center;
+                    wrap: root.send-status.is-error ? word-wrap : no-wrap;
                     overflow: elide;
                 }
 
-                // Determinate progress bar
-                VerticalLayout {
-                    spacing: 5px;
-
-                    Rectangle {
-                        height: 6px;
-                        border-radius: 3px;
-                        background: Theme.chip-bg;
-                        clip: true;
-
-                        Rectangle {
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width * clamp(send-status.progress, 0.0, 1.0);
-                            height: 100%;
-                            border-radius: 3px;
-                            background:
-                                send-status.is-error ? Theme.red :
-                                send-status.is-done ? Theme.green :
-                                Theme.accent;
-
-                            animate width { duration: Theme.anim-med; }
-                        }
-                    }
+                // Device picker (only when there is more than one device to choose from).
+                if !root.send-status.active && root.has-sendable-device && root.devices.length > 1 : Rectangle {
+                    height: 20px;
+                    clip: true;
 
                     HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: send-status.detail;
-                            color: Theme.ink-2;
-                            font-family: Theme.font-sans;
-                            font-size: 10px;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: round(clamp(send-status.progress, 0.0, 1.0) * 100) + "%";
-                            color: Theme.ink;
-                            font-family: Theme.font-mono;
-                            font-size: 10px;
-                            font-weight: 600;
+                        spacing: 4px;
+                        alignment: center;
+
+                        for dev in root.devices : DeviceDot {
+                            device: dev;
+                            clicked(id) => { root.select-device(id); }
+                            drag-hovered(id) => {
+                                if root.hovered-drop-target == "quick-send" { root.select-device(id); }
+                            }
                         }
                     }
                 }
             }
 
-            // State B: Ready to send
-            if !send-status.active && has-sendable-device : VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    alignment: space-between;
-
-                    HorizontalLayout {
-                        spacing: 7px;
-                        alignment: start;
-
-                        Rectangle {
-                            width: 24px;
-                            height: 24px;
-                            border-radius: 12px;
-                            background: Theme.accent;
-
-                            SendIcon {
-                                x: 5px;
-                                y: 5px;
-                                width: 14px;
-                                height: 14px;
-                                icon-color: #ffffff;
-                            }
-                        }
-
-                        Text {
-                            text: "Quick Send";
-                            color: Theme.ink;
-                            font-family: Theme.font-sans;
-                            font-size: 12.5px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    Text {
-                        text: "Ready";
-                        color: Theme.green;
-                        font-family: Theme.font-sans;
-                        font-size: 10px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // Device target chips (choose target; last used selected by default)
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-
-                    for dev in root.devices : DeviceChip {
-                        device: dev;
-                        clicked(id) => { root.select-device(id); }
-                        drag-hovered(id) => {
-                            if root.hovered-drop-target == "quick-send" { root.select-device(id); }
-                        }
-                    }
-                }
-
-                Text {
-                    text: root.selected-device-awaits-checkin
-                        ? "Delivers when your phone checks in"
-                        : "Drop here to send to " + root.selected-device-alias;
-                    color: Theme.ink-2;
-                    font-family: Theme.font-sans;
-                    font-size: 10.5px;
-                    overflow: elide;
-                }
+            // Errors keep a dismiss control in the corner; successes clear themselves.
+            if root.send-status.active && (root.send-status.is-error || !root.send-status.finished) : StatusCloseButton {
+                x: parent.width - self.width - 5px;
+                y: 5px;
+                size: 18px;
+                clicked => { root.dismiss-send-status(); }
             }
 
-            // State C: No sendable device
-            if !send-status.active && !has-sendable-device : VerticalLayout {
-                padding: 12px;
-                spacing: 6px;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    alignment: space-between;
-
-                    HorizontalLayout {
-                        spacing: 7px;
-                        alignment: start;
-
-                        Rectangle {
-                            width: 24px;
-                            height: 24px;
-                            border-radius: 12px;
-                            background: Theme.chip-bg;
-
-                            SendIcon {
-                                x: 5px;
-                                y: 5px;
-                                width: 14px;
-                                height: 14px;
-                                icon-color: Theme.ink-3;
-                            }
-                        }
-
-                        Text {
-                            text: "Quick Send";
-                            color: Theme.ink-2;
-                            font-family: Theme.font-sans;
-                            font-size: 12.5px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    Rectangle {
-                        height: 18px;
-                        border-radius: 9px;
-                        background: Theme.red-tint;
-
-                        HorizontalLayout {
-                            padding-left: 7px;
-                            padding-right: 7px;
-                            alignment: center;
-                            Text {
-                                text: root.localsend-enabled ? "Offline" : "Disabled";
-                                color: Theme.red;
-                                font-family: Theme.font-sans;
-                                font-size: 9.5px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-
-                Text {
-                    text: root.localsend-enabled
-                        ? "No devices reachable on your network. Open Cloudwind or LocalSend on your phone to send."
-                        : "Turn on LocalSend in Shelf settings";
-                    color: Theme.ink-2;
-                    font-family: Theme.font-sans;
-                    font-size: 10.5px;
-                    wrap: word-wrap;
-                }
+            // Full error text on hover, opening to the left over the category strip.
+            if root.send-status.is-error && qs-ta.has-hover : StatusTooltip {
+                x: -self.width - 8px;
+                y: 0px;
+                limit-width: 280px;
+                text: root.send-status.full-text;
             }
         }
     }

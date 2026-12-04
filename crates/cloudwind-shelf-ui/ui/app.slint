@@ -30,6 +30,7 @@ import {
 } from "icons.slint";
 import { ShelfCard } from "card.slint";
 import { DragModeView } from "drag_view.slint";
+import { SendStatusPill } from "send_status.slint";
 import { AboutOverlay } from "about.slint";
 
 export {
@@ -576,8 +577,10 @@ export component ShelfWindow inherits Window {
                 padding: 12px;
                 spacing: 0px;
 
-                // ROW 1: Search field + active-send pill + About icon
+                // ROW 1: Search field + active-send pill + About icon. Stacked above the card
+                // row so the send-error tooltip can drop down over the cards.
                 HorizontalLayout {
+                    z: 1;
                     height: 26px;
                     spacing: 8px;
 
@@ -679,78 +682,12 @@ export component ShelfWindow inherits Window {
                         }
                     }
 
-                    // Active send pill in normal mode
-                    if root.send-status.active : Rectangle {
+                    // Compact send status pill in normal mode (fixed width; successes clear
+                    // themselves, errors keep a dismiss control).
+                    if root.send-status.active : SendStatusPill {
                         horizontal-stretch: 0;
-                        width: send-pill-row.preferred-width;
-                        height: 26px;
-                        border-radius: 13px;
-                        background: Theme.card-bg;
-                        border-width: 1px;
-                        border-color: root.send-status.is-done ? Theme.green : Theme.accent;
-
-                        send-pill-row := HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 4px;
-                            spacing: 6px;
-                            alignment: center;
-
-                            if root.send-status.is-done : CheckIcon {
-                                y: 7px;
-                                width: 12px;
-                                height: 12px;
-                                icon-color: Theme.green;
-                            }
-                            if !root.send-status.is-done : SendIcon {
-                                y: 6.5px;
-                                width: 13px;
-                                height: 13px;
-                                icon-color: Theme.accent;
-                            }
-
-                            Text {
-                                text: root.send-status.state-label;
-                                color: Theme.ink;
-                                font-family: Theme.font-sans;
-                                font-size: 11px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-
-                            Text {
-                                text: round(clamp(root.send-status.progress, 0.0, 1.0) * 100) + "%";
-                                color: Theme.ink-2;
-                                font-family: Theme.font-mono;
-                                font-size: 10.5px;
-                                vertical-alignment: center;
-                            }
-
-                            Rectangle {
-                                y: 3px;
-                                height: 20px;
-                                width: send-pill-btn.preferred-width;
-                                border-radius: 10px;
-                                background: send-pill-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
-
-                                send-pill-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.dismiss-send-status(); }
-                                }
-
-                                send-pill-btn := HorizontalLayout {
-                                    padding-left: 9px;
-                                    padding-right: 9px;
-                                    Text {
-                                        text: root.send-status.finished || root.send-status.queued ? "Dismiss" : "Cancel";
-                                        color: Theme.ink;
-                                        font-family: Theme.font-sans;
-                                        font-size: 10.5px;
-                                        font-weight: 500;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
+                        status: root.send-status;
+                        dismiss => { root.dismiss-send-status(); }
                     }
 
                     // About button: icon only, no border/background, hover tints the icon
@@ -1460,13 +1397,14 @@ export component ShelfWindow inherits Window {
             if root.toast-text != "" : Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: parent.height - self.height - 10px;
+                width: min(toast-row.preferred-width, parent.width - 48px);
                 height: 26px;
                 border-radius: 13px;
                 background: Theme.toast-bg;
                 border-width: 1px;
                 border-color: #ffffff1a;
 
-                HorizontalLayout {
+                toast-row := HorizontalLayout {
                     padding-left: 12px;
                     padding-right: 12px;
                     alignment: center;
@@ -1478,6 +1416,7 @@ export component ShelfWindow inherits Window {
                         font-size: 11px;
                         font-weight: 500;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
             }

@@ -25,6 +25,7 @@ pub use notch_motion::NotchMotion;
 
 use adapter::{
     build_category_options, build_device_chips, build_send_status, build_tab_chips,
+    send_status_lifetime, SendStatusLifetime, SEND_SUCCESS_LINGER,
     empty_send_status, empty_state_copy, item_to_card_data, virtualized_window, ActiveTab,
     SelectionState,
 };
@@ -88,6 +89,10 @@ struct ControllerState {
     selected_device: Option<DeviceId>,
     active_transfer: Option<ActiveTransfer>,
     poll_timer: Timer,
+    // Returns the shelf to its normal state shortly after a send succeeds.
+    send_clear_timer: Timer,
+    // Host hook run whenever the send status goes away (auto-clear or dismiss).
+    on_send_cleared: Option<Rc<dyn Fn()>>,
     refresh_timer: Timer,
     toast_timer: Timer,
     suspended: bool,
@@ -242,23 +247,24 @@ impl ControllerState {
         target_alias: String,
         result: Result<SendHandle>,
     ) {
+        {
+            let st = state_rc.borrow();
+            st.poll_timer.stop();
+            st.send_clear_timer.stop();
+        }
         match result {
             Ok(handle) => {
                 let initial_progress = state_rc.borrow().api.send_progress(&handle);
-                let finished = initial_progress.state.is_finished();
-                window.set_send_status(build_send_status(&target_alias, &initial_progress));
-
-                let mut st = state_rc.borrow_mut();
-                st.poll_timer.stop();
-                st.active_transfer = Some(ActiveTransfer {
+                state_rc.borrow_mut().active_transfer = Some(ActiveTransfer {
                     handle,
-                    target_alias,
+                    target_alias: target_alias.clone(),
                 });
+                Self::apply_send_progress(state_rc, window, &target_alias, &initial_progress);
 
-                if !finished {
+                if send_status_lifetime(&initial_progress.state) == SendStatusLifetime::InProgress {
                     let weak = window.as_weak();
                     let state_for_timer = Rc::downgrade(state_rc);
-                    st.poll_timer.start(
+                    state_rc.borrow().poll_timer.start(
                         TimerMode::Repeated,
                         Duration::from_millis(450),
                         move || {
@@ -274,10 +280,7 @@ impl ControllerState {
                                 })
                             };
                             if let Some((alias, progress)) = progress_update {
-                                w.set_send_status(build_send_status(&alias, &progress));
-                                if progress.state.is_finished() {
-                                    state_for_timer.borrow().poll_timer.stop();
-                                }
+                                Self::apply_send_progress(&state_for_timer, &w, &alias, &progress);
                             } else {
                                 state_for_timer.borrow().poll_timer.stop();
                             }
@@ -286,10 +289,72 @@ impl ControllerState {
                 }
             }
             Err(err) => {
-                state_rc
-                    .borrow()
-                    .show_toast(window, format!("Send failed: {err}"));
+                // A send that could not start is an error like any other: compact, sticky until
+                // dismissed or replaced by the next send.
+                state_rc.borrow_mut().active_transfer = None;
+                let failed = SendProgress {
+                    state: cloudwind_shelf_core::SendState::Failed(err.to_string()),
+                    bytes_sent: 0,
+                    bytes_total: 0,
+                    items_done: 0,
+                    items_total: 0,
+                };
+                window.set_send_status(build_send_status(&target_alias, &failed));
             }
+        }
+    }
+
+    /// Show a progress snapshot for the active transfer. Successes clear themselves after
+    /// [`SEND_SUCCESS_LINGER`]; errors stay until dismissed.
+    fn apply_send_progress(
+        state_rc: &Rc<RefCell<Self>>,
+        window: &ShelfWindow,
+        alias: &str,
+        progress: &SendProgress,
+    ) {
+        window.set_send_status(build_send_status(alias, progress));
+        let st = state_rc.borrow();
+        match send_status_lifetime(&progress.state) {
+            SendStatusLifetime::InProgress => st.send_clear_timer.stop(),
+            SendStatusLifetime::Sticky => {
+                st.poll_timer.stop();
+                st.send_clear_timer.stop();
+            }
+            SendStatusLifetime::AutoClear => {
+                st.poll_timer.stop();
+                if st.send_clear_timer.running() {
+                    return;
+                }
+                let handle = st.active_transfer.as_ref().map(|t| t.handle.clone());
+                let weak = window.as_weak();
+                let state_weak = Rc::downgrade(state_rc);
+                st.send_clear_timer
+                    .start(TimerMode::SingleShot, SEND_SUCCESS_LINGER, move || {
+                        let (Some(w), Some(state)) = (weak.upgrade(), state_weak.upgrade()) else {
+                            return;
+                        };
+                        let same = state.borrow().active_transfer.as_ref().map(|t| t.handle.clone())
+                            == handle;
+                        if same {
+                            Self::clear_send_status(&state, &w);
+                        }
+                    });
+            }
+        }
+    }
+
+    /// Drop the send status (and the transfer it tracks) and tell the host.
+    fn clear_send_status(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow) {
+        let hook = {
+            let mut st = state_rc.borrow_mut();
+            st.poll_timer.stop();
+            st.send_clear_timer.stop();
+            st.active_transfer = None;
+            st.on_send_cleared.clone()
+        };
+        window.set_send_status(empty_send_status());
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }
@@ -340,6 +405,8 @@ impl ShelfController {
             selected_device: None,
             active_transfer: None,
             poll_timer: Timer::default(),
+            send_clear_timer: Timer::default(),
+            on_send_cleared: None,
             refresh_timer: Timer::default(),
             toast_timer: Timer::default(),
             suspended: false,
@@ -553,6 +620,18 @@ impl ShelfController {
     /// Display progress for a transfer started by a native drop.
     pub fn track_send(&self, alias: String, result: Result<SendHandle>) {
         ControllerState::track_send(&self.state, &self.window, alias, result);
+    }
+
+    /// Run `hook` whenever the send status goes away: a success clearing itself after
+    /// [`adapter::SEND_SUCCESS_LINGER`], or the user dismissing a finished/failed send. The host
+    /// uses it to leave drag mode once the Quick Send box is back to normal.
+    pub fn on_send_cleared(&self, hook: impl Fn() + 'static) {
+        self.state.borrow_mut().on_send_cleared = Some(Rc::new(hook));
+    }
+
+    /// Whether a success is waiting to clear itself (for tests).
+    pub fn send_auto_clear_pending(&self) -> bool {
+        self.state.borrow().send_clear_timer.running()
     }
 
     pub fn show_toast(&self, message: impl Into<String>) {
@@ -1132,15 +1211,18 @@ impl ShelfController {
             let weak = window.as_weak();
             window.on_dismiss_send_status(move || {
                 if let Some(w) = weak.upgrade() {
-                    let mut s = st.borrow_mut();
                     let status = w.get_send_status();
+                    if !status.active {
+                        return;
+                    }
                     if status.finished || status.queued {
-                        s.poll_timer.stop();
-                        s.active_transfer = None;
-                        w.set_send_status(empty_send_status());
-                    } else if let Some(transfer) = &s.active_transfer {
-                        if let Err(err) = s.api.cancel_send(&transfer.handle) {
-                            s.show_toast(&w, err.to_string());
+                        ControllerState::clear_send_status(&st, &w);
+                    } else {
+                        let s = st.borrow();
+                        if let Some(transfer) = &s.active_transfer {
+                            if let Err(err) = s.api.cancel_send(&transfer.handle) {
+                                s.show_toast(&w, err.to_string());
+                            }
                         }
                     }
                 }
