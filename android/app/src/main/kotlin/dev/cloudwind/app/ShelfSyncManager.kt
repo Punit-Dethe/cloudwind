@@ -67,10 +67,10 @@ class ShelfSyncManager(context: Context) {
             val summary = ShelfOpReplayer.replayAll(db, LanTransport(lan, shouldStop), shouldStop)
             if (summary.revoked) {
                 RevocationHandler.handleRevoked(ctx)
-            } else if (summary.stoppedByNetwork) {
+            } else if (summary.stoppedByNetwork && summary.transientStatus == null) {
                 LanSession.invalidate(lan)
-            } else if (summary.applied > 0) {
-                Log.d(TAG, "replayed ${summary.applied} shelf edit(s)")
+            } else if (summary.applied > 0 || summary.quarantined > 0) {
+                Log.d(TAG, "replayed ${summary.applied} shelf edit(s), quarantined=${summary.quarantined}")
             }
             return summary
         } finally {
@@ -97,13 +97,13 @@ class ShelfSyncManager(context: Context) {
                 RevocationHandler.handleRevoked(ctx)
                 return Outcome.Revoked
             }
-            if (replayed.stoppedByNetwork) {
+            if (replayed.stoppedByNetwork && replayed.transientStatus == null) {
                 LanSession.invalidate(lan)
                 lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
             }
 
             var pages = 0
-            var changed = replayed.applied > 0 || replayed.dropped > 0
+            var changed = replayed.applied > 0 || replayed.dropped > 0 || replayed.quarantined > 0
             var currentWait = ShelfSync.clampWait(waitSecs)
 
             while (!shouldStop() && pages < MAX_PAGES_PER_SYNC) {
@@ -155,18 +155,19 @@ class ShelfSyncManager(context: Context) {
             }
 
             // If new ops arrived while we were waiting in long-poll, flush them now.
-            val tail = if (!shouldStop() && db.pendingCount() > 0) replayLocked(lan, shouldStop) else ReplaySummary()
+            val tail = if (!shouldStop() && !replayed.stoppedByNetwork && db.pendingCount() > 0) replayLocked(lan, shouldStop) else ReplaySummary()
             if (tail.revoked) {
                 RevocationHandler.handleRevoked(ctx)
                 return Outcome.Revoked
             }
             val tailReplayed = tail.applied
-            if (changed) {
-                Log.d(TAG, "shelf synced: pages=$pages replayed=${replayed.applied + tailReplayed}")
+            val anyChanged = changed || tailReplayed > 0 || tail.quarantined > 0
+            if (anyChanged) {
+                Log.d(TAG, "shelf synced: pages=$pages replayed=${replayed.applied + tailReplayed} quarantined=${replayed.quarantined + tail.quarantined}")
             }
             return Outcome.Synced(
                 pages = pages,
-                changed = changed || tailReplayed > 0,
+                changed = anyChanged,
                 replayed = replayed.applied + tailReplayed,
                 pendingRemaining = db.pendingCount(),
             )

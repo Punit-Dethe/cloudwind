@@ -103,6 +103,7 @@ data class UiState(
     val shelfCategories: List<ShelfCategory> = emptyList(),
     val shelfItems: List<ShelfItem> = emptyList(),
     val shelfPendingCount: Int = 0,
+    val quarantinedOps: List<QuarantinedShelfOp> = emptyList(),
     val shelfLastSyncedAtMs: Long = 0L,
     val shelfUnsupported: Boolean = false,
     val shelfThumbPaths: Map<String, String> = emptyMap(),
@@ -187,6 +188,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val cats = mirror.categories.values.sortedWith(compareBy<ShelfCategory> { it.order }.thenBy { it.name.lowercase() })
         val items = mirror.items.values.sortedWith(compareByDescending<ShelfItem> { it.created }.thenByDescending { it.updated })
         val pending = shelfDb.pendingCount()
+        val quarantined = shelfDb.listQuarantinedOps()
         val syncedAt = shelfDb.lastSyncedAtMs
         val unsupported = shelfDb.pcUnsupported
         val recents = shelfDb.recentCategoryOrder()
@@ -201,6 +203,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 shelfCategories = cats,
                 shelfItems = items,
                 shelfPendingCount = pending,
+                quarantinedOps = quarantined,
                 shelfLastSyncedAtMs = syncedAt,
                 shelfUnsupported = unsupported,
                 shelfThumbPaths = it.shelfThumbPaths + thumbs,
@@ -272,16 +275,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // 3. Immediate pending-op replay when the user makes an edit while the app is open
+        // 3. Immediate pending-op replay when the user makes an edit while the app is open,
+        // with live transient backoff (1s → 3s → 10s → 30s → 60s + up to 20% jitter).
         launch {
             for (unit in replayNudge) {
-                val summary = withContext(Dispatchers.IO) { shelfSync.replayPendingNow() }
-                if (summary.revoked) {
-                    onRevokedInUi()
-                    return@launch
+                var attempt = 0
+                while (currentCoroutineContext().isActive) {
+                    val summary = withContext(Dispatchers.IO) { shelfSync.replayPendingNow() }
+                    if (summary.revoked) {
+                        onRevokedInUi()
+                        return@launch
+                    }
+                    withContext(Dispatchers.IO) { refreshShelf() }
+                    if (summary.remaining == 0) break
+                    if (!summary.stoppedByNetwork) break
+                    OutboxScheduler.checkSoon(app)
+                    val waitMs = ShelfRetryBackoff.delayMs(attempt)
+                    attempt++
+                    delay(waitMs)
+                    if (!Device.onLocalNetwork(app)) break
                 }
-                withContext(Dispatchers.IO) { refreshShelf() }
-                if (summary.remaining > 0) OutboxScheduler.checkSoon(app)
             }
         }
     }
@@ -376,6 +389,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             shelfDb.enqueueDeleteCategory(categoryId)
             refreshShelf()
             replayNudge.trySend(Unit)
+        }
+    }
+
+    fun moveQuarantinedToCategory(opId: Long, newCategoryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.requeueQuarantinedOpToCategory(opId, newCategoryId)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+            OutboxScheduler.checkSoon(getApplication())
+        }
+    }
+
+    fun quickSendQuarantined(q: QuarantinedShelfOp, onResult: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val msg = withContext(Dispatchers.IO) {
+                try {
+                    val queue = SendQueue(app)
+                    when (val op = q.op) {
+                        is PendingShelfOp.AddFileItem -> {
+                            val file = File(op.stagedPath)
+                            if (!file.exists()) {
+                                shelfDb.deleteQuarantinedOp(q.opId, deleteStagedFile = false)
+                                return@withContext "Staged file is no longer available"
+                            }
+                            queue.enqueueStagedFile(op.name, file, SendDelivery.QUICK)
+                            shelfDb.deleteQuarantinedOp(q.opId, deleteStagedFile = false)
+                        }
+                        is PendingShelfOp.AddTextItem -> {
+                            queue.stageText(op.text, SendDelivery.QUICK)
+                            shelfDb.deleteQuarantinedOp(q.opId, deleteStagedFile = false)
+                        }
+                        else -> return@withContext "This edit can't be sent via Quick Send"
+                    }
+                    SendScheduler.enqueueBackground(app)
+                    if (Device.onLocalNetwork(app)) "Queued for Quick Send" else waitingForPc(settings)
+                } catch (e: Exception) {
+                    e.message ?: "Couldn't queue Quick Send"
+                }
+            }
+            withContext(Dispatchers.IO) { refreshShelf() }
+            onResult(msg)
+        }
+    }
+
+    fun deleteQuarantined(opId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.deleteQuarantinedOp(opId, deleteStagedFile = true)
+            refreshShelf()
         }
     }
 

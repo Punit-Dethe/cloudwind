@@ -6,6 +6,8 @@ import dev.cloudwind.core.ShelfCategoryPrivate
 import dev.cloudwind.core.ShelfChanges
 import dev.cloudwind.core.ShelfDeleted
 import dev.cloudwind.core.ShelfItem
+import dev.cloudwind.core.ShelfOpPermanentError
+import dev.cloudwind.core.ShelfOpTransientError
 import dev.cloudwind.core.ShelfSync
 import java.io.File
 import java.io.IOException
@@ -13,7 +15,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Test
 
 class ShelfMirrorLogicTest {
@@ -164,31 +165,54 @@ class ShelfMirrorLogicTest {
     }
 
     @Test
-    fun private_or_missing_category_drops_op_without_blocking_later_ops() {
+    fun private_or_missing_category_quarantines_adds_without_deleting_files_or_blocking_later_ops() {
         val store = FakeOpStore()
-        store.enqueue(PendingShelfOp.AddTextItem(1L, "cid-priv", "priv-cat", ShelfSync.KIND_TEXT, "secret", 10L))
-        store.enqueue(PendingShelfOp.AddTextItem(2L, "cid-miss", "gone-cat", ShelfSync.KIND_TEXT, "missing", 11L))
-        store.enqueue(PendingShelfOp.AddTextItem(3L, "cid-ok", "shared-cat", ShelfSync.KIND_TEXT, "kept", 12L))
+        val staged = File.createTempFile("cw-quarantine-", ".bin")
+        staged.writeBytes(byteArrayOf(1, 2, 3, 4))
+        try {
+            store.enqueue(PendingShelfOp.AddTextItem(1L, "cid-priv", "priv-cat", ShelfSync.KIND_TEXT, "secret", 10L))
+            store.enqueue(
+                PendingShelfOp.AddFileItem(
+                    opId = 2L,
+                    clientId = "cid-miss-file",
+                    categoryId = "gone-cat",
+                    kind = ShelfSync.KIND_FILE,
+                    name = "photo.jpg",
+                    mime = "image/jpeg",
+                    size = 4L,
+                    stagedPath = staged.absolutePath,
+                    createdAt = 11L,
+                ),
+            )
+            store.enqueue(PendingShelfOp.AddTextItem(3L, "cid-ok", "shared-cat", ShelfSync.KIND_TEXT, "kept", 12L))
 
-        val transport = object : ShelfOpTransport {
-            override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem = when (categoryId) {
-                "priv-cat" -> throw ShelfCategoryPrivate()
-                "gone-cat" -> throw ShelfCategoryNotFound()
-                else -> item("srv-ok", categoryId, kind, text)
+            val transport = object : ShelfOpTransport {
+                override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem = when (categoryId) {
+                    "priv-cat" -> throw ShelfCategoryPrivate()
+                    "gone-cat" -> throw ShelfCategoryNotFound()
+                    else -> item("srv-ok", categoryId, kind, text)
+                }
+                override fun addFileItem(clientId: String, categoryId: String, kind: String, name: String, mime: String, size: Long, file: File): ShelfItem =
+                    throw ShelfCategoryNotFound()
+                override fun updateItem(id: String, favorite: Boolean?, categoryId: String?) = error("unused")
+                override fun deleteItem(id: String) = true
+                override fun createCategory(clientId: String, name: String, color: String?) = error("unused")
+                override fun updateCategory(id: String, name: String?, color: String?) = error("unused")
+                override fun deleteCategory(id: String) = true
             }
-            override fun addFileItem(clientId: String, categoryId: String, kind: String, name: String, mime: String, size: Long, file: File): ShelfItem = error("unused")
-            override fun updateItem(id: String, favorite: Boolean?, categoryId: String?) = error("unused")
-            override fun deleteItem(id: String) = true
-            override fun createCategory(clientId: String, name: String, color: String?) = error("unused")
-            override fun updateCategory(id: String, name: String?, color: String?) = error("unused")
-            override fun deleteCategory(id: String) = true
-        }
 
-        val summary = ShelfOpReplayer.replayAll(store, transport)
-        assertEquals(1, summary.applied)
-        assertEquals(2, summary.dropped)
-        assertEquals(0, summary.remaining)
-        assertTrue("srv-ok" in store.items)
+            val summary = ShelfOpReplayer.replayAll(store, transport)
+            assertEquals(1, summary.applied)
+            assertEquals(0, summary.dropped)
+            assertEquals(2, summary.quarantined)
+            assertEquals(0, summary.remaining)
+            assertTrue("srv-ok" in store.items)
+            assertEquals(2, store.listQuarantinedOps().size)
+            assertTrue(store.listQuarantinedOps().all { it.reason == QuarantineReason.CATEGORY_UNAVAILABLE })
+            assertTrue("Staged file must NOT be silently deleted on 404 category", staged.exists())
+        } finally {
+            staged.delete()
+        }
     }
 
     @Test
@@ -235,13 +259,10 @@ class ShelfMirrorLogicTest {
     }
 
     /**
-     * Regression (audit P0): when the PC rejects a queued upload with HTTP 413 (`too_large`),
-     * `ShelfSync.addShelfFileItem` throws a generic `IOException("PC replied HTTP 413")`, which
-     * `ShelfOpReplayer.replayAll` treats as a transient network error (`stoppedByNetwork = true`)
-     * without quarantining/dropping the unrecoverable op—permanently jamming the FIFO queue for
-     * every subsequent valid edit.
+     * Regression (audit P0-1): when the PC rejects a queued upload with HTTP 413 (`too_large`),
+     * `ShelfOpReplayer.replayAll` must quarantine the oversized op (preserving its staged file)
+     * and continue replaying subsequent valid ops without wedging the FIFO queue.
      */
-    @Ignore("AUDIT P0: HTTP 413/400/500 mapped to IOException permanently wedges ShelfOpReplayer FIFO queue")
     @Test
     fun audit_http_413_too_large_does_not_permanently_jam_subsequent_pending_ops() {
         val store = FakeOpStore()
@@ -280,20 +301,171 @@ class ShelfMirrorLogicTest {
             val summary = ShelfOpReplayer.replayAll(store, transport)
             assertEquals("Valid ops queued after a 413 must still replay", 1, summary.applied)
             assertEquals("Oversized 413 op must not remain stuck at head of queue", 0, summary.remaining)
+            assertEquals(1, summary.quarantined)
+            assertEquals(QuarantineReason.TOO_LARGE, store.listQuarantinedOps().single().reason)
+            assertTrue("Staged file stays available for Quick Send", staged.exists())
             assertTrue("srv-ok" in store.items)
         } finally {
             staged.delete()
         }
     }
 
+    @Test
+    fun permanent_400_and_422_quarantine_while_transient_408_429_5xx_retry_and_cap_5xx() {
+        val store = FakeOpStore()
+        store.enqueue(PendingShelfOp.AddTextItem(1L, "c-400", "cat1", ShelfSync.KIND_TEXT, "bad", 10L))
+        store.enqueue(PendingShelfOp.AddTextItem(2L, "c-422", "cat1", ShelfSync.KIND_TEXT, "unproc", 11L))
+        store.enqueue(PendingShelfOp.AddTextItem(3L, "c-429", "cat1", ShelfSync.KIND_TEXT, "rate", 12L))
+        store.enqueue(PendingShelfOp.AddTextItem(4L, "c-500", "cat1", ShelfSync.KIND_TEXT, "boom", 13L))
+        store.enqueue(PendingShelfOp.AddTextItem(5L, "c-ok", "cat1", ShelfSync.KIND_TEXT, "ok", 14L))
+
+        var rateLimitOnce = true
+        val transport = object : ShelfOpTransport {
+            override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem = when (clientId) {
+                "c-400" -> throw ShelfOpPermanentError(400, "bad_request")
+                "c-422" -> throw ShelfOpPermanentError(422, "unprocessable")
+                "c-429" -> if (rateLimitOnce) {
+                    rateLimitOnce = false
+                    throw ShelfOpTransientError(429)
+                } else {
+                    item("srv-429", categoryId, kind, text)
+                }
+                "c-500" -> throw ShelfOpTransientError(500)
+                else -> item("srv-ok", categoryId, kind, text)
+            }
+            override fun addFileItem(clientId: String, categoryId: String, kind: String, name: String, mime: String, size: Long, file: File): ShelfItem = error("unused")
+            override fun updateItem(id: String, favorite: Boolean?, categoryId: String?) = error("unused")
+            override fun deleteItem(id: String) = true
+            override fun createCategory(clientId: String, name: String, color: String?) = error("unused")
+            override fun updateCategory(id: String, name: String?, color: String?) = error("unused")
+            override fun deleteCategory(id: String) = true
+        }
+
+        // Pass 1: 400 and 422 quarantine immediately, then 429 pauses as transient.
+        val p1 = ShelfOpReplayer.replayAll(store, transport)
+        assertTrue(p1.stoppedByNetwork)
+        assertEquals(429, p1.transientStatus)
+        assertEquals(2, p1.quarantined)
+        assertEquals(3, p1.remaining)
+
+        // Pass 2..5: c-429 succeeds, then c-500 hits 500 four times (retries < 5) and stops transiently.
+        val p2 = ShelfOpReplayer.replayAll(store, transport)
+        assertEquals(1, p2.applied)
+        assertTrue(p2.stoppedByNetwork)
+        assertEquals(500, p2.transientStatus)
+        assertTrue("srv-429" in store.items)
+
+        repeat(ShelfOpReplayer.MAX_SERVER_ERROR_RETRIES - 2) {
+            val s = ShelfOpReplayer.replayAll(store, transport)
+            assertTrue(s.stoppedByNetwork)
+            assertEquals(500, s.transientStatus)
+        }
+
+        // 5th consecutive 500 quarantines c-500 and unblocks c-ok!
+        val finalPass = ShelfOpReplayer.replayAll(store, transport)
+        assertFalse(finalPass.stoppedByNetwork)
+        assertEquals(1, finalPass.applied)
+        assertEquals(1, finalPass.quarantined)
+        assertEquals(0, finalPass.remaining)
+        assertTrue("srv-ok" in store.items)
+        assertEquals(3, store.listQuarantinedOps().size)
+    }
+
+    @Test
+    fun retry_backoff_follows_1_3_10_30_60s_with_up_to_20_percent_jitter() {
+        assertEquals(
+            listOf(1_000L, 3_000L, 10_000L, 30_000L, 60_000L, 60_000L),
+            (0..5).map { ShelfRetryBackoff.delayMs(it, jitterUnit = 0.0) },
+        )
+        assertEquals(
+            listOf(1_200L, 3_600L, 12_000L, 36_000L, 72_000L, 72_000L),
+            (0..5).map { ShelfRetryBackoff.delayMs(it, jitterUnit = 1.0) },
+        )
+    }
+
+    @Test
+    fun op_compactor_cancels_add_then_delete_and_merges_redundant_updates() {
+        val staged = File.createTempFile("cw-compact-", ".bin")
+        staged.writeBytes(byteArrayOf(9, 8, 7))
+        try {
+            val pendingItem = PendingShelfOp.pendingId("file-1")
+            val pendingCat = PendingShelfOp.pendingId("cat-temp")
+            val ops = listOf(
+                PendingShelfOp.AddFileItem(1L, "file-1", "c1", ShelfSync.KIND_FILE, "a.bin", "application/octet-stream", 3L, staged.absolutePath, 10L),
+                PendingShelfOp.UpdateItem(2L, pendingItem, favorite = true, categoryId = null, createdAt = 11L),
+                PendingShelfOp.DeleteItem(3L, pendingItem, createdAt = 12L),
+                PendingShelfOp.CreateCategory(4L, "cat-temp", "Draft", "#0A84FF", 13L),
+                PendingShelfOp.UpdateCategory(5L, pendingCat, name = "Draft 2", color = null, createdAt = 14L),
+                PendingShelfOp.AddTextItem(6L, "note-in-temp", pendingCat, ShelfSync.KIND_TEXT, "ephemeral", 15L),
+                PendingShelfOp.DeleteCategory(7L, pendingCat, createdAt = 16L),
+                PendingShelfOp.UpdateItem(8L, "srv-1", favorite = true, categoryId = null, createdAt = 17L),
+                PendingShelfOp.UpdateItem(9L, "srv-1", favorite = null, categoryId = "c2", createdAt = 18L),
+                PendingShelfOp.UpdateItem(10L, "srv-2", favorite = true, categoryId = null, createdAt = 19L),
+                PendingShelfOp.DeleteItem(11L, "srv-2", createdAt = 20L),
+            )
+            val store = FakeOpStore()
+            ops.forEach(store::enqueue)
+            val calls = mutableListOf<String>()
+            val transport = object : ShelfOpTransport {
+                override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem = error("should be compacted")
+                override fun addFileItem(clientId: String, categoryId: String, kind: String, name: String, mime: String, size: Long, file: File): ShelfItem = error("should be compacted")
+                override fun updateItem(id: String, favorite: Boolean?, categoryId: String?): ShelfItem {
+                    calls += "updateItem:$id:$favorite:$categoryId"
+                    return item(id, categoryId ?: "c1", fav = favorite ?: false)
+                }
+                override fun deleteItem(id: String): Boolean {
+                    calls += "deleteItem:$id"
+                    return true
+                }
+                override fun createCategory(clientId: String, name: String, color: String?): ShelfCategory = error("should be compacted")
+                override fun updateCategory(id: String, name: String?, color: String?): ShelfCategory = error("should be compacted")
+                override fun deleteCategory(id: String) = error("should be compacted")
+            }
+
+            val summary = ShelfOpReplayer.replayAll(store, transport)
+            assertEquals(2, summary.applied)
+            assertEquals(0, summary.remaining)
+            assertEquals(listOf("updateItem:srv-1:true:c2", "deleteItem:srv-2"), calls)
+            assertFalse("Cancelled AddFileItem staged file must be deleted", staged.exists())
+        } finally {
+            staged.delete()
+        }
+    }
+
+    @Test
+    fun share_to_category_enforces_50mb_file_limit() {
+        val fiftyMb = 50L * 1024L * 1024L
+        assertFalse(ShelfShareLimits.isFileTooLarge(fiftyMb))
+        assertTrue(ShelfShareLimits.isFileTooLarge(fiftyMb + 1L))
+        assertFalse(ShelfShareLimits.isTextTooLarge("a".repeat(1024 * 1024)))
+        assertTrue(ShelfShareLimits.isTextTooLarge("a".repeat(1024 * 1024 + 1)))
+    }
+
     private class FakeOpStore : ShelfOpStore {
         private val ops = mutableListOf<PendingShelfOp>()
+        private val quarantined = mutableListOf<QuarantinedShelfOp>()
+        private val retryCounts = HashMap<Long, Int>()
         val categories = LinkedHashMap<String, ShelfCategory>()
         val items = LinkedHashMap<String, ShelfItem>()
 
         fun enqueue(op: PendingShelfOp) { ops += op }
         override fun listPendingOps(): List<PendingShelfOp> = ops.toList()
         override fun removePendingOp(opId: Long) { ops.removeAll { it.opId == opId } }
+        override fun quarantinePendingOp(opId: Long, reason: QuarantineReason, error: String?) {
+            val target = ops.firstOrNull { it.opId == opId } ?: return
+            ops.removeAll { it.opId == opId }
+            quarantined += QuarantinedShelfOp(target, reason, error)
+        }
+        override fun incrementOpRetry(opId: Long): Int {
+            val next = (retryCounts[opId] ?: 0) + 1
+            retryCounts[opId] = next
+            return next
+        }
+        override fun replacePendingOps(ops: List<PendingShelfOp>) {
+            this.ops.clear()
+            this.ops.addAll(ops)
+        }
+        override fun listQuarantinedOps(): List<QuarantinedShelfOp> = quarantined.toList()
 
         override fun remapPendingCategory(oldCategoryId: String, newCategoryId: String) {
             for (i in ops.indices) {

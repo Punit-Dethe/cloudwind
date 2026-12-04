@@ -428,4 +428,39 @@ class ShelfSyncClientTest {
             assertFailsWith<LanRevoked> { lan.deleteShelfCategory("cat1") }
         }
     }
+
+    @Test
+    fun permanent_and_transient_http_errors_are_typed() {
+        val pc = startPc { ex, _ ->
+            when (ex.requestURI.path) {
+                "/lan/v1/shelf/items" -> when {
+                    ex.requestURI.rawQuery.orEmpty().contains("kind=file") -> ex.reply(413, """{"error":"too_large"}""".toByteArray())
+                    else -> ex.reply(400, """{"error":"bad_request"}""".toByteArray())
+                }
+                "/lan/v1/shelf/categories" -> ex.reply(422, """{"error":"invalid_name"}""".toByteArray())
+                "/lan/v1/shelf/items/i500/delete" -> ex.reply(500, """{"error":"internal"}""".toByteArray())
+                "/lan/v1/shelf/items/i429/update" -> ex.reply(429)
+                "/lan/v1/shelf/categories/c408/update" -> ex.reply(408)
+                else -> ex.reply(404)
+            }
+        }
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val e413 = assertFailsWith<ShelfOpPermanentError> {
+                lan.addShelfFileItem("c1", "cat1", "file", "big.bin", "application/octet-stream", 3, { ByteArrayInputStream(byteArrayOf(1, 2, 3)) })
+            }
+            assertEquals(413, e413.status)
+            assertEquals("too_large", e413.code)
+
+            val e400 = assertFailsWith<ShelfOpPermanentError> { lan.addShelfTextItem("c2", "cat1", "text", "bad") }
+            assertEquals(400, e400.status)
+            assertEquals("bad_request", e400.code)
+
+            val e422 = assertFailsWith<ShelfOpPermanentError> { lan.createShelfCategory("c3", "bad") }
+            assertEquals(422, e422.status)
+
+            assertEquals(500, assertFailsWith<ShelfOpTransientError> { lan.deleteShelfItem("i500") }.status)
+            assertEquals(429, assertFailsWith<ShelfOpTransientError> { lan.updateShelfItem("i429", favorite = true) }.status)
+            assertEquals(408, assertFailsWith<ShelfOpTransientError> { lan.updateShelfCategory("c408", name = "x") }.status)
+        }
+    }
 }

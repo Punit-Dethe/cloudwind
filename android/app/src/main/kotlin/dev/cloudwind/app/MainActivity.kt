@@ -439,6 +439,7 @@ fun ClipboardFirstHost(
 
     var route by remember { mutableStateOf<MainRoute>(MainRoute.Home) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
+    var movingQuarantined by remember { mutableStateOf<QuarantinedShelfOp?>(null) }
     var editingCategory by remember { mutableStateOf<ShelfCategory?>(null) }
     var showNewCategory by remember { mutableStateOf(false) }
     var homePcSheetOpen by remember { mutableStateOf(false) }
@@ -470,6 +471,14 @@ fun ClipboardFirstHost(
                 onSyncNow = {
                     vm.syncShelfNow()
                     showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
+                },
+                onMoveQuarantined = { q -> movingQuarantined = q },
+                onQuickSendQuarantined = { q ->
+                    vm.quickSendQuarantined(q) { msg -> showToast(msg) }
+                },
+                onDeleteQuarantined = { q ->
+                    vm.deleteQuarantined(q.opId)
+                    showToast("Removed unsynced item")
                 },
             )
 
@@ -649,6 +658,27 @@ fun ClipboardFirstHost(
                         editingCategory = null
                         showToast("Deleted ${cat.name}")
                     }
+                },
+            )
+        }
+
+        // ---- Move Quarantined Item to Category Sheet ----
+        val movingOp = movingQuarantined
+        if (movingOp != null) {
+            CategoryPickerSheet(
+                title = "Move to collection",
+                previewText = movingOp.title,
+                categories = ui.shelfCategories,
+                recentOrder = ui.recentCategoryIds,
+                onDismiss = { movingQuarantined = null },
+                onPick = { cat ->
+                    movingQuarantined = null
+                    vm.moveQuarantinedToCategory(movingOp.opId, cat.id)
+                    showToast("Moved to ${cat.name}")
+                },
+                onCreateNew = {
+                    movingQuarantined = null
+                    showNewCategory = true
                 },
             )
         }
