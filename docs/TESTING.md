@@ -193,6 +193,30 @@ config or open the test Shelf with its tray menu.
 Run the PC-only pinned TLS check with `cargo test -p cloudwind-agent --features shelf phone_outbox_over_pinned_tls`.
 On Android, `adb logcat -s CloudwindOutbox` shows counts without item names or text.
 
+### Shared categories ([SHELF_SYNC.md](SHELF_SYNC.md))
+
+Same disposable setup as above (paired Android build with shelf sync).
+
+- [ ] Open an existing `shelf.db` from before this version: the agent starts, existing categories show on the phone with
+  their items, History items do not.
+- [ ] Add a text, a link and a photo to a category on the PC; each appears on the phone within a couple of seconds while
+  the app is open (long-poll), with a thumbnail for the photo once the PC made one.
+- [ ] On the phone: add text and a file to a category, star an item, move one to another category, delete one. Each
+  change shows on the PC shelf at once; phone items show the phone's name as their source, and the PC chip shows the
+  phone's name.
+- [ ] Create a category on the phone; it appears on the PC last in the category list. Rename/recolor it on the phone.
+- [ ] Mark a category private (`curl -X POST -H "Content-Type: application/json" -d '{"shared":false}'
+  http://127.0.0.1:<ui port>/api/shelf/categories/<id>/shared`, or the desktop toggle once it exists): it and its items
+  vanish from the phone; marking it shared again brings them back.
+- [ ] Delete a shared category on the phone: on the PC its items are still there, uncategorized.
+- [ ] Turn the phone's Wi-Fi off, make edits on both sides, reconnect: both converge, the PC's state wins for edits the
+  phone made to things the PC deleted.
+- [ ] Download a large file from a shared category on the phone, interrupt Wi-Fi, reconnect: it resumes (Range).
+
+Automated: `cargo test -p cloudwind-agent --features shelf shelf_sync` (pinned TLS, auth, Range, long-poll cap) and
+`cargo test -p cloudwind-shelf-core --all-features sync_tests` (cursor, tombstones, private transitions, migration,
+concurrent writers).
+
 ### Thumbnails
 Copy (or send) each file onto the Shelf and wait a moment.
 - [ ] JPG photo → its thumbnail replaces the placeholder.

@@ -236,6 +236,14 @@ text and links arrive as notifications and appear under **Sync → From your PC*
 The PC dashboard's **Quick Send & Shelf** section shows progress and lets you cancel pending items. Items expire after
 seven days.
 
+### Shared categories (preview)
+
+Cloudwind is becoming a clipboard-first app with fast two-way phone ↔ PC transfer ([direction](docs/DIRECTION.md)).
+Shelf categories are now **shared** with the paired Cloudwind phone by default: the phone can show them, add items, star,
+move and delete them, and create categories, and changes on either side appear on the other over home Wi-Fi. The PC
+stays the source of truth. Mark a category **private** to keep it on the PC only. History is never shared. Deleting a
+category keeps its items on the PC (uncategorized). Details: [docs/SHELF_SYNC.md](docs/SHELF_SYNC.md).
+
 ## Privacy and security
 
 - **Encryption:** every photo is encrypted on the phone with XChaCha20-Poly1305 before upload. File names, sizes and
