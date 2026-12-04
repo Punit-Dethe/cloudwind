@@ -147,6 +147,44 @@ show / toggle / enter drag mode** entries in the dashboard's Overview activity i
 - [ ] Cancel a large video while sending → the phone shows it cancelled, with no partial file.
 - [ ] Guest Wi-Fi or AP isolation → no devices; the Quick Send box is disabled and says why.
 
+### Send to your phone (Cloudwind app)
+
+Use the Android build with outbox support and a disposable PC config. Initialize it with a test Worker and test
+tokens as in the [PC setup](../README.md#2-set-up-the-pc), using the throwaway config path and photo folder above.
+The Android pairing and LAN discovery use the existing Worker setup. In the test config, set `lan_port` to the port
+you will pass to `run` (e.g. `47715`) before generating the pairing QR. Bind the test LAN listener to `0.0.0.0` so the
+phone can reach it, and leave LocalSend off. If the real agent owns the Shelf hotkey, use a different hotkey in the test
+config or open the test Shelf with its tray menu.
+
+- [ ] Before pairing and the first LAN check-in, confirm **Your phone (Cloudwind)** is absent. Open the paired Android
+  app on home Wi-Fi and confirm the device appears with an online indicator.
+- [ ] With the phone app open, drop a photo on the phone chip. Confirm a **Saved to Downloads** notification within
+  about two seconds, an entry under **Sync → From your PC**, and removal from the PC dashboard after delivery.
+- [ ] Drop three files together. Confirm one grouped notification, original contents and names in **Downloads**, and
+  a numbered suffix such as `name (1).ext` if a name is taken. **View** opens the file or the Downloads screen.
+- [ ] Drop non-ASCII text and a link. Confirm **Copy** preserves the exact text and **Open** launches the link. Send
+  more than 64 KiB of UTF-8 text and confirm it arrives in **Downloads** as `message.txt`.
+- [ ] Take the phone off Wi-Fi for 90 seconds. Confirm the chip is still selectable and shows **Delivers when your phone
+  checks in**. Queue an item, dismiss the Shelf's waiting status, queue another, then restart the PC test agent.
+  Reconnect the phone on home Wi-Fi with the app in the background and confirm pickup at its next background check
+  (typically around 15 minutes, subject to Android scheduling). Sharing something to the PC from the phone can also
+  trigger a check.
+- [ ] Queue a file while offline, then cancel it from **Quick Send & Shelf** in the PC dashboard before reconnecting.
+  Confirm the row disappears and the phone never receives it.
+- [ ] Start a large file download, briefly disconnect Wi-Fi, and reconnect. Confirm the file resumes and becomes
+  visible in **Downloads** once complete. While the app is polling, confirm an ordinary backup still uploads.
+- [ ] Cancel a large file from the PC dashboard while the phone is still downloading it. Confirm the row disappears
+  on the PC and no completed file or success notification appears on the phone.
+- [ ] Stop the PC agent after the phone publishes a file and before the acknowledgement reaches the PC. Restart the
+  agent and confirm the queue clears on the next acknowledgement, with one saved copy and one notification.
+- [ ] Turn Android notifications off and send text. Confirm it appears under **From your PC** with **Copy** and that
+  **Turn On** opens the notification settings.
+- [ ] With under about 64 MB free on the phone, send a large file. Confirm it stays queued, a failure notification
+  appears after three tries, and freeing space allows delivery.
+
+Run the PC-only pinned TLS check with `cargo test -p cloudwind-agent --features shelf phone_outbox_over_pinned_tls`.
+On Android, `adb logcat -s CloudwindOutbox` shows counts without item names or text.
+
 ### Thumbnails
 Copy (or send) each file onto the Shelf and wait a moment.
 - [ ] JPG photo → its thumbnail replaces the placeholder.
@@ -222,8 +260,8 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
   menu closes. Press **Esc** again → the Shelf closes. Do the same with the **+** add-category prompt.
 - [ ] Search, select a card with the arrow keys and press **Enter** → the card is copied, the Shelf hides, and
   **Ctrl+V** in Notepad pastes it.
-- [ ] With **Receive with LocalSend** off, drag a file to the top edge → the Quick Send box says "Turn on LocalSend in
-  Shelf settings", and dropping on it shows that message instead of sending.
+- [ ] With **Receive with LocalSend** off and no Cloudwind phone discovered, drag a file to the top edge → the Quick Send
+  box says "Turn on LocalSend in Shelf settings", and dropping on it shows that message.
 - [ ] With LocalSend on and a phone online, drop a file on Quick Send → progress shows in the Shelf, with **Cancel**
   while it sends and **Dismiss** when it is done. If the phone requires a PIN → a PIN field appears in the Shelf; a
   wrong PIN asks again.
@@ -235,32 +273,3 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
   Received\Temp to the Received folder. Delete a Quick Send card → its file in Received\Temp is gone.
 - [ ] Task Manager → Details → **Memory (private working set)**. With the Shelf hidden after use, it is under 30 MB.
   With 50 image cards visible, it is under 90 MB.
-
-### Phone receives from the Shelf (Cloudwind Android app)
-Needs the paired phone with the Cloudwind app on the same home Wi-Fi as the PC, and a PC agent with the outbox
-(`/lan/v1/outbox`). Item names and text never appear in logs above debug; `adb logcat -s CloudwindOutbox` shows counts.
-- [ ] **App open = instant:** open Cloudwind on the phone, drop a photo on the Shelf's Quick Send box → within ~2 s a
-  "Saved to Downloads" notification drops down and the photo is listed under **Sync → From your PC**.
-- [ ] **App closed = within ~15 min on Wi-Fi:** swipe Cloudwind away, send a PDF → it arrives within about 15 minutes
-  (sooner if you share something to the PC from the phone, which triggers a check right away). Turn Wi-Fi off and send
-  again → nothing happens until the phone is back on home Wi-Fi.
-- [ ] **Text Copy:** send a sentence → notification titled "Text from your PC" shows it; tap **Copy** (or the body) →
-  the notification goes away and pasting in any app gives the exact text. Android 12 and older show a "Copied" toast;
-  13+ show the system clipboard confirmation.
-- [ ] **Link Open / Copy:** send a web link → **Open** (or tapping the body) opens it in the browser; **Copy** copies it.
-- [ ] **File View:** tap **View** on an image, a video, a PDF and an APK → each opens in a suitable app (APK → the
-  installer prompt). A type with no app opens the Downloads screen instead.
-- [ ] **Downloads location:** the files are in the phone's `Download/` folder (Files app → Downloads) with their
-  original names; sending the same name twice gives `name (1).ext`. Nothing is deleted from Downloads later.
-- [ ] **Several at once:** send 3 items together → one heads-up, then the items are grouped under "From your PC · 3 items".
-- [ ] **Big file resumes:** send a 1 GB video, turn phone Wi-Fi off halfway, back on → it continues (doesn't restart)
-  and only appears in Downloads once complete. While incomplete it is not visible to other apps.
-- [ ] **Duplicate protection:** block the ack (e.g. stop the PC agent right after the phone shows the notification, then
-  start it again) → the item is not saved or notified a second time, and the PC's outbox empties on the next check.
-- [ ] **Notifications off:** Android Settings → Apps → Cloudwind → Notifications off; send a text → no notification, but
-  it is listed under **From your PC** with **Copy**, and the card says notifications are off with a **Turn On** button
-  that opens the notification settings.
-- [ ] **Low space:** fill the phone until under ~64 MB is free and send a big file → it isn't saved and isn't removed
-  from the PC; after 3 tries one "Couldn't save something from your PC" notification appears. Free space → it arrives.
-- [ ] **Cancelled on the PC:** start a big send, cancel it on the PC mid-way → the phone drops it without a notification
-  and leaves no partial file behind.

@@ -127,15 +127,16 @@ pub fn build_category_options(counts: &Counts, categories: &[Category]) -> Vec<C
         .collect()
 }
 
-/// Build device chips for the Quick Send drop box, picking `selected_id` or the first online device.
+/// Build device chips for the Quick Send drop box and select a reachable or queueable target.
 pub fn build_device_chips(
     devices: &[Device],
     selected_id: Option<&DeviceId>,
 ) -> (Vec<DeviceChipData>, Option<DeviceId>, String) {
     let resolved_selected = selected_id
-        .filter(|id| devices.iter().any(|d| &d.id == *id && d.online))
+        .filter(|id| devices.iter().any(|d| &d.id == *id && d.can_send()))
         .cloned()
-        .or_else(|| devices.iter().find(|d| d.online).map(|d| d.id.clone()));
+        .or_else(|| devices.iter().find(|d| d.online).map(|d| d.id.clone()))
+        .or_else(|| devices.iter().find(|d| d.can_send()).map(|d| d.id.clone()));
 
     let mut selected_alias = String::new();
     let chips = devices
@@ -158,6 +159,7 @@ pub fn build_device_chips(
                 }
                 .into(),
                 online: d.online,
+                sendable: d.can_send(),
                 trusted: d.trusted,
                 selected: is_selected,
             }
@@ -171,12 +173,14 @@ pub fn build_device_chips(
 pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendStatusData {
     let (state_label, is_error, is_done) = match &progress.state {
         SendState::Pending => (format!("Connecting to {target_alias}..."), false, false),
+        SendState::Queued => ("Waiting for phone".to_owned(), false, false),
         SendState::AwaitingAccept => (format!("Waiting for {target_alias}..."), false, false),
         SendState::NeedsPin => (format!("Enter PIN for {target_alias}"), false, false),
         SendState::Sending => (format!("Sending to {target_alias}..."), false, false),
         SendState::Done => (format!("Sent to {target_alias}"), false, true),
         SendState::Rejected => (format!("{target_alias} declined"), true, false),
         SendState::Cancelled => ("Transfer cancelled".to_owned(), false, false),
+        SendState::Expired => ("Transfer expired".to_owned(), false, false),
         SendState::Failed(err) => (format!("Failed: {err}"), true, false),
     };
 
@@ -200,12 +204,17 @@ pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendSta
         active: true,
         state_label: state_label.into(),
         target_alias: target_alias.into(),
-        progress: progress.fraction(),
+        progress: if progress.state == SendState::Queued && progress.bytes_total == 0 {
+            0.0
+        } else {
+            progress.fraction()
+        },
         detail: detail.into(),
         is_error,
         is_done,
         finished: progress.state.is_finished(),
         needs_pin: progress.state == SendState::NeedsPin,
+        queued: progress.state == SendState::Queued,
     }
 }
 
@@ -220,6 +229,7 @@ pub fn empty_send_status() -> SendStatusData {
         is_done: false,
         finished: false,
         needs_pin: false,
+        queued: false,
     }
 }
 

@@ -24,6 +24,8 @@ const MAX_HEADER_LINES: usize = 64;
 const MAX_POST_BODY: usize = 16 * 1024;
 #[cfg(feature = "shelf")]
 const LOCALSEND_PROMPTS: &str = "/api/localsend/prompts";
+#[cfg(feature = "shelf")]
+const PHONE_OUTBOX: &str = "/api/outbox";
 
 pub struct WebServer {
     listener: TcpListener,
@@ -418,7 +420,8 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         })
     };
     #[cfg(feature = "shelf")]
-    if (path == LOCALSEND_PROMPTS || path.starts_with("/api/localsend/prompts/"))
+    if (path == LOCALSEND_PROMPTS || path.starts_with("/api/localsend/prompts/")
+        || path == PHONE_OUTBOX || path.starts_with("/api/outbox/"))
         && !shelf_dashboard_allowed()
     {
         write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
@@ -577,6 +580,28 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         ("GET", LOCALSEND_PROMPTS) => {
             let body = serde_json::to_vec(&runtime.localsend_prompts.list()).unwrap_or_else(|_| b"[]".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
+        #[cfg(feature = "shelf")]
+        ("GET", PHONE_OUTBOX) if runtime.outbox.get().is_some() => {
+            let outbox = runtime.outbox.get().unwrap();
+            match outbox.summaries() {
+                Ok(items) => {
+                    let body = serde_json::to_vec(&items).unwrap();
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+                }
+                Err(_) => write_response(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", br#"{"error":"outbox_unavailable"}"#),
+            }
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", path) if path.starts_with("/api/outbox/") && runtime.outbox.get().is_some() => {
+            let outbox = runtime.outbox.get().unwrap();
+            let id = path.strip_prefix("/api/outbox/").and_then(|p| p.strip_suffix("/cancel"))
+                .filter(|id| !id.is_empty() && !id.contains('/'));
+            match id {
+                Some(id) if outbox.cancel_item(id).is_ok() => write_response(&mut stream, "204 No Content", "application/json", b""),
+                Some(_) => write_response(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", br#"{"error":"outbox_unavailable"}"#),
+                None => write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"not_found"}"#),
+            }
         }
         #[cfg(feature = "shelf")]
         ("POST", path) if path.starts_with("/api/localsend/prompts/") => {

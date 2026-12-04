@@ -188,6 +188,7 @@ impl ShelfRuntime {
                 let mut receiver = None;
                 let mut peers = None;
                 let mut trusted_devices = Vec::new();
+                let mut phone_online = None;
                 let mut was_enabled = worker_rt.with_shelf_settings(|s| s.enabled);
                 while !worker_stop.load(Ordering::Relaxed) && !worker_rt.is_shutdown() {
                     let enabled = worker_rt.with_shelf_settings(|s| s.enabled);
@@ -232,7 +233,10 @@ impl ShelfRuntime {
                         true
                     });
                     let peers_changed = peers.as_ref().is_some_and(|rx| rx.try_iter().count() > 0);
-                    if trust_changed || peers_changed {
+                    let current_phone = worker_api.phone_online();
+                    let phone_changed = current_phone != phone_online;
+                    phone_online = current_phone;
+                    if trust_changed || peers_changed || phone_changed {
                         worker_api.notify_devices();
                     }
 

@@ -239,6 +239,8 @@ pub struct Runtime {
     settings_lock: Mutex<()>,
     #[cfg(feature = "shelf")]
     pub(crate) shelf_bridge: OnceLock<Arc<ShelfBridge>>,
+    #[cfg(feature = "shelf")]
+    pub(crate) outbox: OnceLock<Arc<crate::outbox::Outbox>>,
     #[cfg(all(feature = "shelf", windows))]
     pub(crate) shelf_ui: OnceLock<Arc<dyn crate::shelf_runtime::ShelfUiHandle>>,
     #[cfg(feature = "shelf")]
@@ -302,6 +304,8 @@ impl Runtime {
             settings_lock: Mutex::new(()),
             #[cfg(feature = "shelf")]
             shelf_bridge: OnceLock::new(),
+            #[cfg(feature = "shelf")]
+            outbox: OnceLock::new(),
             #[cfg(all(feature = "shelf", windows))]
             shelf_ui: OnceLock::new(),
             #[cfg(feature = "shelf")]

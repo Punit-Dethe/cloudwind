@@ -278,9 +278,10 @@ export component ShelfWindow inherits Window {
 
     // Devices & Send status (shared by normal-mode send action & drag-mode Quick Send box)
     in property <[DeviceChipData]> devices;
-    in property <bool> has-online-device: false;
+    in property <bool> has-sendable-device: false;
     in property <bool> localsend-enabled: true;
     in property <string> selected-device-alias: "";
+    in property <bool> selected-device-awaits-checkin: false;
     in property <SendStatusData> send-status;
     in-out property <string> hovered-drop-target: "";
 
@@ -681,7 +682,7 @@ export component ShelfWindow inherits Window {
                                     padding-left: 9px;
                                     padding-right: 9px;
                                     Text {
-                                        text: root.send-status.finished ? "Dismiss" : "Cancel";
+                                        text: root.send-status.finished || root.send-status.queued ? "Dismiss" : "Cancel";
                                         color: Theme.ink;
                                         font-family: Theme.font-sans;
                                         font-size: 10.5px;
@@ -1093,9 +1094,10 @@ export component ShelfWindow inherits Window {
                 history-count: root.history-count;
                 categories: root.categories;
                 devices: root.devices;
-                has-online-device: root.has-online-device;
+                has-sendable-device: root.has-sendable-device;
                 localsend-enabled: root.localsend-enabled;
                 selected-device-alias: root.selected-device-alias;
+                selected-device-awaits-checkin: root.selected-device-awaits-checkin;
                 hovered-drop-target: root.hovered-drop-target;
                 send-status: root.send-status;
 
@@ -1219,8 +1221,8 @@ export component ShelfWindow inherits Window {
 
                         MenuRow {
                             text: "Send to device";
-                            enabled: root.has-online-device;
-                            detail: root.has-online-device ? root.selected-device-alias : "Offline";
+                            enabled: root.has-sendable-device;
+                            detail: root.has-sendable-device ? root.selected-device-alias : "Offline";
                             clicked => {
                                 root.close-card-menu();
                                 root.card-send(root.menu-card.id);

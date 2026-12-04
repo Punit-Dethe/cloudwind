@@ -1816,6 +1816,12 @@
               <div class="empty"><b>Shelf is Empty</b>Share a file, photo, or snippet from your phone via Quick Send or Save to PC.</div>
             </div>
           </div>
+          <div class="card" id="phone-outbox" hidden aria-label="Sending to your phone">
+            <div class="shelf-bar">
+              <span>Items sent to your phone arrive in its Downloads folder (text and links as a notification).</span>
+            </div>
+            <div id="phone-outbox-list"></div>
+          </div>
         </div>
 
         <!-- Full-Width Recent Activity Below -->
@@ -2357,6 +2363,7 @@
         $("view-" + target).classList.add("active");
         if (target === "settings") loadSettings();
         if (target === "received" || target === "overview") loadDrops();
+        if (target === "overview") loadPhoneOutbox();
       });
     });
 
@@ -2715,6 +2722,52 @@
         renderDrops(data);
       } catch {}
     }
+
+    let outboxRows = null;
+    async function loadPhoneOutbox() {
+      try {
+        const res = await fetch("/api/outbox", { cache: "no-store" });
+        if (!res.ok) return;
+        const items = await res.json();
+        const rows = items.map(item => {
+          const name = item.name || (item.kind === "link" ? "Link" : "Text message");
+          const status = item.bytes_served == null ? "Waiting for phone"
+            : item.bytes_served >= item.size ? "Waiting for confirmation"
+            : `Sending · ${fmtBytes(item.bytes_served)} / ${fmtBytes(item.size)}`;
+          return `
+            <div class="drop-item">
+              <div class="drop-info">
+                ${FILE_ICON}
+                <div class="drop-text">
+                  <span class="drop-name" title="${esc(name)}">${esc(name)}</span>
+                  <span class="drop-meta">${status}</span>
+                </div>
+              </div>
+              <button class="act-btn" data-outbox-id="${esc(item.id)}" type="button">Cancel</button>
+            </div>`;
+        }).join("");
+        if (rows !== outboxRows) {
+          outboxRows = rows;
+          $("phone-outbox-list").innerHTML = rows;
+        }
+        $("phone-outbox").hidden = false;
+      } catch {}
+    }
+
+    $("phone-outbox-list").addEventListener("click", async event => {
+      const button = event.target.closest("[data-outbox-id]");
+      if (!button) return;
+      button.disabled = true;
+      try {
+        const res = await fetch(`/api/outbox/${encodeURIComponent(button.dataset.outboxId)}/cancel`, { method: "POST" });
+        if (!res.ok) throw new Error();
+        await loadPhoneOutbox();
+      } catch {
+        showToast("Could not cancel the send");
+      } finally {
+        button.disabled = false;
+      }
+    });
 
     function updateQuickBadge(count) {
       const badge = $("badge-quick");
@@ -3435,12 +3488,14 @@
       if (timer) return;
       refresh();
       loadDrops();
+      loadPhoneOutbox();
       loadSettings();
       timer = setInterval(() => {
         if (document.hidden) return;
         refresh();
         loadLocalSendPrompt();
         if (activeTab === "received" || activeTab === "overview") loadDrops();
+        if (activeTab === "overview") loadPhoneOutbox();
       }, 3000);
     }
     document.addEventListener("visibilitychange", () => {
@@ -3448,6 +3503,7 @@
         refresh();
         loadLocalSendPrompt();
         if (activeTab === "received" || activeTab === "overview") loadDrops();
+        if (activeTab === "overview") loadPhoneOutbox();
       }
     });
     startPolling();
