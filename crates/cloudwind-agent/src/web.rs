@@ -132,7 +132,7 @@ fn handle_prompt_decision(
     write_response(stream, status, JSON, response);
 }
 
-fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+pub(crate) fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
@@ -419,6 +419,17 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             is_shelf_dashboard_request(host.as_deref(), origin.as_deref(), addr.port())
         })
     };
+    #[cfg(feature = "shelf")]
+    if path.starts_with(crate::web_shelf::PREFIX) {
+        // The Library API exposes clipboard history: local Host header and no foreign Origin.
+        if !shelf_dashboard_allowed() {
+            write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+            return;
+        }
+        let query = raw_target.split_once('?').map_or("", |(_, q)| q);
+        crate::web_shelf::handle(stream, runtime, method, path, query, &body);
+        return;
+    }
     #[cfg(feature = "shelf")]
     if (path == LOCALSEND_PROMPTS || path.starts_with("/api/localsend/prompts/")
         || path == PHONE_OUTBOX || path.starts_with("/api/outbox/"))

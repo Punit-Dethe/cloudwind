@@ -239,6 +239,10 @@ pub struct Runtime {
     settings_lock: Mutex<()>,
     #[cfg(feature = "shelf")]
     pub(crate) shelf_bridge: OnceLock<Arc<ShelfBridge>>,
+    /// Shelf actions for the desktop Library API (`web_shelf.rs`).
+    #[cfg(feature = "shelf")]
+    /// Weak: the API holds the runtime, and `ShelfRuntime` owns the API.
+    pub(crate) shelf_api: OnceLock<std::sync::Weak<crate::shelf_api::AgentShelfApi>>,
     #[cfg(feature = "shelf")]
     pub(crate) outbox: OnceLock<Arc<crate::outbox::Outbox>>,
     #[cfg(all(feature = "shelf", windows))]
@@ -304,6 +308,8 @@ impl Runtime {
             settings_lock: Mutex::new(()),
             #[cfg(feature = "shelf")]
             shelf_bridge: OnceLock::new(),
+            #[cfg(feature = "shelf")]
+            shelf_api: OnceLock::new(),
             #[cfg(feature = "shelf")]
             outbox: OnceLock::new(),
             #[cfg(all(feature = "shelf", windows))]

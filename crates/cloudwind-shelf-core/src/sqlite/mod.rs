@@ -28,6 +28,7 @@
 //! Trait methods without a `Result` (`list`, `counts`, `get`, `categories`, `sweep`) return an
 //! empty value if the database fails; mutations return `ShelfError::Other`.
 
+mod library;
 mod schema;
 #[cfg(test)]
 mod tests;

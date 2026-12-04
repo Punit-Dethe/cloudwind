@@ -150,6 +150,14 @@ impl AgentShelfApi {
         Some(f(sending.sender.as_ref()?, id.parse().ok()?))
     }
 
+    /// Where a file item's bytes are now (Quick Send files move when saved). `None` for text items.
+    pub(crate) fn item_file_path(&self, id: &ItemId) -> Option<PathBuf> {
+        match self.store().get(id)?.payload {
+            Payload::File { path, .. } => self.file_path(id, path),
+            _ => None,
+        }
+    }
+
     fn file_path(&self, id: &ItemId, path: PathBuf) -> Option<PathBuf> {
         match self.bridge.drop_id_for(id) {
             Some(drop_id) => self.drops.existing_path(&drop_id).ok(),

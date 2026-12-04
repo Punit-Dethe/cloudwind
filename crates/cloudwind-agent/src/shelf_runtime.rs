@@ -259,6 +259,7 @@ impl ShelfRuntime {
             })
             .inspect_err(|_| drops.clear_observer())?;
         let _ = runtime.shelf_bridge.set(bridge);
+        let _ = runtime.shelf_api.set(Arc::downgrade(&api));
         Ok(Self {
             api,
             stop,
