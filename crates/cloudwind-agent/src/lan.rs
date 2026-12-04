@@ -32,6 +32,9 @@ use crate::{
 pub const DEFAULT_PORT: u16 = 47615;
 const MAX_JSON_BODY: u64 = 8 << 20;
 const MAX_PAIR_BODY: u64 = 4096;
+const QUICK_IDEMPOTENCY_TTL_SECS: u64 = 24 * 3600;
+const MAX_QUICK_RECEIPTS: usize = 512;
+const MAX_CLIENT_ID_LEN: usize = 128;
 
 /// What the receiver needs from the cloud route (so it can be faked in tests).
 pub trait CloudLink: Send + Sync {
@@ -106,9 +109,12 @@ pub struct PlanItem {
     /// The cloud object this file was already uploaded as, if any.
     #[serde(default)]
     pub object_id: Option<String>,
-    /// Optional delivery mode (`"files"` for non-media Files Backup).
+    /// Optional delivery mode (`"files"` for non-media Files Backup, `"quick"` / `"save"` for Send to PC).
     #[serde(default)]
     pub delivery: Option<String>,
+    /// Optional client-generated idempotency ID for Quick Send / Save to PC retries (24 h window per device).
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +144,12 @@ pub enum Received {
     Progress { have: u64 },
     /// Complete and verified. `path` is None when the PC already had these bytes.
     Stored { path: Option<PathBuf> },
+    /// Complete and verified Send-to-PC drop with `client_id` idempotency tracking.
+    DropStored {
+        path: Option<PathBuf>,
+        drop_id: String,
+        duplicate: bool,
+    },
     /// The offset didn't match what the PC holds; resume from `have`.
     Conflict { have: u64 },
     /// Hash mismatch: the partial file was discarded, start again from 0.
@@ -148,6 +160,71 @@ pub enum Received {
 
 fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_client_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_CLIENT_ID_LEN
+        && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct QuickSendReceipt {
+    device_id: String,
+    client_id: String,
+    drop_id: String,
+    recorded_at: u64,
+}
+
+struct QuickReceiptStore {
+    path: PathBuf,
+    entries: Mutex<Vec<QuickSendReceipt>>,
+}
+
+impl QuickReceiptStore {
+    fn load(path: PathBuf) -> Self {
+        let now = crate::paired_devices::now_secs();
+        let mut entries: Vec<QuickSendReceipt> = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        entries.retain(|r| now < r.recorded_at.saturating_add(QUICK_IDEMPOTENCY_TTL_SECS));
+        Self {
+            path,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn lookup(&self, device_id: &str, client_id: &str, now: u64) -> Option<QuickSendReceipt> {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|r| now < r.recorded_at.saturating_add(QUICK_IDEMPOTENCY_TTL_SECS));
+        g.iter()
+            .find(|r| r.device_id == device_id && r.client_id == client_id)
+            .cloned()
+    }
+
+    fn record(&self, device_id: &str, client_id: &str, drop_id: &str, now: u64) {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|r| now < r.recorded_at.saturating_add(QUICK_IDEMPOTENCY_TTL_SECS));
+        g.retain(|r| !(r.device_id == device_id && r.client_id == client_id));
+        g.push(QuickSendReceipt {
+            device_id: device_id.to_owned(),
+            client_id: client_id.to_owned(),
+            drop_id: drop_id.to_owned(),
+            recorded_at: now,
+        });
+        if g.len() > MAX_QUICK_RECEIPTS {
+            let excess = g.len() - MAX_QUICK_RECEIPTS;
+            g.drain(0..excess);
+        }
+        if let Ok(data) = serde_json::to_vec(&*g) {
+            let tmp = self.path.with_extension("json.tmp");
+            if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &self.path).is_err() {
+                let _ = fs::write(&self.path, &data);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 // ---- the receiver ----------------------------------------------------------------------------
@@ -173,6 +250,7 @@ pub struct Lan {
     runtime: Option<Arc<Runtime>>,
     paired_devices: Option<Arc<PairedDevices>>,
     drops: Option<Arc<DropStore>>,
+    quick_receipts: QuickReceiptStore,
     receive_dir: Option<PathBuf>,
     files_dir: Option<PathBuf>,
     #[cfg(feature = "shelf")]
@@ -198,6 +276,12 @@ impl Drop for Flight<'_> {
 
 impl Lan {
     pub fn new(library: PathBuf, state: Arc<State>, key: &LibraryKey, link: Option<Arc<dyn CloudLink>>) -> Self {
+        let receipts_path = state
+            .lan_part_path("receipts")
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("quick_ids.json");
+        let quick_receipts = QuickReceiptStore::load(receipts_path);
         Self {
             library,
             state,
@@ -210,6 +294,7 @@ impl Lan {
             runtime: None,
             paired_devices: None,
             drops: None,
+            quick_receipts,
             receive_dir: None,
             files_dir: None,
             #[cfg(feature = "shelf")]
@@ -302,14 +387,26 @@ impl Lan {
         }
     }
 
+    #[allow(dead_code)]
     pub fn plan(&self, items: &[PlanItem]) -> PlanReply {
+        self.plan_for_device(crate::paired_devices::LEGACY_DEVICE_ID, items)
+    }
+
+    pub fn plan_for_device(&self, device_id: &str, items: &[PlanItem]) -> PlanReply {
         let mut in_cloud = None;
         let mut r = PlanReply::default();
+        let now = crate::paired_devices::now_secs();
         for it in items {
             if !valid_sha(&it.sha256) {
                 continue;
             }
             if DropMode::parse(it.delivery.as_deref()).is_some() {
+                if let Some(cid) = it.client_id.as_deref().map(str::trim).filter(|s| valid_client_id(s)) {
+                    if self.quick_receipts.lookup(device_id, cid, now).is_some() {
+                        r.have.push(it.id.clone());
+                        continue;
+                    }
+                }
                 // Send-to-PC transfers never skip via photo dedup, but report their partial offset for LAN resume.
                 let part = self.state.lan_drop_part_path(&it.sha256);
                 let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -357,6 +454,7 @@ impl Lan {
     }
 
     /// Like [`receive`], also supporting Send-to-PC delivery modes (`"save"` | `"quick"`).
+    #[allow(clippy::too_many_arguments)]
     pub fn receive_with_delivery(
         &self,
         sha256: &str,
@@ -369,11 +467,61 @@ impl Lan {
         object: Option<&str>,
         body: &mut dyn Read,
     ) -> Result<Received> {
+        self.receive_for_device(
+            crate::paired_devices::LEGACY_DEVICE_ID,
+            sha256,
+            size,
+            offset,
+            name,
+            folder,
+            delivery,
+            None,
+            modified,
+            object,
+            crate::paired_devices::now_secs(),
+            body,
+        )
+    }
+
+    /// Per-device receive with optional `client_id` idempotency for Quick Send / Save to PC drops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_for_device(
+        &self,
+        device_id: &str,
+        sha256: &str,
+        size: u64,
+        offset: u64,
+        name: &str,
+        folder: Option<&str>,
+        delivery: Option<&str>,
+        client_id: Option<&str>,
+        modified: Option<u64>,
+        object: Option<&str>,
+        now: u64,
+        body: &mut dyn Read,
+    ) -> Result<Received> {
         if !valid_sha(sha256) {
             bail!("bad hash");
         }
         let drop_mode = DropMode::parse(delivery);
         let is_files = delivery == Some(DELIVERY_FILES);
+        let clean_client_id = client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cid) = clean_client_id {
+            if !valid_client_id(cid) {
+                bail!("bad client_id");
+            }
+            if drop_mode.is_some() {
+                if let Some(existing) = self.quick_receipts.lookup(device_id, cid, now) {
+                    return Ok(Received::DropStored {
+                        path: None,
+                        drop_id: existing.drop_id,
+                        duplicate: true,
+                    });
+                }
+            }
+        }
         if drop_mode.is_none() {
             let already = if is_files {
                 self.state.has_seen_file(sha256)
@@ -386,7 +534,11 @@ impl Lan {
             }
         }
         let flight_key = if drop_mode.is_some() {
-            format!("drop:{sha256}")
+            if let Some(cid) = clean_client_id {
+                format!("drop:{device_id}:{cid}")
+            } else {
+                format!("drop:{sha256}")
+            }
         } else if is_files {
             format!("file:{sha256}")
         } else {
@@ -394,6 +546,17 @@ impl Lan {
         };
         let Some(gen) = self.acquire(&flight_key) else { return Ok(Received::Busy) };
         let _flight = Flight { lan: self, sha: flight_key.clone(), gen };
+        if drop_mode.is_some() {
+            if let Some(cid) = clean_client_id {
+                if let Some(existing) = self.quick_receipts.lookup(device_id, cid, now) {
+                    return Ok(Received::DropStored {
+                        path: None,
+                        drop_id: existing.drop_id,
+                        duplicate: true,
+                    });
+                }
+            }
+        }
 
         let part = if drop_mode.is_some() {
             self.state.lan_drop_part_path(sha256)
@@ -457,6 +620,15 @@ impl Lan {
             println!("received {} (direct, {})", entry.path.display(), mode.as_str());
             if let Some(rt) = &self.runtime {
                 rt.record_drop(&entry.name, mode == DropMode::Quick, true);
+            }
+            if let Some(cid) = clean_client_id {
+                self.quick_receipts.record(device_id, cid, &entry.id, now);
+                crate::runtime::trim_memory_when_idle();
+                return Ok(Received::DropStored {
+                    path: Some(entry.path),
+                    drop_id: entry.id,
+                    duplicate: false,
+                });
             }
             crate::runtime::trim_memory_when_idle();
             return Ok(Received::Stored { path: Some(entry.path) });
@@ -742,32 +914,79 @@ impl Lan {
             ("POST", "/lan/v1/plan") => {
                 let mut buf = String::new();
                 match req.take(MAX_JSON_BODY).read_to_string(&mut buf).ok().and_then(|_| serde_json::from_str::<PlanRequest>(&buf).ok()) {
-                    Some(p) => (200, serde_json::to_string(&self.plan(&p.items)).unwrap()),
+                    Some(p) => (200, serde_json::to_string(&self.plan_for_device(&device_id, &p.items)).unwrap()),
                     None => (400, r#"{"error":"bad_request"}"#.to_string()),
                 }
             }
             ("PUT", p) if p.starts_with("/lan/v1/file/") => {
                 let sha = p.trim_start_matches("/lan/v1/file/").to_string();
-                self.handle_put(req, &sha, &query)
+                self.handle_put(&device_id, req, &sha, &query)
             }
             _ => (404, r#"{"error":"not_found"}"#.to_string()),
         };
         req.respond_json(status, &body);
     }
 
-    fn handle_put(&self, req: &mut crate::lan_http::Request<'_>, sha: &str, query: &str) -> (u16, String) {
+    fn handle_put(
+        &self,
+        device_id: &str,
+        req: &mut crate::lan_http::Request<'_>,
+        sha: &str,
+        query: &str,
+    ) -> (u16, String) {
         let q = parse_query(query);
         let get = |k: &str| q.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
         let (Some(size), Some(offset)) = (get("size").and_then(|v| v.parse().ok()), get("offset").and_then(|v| v.parse().ok())) else {
             return (400, r#"{"error":"size_and_offset_required"}"#.into());
         };
+        let client_id = get("client_id").map(str::trim).filter(|s| !s.is_empty());
+        if let Some(cid) = client_id {
+            if !valid_client_id(cid) {
+                return (400, r#"{"error":"bad_client_id"}"#.into());
+            }
+        }
         let name = get("name").unwrap_or("file");
         let folder = get("folder");
         let delivery = get("delivery");
         let modified = get("modified").and_then(|v| v.parse().ok());
-        match self.receive_with_delivery(sha, size, offset, name, folder, delivery, modified, get("object"), req) {
+        match self.receive_for_device(
+            device_id,
+            sha,
+            size,
+            offset,
+            name,
+            folder,
+            delivery,
+            client_id,
+            modified,
+            get("object"),
+            crate::paired_devices::now_secs(),
+            req,
+        ) {
             Ok(Received::Progress { have }) => (202, format!(r#"{{"have":{have}}}"#)),
             Ok(Received::Stored { path }) => (200, format!(r#"{{"stored":{}}}"#, path.is_some())),
+            Ok(Received::DropStored { drop_id, duplicate, .. }) => {
+                if duplicate {
+                    (
+                        200,
+                        serde_json::json!({
+                            "stored": true,
+                            "duplicate": true,
+                            "drop_id": drop_id,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "stored": true,
+                            "drop_id": drop_id,
+                        })
+                        .to_string(),
+                    )
+                }
+            }
             Ok(Received::Conflict { have }) => (409, format!(r#"{{"error":"offset_mismatch","have":{have}}}"#)),
             Ok(Received::BadHash) => (422, r#"{"error":"hash_mismatch"}"#.into()),
             Ok(Received::Busy) => (423, r#"{"error":"busy"}"#.into()),
@@ -994,10 +1213,10 @@ mod tests {
         e.cloud.pending.lock().unwrap().insert("obj-b".into());
 
         let items = vec![
-            PlanItem { id: "1".into(), sha256: sha(&a), size: a.len() as u64, object_id: Some("obj-a".into()), delivery: None },
-            PlanItem { id: "2".into(), sha256: sha(&b), size: b.len() as u64, object_id: Some("obj-b".into()), delivery: None },
-            PlanItem { id: "3".into(), sha256: sha(&c), size: c.len() as u64, object_id: None, delivery: None },
-            PlanItem { id: "4".into(), sha256: "../../etc".into(), size: 1, object_id: None, delivery: None },
+            PlanItem { id: "1".into(), sha256: sha(&a), size: a.len() as u64, object_id: Some("obj-a".into()), delivery: None, client_id: None },
+            PlanItem { id: "2".into(), sha256: sha(&b), size: b.len() as u64, object_id: Some("obj-b".into()), delivery: None, client_id: None },
+            PlanItem { id: "3".into(), sha256: sha(&c), size: c.len() as u64, object_id: None, delivery: None, client_id: None },
+            PlanItem { id: "4".into(), sha256: "../../etc".into(), size: 1, object_id: None, delivery: None, client_id: None },
         ];
         let r = e.lan.plan(&items);
         assert_eq!(r.have, vec!["1"]);
@@ -1026,7 +1245,7 @@ mod tests {
         let r = e.lan.receive(&s, 300_000, 0, "v.mp4", None, None, None, &mut Cursor::new(&data[..100_000])).unwrap();
         assert_eq!(r, Received::Progress { have: 100_000 });
         // The plan now tells the phone where to continue.
-        let plan = e.lan.plan(&[PlanItem { id: "9".into(), sha256: s.clone(), size: 300_000, object_id: None, delivery: None }]);
+        let plan = e.lan.plan(&[PlanItem { id: "9".into(), sha256: s.clone(), size: 300_000, object_id: None, delivery: None, client_id: None }]);
         assert_eq!(plan.want, vec![Want { id: "9".into(), offset: 100_000 }]);
         // A wrong offset is refused with the truth.
         let r = e.lan.receive(&s, 300_000, 50_000, "v.mp4", None, None, None, &mut Cursor::new(&data[50_000..])).unwrap();
@@ -1241,7 +1460,7 @@ mod tests {
             .receive_with_delivery(&bs, 4000, 0, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[..1500]))
             .unwrap();
         assert_eq!(p0, Received::Progress { have: 1500 });
-        let pl = lan.plan(&[PlanItem { id: "d1".into(), sha256: bs.clone(), size: 4000, object_id: Some("old-object-id".into()), delivery: Some("quick".into()) }]);
+        let pl = lan.plan(&[PlanItem { id: "d1".into(), sha256: bs.clone(), size: 4000, object_id: Some("old-object-id".into()), delivery: Some("quick".into()), client_id: None }]);
         assert_eq!(pl.want, vec![Want { id: "d1".into(), offset: 1500 }]);
         let p1 = lan
             .receive_with_delivery(&bs, 4000, 1500, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[1500..]))
@@ -1260,7 +1479,7 @@ mod tests {
 
         let doc = b"quarterly report pdf".to_vec();
         let s = sha(&doc);
-        let plan0 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s.clone(), size: doc.len() as u64, object_id: None, delivery: Some("files".into()) }]);
+        let plan0 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s.clone(), size: doc.len() as u64, object_id: None, delivery: Some("files".into()), client_id: None }]);
         assert_eq!(plan0.want.len(), 1);
 
         let r = lan
@@ -1269,7 +1488,211 @@ mod tests {
         assert_eq!(r, Received::Stored { path: Some(files_dir.join("Documents").join("Finance").join("2026").join("Q4.pdf")) });
         assert!(!lib.join("Documents").exists());
 
-        let plan1 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s, size: doc.len() as u64, object_id: None, delivery: Some("files".into()) }]);
+        let plan1 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s, size: doc.len() as u64, object_id: None, delivery: Some("files".into()), client_id: None }]);
         assert_eq!(plan1.have, vec!["f1"]);
+    }
+
+    #[test]
+    fn quick_send_client_id_is_idempotent_per_device_for_24h_and_survives_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let state_dir = d.path().join("state");
+        let state = Arc::new(State::load(&state_dir).unwrap());
+        let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+        let lib = d.path().join("photos");
+        let recv = d.path().join("Downloads").join("Cloudwind");
+        fs::create_dir_all(&lib).unwrap();
+        let key = LibraryKey::generate();
+        let lan = Lan::new(lib.clone(), state.clone(), &key, None).with_drops(drops.clone(), recv.clone());
+
+        let data = b"quick send retry payload".to_vec();
+        let s = sha(&data);
+        let t0 = crate::paired_devices::now_secs();
+
+        // 1. First Quick Send with client_id stores the file and records the receipt.
+        let r1 = lan
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        let Received::DropStored {
+            path: Some(p1),
+            drop_id: id1,
+            duplicate: false,
+        } = r1
+        else {
+            panic!("expected initial DropStored, got {r1:?}");
+        };
+        assert!(p1.exists());
+        assert_eq!(drops.quick_count(86_400), 1);
+
+        // 2. Retried upload from the SAME device with the SAME client_id within 24h returns
+        //    the original drop_id without creating a duplicate file.
+        let r2 = lan
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + 60,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert_eq!(
+            r2,
+            Received::DropStored {
+                path: None,
+                drop_id: id1.clone(),
+                duplicate: true,
+            }
+        );
+        assert_eq!(drops.quick_count(86_400), 1);
+
+        // 3. Plan with client_id also short-circuits as `have` for the same device, but `want` for another device.
+        let plan_a = lan.plan_for_device(
+            "dev-a",
+            &[PlanItem {
+                id: "q1".into(),
+                sha256: s.clone(),
+                size: data.len() as u64,
+                object_id: None,
+                delivery: Some("quick".into()),
+                client_id: Some("job-uuid-1".into()),
+            }],
+        );
+        assert_eq!(plan_a.have, vec!["q1"]);
+        assert!(plan_a.want.is_empty());
+
+        let plan_b = lan.plan_for_device(
+            "dev-b",
+            &[PlanItem {
+                id: "q1".into(),
+                sha256: s.clone(),
+                size: data.len() as u64,
+                object_id: None,
+                delivery: Some("quick".into()),
+                client_id: Some("job-uuid-1".into()),
+            }],
+        );
+        assert!(plan_b.have.is_empty());
+        assert_eq!(plan_b.want, vec![Want { id: "q1".into(), offset: 0 }]);
+
+        // 4. Reloading Lan from disk preserves the 24h idempotency receipt across restarts.
+        let lan_reloaded = Lan::new(lib.clone(), state.clone(), &key, None).with_drops(drops.clone(), recv.clone());
+        let r3 = lan_reloaded
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + 120,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert_eq!(
+            r3,
+            Received::DropStored {
+                path: None,
+                drop_id: id1.clone(),
+                duplicate: true,
+            }
+        );
+        assert_eq!(drops.quick_count(86_400), 1);
+
+        // 5. Same client_id from a DIFFERENT device is NOT deduplicated.
+        let r_other = lan_reloaded
+            .receive_for_device(
+                "dev-b",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + 120,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert!(matches!(
+            r_other,
+            Received::DropStored {
+                path: Some(_),
+                duplicate: false,
+                ..
+            }
+        ));
+        assert_eq!(drops.quick_count(86_400), 2);
+
+        // 6. Same (device, client_id) AFTER 24h is accepted as a new drop.
+        let r_expired = lan_reloaded
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + QUICK_IDEMPOTENCY_TTL_SECS,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert!(matches!(
+            r_expired,
+            Received::DropStored {
+                path: Some(_),
+                duplicate: false,
+                ..
+            }
+        ));
+        assert_eq!(drops.quick_count(86_400), 3);
+
+        // 7. Old clients without client_id keep working unchanged (each upload creates a new drop).
+        let r_old = lan_reloaded
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                None,
+                None,
+                None,
+                t0 + 10,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert!(matches!(r_old, Received::Stored { path: Some(_) }));
+        assert_eq!(drops.quick_count(86_400), 4);
     }
 }
