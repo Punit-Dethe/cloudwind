@@ -204,6 +204,13 @@ impl State {
         Self::save_failures(&self.dir, &g.failures);
     }
 
+    /// An authenticated non-backup object is immutable. Keep its ID so it is never fetched again.
+    pub fn record_rejection(&self, id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.failures.insert(id.to_string(), Failure { count: 1, retry_at: u64::MAX });
+        Self::save_failures(&self.dir, &g.failures);
+    }
+
     pub fn clear_failure(&self, id: &str) {
         let mut g = self.inner.lock().unwrap();
         if g.failures.remove(id).is_some() {

@@ -227,33 +227,9 @@ impl DropStore {
         modified: Option<u64>,
         sha256: &str,
     ) -> Result<DropItem> {
-        self.place_with_cloud_id(receive_dir, tmp, name, mode, source, modified, sha256, None)
+        self.place_at(receive_dir, tmp, name, mode, source, modified, sha256, None, now_secs())
     }
 
-    /// Like [`place`], also recording an optional cloud object ID so a retried cloud pull
-    /// (e.g. if `put_receipt` failed earlier) is idempotent and never stores a duplicate file.
-    #[allow(clippy::too_many_arguments)]
-    pub fn place_with_cloud_id(
-        &self,
-        receive_dir: &Path,
-        tmp: &Path,
-        name: &str,
-        mode: DropMode,
-        source: &str,
-        modified: Option<u64>,
-        sha256: &str,
-        cloud_id: Option<&str>,
-    ) -> Result<DropItem> {
-        self.place_at(receive_dir, tmp, name, mode, source, modified, sha256, cloud_id, now_secs())
-    }
-
-    /// Returns the existing item if a cloud inbox object ID has already been placed into `DropStore`.
-    pub fn find_cloud_id(&self, cloud_id: &str) -> Option<DropItem> {
-        let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        items.iter().find(|it| it.cloud_id.as_deref() == Some(cloud_id)).cloned()
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn place_at(
         &self,
         receive_dir: &Path,

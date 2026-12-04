@@ -1,7 +1,10 @@
 # Direct sync (phone ⇄ PC over the home network) — plan
 
-Cloud is the fallback for when the PC can't be reached. When the phone and PC are on the same network, bytes go
-straight across: faster, no size/quota limits, and nothing leaves the house.
+Photo and file backup can use the encrypted cloud inbox when the PC is unreachable. Quick Send, shared-category
+sync, and PC-to-phone sends transfer over LAN. Quick Send keeps pending items on the phone until the PC is reachable.
+
+For old app versions that already uploaded a share, the PC identifies it by its encrypted delivery metadata
+and skips future downloads of that object. The original stays pending in the inbox without a backup receipt.
 
 ## Principles
 1. **One route per file at a time.** No racing cloud against LAN on the same file. Parallelism is across *different*
@@ -30,10 +33,18 @@ straight across: faster, no size/quota limits, and nothing leaves the house.
 Partial files live on the PC keyed by hash, so a dropped connection resumes from the byte the PC actually has.
 
 ## Finding the PC
-1. last address that worked, 2. an encrypted hint the PC publishes to the Worker every minute (`PUT /v1/lan`), 3. later: mDNS.
-Reachability is proven by a successful pinned handshake each time; SSID names are never trusted.
+Shared LAN discovery tries the last working address and the addresses from the pairing QR first. After
+those attempts it can request an address hint using the phone bearer token (`GET /v1/lan`, no request body).
+The PC publishes it with the agent bearer token (`PUT /v1/lan`) as `{"payload":"<base64url ciphertext>"}`.
+Decrypted with the shared library key, the payload is a Cloudwind envelope named `lan` containing the PC's local
+addresses (`addrs`), LAN port (`port`), and Unix publication time (`at`). The Worker returns the opaque payload
+and its own plaintext `updated_at` timestamp. Only the payload is decoded by the phone. All transfers still
+require a successful pinned TLS connection to the PC.
 
-## Route choice (per file, just before it starts)
+Quick Send uses the cached LAN connection, last working address, or QR addresses. It queues files in app-private
+storage and retries through WorkManager on Wi-Fi or Ethernet. Backups use their existing address lookup.
+
+## Backup route choice (per file, just before it starts)
 | Situation | Route |
 | --- | --- |
 | Home-only folder | LAN, else wait ("waiting for home network") |
@@ -65,4 +76,4 @@ Steps 1–3 below are built and tested (Kotlin ⇄ real Rust agent over pinned T
 2. Phone core: pinned LAN client, route planner + gates, cloud-upload abort.
 3. App: hashing cache, route integration, gate settings, folder policy.
 4. Later: mDNS discovery, optional extra address (Tailscale/WireGuard users), tray + start at login.
-5. **Last:** "Send to PC" quick share (share-sheet target + a small floating notification on the PC), built on the same link.
+5. Android sharing offers **Quick Send to PC** and **Add to category** over the paired LAN link.

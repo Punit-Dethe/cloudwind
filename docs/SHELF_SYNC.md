@@ -6,7 +6,9 @@ single source of truth. Phone edits are requests the PC applies in the order the
 same code paths the PC shelf uses, so they appear on the PC immediately. Categories can be made **private** (PC only).
 
 Not synced: History (the raw clipboard stream) and Quick Send items that are not in a category (Quick Send to the phone
-has its own queue, [PHONE_OUTBOX.md](PHONE_OUTBOX.md)). LAN only for now; the cloud inbox does not carry shelf sync.
+has its own queue, [PHONE_OUTBOX.md](PHONE_OUTBOX.md)). Shelf mutations, attachments, thumbnails, and changes all
+transfer over LAN. Android shares enter through **Add to category**, with a **New category** option. Pending edits
+are kept on the phone until the PC is reachable.
 
 PC code: `crates/cloudwind-shelf-core/src/sqlite/sync.rs` (store: revisions, tombstones, triggers) and
 `crates/cloudwind-agent/src/shelf_sync.rs` (HTTP-independent handlers; `lan.rs` only routes `/lan/v1/shelf/*`).

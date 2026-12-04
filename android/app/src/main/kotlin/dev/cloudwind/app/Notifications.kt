@@ -15,6 +15,7 @@ object Notifications {
     private const val SEND_ID = 2
     /** Foreground notification while a big file arrives from the PC (kept apart from backups' id). */
     const val RECEIVE_FG_ID = 3
+    const val SEND_FG_ID = 4
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)

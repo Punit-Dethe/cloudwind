@@ -292,7 +292,7 @@ impl Lan {
     }
 
     pub fn plan(&self, items: &[PlanItem]) -> PlanReply {
-        let in_cloud = self.cloud_pending();
+        let mut in_cloud = None;
         let mut r = PlanReply::default();
         for it in items {
             if !valid_sha(&it.sha256) {
@@ -314,7 +314,7 @@ impl Lan {
             if seen {
                 self.cloud_done(it.object_id.as_deref());
                 r.have.push(it.id.clone());
-            } else if it.object_id.as_ref().is_some_and(|o| in_cloud.contains(o)) {
+            } else if it.object_id.as_ref().is_some_and(|o| in_cloud.get_or_insert_with(|| self.cloud_pending()).contains(o)) {
                 r.cloud.push(it.id.clone());
             } else {
                 let part = if is_files {
@@ -447,7 +447,6 @@ impl Lan {
             if let Some(rt) = &self.runtime {
                 rt.record_drop(&entry.name, mode == DropMode::Quick, true);
             }
-            self.cloud_done(object);
             crate::runtime::trim_memory_when_idle();
             return Ok(Received::Stored { path: Some(entry.path) });
         }
@@ -1135,13 +1134,23 @@ mod tests {
 
     #[test]
     fn direct_send_to_pc_routes_to_receive_dir_and_temp_ignoring_photo_dedup() {
+        struct NoInbox;
+        impl CloudLink for NoInbox {
+            fn pending_ids(&self) -> Result<HashSet<String>> {
+                panic!("the local transfer must not list cloud objects")
+            }
+            fn mark_synced(&self, _: &str) -> Result<()> {
+                panic!("the local transfer must not acknowledge cloud objects")
+            }
+        }
+
         let d = tempfile::tempdir().unwrap();
         let state = Arc::new(State::load(&d.path().join("state")).unwrap());
         let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
         let lib = d.path().join("photos");
         let recv = d.path().join("Downloads").join("Cloudwind");
         fs::create_dir_all(&lib).unwrap();
-        let lan = Lan::new(lib.clone(), state, &LibraryKey::generate(), None).with_drops(drops.clone(), recv.clone());
+        let lan = Lan::new(lib.clone(), state, &LibraryKey::generate(), Some(Arc::new(NoInbox))).with_drops(drops.clone(), recv.clone());
 
         let data = b"shared screenshot bytes".to_vec();
         let s = sha(&data);
@@ -1156,7 +1165,7 @@ mod tests {
         assert_eq!(r_save, Received::Stored { path: Some(recv.join("shot.png")) });
 
         let r_quick = lan
-            .receive_with_delivery(&s, data.len() as u64, 0, "shot.png", None, Some("quick"), None, None, &mut Cursor::new(&data))
+            .receive_with_delivery(&s, data.len() as u64, 0, "shot.png", None, Some("quick"), None, Some("old-object-id"), &mut Cursor::new(&data))
             .unwrap();
         assert_eq!(r_quick, Received::Stored { path: Some(recv.join("Temp").join("shot.png")) });
         assert_eq!(drops.quick_count(86_400), 1);
@@ -1168,7 +1177,7 @@ mod tests {
             .receive_with_delivery(&bs, 4000, 0, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[..1500]))
             .unwrap();
         assert_eq!(p0, Received::Progress { have: 1500 });
-        let pl = lan.plan(&[PlanItem { id: "d1".into(), sha256: bs.clone(), size: 4000, object_id: None, delivery: Some("quick".into()) }]);
+        let pl = lan.plan(&[PlanItem { id: "d1".into(), sha256: bs.clone(), size: 4000, object_id: Some("old-object-id".into()), delivery: Some("quick".into()) }]);
         assert_eq!(pl.want, vec![Want { id: "d1".into(), offset: 1500 }]);
         let p1 = lan
             .receive_with_delivery(&bs, 4000, 1500, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[1500..]))

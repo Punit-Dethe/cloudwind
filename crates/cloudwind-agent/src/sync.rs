@@ -9,7 +9,6 @@ use anyhow::Result;
 use cloudwind_core::{decrypt, LibraryKey, DELIVERY_FILES};
 
 use crate::{
-    drops::{DropItem, DropMode, DropStore},
     inbox::{Inbox, Receipt},
     state::State,
 };
@@ -19,8 +18,6 @@ pub struct Report {
     pub synced: Vec<PathBuf>,
     /// Non-media files backed up into `files_dir` pulled from the cloud inbox.
     pub synced_files: Vec<PathBuf>,
-    /// Files delivered via Send to PC ("Save to PC" or "Quick Send") pulled from the cloud inbox.
-    pub drops: Vec<DropItem>,
     /// Already had these bytes (same SHA-256): acknowledged without storing a second copy.
     pub duplicates: usize,
     /// Skipped this run because an earlier attempt failed and its backoff hasn't elapsed.
@@ -173,11 +170,10 @@ fn now() -> u64 {
 /// then write a receipt. A file is never visible in `library` until it verifies.
 #[allow(dead_code)]
 pub fn run(inbox: &dyn Inbox, key: &LibraryKey, library: &Path, state: &State, organize_by_folder: bool) -> Result<Report> {
-    run_with_routes(inbox, key, library, None, state, organize_by_folder, None)
+    run_with_routes(inbox, key, library, None, state, organize_by_folder)
 }
 
-/// Like [`run`], also routing non-media Files Backup (`delivery = "files"`) into `files_dir`
-/// and Send-to-PC (`delivery = "save" | "quick"`) into `drops`.
+/// Like [`run`], also routing non-media Files Backup (`delivery = "files"`) into `files_dir`.
 pub fn run_with_routes(
     inbox: &dyn Inbox,
     key: &LibraryKey,
@@ -185,7 +181,6 @@ pub fn run_with_routes(
     files_dir: Option<&Path>,
     state: &State,
     organize_by_folder: bool,
-    drops: Option<(&DropStore, &Path)>,
 ) -> Result<Report> {
     fs::create_dir_all(library)?;
     let mut report = Report::default();
@@ -194,7 +189,7 @@ pub fn run_with_routes(
             report.backed_off += 1;
             continue;
         }
-        match pull_one(inbox, key, library, files_dir, state, &id, organize_by_folder, drops) {
+        match pull_one(inbox, key, library, files_dir, state, &id, organize_by_folder) {
             Ok(Pulled::Library(Some(p))) => {
                 state.clear_failure(&id);
                 report.synced.push(p);
@@ -207,9 +202,9 @@ pub fn run_with_routes(
                 state.clear_failure(&id);
                 report.duplicates += 1;
             }
-            Ok(Pulled::Drop(item)) => {
-                state.clear_failure(&id);
-                report.drops.push(item);
+            Ok(Pulled::UnsupportedDelivery) => {
+                state.record_rejection(&id);
+                report.failed.push((id, "cloud inbox accepts backups only".into()));
             }
             Err(e) => {
                 state.record_failure(&id, now());
@@ -344,10 +339,9 @@ pub(crate) fn move_file(from: &Path, to: &Path, sha256: &str) -> Result<()> {
 enum Pulled {
     Library(Option<PathBuf>),
     Files(Option<PathBuf>),
-    Drop(DropItem),
+    UnsupportedDelivery,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pull_one(
     inbox: &dyn Inbox,
     key: &LibraryKey,
@@ -356,16 +350,7 @@ fn pull_one(
     state: &State,
     id: &str,
     organize_by_folder: bool,
-    drops: Option<(&DropStore, &Path)>,
 ) -> Result<Pulled> {
-    // If a previous run placed this cloud drop but crashed before `put_receipt`, acknowledge without re-downloading.
-    if let Some((store, _)) = drops {
-        if let Some(existing) = store.find_cloud_id(id) {
-            inbox.put_receipt(id, &Receipt { sha256: existing.sha256.clone(), synced_at: now() })?;
-            return Ok(Pulled::Drop(existing));
-        }
-    }
-
     let dl = state.tmp_path(id);
     inbox.fetch(id, &dl)?;
 
@@ -383,10 +368,16 @@ fn pull_one(
         }
     };
 
-    let result = if let (Some(mode), Some((store, recv_dir))) = (DropMode::parse(meta.delivery.as_deref()), drops) {
-        let item = store.place_with_cloud_id(recv_dir, &tmp, &meta.name, mode, "cloud", meta.modified, &meta.sha256, Some(id))?;
-        Pulled::Drop(item)
-    } else if meta.delivery.as_deref() == Some(DELIVERY_FILES) {
+    // Delivery metadata is encrypted. Reject old share objects once identified without
+    // acknowledging them as backed up. The inbox still holds the original objects.
+    let delivery = meta.delivery.as_deref();
+    if !matches!(delivery, None | Some(DELIVERY_FILES)) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&dl);
+        return Ok(Pulled::UnsupportedDelivery);
+    }
+
+    let result = if delivery == Some(DELIVERY_FILES) {
         let target = files_dir.map(PathBuf::from).unwrap_or_else(default_files_dir);
         let stored = place_file(&target, state, &tmp, &meta.name, meta.folder.as_deref(), organize_by_folder, meta.modified, &meta.sha256)?;
         Pulled::Files(stored)
@@ -546,19 +537,16 @@ mod tests {
     }
 
     #[test]
-    fn cloud_drops_route_to_receive_dir_and_temp_without_photo_dedup() {
+    fn cloud_pull_accepts_backups_and_rejects_legacy_shares() {
         use cloudwind_core::{encrypt_with_delivery, DELIVERY_QUICK, DELIVERY_SAVE};
 
         let e = env();
         let key = LibraryKey::generate();
-        let recv = e._d.path().join("Downloads").join("Cloudwind");
-        let drops = DropStore::load(&e._d.path().join("state")).unwrap();
 
         // First back up a photo so its hash is in `seen.txt`.
         upload(&e.inbox, &key, "pic.jpg", b"same bytes");
-        let r0 = run_with_routes(&e.inbox, &key, &e.lib, None, &e.state, true, Some((&drops, &recv))).unwrap();
+        let r0 = run_with_routes(&e.inbox, &key, &e.lib, None, &e.state, true).unwrap();
         assert_eq!(r0.synced.len(), 1);
-        assert!(r0.drops.is_empty());
 
         // Now send the exact same bytes via Save to PC and Quick Send through the cloud.
         let mut ct_save = Vec::new();
@@ -574,15 +562,18 @@ mod tests {
         encrypt_with_delivery(&key, "tax.pdf", Some("Documents/Work/2026"), Some(DELIVERY_FILES), None, || Ok(&b"pdf data"[..]), &mut ct_doc).unwrap();
         let id_doc = e.inbox.put(&ct_doc).unwrap();
 
-        let r1 = run_with_routes(&e.inbox, &key, &e.lib, Some(&files_dir), &e.state, true, Some((&drops, &recv))).unwrap();
+        let r1 = run_with_routes(&e.inbox, &key, &e.lib, Some(&files_dir), &e.state, true).unwrap();
         assert!(r1.synced.is_empty());
         assert_eq!(r1.synced_files.len(), 1);
-        assert_eq!(r1.drops.len(), 2);
-        assert!(recv.join("pic.jpg").exists());
-        assert!(recv.join("Temp").join("note.pdf").exists());
+        assert_eq!(r1.failed.len(), 2);
+        assert!(r1.failed.iter().all(|(_, e)| e.contains("accepts backups only")));
+        assert!(!e.lib.join("note.pdf").exists());
         assert!(files_dir.join("Documents").join("Work").join("2026").join("tax.pdf").exists());
-        assert!(e.inbox.root.join(format!("{id_save}.synced.json")).exists());
-        assert!(e.inbox.root.join(format!("{id_quick}.synced.json")).exists());
+        assert!(!e.inbox.root.join(format!("{id_save}.synced.json")).exists());
+        assert!(!e.inbox.root.join(format!("{id_quick}.synced.json")).exists());
         assert!(e.inbox.root.join(format!("{id_doc}.synced.json")).exists());
+        let reopened = State::load(&e._d.path().join("state")).unwrap();
+        assert!(!reopened.due(&id_quick, now() + 24 * 60 * 60));
+        assert!(!reopened.due(&id_save, now() + 24 * 60 * 60));
     }
 }

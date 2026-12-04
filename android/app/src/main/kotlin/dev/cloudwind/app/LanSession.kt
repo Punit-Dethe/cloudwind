@@ -82,7 +82,7 @@ object LanSession {
      * Returns the cached [LanClient], or locates the PC over LAN (with throttled cloud hint fallback).
      * Throws [LanRevoked] if the pinned PC explicitly reports that this phone was unpaired.
      */
-    fun obtain(ctx: Context): LanClient? {
+    fun obtain(ctx: Context, allowHint: Boolean = true): LanClient? {
         val app = ctx.applicationContext
         val secure = SecureStore(app)
         if (!secure.hasPairing()) return null
@@ -121,6 +121,7 @@ object LanSession {
         }
 
         // 2. Ask the cloud Worker for the encrypted LAN hint (throttled to once every 10 minutes).
+        if (!allowHint || !Device.conditions(app, false).internet) return null
         val now = System.currentTimeMillis()
         val shouldHint = synchronized(lock) {
             if (now - lastHintAt < HINT_EVERY_MS) false
@@ -129,7 +130,7 @@ object LanSession {
                 true
             }
         }
-        if (!shouldHint || !Device.conditions(app, false).internet) return null
+        if (!shouldHint) return null
 
         val hint = try {
             WorkerClient(pairing.url, pairing.token).lanHint()?.let { LanHint.decode(it, pairing.key) }

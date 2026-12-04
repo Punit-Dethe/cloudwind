@@ -590,7 +590,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                 rt_sync.set_syncing(true);
                 let lib = rt_sync.library_path();
                 let files_root = rt_sync.files_dir();
-                let recv = rt_sync.receive_dir();
                 let organize = rt_sync.organize_by_folder();
                 let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 #[cfg(feature = "shelf")]
@@ -618,7 +617,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                     Some(&files_root),
                     &st_sync,
                     organize,
-                    Some((&dr_sync, &recv)),
                 ) {
                     Ok(r) => {
                         rt_sync.set_sync_error(None);
@@ -647,10 +645,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                                         .unwrap_or_else(|| p.display().to_string())
                                 });
                             rt_sync.record_cloud(&label);
-                        }
-                        for d in &r.drops {
-                            println!("received {} (cloud, {})", d.path.display(), d.mode.as_str());
-                            rt_sync.record_drop(&d.name, d.mode == drops::DropMode::Quick, false);
                         }
                         for (id, e) in &r.failed {
                             eprintln!("FAILED {id}: {e}");
@@ -823,9 +817,7 @@ pub fn run_cli() -> Result<()> {
             let (cfg, key) = load(&path)?;
             let st_dir = state_dir(&path)?;
             let st = state::State::load(&st_dir)?;
-            let drop_store = drops::DropStore::load(&st_dir)?;
             let files_dir = cfg.files_dir.clone().unwrap_or_else(sync::default_files_dir);
-            let recv_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
             let r = sync::run_with_routes(
                 open_inbox(&cfg)?.as_ref(),
                 &key,
@@ -833,7 +825,6 @@ pub fn run_cli() -> Result<()> {
                 Some(&files_dir),
                 &st,
                 cfg.organize_by_folder.unwrap_or(true),
-                Some((&drop_store, &recv_dir)),
             )?;
             for p in &r.synced {
                 println!("synced {}", p.display());
@@ -841,15 +832,12 @@ pub fn run_cli() -> Result<()> {
             for p in &r.synced_files {
                 println!("synced file {}", p.display());
             }
-            for d in &r.drops {
-                println!("received {} ({})", d.path.display(), d.mode.as_str());
-            }
             for (id, e) in &r.failed {
                 eprintln!("FAILED {id}: {e}");
             }
             println!(
-                "{} synced, {} files, {} received, {} duplicate(s) skipped, {} waiting to retry, {} failed",
-                r.synced.len(), r.synced_files.len(), r.drops.len(), r.duplicates, r.backed_off, r.failed.len()
+                "{} synced, {} files, {} duplicate(s) skipped, {} waiting to retry, {} failed",
+                r.synced.len(), r.synced_files.len(), r.duplicates, r.backed_off, r.failed.len()
             );
             if let Some(w) = &cfg.worker {
                 if let Ok(h) = RemoteInbox::new(&w.url, &w.agent_token).health() {

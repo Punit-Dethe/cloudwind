@@ -57,7 +57,7 @@ import dev.cloudwind.core.ShelfSync
 
 /**
  * 2-column Clips Grid (All / Favorites / Collection / Type) with search, type filter chips,
- * Paste action, and lazy thumbnail loading. Also renders the dedicated "From your PC" view.
+ * and lazy thumbnail loading. Also renders the dedicated "From your PC" view.
  */
 @Composable
 fun ClipsGridScreen(
@@ -66,7 +66,6 @@ fun ClipsGridScreen(
     homeActions: HomeActions,
     onBack: () -> Unit,
     onSelectClip: (ShelfItem) -> Unit,
-    onPaste: (preferredCategoryId: String?) -> Unit,
     onRequestThumb: (String) -> Unit,
     onSearchIds: suspend (String) -> Set<String>? = { null },
 ) {
@@ -95,7 +94,6 @@ fun ClipsGridScreen(
         is ClipsFilter.Collection -> ui.shelfCategories.firstOrNull { it.id == filter.categoryId }?.name ?: "Collection"
         is ClipsFilter.Type -> kindLabel(filter.kind)
     }
-    val preferredCatId = (filter as? ClipsFilter.Collection)?.categoryId
 
     val filtered = remember(ui.shelfItems, filter, chipKind, chipCategory, searchQuery, searchMatchIds) {
         val q = searchQuery.trim()
@@ -150,21 +148,6 @@ fun ClipsGridScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .clip(CircleShape)
-                        .background(col.pillBg)
-                        .border(0.5.dp, col.cardBorder, CircleShape)
-                        .springClickable { onPaste(preferredCatId) }
-                        .padding(horizontal = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    ClipboardPasteIcon(col.blue, Modifier.size(15.dp))
-                    Text("Paste", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
-                }
-
                 Box(
                     modifier = Modifier
                         .size(36.dp)
@@ -302,18 +285,11 @@ fun ClipsGridScreen(
                         text = if (searchQuery.isNotBlank()) {
                             "Try a different search or clear the filter."
                         } else {
-                            "Tap Paste to add your current clipboard text, or share anything into Cloudwind."
+                            "Share from another app and choose Add to category."
                         },
                         fontSize = 14.sp,
                         color = col.ink2,
                     )
-                    if (searchQuery.isBlank()) {
-                        Spacer(Modifier.height(4.dp))
-                        PillPrimaryButton(
-                            text = "Paste from Clipboard",
-                            onClick = { onPaste(preferredCatId) },
-                        )
-                    }
                 }
             }
         } else {
