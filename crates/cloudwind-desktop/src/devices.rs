@@ -540,11 +540,16 @@ fn apply_devices(w: &MainWindow, data: DevicesPayload) {
 }
 
 /// Render a QR code string into a crisp high-contrast RGBA `slint::Image`.
+///
+/// `scale` is the minimum pixels per module; dense codes are never drawn smaller than that, and small
+/// codes are scaled up to roughly 260 px. The page shows the image at its native size (no resampling),
+/// with the 4-module quiet zone the QR spec requires, so phone cameras get clean square modules.
 pub fn render_qr_image(payload: &str, scale: usize) -> Option<Image> {
     let code = QrCode::new(payload.as_bytes()).ok()?;
     let width = code.width();
-    let quiet = 2usize;
+    let quiet = 4usize;
     let total_modules = width + quiet * 2;
+    let scale = scale.max(260 / total_modules);
     let side = (total_modules * scale) as u32;
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(side, side);
     let pixels = buf.make_mut_slice();
@@ -600,7 +605,7 @@ fn fetch_pair_qr(weak: Weak<MainWindow>, api: Api) {
             let s = w.global::<DevicesState>();
             match res {
                 Ok(pair) => {
-                    if let Some(img) = render_qr_image(&pair.code, 4) {
+                    if let Some(img) = render_qr_image(&pair.code, 3) {
                         s.set_pair_qr(img);
                         s.set_pair_code(pair.code.into());
                         s.set_pair_available(true);

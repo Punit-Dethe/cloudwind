@@ -489,7 +489,8 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                 key_b64: cfg.key.clone(),
                 worker_url: w.url.clone(),
                 phone_token: phone_token.clone(),
-                lan_port: cfg.lan_port.unwrap_or(lan::DEFAULT_PORT),
+                // The port actually bound (e.g. `run --port`), not just the configured default.
+                lan_port: addr.port(),
                 cert_fingerprint: identity.fingerprint.clone(),
             });
         }

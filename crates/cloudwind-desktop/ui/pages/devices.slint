@@ -478,18 +478,18 @@ export component DevicesPage inherits Rectangle {
                                 alignment: start;
 
                                 // Crisp white QR card so Android cameras scan cleanly
+                                // Shown at the image's native size: resampling a dense QR blurs its modules.
+                                // The image already carries the white quiet zone.
                                 Rectangle {
-                                    width: 176px;
-                                    height: 176px;
-                                    border-radius: 14px;
+                                    width: DevicesState.pair-qr.width * 1px;
+                                    height: DevicesState.pair-qr.height * 1px;
+                                    border-radius: 10px;
+                                    clip: true;
                                     background: #ffffff;
                                     Image {
                                         source: DevicesState.pair-qr;
-                                        width: 156px;
-                                        height: 156px;
-                                        x: 10px;
-                                        y: 10px;
-                                        image-fit: contain;
+                                        width: parent.width;
+                                        height: parent.height;
                                         image-rendering: pixelated;
                                     }
                                 }
