@@ -438,6 +438,11 @@ impl Runtime {
 
     pub fn notify_tray_autostart_changed(&self) {
         self.tray_autostart_dirty.store(true, Ordering::Release);
+        self.wake_tray_thread();
+    }
+
+    /// Wake the plain tray message loop (used when there is no shelf window).
+    fn wake_tray_thread(&self) {
         #[cfg(windows)]
         {
             let tid = self.tray_thread_id.load(Ordering::Acquire);
@@ -924,6 +929,7 @@ impl Runtime {
         self.shutdown.store(true, Ordering::SeqCst);
         #[cfg(feature = "shelf")]
         self.notify_settings_changed();
+        self.wake_tray_thread();
         let mut w = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
         *w = true;
         self.wake_cv.notify_all();
