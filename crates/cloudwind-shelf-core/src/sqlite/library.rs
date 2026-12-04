@@ -1,7 +1,7 @@
 //! Library queries (WP-D1): combined tab + type + search paging.
 //! Kept apart from the core store so other work on `mod.rs` does not collide with it.
 
-use rusqlite::{params_from_iter, types::Value};
+use rusqlite::{params, params_from_iter, types::Value};
 
 use super::{fts_phrase, row_to_item, DbResult, SqliteStore, COLS, FTS_MIN_CHARS, ORDER_NEWEST};
 use crate::{
@@ -10,7 +10,46 @@ use crate::{
     model::Payload,
 };
 
+pub(super) fn payload_is_code(payload: &Payload) -> bool {
+    matches!(payload, Payload::Text(text) if looks_like_code(text))
+}
+
 impl SqliteStore {
+    /// Classify old rows on demand in short transactions. New writes carry the flag.
+    fn backfill_code(&self) -> Result<()> {
+        loop {
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            let pending = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, text FROM items WHERE is_code IS NULL AND ptype = 'text'
+                     ORDER BY seq LIMIT 32",
+                    )
+                    .db()?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        let text = row.get_ref(1)?.as_str()?;
+                        Ok((row.get::<_, i64>(0)?, looks_like_code(text)))
+                    })
+                    .db()?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().db()?
+            };
+            if pending.is_empty() {
+                return Ok(());
+            }
+            {
+                let mut stmt = tx
+                    .prepare("UPDATE items SET is_code = ?1 WHERE seq = ?2")
+                    .db()?;
+                for (seq, is_code) in pending {
+                    stmt.execute(params![is_code, seq]).db()?;
+                }
+            }
+            tx.commit().db()?;
+        }
+    }
+
     /// Newest-first page of items matching `filter`, plus the total number of matches.
     pub fn library_page(&self, filter: &LibraryFilter, limit: usize, offset: usize) -> Result<LibraryPage> {
         let mut clauses: Vec<String> = Vec::new();
@@ -33,6 +72,10 @@ impl SqliteStore {
             }
             clauses.push(format!("kind IN ({})", marks.join(",")));
         }
+        if filter.kind == Some(TypeFilter::Code) {
+            self.backfill_code()?;
+            clauses.push("is_code = 1".into());
+        }
         let needle = filter.search.trim().to_lowercase();
         if !needle.is_empty() {
             if self.fts && needle.chars().count() >= FTS_MIN_CHARS {
@@ -52,21 +95,6 @@ impl SqliteStore {
             format!("WHERE {}", clauses.join(" AND "))
         };
         let conn = self.lock();
-
-        if filter.kind == Some(TypeFilter::Code) {
-            // The code check is a Rust heuristic: filter every text candidate, then page.
-            let sql = format!("SELECT {COLS} FROM items {filter_sql} {ORDER_NEWEST}");
-            let mut st = conn.prepare(&sql).db()?;
-            let all: Vec<_> = st
-                .query_map(params_from_iter(args.iter()), row_to_item)
-                .db()?
-                .filter_map(|r| r.ok())
-                .filter(|it| matches!(&it.payload, Payload::Text(t) if looks_like_code(t)))
-                .collect();
-            let total = all.len();
-            let items = all.into_iter().skip(offset).take(limit).collect();
-            return Ok(LibraryPage { total, items });
-        }
 
         let total: i64 = conn
             .query_row(
@@ -101,6 +129,36 @@ mod tests {
         sqlite::SqliteStore,
         store::ItemStore,
     };
+
+    #[test]
+    fn code_filter_backfills_legacy_rows_and_pages_in_sql() {
+        use crate::{ItemStore, Payload};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory(dir.path()).unwrap();
+        let item = store
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "fn main() {\n    let a = 1;\n    println!(\"{}\", a);\n}",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+        store
+            .lock()
+            .execute("UPDATE items SET is_code = NULL", [])
+            .unwrap();
+        let filter = LibraryFilter {
+            kind: Some(TypeFilter::Code),
+            ..Default::default()
+        };
+        let page = store.library_page(&filter, 1, 0).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, item.id);
+        let mut edited = item;
+        edited.payload = Payload::Text("plain words".into());
+        store.update_item(&edited).unwrap();
+        assert_eq!(store.library_page(&filter, 1, 0).unwrap().total, 0);
+    }
 
     #[test]
     fn library_page_combines_tab_type_and_search() {

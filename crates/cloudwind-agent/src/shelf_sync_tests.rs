@@ -497,13 +497,8 @@ fn wire_helpers() {
     assert_eq!(wire_kind(Kind::Video), "file");
 }
 
-/// Regression (audit P0): moving a Quick Send drop into a shared category promotes it to
-/// `DropMode::Save` (`shelf_api.rs:280`), after which deleting it via
-/// `POST /lan/v1/shelf/items/{id}/delete` fails with `500 {"error":"internal"}` because
-/// `AgentShelfApi::delete` still routes through `drops.delete_quick()` (`drops.rs:385`),
-/// which permanently wedges Android's `ShelfOpReplayer` FIFO queue.
+/// A shared-category drop can be removed after promotion.
 #[test]
-#[ignore = "AUDIT P0: deleting a promoted Quick Send item moved into a shared category returns 500 instead of 204"]
 fn audit_deleting_promoted_quick_send_in_shared_category_returns_204() {
     use cloudwind_shelf_core::Query;
     use sha2::{Digest, Sha256};
@@ -539,9 +534,15 @@ fn audit_deleting_promoted_quick_send_in_shared_category_returns_204() {
         .set_category(&item_id, Some(CategoryId(cid)))
         .unwrap();
 
-    // 3. Phone deletes that item from the shared category. Expected: 204; actual bug: 500 internal.
-    let status = e.status(e.req("POST", &format!("/shelf/items/{}/delete", item_id.0)).call());
-    assert_eq!(status, 204, "deleting a promoted Quick Send item from a shared category must return 204");
+    // 3. Phone deletes that item from the shared category. The saved file stays on disk.
+    let status = e.status(
+        e.req("POST", &format!("/shelf/items/{}/delete", item_id.0))
+            .call(),
+    );
+    assert_eq!(
+        status, 204,
+        "deleting a promoted Quick Send item from a shared category must return 204"
+    );
 }
 
 /// Regression (audit P0): when an authenticated request is rejected without reading its body

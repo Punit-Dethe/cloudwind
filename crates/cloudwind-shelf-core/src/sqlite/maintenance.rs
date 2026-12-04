@@ -1,0 +1,367 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use rusqlite::{params, Connection};
+
+use super::{read_eviction, schema, DbResult, SqliteStore, GC_GRACE, RETENTION_BATCH};
+use crate::{error::Result, model::ItemId, store::ShelfEvent};
+
+const RECLAIM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const LEGACY_REBUILD_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
+const LEGACY_REBUILD_RETRY_SECS: u64 = 7 * 24 * 3600;
+const LEGACY_REBUILD_ATTEMPT: &str = "shelf.last_auto_vacuum_upgrade";
+
+fn reclaim_free_pages(conn: &Connection) -> Result<()> {
+    let free: u64 = conn
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .db()?;
+    let page_size: u64 = conn
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .db()?;
+    if free.saturating_mul(page_size) < RECLAIM_THRESHOLD_BYTES {
+        return Ok(());
+    }
+
+    let mode: i64 = conn
+        .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+        .db()?;
+    if mode == 2 {
+        conn.execute_batch("PRAGMA incremental_vacuum(64)").db()?;
+    } else if mode == 0 {
+        // Enabling incremental reclaim on a pre-existing database requires a one-time
+        // rebuild. Only do it on idle, with substantial free pages and bounded DB size.
+        let pages: u64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .db()?;
+        if pages.saturating_mul(page_size) > LEGACY_REBUILD_LIMIT_BYTES || free < pages.div_ceil(4)
+        {
+            return Ok(());
+        }
+        let now = crate::now_secs();
+        let last = schema::get_meta(conn, LEGACY_REBUILD_ATTEMPT)
+            .db()?
+            .and_then(|value| value.parse::<u64>().ok());
+        if last.is_some_and(|last| now.saturating_sub(last) < LEGACY_REBUILD_RETRY_SECS) {
+            return Ok(());
+        }
+        schema::set_meta(conn, LEGACY_REBUILD_ATTEMPT, &now.to_string()).db()?;
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .db()?;
+        conn.execute_batch("VACUUM").db()?;
+    }
+    Ok(())
+}
+
+impl SqliteStore {
+    pub(super) fn preview_size(&self, path: Option<&Path>) -> Option<i64> {
+        path.map(|path| {
+            self.owned_file(path)
+                .and_then(|path| fs::metadata(path).ok())
+                .map_or(0, |meta| meta.len().min(i64::MAX as u64) as i64)
+        })
+    }
+
+    pub(super) fn sweep_payload_budget(&self, budget: u64) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        let mut total: f64 = tx
+            .query_row(
+                "SELECT total(payload_bytes) FROM items INDEXED BY items_history_bytes
+             WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .db()?;
+        if total <= budget as f64 {
+            return Ok(0);
+        }
+        let gone = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, file_path, thumb, link_image, payload_bytes FROM items
+                 WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL
+                 ORDER BY created_at, id LIMIT ?1",
+                )
+                .db()?;
+            let mut rows = stmt.query([RETENTION_BATCH]).db()?;
+            let mut gone = Vec::new();
+            while total > budget as f64 {
+                let Some(row) = rows.next().db()? else { break };
+                total -= row.get::<_, i64>(4).db()? as f64;
+                gone.push(read_eviction(row).db()?);
+            }
+            gone
+        };
+        let count = Self::delete_evictions(tx, &gone)?;
+        self.finish_evictions(&conn, gone);
+        Ok(count)
+    }
+
+    /// Bound preview accounting, preview eviction and free-page reclaim per idle tick.
+    pub fn maintain_idle(&self, preview_budget: u64) -> Result<()> {
+        self.backfill_preview_sizes()?;
+        self.sweep_preview_budget(preview_budget)?;
+        self.collect_orphan_blobs(GC_GRACE)?;
+        let conn = self.lock();
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .db()?;
+        reclaim_free_pages(&conn)
+    }
+
+    fn backfill_preview_sizes(&self) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        {
+            let mut select = tx
+                .prepare(
+                    "SELECT seq, thumb, link_image FROM items
+                 WHERE (thumb IS NOT NULL AND thumb_bytes IS NULL)
+                    OR (link_image IS NOT NULL AND link_image_bytes IS NULL)
+                 ORDER BY seq LIMIT ?1",
+                )
+                .db()?;
+            let mut update = tx
+                .prepare("UPDATE items SET thumb_bytes = ?2, link_image_bytes = ?3 WHERE seq = ?1")
+                .db()?;
+            let mut rows = select.query([RETENTION_BATCH]).db()?;
+            while let Some(row) = rows.next().db()? {
+                let seq: i64 = row.get(0).db()?;
+                let thumb: Option<String> = row.get(1).db()?;
+                let link: Option<String> = row.get(2).db()?;
+                update
+                    .execute(params![
+                        seq,
+                        self.preview_size(thumb.as_deref().map(Path::new)),
+                        self.preview_size(link.as_deref().map(Path::new)),
+                    ])
+                    .db()?;
+            }
+        }
+        tx.commit().db()?;
+        Ok(())
+    }
+
+    fn sweep_preview_budget(&self, budget: u64) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        let mut total: f64 = tx
+            .query_row(
+                "SELECT total(coalesce(thumb_bytes, 0) + coalesce(link_image_bytes, 0))
+             FROM items WHERE thumb IS NOT NULL OR link_image IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .db()?;
+        if total <= budget as f64 {
+            return Ok(());
+        }
+        let gone = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, thumb, link_image,
+                        coalesce(thumb_bytes, 0) + coalesce(link_image_bytes, 0)
+                 FROM items WHERE (thumb IS NOT NULL OR link_image IS NOT NULL)
+                   AND (thumb_bytes > 0 OR link_image_bytes > 0)
+                 ORDER BY created_at, id LIMIT ?1",
+                )
+                .db()?;
+            let mut rows = stmt.query([RETENTION_BATCH]).db()?;
+            let mut gone = Vec::new();
+            while total > budget as f64 {
+                let Some(row) = rows.next().db()? else { break };
+                let thumb: Option<String> = row.get(1).db()?;
+                let link: Option<String> = row.get(2).db()?;
+                gone.push((
+                    ItemId(row.get(0).db()?),
+                    [thumb.map(PathBuf::from), link.map(PathBuf::from)],
+                ));
+                total -= row.get::<_, i64>(3).db()? as f64;
+            }
+            gone
+        };
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE items SET thumb = NULL, thumb_bytes = NULL, link_image = NULL,
+                                  link_image_bytes = NULL WHERE id = ?1",
+                )
+                .db()?;
+            for (id, _) in &gone {
+                stmt.execute([&id.0]).db()?;
+            }
+        }
+        tx.commit().db()?;
+        for (id, paths) in gone {
+            self.remove_owned_paths(&conn, paths.iter().flatten().map(PathBuf::as_path));
+            self.emit([ShelfEvent::Changed(id)]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Category, ItemStore, Lane, LinkMeta, NewItem, Origin, RetentionPolicy};
+
+    #[test]
+    fn payload_and_preview_budgets_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+        store
+            .upsert_category(Category {
+                id: "kept".into(),
+                name: "Kept".into(),
+                position: 0,
+            })
+            .unwrap();
+        let origin = Origin::pc(None);
+        let old_path = store
+            .write_owned_file("original.pdf", b"123456", false)
+            .unwrap();
+        let old = store
+            .insert(NewItem::from_file(
+                Lane::Clipboard,
+                old_path.clone(),
+                6,
+                "application/pdf",
+                None,
+                origin.clone(),
+                1,
+            ))
+            .unwrap();
+        let recent = store
+            .insert(NewItem::from_text(Lane::Clipboard, "??", origin.clone(), 2))
+            .unwrap();
+        let favorite = store
+            .insert(
+                NewItem::from_text(
+                    Lane::Clipboard,
+                    "long protected favorite",
+                    origin.clone(),
+                    3,
+                )
+                .favorited(true),
+            )
+            .unwrap();
+        let kept = store
+            .insert(
+                NewItem::from_text(Lane::Clipboard, "long categorized item", origin, 4)
+                    .in_category(Some("kept".into())),
+            )
+            .unwrap();
+
+        let thumb = store.write_owned_file("fav.webp", b"123456", true).unwrap();
+        let image = store
+            .write_owned_file("link.webp", b"abcdef", true)
+            .unwrap();
+        // A legacy thumbnail has a path and no measured size.
+        store
+            .lock()
+            .execute(
+                "UPDATE items SET thumb = ?2 WHERE id = ?1",
+                params![favorite.id.0, thumb.to_str().unwrap()],
+            )
+            .unwrap();
+        store
+            .set_link_meta(
+                &kept.id,
+                Some(LinkMeta {
+                    title: Some("Title".into()),
+                    image: Some(image.clone()),
+                    fetched_at: 4,
+                }),
+            )
+            .unwrap();
+        let policy = RetentionPolicy {
+            clipboard_max_bytes: 4,
+            preview_max_bytes: 6,
+            ..Default::default()
+        };
+
+        assert_eq!(store.sweep(5, &policy), 1);
+        assert!(store.get(&old.id).is_none() && !old_path.exists());
+        assert!(store.get(&recent.id).is_some());
+        store.maintain_idle(policy.preview_max_bytes).unwrap();
+        assert!(store.get(&favorite.id).unwrap().thumb.is_none() && !thumb.exists());
+        assert_eq!(
+            store.get(&kept.id).unwrap().link_meta.unwrap().image,
+            Some(image.clone())
+        );
+        store.maintain_idle(0).unwrap();
+        let link = store.get(&kept.id).unwrap().link_meta.unwrap();
+        assert_eq!(link.title.as_deref(), Some("Title"));
+        assert!(link.image.is_none() && !image.exists());
+        assert_eq!(
+            store
+                .lock()
+                .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn idle_reclaim_upgrades_a_legacy_db_once_it_has_substantial_free_pages() {
+        use super::super::DB_FILE_NAME;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        {
+            let mut old = Connection::open(&path).unwrap();
+            schema::migrate_to(&mut old, 4).unwrap();
+        }
+        let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+        store.maintain_idle(u64::MAX).unwrap();
+        assert_eq!(
+            store
+                .lock()
+                .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        let item = store
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "retained",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+        store
+            .lock()
+            .execute_batch(
+                "CREATE TABLE scratch (data BLOB);
+             INSERT INTO scratch VALUES (zeroblob(17825792));
+             DROP TABLE scratch;",
+            )
+            .unwrap();
+        store.maintain_idle(u64::MAX).unwrap();
+        drop(store);
+
+        let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+        assert_eq!(store.get(&item.id), Some(item));
+        let db = store.lock();
+        assert_eq!(
+            db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_retention_settings_get_both_byte_defaults() {
+        let policy: RetentionPolicy =
+            serde_json::from_str(r#"{"clipboard_max_items":42}"#).unwrap();
+        assert_eq!(policy.clipboard_max_items, 42);
+        assert_eq!(policy.clipboard_max_bytes, 512 * 1024 * 1024);
+        assert_eq!(policy.preview_max_bytes, 128 * 1024 * 1024);
+    }
+}

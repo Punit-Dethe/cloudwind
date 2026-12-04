@@ -510,7 +510,7 @@ fn link_event_handler(store: Weak<SqliteStore>) -> Arc<dyn Fn(LinkEvent) + Send 
                 if store.set_link_meta(&item, Some(meta)).is_err() {
                     // The item was deleted while fetching: do not leave its image behind.
                     if let Some(image) = image {
-                        let _ = std::fs::remove_file(image);
+                        store.discard_blob(&image);
                     }
                 }
             }

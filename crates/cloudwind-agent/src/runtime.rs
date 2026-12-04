@@ -160,6 +160,8 @@ impl std::fmt::Debug for ShelfSettingsPatch {
 struct ClipboardRetentionPatch {
     clipboard_max_items: Option<usize>,
     clipboard_max_age_secs: Option<u64>,
+    clipboard_max_bytes: Option<u64>,
+    preview_max_bytes: Option<u64>,
 }
 
 #[cfg(feature = "shelf")]
@@ -185,6 +187,12 @@ impl ShelfSettingsPatch {
             }
             if let Some(secs) = retention.clipboard_max_age_secs {
                 s.retention.clipboard_max_age_secs = secs;
+            }
+            if let Some(bytes) = retention.clipboard_max_bytes {
+                s.retention.clipboard_max_bytes = bytes;
+            }
+            if let Some(bytes) = retention.preview_max_bytes {
+                s.retention.preview_max_bytes = bytes;
             }
         }
         Ok(())

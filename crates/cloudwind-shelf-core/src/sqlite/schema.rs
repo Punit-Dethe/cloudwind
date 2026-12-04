@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 /// The schema version this build writes. Databases with a higher version are refused (a newer
 /// Cloudwind created them), lower versions are migrated step by step.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// `meta` key: `"1"` when the FTS5 index exists, `"0"` when this SQLite lacks FTS5 (search then
 /// uses the `instr()` fallback).
@@ -85,6 +85,47 @@ END;
 INSERT INTO items_fts(items_fts) VALUES ('rebuild');
 ";
 
+const V4: &str = "
+ALTER TABLE items ADD COLUMN is_code INTEGER;
+CREATE INDEX items_code ON items(created_at DESC, id DESC) WHERE is_code = 1;
+CREATE INDEX items_code_pending ON items(seq) WHERE is_code IS NULL AND ptype = 'text';
+CREATE INDEX items_history_retention ON items(created_at DESC, id DESC)
+    WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL;
+CREATE INDEX items_expiring ON items(expires_at)
+    WHERE favorite = 0 AND category IS NULL AND expires_at IS NOT NULL;
+CREATE INDEX items_file_path ON items(file_path) WHERE file_path IS NOT NULL;
+CREATE INDEX items_thumb_path ON items(thumb) WHERE thumb IS NOT NULL;
+CREATE INDEX items_link_image_path ON items(link_image) WHERE link_image IS NOT NULL;
+";
+
+const V5: &str = "
+ALTER TABLE items ADD COLUMN payload_bytes INTEGER GENERATED ALWAYS AS (
+    CASE WHEN ptype = 'file' THEN
+        CASE WHEN file_size < 0 THEN 9223372036854775807 ELSE coalesce(file_size, 0) END
+    ELSE coalesce(length(CAST(text AS BLOB)), 0) END
+) VIRTUAL;
+CREATE INDEX items_history_bytes ON items(created_at DESC, id DESC, payload_bytes)
+    WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL;
+ALTER TABLE items ADD COLUMN thumb_bytes INTEGER;
+ALTER TABLE items ADD COLUMN link_image_bytes INTEGER;
+CREATE INDEX items_preview_budget ON items(created_at, id, thumb_bytes, link_image_bytes)
+    WHERE thumb IS NOT NULL OR link_image IS NOT NULL;
+CREATE INDEX items_preview_pending ON items(seq)
+    WHERE (thumb IS NOT NULL AND thumb_bytes IS NULL)
+       OR (link_image IS NOT NULL AND link_image_bytes IS NULL);
+";
+
+const V6: &str = "
+ALTER TABLE items ADD COLUMN refreshed_order INTEGER;
+DROP INDEX items_newest;
+CREATE INDEX items_newest ON items(created_at DESC, COALESCE(refreshed_order, seq) DESC);
+DROP INDEX items_dedupe;
+CREATE INDEX items_dedupe ON items(
+    dedupe_key, lane, category, origin_device, file_name, created_at
+) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX items_thumb_sources ON items(seq) WHERE file_path IS NOT NULL;
+";
+
 pub(crate) fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
     conn.pragma_query_value(None, "user_version", |r| r.get(0))
 }
@@ -129,16 +170,10 @@ fn apply(step: i32, tx: &Transaction<'_>) -> anyhow::Result<()> {
         }
         // v3: shared-category sync (rev counter, tombstones, triggers); see `super::sync`.
         3 => super::sync::migrate_v3(tx)?,
-        4 => tx.execute_batch(
-            "ALTER TABLE items ADD COLUMN refreshed_order INTEGER;
-             DROP INDEX items_newest;
-             CREATE INDEX items_newest ON items(created_at DESC, COALESCE(refreshed_order, seq) DESC);
-             DROP INDEX items_dedupe;
-             CREATE INDEX items_dedupe ON items(
-                dedupe_key, lane, category, origin_device, file_name, created_at
-             ) WHERE dedupe_key IS NOT NULL;
-             CREATE INDEX items_thumb_sources ON items(seq) WHERE file_path IS NOT NULL;",
-        )?,
+        4 => tx.execute_batch(V4)?,
+        5 => tx.execute_batch(V5)?,
+        // v6: capture refresh ordering, lane/collection-scoped dedupe, thumbnail sources (WP-C2).
+        6 => tx.execute_batch(V6)?,
         _ => anyhow::bail!("unknown shelf schema step {step}"),
     }
     Ok(())

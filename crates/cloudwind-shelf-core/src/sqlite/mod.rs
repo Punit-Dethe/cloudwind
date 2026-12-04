@@ -14,10 +14,9 @@
 //! # Files and crash safety
 //! The store never writes item files itself during `insert`; producers place the file first and
 //! insert the row afterwards. Contract for callers storing a file in the shelf folder:
-//! **write to a temp file -> flush -> rename into place -> `insert`**. [`SqliteStore::write_owned_file`]
-//! does the first three steps (`*.part` temp files left by a crash are removed on the next open),
-//! so a half-written file never appears as an item. A crash between rename and insert leaves an
-//! unreferenced file in the shelf folder but never a broken item.
+//! **write to an exclusive staging file -> flush -> publish -> insert**. The producer
+//! discards its candidate when inserting fails or deduplicates. Startup and idle maintenance
+//! reclaim old, unreferenced files in Store-owned publication directories.
 //!
 //! Deleting an item (via `delete` or `sweep`) removes its payload file, thumbnail and link preview
 //! image **only if** they resolve (after following symlinks and `..`) to a file strictly inside the
@@ -29,6 +28,7 @@
 //! empty value if the database fails; mutations return `ShelfError::Other`.
 
 mod library;
+mod maintenance;
 mod schema;
 mod sync;
 #[cfg(test)]
@@ -59,7 +59,7 @@ use crate::{
         Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload,
         SourceApp,
     },
-    retention::{items_to_expire, RetentionPolicy},
+    retention::RetentionPolicy,
     store::{Counts, ItemStore, Query, ShelfEvent},
 };
 
@@ -71,6 +71,11 @@ pub const SHELF_DIR_NAME: &str = "shelf";
 pub const THUMBS_DIR_NAME: &str = "thumbs";
 /// Suffix of in-progress files written by [`SqliteStore::write_owned_file`].
 pub const PART_SUFFIX: &str = ".part";
+
+const BLOB_PREFIX: &str = ".cloudwind-blob-";
+const GC_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+const GC_BATCH: usize = 64;
+const RETENTION_BATCH: usize = 64;
 
 const SEARCH_SEP: char = '\u{1f}';
 const FTS_MIN_CHARS: usize = 3;
@@ -119,6 +124,7 @@ pub struct SqliteStore {
     /// Canonical database path (never deleted, even if it sits in the shelf folder).
     db_canon: Option<PathBuf>,
     fts: bool,
+    gc_scan: Mutex<Option<(fs::ReadDir, fs::ReadDir)>>,
 }
 
 trait DbResult<T> {
@@ -350,19 +356,28 @@ impl SqliteStore {
         // WAL with synchronous=NORMAL: a commit no longer fsyncs a rollback journal and the database
         // several times (about 4 ms per received file on Windows, docs/LAN_SPEED.md). Still crash-safe;
         // a power cut can lose only the last commits. In-memory databases answer "memory" and stay so.
-        let _ = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
+        if schema::user_version(&conn).db()? == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .db()?;
+        }
+        let _ =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
         conn.pragma_update(None, "synchronous", "NORMAL").db()?;
         let fts = schema::migrate(&mut conn)?;
         sync::ensure_triggers(&mut conn).db()?;
-        remove_partials(shelf_dir);
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             subscribers: Mutex::new(Vec::new()),
             shelf_dir: shelf_dir.to_path_buf(),
             shelf_dir_canon,
             db_canon,
             fts,
-        })
+            gc_scan: Mutex::new(None),
+        };
+        if let Err(err) = store.collect_orphan_blobs(GC_GRACE) {
+            eprintln!("warning: shelf blob cleanup deferred: {err}");
+        }
+        Ok(store)
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -487,45 +502,112 @@ impl SqliteStore {
         self.len() == 0
     }
 
-    /// Crash-safe write of a new file into the shelf folder (or `thumbs/` when `thumb` is true):
-    /// writes `<name>.part`, flushes it to disk, then renames it to a free name based on
-    /// `file_name` (`a.png`, `a (1).png`, ...). Insert the item **after** this returns.
+    /// Publish a file under an exclusive, unique directory, preserving its basename.
     pub fn write_owned_file(&self, file_name: &str, data: &[u8], thumb: bool) -> Result<PathBuf> {
         let dir = if thumb {
             self.thumbs_dir()
         } else {
             self.shelf_dir.clone()
         };
-        fs::create_dir_all(&dir)?;
-        let clean = clean_file_name(file_name);
-        let (stem, ext) = match clean.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-            _ => (clean.clone(), String::new()),
-        };
-        let part = dir.join(format!("{clean}.{}{PART_SUFFIX}", crate::now_secs()));
-        {
-            let mut f = fs::File::create(&part)?;
-            f.write_all(data)?;
-            f.sync_all()?;
+        self.publish_blob(&dir, file_name, |file| {
+            file.write_all(data)?;
+            Ok(())
+        })
+        .map(|(path, ())| path)
+    }
+
+    fn publish_blob<T>(
+        &self,
+        root: &Path,
+        file_name: &str,
+        write: impl FnOnce(&mut fs::File) -> Result<T>,
+    ) -> Result<(PathBuf, T)> {
+        let dir = tempfile::Builder::new()
+            .prefix(BLOB_PREFIX)
+            .tempdir_in(root)?;
+        let mut staging = tempfile::Builder::new()
+            .suffix(PART_SUFFIX)
+            .tempfile_in(dir.path())?;
+        let value = write(staging.as_file_mut())?;
+        staging.as_file().sync_all()?;
+        let path = dir.path().join(clean_file_name(file_name));
+        staging.persist_noclobber(&path).map_err(|err| err.error)?;
+        let _ = dir.keep();
+        Ok((path, value))
+    }
+
+    /// Discard a candidate from a failed or deduplicated publication.
+    pub fn discard_blob(&self, path: &Path) {
+        remove_blob(path);
+    }
+
+    /// Scan a bounded number of entries per call. Retain the cursor so large stores
+    /// progress across idle ticks without collecting a directory listing in memory.
+    fn collect_orphan_blobs(&self, grace: std::time::Duration) -> Result<()> {
+        let mut scan = self.gc_scan.lock().unwrap_or_else(|err| err.into_inner());
+        if scan.is_none() {
+            *scan = Some((
+                fs::read_dir(&self.shelf_dir)?,
+                fs::read_dir(self.thumbs_dir())?,
+            ));
         }
-        for n in 0u32.. {
-            let candidate = if n == 0 {
-                dir.join(&clean)
-            } else {
-                dir.join(format!("{stem} ({n}){ext}"))
+        let (payloads, previews) = scan.as_mut().expect("scan initialized");
+        let conn = self.lock();
+        // Resolve references before touching disk. The unique directory identity remains
+        // the same when a row uses a relative path.
+        let mut candidates = std::collections::HashMap::new();
+        for _ in 0..GC_BATCH {
+            let Some(entry) = payloads.next().or_else(|| previews.next()) else {
+                *scan = None;
+                break;
             };
-            if candidate.exists() {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with(BLOB_PREFIX)
+                || !entry.file_type()?.is_dir()
+                || !entry
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|age| age >= grace)
+            {
                 continue;
             }
-            return match fs::rename(&part, &candidate) {
-                Ok(()) => Ok(candidate),
-                Err(e) => {
-                    let _ = fs::remove_file(&part);
-                    Err(e.into())
-                }
-            };
+            candidates.insert(
+                entry.file_name().to_string_lossy().to_ascii_lowercase(),
+                entry.path(),
+            );
         }
-        unreachable!("u32 range exhausted")
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // One query for the entire candidate batch, and no deletion after a failed read.
+        let mut stmt = conn.prepare("SELECT file_path, thumb, link_image FROM items
+                                      WHERE file_path IS NOT NULL OR thumb IS NOT NULL OR link_image IS NOT NULL").db()?;
+        let mut rows = stmt.query([]).db()?;
+        while let Some(row) = rows.next().db()? {
+            if candidates.is_empty() {
+                return Ok(());
+            }
+            for idx in 0..3 {
+                if let Some(path) = row.get::<_, Option<String>>(idx).db()? {
+                    let path = Path::new(&path);
+                    let protected = path.ancestors().skip(1).filter_map(Path::file_name).any(|name| {
+                        candidates.remove(&name.to_string_lossy().to_ascii_lowercase()).is_some()
+                    });
+                    if !protected {
+                        if let Ok(resolved) = fs::canonicalize(path) {
+                            for name in resolved.ancestors().skip(1).filter_map(Path::file_name) {
+                                candidates.remove(&name.to_string_lossy().to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for path in candidates.into_values() {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(())
     }
 
     /// Read a `meta` value (integrators may keep small markers here, e.g. one-time imports).
@@ -560,9 +642,26 @@ impl SqliteStore {
 
     /// The item linked to `external_id`, if any.
     pub fn find_external(&self, external_id: &str) -> Option<Item> {
+        self.try_find_external(external_id).ok().flatten()
+    }
+
+    pub fn try_find_external(&self, external_id: &str) -> Result<Option<Item>> {
         query_one(&self.lock(), "WHERE external_id = ?1", &[&external_id])
-            .ok()
-            .flatten()
+    }
+
+    /// External identities only, with read errors surfaced to reconcilers.
+    pub fn external_ids(&self, prefix: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT external_id FROM items WHERE external_id IS NOT NULL
+             AND substr(external_id, 1, ?1) = ?2",
+            )
+            .db()?;
+        let rows = stmt
+            .query_map(params![prefix.chars().count(), prefix], |row| row.get(0))
+            .db()?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 
     /// The external id linked to an item, if any.
@@ -599,7 +698,7 @@ impl SqliteStore {
     /// Delete the item linked to `external_id` (same file rules as `delete`). Returns whether an
     /// item was removed.
     pub fn delete_external(&self, external_id: &str) -> Result<bool> {
-        let Some(item) = self.find_external(external_id) else {
+        let Some(item) = self.try_find_external(external_id)? else {
             return Ok(false);
         };
         match self.delete(&item.id) {
@@ -624,7 +723,8 @@ impl SqliteStore {
                     file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
                     created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
                     link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
-                    dedupe_key=?23, search_body=?24
+                    dedupe_key=?23, search_body=?24, is_code=?25,
+                    thumb_bytes=?26, link_image_bytes=?27
                  WHERE id=?1",
                 params![
                     item.id.0,
@@ -651,6 +751,9 @@ impl SqliteStore {
                     link.map(|m| to_db(m.fetched_at)),
                     dedupe_key(&item.payload),
                     search_body(item),
+                    library::payload_is_code(&item.payload),
+                    self.preview_size(item.thumb.as_deref()),
+                    self.preview_size(link.and_then(|m| m.image.as_deref())),
                 ],
             )
             .db()?;
@@ -698,7 +801,7 @@ impl SqliteStore {
         tx.execute(
             "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
                 file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
-                created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17
+                created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18
              WHERE id=?1",
             params![
                 updated.id.0,
@@ -718,6 +821,7 @@ impl SqliteStore {
                 updated.expires_at.map(to_db),
                 dedupe_key(&updated.payload),
                 search_body(&updated),
+                library::payload_is_code(&updated.payload),
             ],
         )
         .db()?;
@@ -748,7 +852,7 @@ impl SqliteStore {
         let body = search_body(&item);
         tx.execute(
             "UPDATE items SET link_present=?2, link_title=?3, link_image=?4,
-                link_fetched_at=?5, search_body=?6
+                link_fetched_at=?5, search_body=?6, link_image_bytes=?7
              WHERE id=?1",
             params![
                 id.0,
@@ -757,6 +861,7 @@ impl SqliteStore {
                 link_image,
                 link.map(|m| to_db(m.fetched_at)),
                 body,
+                self.preview_size(link.and_then(|m| m.image.as_deref())),
             ],
         )
         .db()?;
@@ -863,22 +968,25 @@ impl SqliteStore {
             if let Some(img) = it.link_meta.as_ref().and_then(|m| m.image.as_ref()) {
                 paths.push(img);
             }
-            for p in paths {
-                let Some(s) = p.to_str() else { continue };
-                let still_used = conn
-                    .query_row(
-                        "SELECT 1 FROM items WHERE file_path = ?1 OR thumb = ?1 OR link_image = ?1 LIMIT 1",
-                        [s],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map(|o| o.is_some())
-                    .unwrap_or(true);
-                if still_used {
-                    continue;
-                }
+            self.remove_owned_paths(conn, paths);
+        }
+    }
+
+    fn remove_owned_paths<'a>(&self, conn: &Connection, paths: impl IntoIterator<Item = &'a Path>) {
+        for p in paths {
+            let Some(s) = p.to_str() else { continue };
+            let still_used = conn
+                .query_row(
+                    "SELECT 1 FROM items WHERE file_path = ?1 OR thumb = ?1 OR link_image = ?1 LIMIT 1",
+                    [s],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map(|o| o.is_some())
+                .unwrap_or(true);
+            if !still_used {
                 if let Some(canon) = self.owned_file(p) {
-                    let _ = fs::remove_file(canon);
+                    remove_blob(&canon);
                 }
             }
         }
@@ -950,34 +1058,122 @@ impl SqliteStore {
     }
 
     fn try_sweep(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
+        let mut total = 0;
+        loop {
+            let n = self.sweep_batch(now, policy)?;
+            total += n;
+            if n < RETENTION_BATCH {
+                break;
+            }
+        }
+        loop {
+            let n = self.sweep_payload_budget(policy.clipboard_max_bytes)?;
+            total += n;
+            if n < RETENTION_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+
+    fn sweep_batch(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
         let mut conn = self.lock();
-        // Exempt items can never expire, so only non-exempt rows are candidates.
-        let candidates = query_many(&conn, "WHERE favorite = 0 AND category IS NULL", &[])?;
-        let gone = items_to_expire(&candidates, now, policy);
+        let tx = conn.transaction().db()?;
+        let age_cutoff = if policy.clipboard_max_age_secs == 0 {
+            Some(i64::MAX)
+        } else {
+            now.checked_sub(policy.clipboard_max_age_secs)
+                .map(|t| t.min(i64::MAX as u64) as i64)
+        };
+        let now = to_db(now);
+        let gone = {
+            let mut stmt = tx.prepare(
+                "WITH cutoff AS (
+                    SELECT created_at, id FROM items
+                    WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL
+                        AND (expires_at IS NULL OR NOT ((expires_at BETWEEN 0 AND ?5)
+                            OR (?1 < 0 AND expires_at BETWEEN ?6 AND ?1)))
+                    ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?2
+                 ), evictions AS (
+                    SELECT seq FROM items
+                    WHERE favorite = 0 AND category IS NULL AND expires_at IS NOT NULL
+                        AND ((expires_at BETWEEN 0 AND ?5) OR (?1 < 0 AND expires_at BETWEEN ?6 AND ?1))
+                        AND (external_id IS NULL OR external_id NOT LIKE 'drop:%')
+                    ORDER BY seq LIMIT ?4
+                 ), history AS (
+                    SELECT seq FROM items
+                    WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL
+                        AND (created_at <= ?3 OR (created_at, id) <= (SELECT created_at, id FROM cutoff))
+                    ORDER BY created_at, id LIMIT ?4
+                 )
+                 SELECT id, file_path, thumb, link_image FROM (
+                    SELECT id, file_path, thumb, link_image, seq AS sort_time, 0 AS phase
+                    FROM items WHERE seq IN (SELECT seq FROM evictions)
+                    UNION ALL
+                    SELECT id, file_path, thumb, link_image, created_at, 1
+                    FROM items WHERE seq IN (SELECT seq FROM history)
+                        AND seq NOT IN (SELECT seq FROM evictions)
+                 ) ORDER BY phase, sort_time, id LIMIT ?4"
+            ).db()?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        now,
+                        to_db_limit(policy.clipboard_max_items),
+                        age_cutoff,
+                        RETENTION_BATCH,
+                        if now < 0 { i64::MAX } else { now },
+                        i64::MIN
+                    ],
+                    read_eviction,
+                )
+                .db()?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().db()?
+        };
+        let count = Self::delete_evictions(tx, &gone)?;
+        self.finish_evictions(&conn, gone);
+        Ok(count)
+    }
+
+    fn delete_evictions(tx: rusqlite::Transaction<'_>, gone: &[Eviction]) -> Result<usize> {
         if gone.is_empty() {
             return Ok(0);
         }
-        let tx = conn.transaction().db()?;
         {
-            let mut st = tx.prepare("DELETE FROM items WHERE id = ?1").db()?;
-            for id in &gone {
-                st.execute([&id.0]).db()?;
+            let mut stmt = tx.prepare("DELETE FROM items WHERE id = ?1").db()?;
+            for (id, _) in gone {
+                stmt.execute([&id.0]).db()?;
             }
         }
         tx.commit().db()?;
-        let removed: Vec<Item> = candidates
-            .into_iter()
-            .filter(|it| gone.contains(&it.id))
-            .collect();
-        self.remove_owned_files(&conn, &removed);
-        self.emit(
-            gone.iter()
-                .cloned()
-                .map(ShelfEvent::Removed)
-                .chain([ShelfEvent::CountsChanged]),
-        );
         Ok(gone.len())
     }
+
+    fn finish_evictions(&self, conn: &Connection, gone: Vec<Eviction>) {
+        if gone.is_empty() {
+            return;
+        }
+        for (_, paths) in &gone {
+            self.remove_owned_paths(conn, paths.iter().flatten().map(PathBuf::as_path));
+        }
+        self.emit(
+            gone.into_iter()
+                .map(|(id, _)| ShelfEvent::Removed(id))
+                .chain([ShelfEvent::CountsChanged]),
+        );
+    }
+}
+
+type Eviction = (ItemId, [Option<PathBuf>; 3]);
+
+fn read_eviction(row: &Row<'_>) -> rusqlite::Result<Eviction> {
+    Ok((
+        ItemId(row.get(0)?),
+        [
+            row.get::<_, Option<String>>(1)?.map(PathBuf::from),
+            row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+            row.get::<_, Option<String>>(3)?.map(PathBuf::from),
+        ],
+    ))
 }
 
 fn check_category(conn: &Connection, c: &Option<CategoryId>) -> Result<()> {
@@ -1039,9 +1235,9 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
         "INSERT INTO items (seq, id, kind, lane, ptype, text, file_path, file_name, file_size, mime,
             sha256, origin_device, app_name, app_icon, created_at, expires_at, favorite, category,
             thumb, link_present, link_title, link_image, link_fetched_at, dedupe_key, search_body,
-            external_id)
+            external_id, is_code)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22)",
+            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22, ?23)",
         params![
             seq,
             item.id.0,
@@ -1065,6 +1261,7 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
             dedupe_key(&item.payload),
             search_body(&item),
             external_id,
+            library::payload_is_code(&item.payload),
         ],
     )
     .db()?;
@@ -1102,16 +1299,13 @@ fn clean_file_name(name: &str) -> String {
     }
 }
 
-/// Remove `*.part` files left by a crash in [`SqliteStore::write_owned_file`].
-fn remove_partials(shelf_dir: &Path) {
-    for dir in [shelf_dir.to_path_buf(), shelf_dir.join(THUMBS_DIR_NAME)] {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let is_part = e.file_name().to_string_lossy().ends_with(PART_SUFFIX);
-            if is_part && e.file_type().is_ok_and(|t| t.is_file()) {
-                let _ = fs::remove_file(e.path());
-            }
-        }
+fn remove_blob(path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Some(dir) = path.parent().filter(|dir| {
+        dir.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(BLOB_PREFIX))
+    }) {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -1222,12 +1416,13 @@ impl ItemStore for SqliteStore {
     }
 
     fn set_thumb(&self, id: &ItemId, thumb: Option<&Path>) -> Result<()> {
+        let bytes = self.preview_size(thumb);
         let thumb = thumb.map(path_str).transpose()?;
         let conn = self.lock();
         let n = conn
             .execute(
-                "UPDATE items SET thumb = ?1 WHERE id = ?2",
-                params![thumb, id.0],
+                "UPDATE items SET thumb = ?1, thumb_bytes = ?3 WHERE id = ?2",
+                params![thumb, id.0, bytes],
             )
             .db()?;
         if n == 0 {
@@ -1281,7 +1476,13 @@ impl ItemStore for SqliteStore {
     }
 
     fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize {
-        self.try_sweep(now, policy).unwrap_or(0)
+        match self.try_sweep(now, policy) {
+            Ok(removed) => removed,
+            Err(err) => {
+                eprintln!("warning: shelf retention deferred: {err}");
+                0
+            }
+        }
     }
 
     fn subscribe(&self) -> Receiver<ShelfEvent> {

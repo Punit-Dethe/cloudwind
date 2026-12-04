@@ -590,6 +590,11 @@ pub trait OwnedFileWriter {
     ) -> Result<(PathBuf, String)> {
         Err(ShelfError::Unsupported("streaming clipboard files".into()))
     }
+
+    /// Remove a file this writer produced whose row was not inserted (failed or deduplicated).
+    fn discard_written_file(&self, path: &Path) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -608,6 +613,9 @@ impl OwnedFileWriter for crate::sqlite::SqliteStore {
         size: u64,
     ) -> Result<(PathBuf, String)> {
         self.write_owned_file_from(name, source, size)
+    }
+    fn discard_written_file(&self, path: &Path) {
+        self.discard_blob(path);
     }
 }
 
@@ -707,7 +715,7 @@ fn execute_plan<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
             let result = store.insert_with_status(item.in_category(category.clone()), true);
             if !matches!(&result, Ok((_, true))) {
                 if let Some(path) = owned {
-                    let _ = fs::remove_file(path);
+                    writer.discard_written_file(path);
                 }
             }
             result.map(|(item, inserted)| CaptureItemResult { item, inserted })

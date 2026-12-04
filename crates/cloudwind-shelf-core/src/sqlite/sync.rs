@@ -21,17 +21,14 @@
 //!   a cursor that was already handed out.
 
 use std::{
-    fs,
-    io::{self, Read, Write},
+    io::{Read, Write},
     path::PathBuf,
 };
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
-use super::{
-    clean_file_name, row_to_item_at, DbResult, SqliteStore, COLS, PART_SUFFIX,
-};
+use super::{row_to_item_at, DbResult, SqliteStore, COLS};
 use crate::{
     error::{Result, ShelfError},
     model::{CategoryId, Item, ItemId},
@@ -629,53 +626,30 @@ impl SqliteStore {
         reader: &mut dyn Read,
         expected_len: u64,
     ) -> Result<(PathBuf, String)> {
-        let dir = self.shelf_dir.clone();
-        fs::create_dir_all(&dir)?;
-        let clean = clean_file_name(file_name);
-        let mut part = tempfile::Builder::new()
-            .prefix("capture-")
-            .suffix(PART_SUFFIX)
-            .tempfile_in(&dir)?;
-        let mut hasher = Sha256::new();
-        let mut limited = reader.take(expected_len.saturating_add(1));
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = limited.read(&mut buf)?;
-            if n == 0 {
-                break;
+        self.publish_blob(&self.shelf_dir, file_name, |f| {
+            let mut hasher = Sha256::new();
+            let mut limited = reader.take(expected_len.saturating_add(1));
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = limited.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > expected_len {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                f.write_all(&buf[..n])?;
             }
-            total += n as u64;
-            if total > expected_len {
-                break;
+            if total != expected_len {
+                return Err(ShelfError::InvalidInput(format!(
+                    "body length {total} does not match Content-Length {expected_len}"
+                )));
             }
-            hasher.update(&buf[..n]);
-            part.write_all(&buf[..n])?;
-        }
-        if total != expected_len {
-            return Err(ShelfError::InvalidInput(format!(
-                "body length {total} does not match Content-Length {expected_len}"
-            )));
-        }
-        part.as_file().sync_all()?;
-        let sha = to_hex(&hasher.finalize());
-        let (stem, ext) = match clean.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-            _ => (clean.clone(), String::new()),
-        };
-        for n in 0u32.. {
-            let candidate = if n == 0 {
-                dir.join(&clean)
-            } else {
-                dir.join(format!("{stem} ({n}){ext}"))
-            };
-            match part.persist_noclobber(&candidate) {
-                Ok(_) => return Ok((candidate, sha)),
-                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => part = err.file,
-                Err(err) => return Err(err.error.into()),
-            }
-        }
-        unreachable!("u32 range exhausted")
+            Ok(to_hex(&hasher.finalize()))
+        })
     }
 }
 

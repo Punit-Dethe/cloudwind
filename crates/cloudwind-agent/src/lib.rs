@@ -548,9 +548,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let files_dir = cfg.files_dir.clone().unwrap_or_else(sync::default_files_dir);
     let receive_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
     let quick_ttl = cfg.quick_send_ttl_secs.unwrap_or(drops::DEFAULT_QUICK_TTL_SECS);
-    // Clean up any expired Quick Send files on startup.
-    let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = drop_store.sweep_expired(quick_ttl, now_s);
     let identity = lan::load_or_create_identity(&state_dir)?;
     let remote: Option<Arc<RemoteInbox>> = cfg.worker.as_ref().map(|w| Arc::new(RemoteInbox::new(&w.url, &w.agent_token)));
     let link: Option<Arc<dyn lan::CloudLink>> = remote.clone().map(|r| r as Arc<dyn lan::CloudLink>);
@@ -628,6 +625,9 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             }
         }
     };
+    // Clean up any expired Quick Send files on startup.
+    let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = drop_store.sweep_expired(quick_ttl, now_s);
     #[cfg(all(windows, feature = "shelf"))]
     let desktop_shelf = shelf.as_ref().filter(|_| use_shelf_ui).map(|shelf| {
         shelf_ui::DesktopShelf::install(rt.clone(), shelf.api())
@@ -681,8 +681,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let rt_sync = rt.clone();
     let st_sync = state.clone();
     let dr_sync = drop_store.clone();
-    #[cfg(feature = "shelf")]
-    let shelf_api = shelf.as_ref().map(|shelf| shelf.api());
     let lan_port = addr.port();
     let sync_handle = std::thread::Builder::new()
         .name("sync-loop".into())
@@ -697,13 +695,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                 let swept = {
                     #[cfg(feature = "shelf")]
                     let _settings = rt_sync.lock_settings();
-                    let swept = dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s);
-                    #[cfg(feature = "shelf")]
-                    if let Some(api) = &shelf_api {
-                        use cloudwind_shelf_core::ShelfApi;
-                        api.store().sweep(now_s, &api.settings().retention);
-                    }
-                    swept
+                    dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s)
                 };
                 if swept > 0 {
                     rt_sync.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));

@@ -380,7 +380,7 @@ pub(crate) fn handle(
 fn item_route(
     stream: &mut TcpStream,
     api: &AgentShelfApi,
-    store: &SqliteStore,
+    _store: &SqliteStore,
     item: Item,
     method: &str,
     rest: &[&str],
@@ -459,8 +459,10 @@ fn item_route(
             struct Req {
                 favorite: bool,
             }
-            let Some(req) = parse_body::<Req>(stream, body) else { return };
-            match store.set_favorite(&id, req.favorite) {
+            let Some(req) = parse_body::<Req>(stream, body) else {
+                return;
+            };
+            match api.set_favorite(&id, req.favorite) {
                 Ok(()) => ok(stream),
                 Err(e) => send_shelf_error(stream, e),
             }

@@ -803,7 +803,7 @@ impl ShelfController {
                     let item_id = ItemId(id.to_string());
                     if let Some(item) = s.api.store().get(&item_id) {
                         let next_fav = !item.favorite;
-                        if s.api.store().set_favorite(&item_id, next_fav).is_ok() {
+                        if s.api.set_favorite(&item_id, next_fav).is_ok() {
                             s.reload_all(&w);
                             s.show_toast(
                                 &w,

@@ -17,6 +17,8 @@ use crate::model::{Item, ItemId, Lane};
 pub const DEFAULT_QUICK_SEND_TTL_SECS: u64 = 24 * 3600;
 pub const DEFAULT_CLIPBOARD_MAX_ITEMS: usize = 500;
 pub const DEFAULT_CLIPBOARD_MAX_AGE_SECS: u64 = 15 * 86_400;
+pub const DEFAULT_CLIPBOARD_MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_PREVIEW_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +29,10 @@ pub struct RetentionPolicy {
     pub clipboard_max_items: usize,
     /// Clipboard lane: drop (non-exempt) items at least this old.
     pub clipboard_max_age_secs: u64,
+    /// Total payload bytes for unprotected History rows.
+    pub clipboard_max_bytes: u64,
+    /// Total bytes of rebuildable thumbnails and link preview images.
+    pub preview_max_bytes: u64,
 }
 
 impl Default for RetentionPolicy {
@@ -35,6 +41,8 @@ impl Default for RetentionPolicy {
             quick_send_ttl_secs: DEFAULT_QUICK_SEND_TTL_SECS,
             clipboard_max_items: DEFAULT_CLIPBOARD_MAX_ITEMS,
             clipboard_max_age_secs: DEFAULT_CLIPBOARD_MAX_AGE_SECS,
+            clipboard_max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
+            preview_max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
         }
     }
 }
@@ -100,7 +108,17 @@ fn clipboard_keep_count(v: &[&Item], now: u64, policy: &RetentionPolicy) -> usiz
         .iter()
         .take_while(|it| now.saturating_sub(it.created_at) < policy.clipboard_max_age_secs)
         .count();
-    young.min(policy.clipboard_max_items)
+    let mut remaining = policy.clipboard_max_bytes;
+    v.iter()
+        .take(young.min(policy.clipboard_max_items))
+        .take_while(|item| {
+            let Some(bytes) = remaining.checked_sub(item.payload.size()) else {
+                return false;
+            };
+            remaining = bytes;
+            true
+        })
+        .count()
 }
 
 #[cfg(test)]

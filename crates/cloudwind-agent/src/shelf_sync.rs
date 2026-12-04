@@ -760,12 +760,12 @@ impl ShelfSync {
             Ok((item, created)) => {
                 if !created {
                     // A concurrent retry won the race: drop our copy.
-                    let _ = std::fs::remove_file(&path);
+                    self.store.discard_blob(&path);
                 }
                 self.item_reply(&item.id)
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&path);
+                self.store.discard_blob(&path);
                 store_error(e)
             }
         }
@@ -795,7 +795,7 @@ impl ShelfSync {
             }
         }
         if let Some(f) = favorite {
-            if let Err(e) = self.store.set_favorite(&item_id, f) {
+            if let Err(e) = self.api.set_favorite(&item_id, f) {
                 return store_error(e);
             }
         }
