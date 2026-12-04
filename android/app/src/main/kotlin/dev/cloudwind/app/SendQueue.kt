@@ -29,9 +29,12 @@ import java.io.File
 import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -56,6 +59,8 @@ data class SendJob(
     val delivery: SendDelivery,
     val objectId: String,
     val createdAt: Long,
+    /** SHA-256 of the staged copy, computed while staging (null for jobs queued by older versions). */
+    val sha256: String? = null,
 )
 
 /** Pure filename resolution and manifest encoding helpers (JVM-testable). */
@@ -146,6 +151,7 @@ object SendNaming {
             j.delivery.wire,
             j.objectId,
             j.createdAt.toString(),
+            j.sha256 ?: "", // older versions ignore extra columns
         ).joinToString("\t")
     }
 
@@ -164,6 +170,7 @@ object SendNaming {
                     delivery = SendDelivery.fromWire(p[4]),
                     objectId = p[5],
                     createdAt = p[6].toLong(),
+                    sha256 = p.getOrNull(7)?.takeIf { it.length == 64 },
                 )
             } catch (_: Exception) {
                 null
@@ -193,7 +200,7 @@ class SendQueue(private val dir: File) {
         SendNaming.decodeManifest(manifest.readText()).filter { fileFor(it).exists() }
     }
 
-    fun enqueueStagedFile(name: String, stagedFile: File, delivery: SendDelivery): SendJob = synchronized(LOCK) {
+    fun enqueueStagedFile(name: String, stagedFile: File, delivery: SendDelivery, sha256: String? = null): SendJob = synchronized(LOCK) {
         val id = UUID.randomUUID().toString().replace("-", "").take(16)
         val destName = "$id.bin"
         val dest = File(dir, destName)
@@ -209,6 +216,7 @@ class SendQueue(private val dir: File) {
             delivery = delivery,
             objectId = WorkerClient.newObjectId(),
             createdAt = System.currentTimeMillis() / 1000,
+            sha256 = sha256,
         )
         val all = list().toMutableList().apply { add(job) }
         saveLocked(all)
@@ -261,12 +269,20 @@ class SendQueue(private val dir: File) {
         val tmp = File(dir, "stage-${UUID.randomUUID()}.tmp")
         try {
             val input = resolver.openInputStream(uri) ?: throw IOException("Could not open shared file")
+            // Hash while copying: the direct link needs the SHA-256 up front, and this saves a second full read.
+            val md = MessageDigest.getInstance("SHA-256")
             input.use { src ->
-                tmp.outputStream().buffered().use { out ->
-                    src.copyTo(out, bufferSize = 64 * 1024)
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n < 0) break
+                        md.update(buf, 0, n)
+                        out.write(buf, 0, n)
+                    }
                 }
             }
-            return enqueueStagedFile(name, tmp, delivery)
+            return enqueueStagedFile(name, tmp, delivery, Crypto.hex(md.digest()))
         } catch (e: Exception) {
             tmp.delete()
             throw e
@@ -277,8 +293,9 @@ class SendQueue(private val dir: File) {
         val name = SendNaming.textFileName(text)
         val tmp = File(dir, "stage-${UUID.randomUUID()}.tmp")
         try {
-            tmp.writeText(text, Charsets.UTF_8)
-            return enqueueStagedFile(name, tmp, delivery)
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            tmp.writeBytes(bytes)
+            return enqueueStagedFile(name, tmp, delivery, Crypto.hex(MessageDigest.getInstance("SHA-256").digest(bytes)))
         } catch (e: Exception) {
             tmp.delete()
             throw e
@@ -381,74 +398,86 @@ class SendRunner(private val context: Context) {
         var directCount = 0
         var cloudCount = 0
         var lastRetryMsg: String? = null
+        val progressLock = Any()
+        val report = { i: Int, name: String, via: String -> synchronized(progressLock) { onProgress(i, jobs.size, name, via) } }
 
-        for ((idx, job) in jobs.withIndex()) {
-            if (shouldStop()) break
-            var claimed = SendQueue.tryClaim(job.id)
-            if (!claimed) {
-                // Brief wait in case SendToPcActivity just handed off this job to SendWorker.
+        val claimed = ArrayList<SendJob>()
+        try {
+            // 1. Claim and check every job. The SHA-256 was computed while staging; only jobs queued by an
+            //    older version need a hashing pass here.
+            val ready = ArrayList<Ready>()
+            for ((idx, job) in jobs.withIndex()) {
+                if (shouldStop()) break
+                var got = SendQueue.tryClaim(job.id)
                 var tries = 0
-                while (!claimed && tries < 6 && !shouldStop()) {
-                    try {
-                        Thread.sleep(250)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                    claimed = SendQueue.tryClaim(job.id)
+                // Brief wait in case SendToPcActivity just handed off this job to SendWorker.
+                while (!got && tries < 6 && !shouldStop()) {
+                    try { Thread.sleep(250) } catch (_: InterruptedException) { break }
+                    got = SendQueue.tryClaim(job.id)
                     tries++
                 }
-            }
-            if (!claimed) continue
-            var stopBatch = false
-            try {
+                if (!got) continue
+                claimed += job
                 val file = queue.fileFor(job)
                 if (!file.exists()) {
                     queue.remove(job.id)
                     continue
                 }
-
-                val (sha, size) = try {
-                    file.inputStream().buffered().use { Crypto.hash(it) }
+                val sha = job.sha256 ?: try {
+                    file.inputStream().buffered().use { Crypto.hash(it) }.first
                 } catch (e: IOException) {
                     lastRetryMsg = e.message ?: "Could not read file"
                     continue
                 }
+                ready += Ready(idx, job, file, sha, file.length())
+            }
 
-                // 1. Try Direct Wi-Fi to PC first (instant, any size, resumable).
-                var delivered = false
-                if (lan != null) {
-                    onProgress(idx, jobs.size, job.name, "Direct Wi-Fi")
-                    try {
-                        delivered = sendDirect(lan, file, job, sha, size, shouldStop)
-                        if (delivered) {
-                            queue.remove(job.id)
-                            directCount++
-                        }
-                    } catch (_: UploadInterrupted) {
-                        stopBatch = true
-                    } catch (_: IOException) {
-                        lan = null
-                        settings.pcOnNetwork = false
-                    }
+            // 2. Direct Wi-Fi to the PC first (instant, any size, resumable): one plan for the whole batch,
+            //    then up to DIRECT_STREAMS uploads at once over kept-alive connections.
+            var interrupted = false
+            val delivered = HashSet<String>()
+            val direct = lan
+            if (direct != null && ready.isNotEmpty() && !shouldStop()) {
+                val offsets: Map<String, Long>? = try {
+                    direct.plan(ready.map { LanPlanItem(it.job.id, it.sha, it.size, delivery = it.job.delivery.wire) })
+                        .want.associate { it.id to it.offset }
+                } catch (_: LanUnavailable) {
+                    null
+                } catch (_: IOException) {
+                    emptyMap() // the uploads ask again if they need to
                 }
-                if (stopBatch) break
-                if (delivered) continue
+                if (offsets == null) {
+                    lan = null
+                } else {
+                    val out = sendDirectAll(direct, ready, offsets, report, shouldStop)
+                    delivered += out.delivered
+                    directCount = out.delivered.size
+                    interrupted = out.interrupted
+                    if (out.lanLost) lan = null
+                }
+                if (lan == null) settings.pcOnNetwork = false
+            }
 
-                // 2. Fallback to encrypted Cloud inbox (PC picks it up whenever it turns on).
+            // 3. Fallback to the encrypted Cloud inbox (PC picks it up whenever it turns on).
+            if (!interrupted) for (r in ready) {
+                if (r.job.id in delivered) continue
+                if (shouldStop()) break
+                val job = r.job
                 if (!Device.conditions(context, false).internet) {
                     lastRetryMsg = "No internet or home Wi-Fi right now"
                     continue
                 }
-                onProgress(idx, jobs.size, job.name, "Cloud inbox")
+                report(r.index, job.name, "Cloud inbox")
                 val enc = queue.encFileFor(job)
+                var stopBatch = false
                 try {
-                    queue.ensureFreeSpace(size + (size / 64) + 65_536)
+                    queue.ensureFreeSpace(r.size + (r.size / 64) + 65_536)
                     enc.outputStream().buffered().use { out ->
                         Crypto.encrypt(
                             key = pairing.key,
                             name = job.name,
                             modified = job.createdAt,
-                            open = { file.inputStream().buffered() },
+                            open = { r.file.inputStream().buffered() },
                             out = out,
                             delivery = job.delivery.wire,
                         )
@@ -475,9 +504,10 @@ class SendRunner(private val context: Context) {
                     lastRetryMsg = e.message ?: "Network error"
                 }
                 if (stopBatch) break
-            } finally {
-                SendQueue.release(job.id)
             }
+        } finally {
+            claimed.forEach { SendQueue.release(it.id) }
+            lan?.close()
         }
 
         val left = queue.list().let { all -> if (onlyIds == null) all.size else all.count { it.id in onlyIds } }
@@ -488,6 +518,55 @@ class SendRunner(private val context: Context) {
         } else {
             Result.Sent(0, 0, 0)
         }
+    }
+
+    private class Ready(val index: Int, val job: SendJob, val file: File, val sha: String, val size: Long)
+
+    private class DirectOutcome(val delivered: Set<String>, val interrupted: Boolean, val lanLost: Boolean)
+
+    /**
+     * Upload [ready] over [DIRECT_STREAMS] parallel connections. Many small files are bound by per-file round
+     * trips rather than bandwidth; two streams hide most of that (docs/LAN_SPEED.md). Each file is still one
+     * resumable PUT. Stops picking new files once the user stops or the PC is lost.
+     */
+    private fun sendDirectAll(
+        lan: LanClient,
+        ready: List<Ready>,
+        offsets: Map<String, Long>,
+        report: (Int, String, String) -> Unit,
+        shouldStop: () -> Boolean,
+    ): DirectOutcome {
+        val next = AtomicInteger(0)
+        val delivered = ConcurrentHashMap.newKeySet<String>()
+        val interrupted = AtomicBoolean(false)
+        val lost = AtomicBoolean(false)
+        val stop = { interrupted.get() || shouldStop() }
+        val worker = Runnable {
+            while (!interrupted.get() && !lost.get()) {
+                val i = next.getAndIncrement()
+                if (i >= ready.size) return@Runnable
+                val r = ready[i]
+                if (shouldStop()) { interrupted.set(true); return@Runnable }
+                report(r.index, r.job.name, "Direct Wi-Fi")
+                try {
+                    val offset = offsets[r.job.id]?.coerceIn(0L, r.size) ?: 0L
+                    if (sendDirect(lan, r.file, r.job, r.sha, r.size, offset, stop)) {
+                        queue.remove(r.job.id)
+                        delivered += r.job.id
+                    }
+                } catch (_: UploadInterrupted) {
+                    interrupted.set(true)
+                } catch (_: IOException) {
+                    lost.set(true) // the PC went away; what is left goes through the cloud
+                } catch (_: InterruptedException) {
+                    interrupted.set(true)
+                }
+            }
+        }
+        val extra = (1 until minOf(DIRECT_STREAMS, ready.size)).map { Thread(worker, "cloudwind-send-$it").apply { start() } }
+        worker.run()
+        extra.forEach { it.join() }
+        return DirectOutcome(delivered, interrupted.get(), lost.get())
     }
 
     private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
@@ -526,15 +605,10 @@ class SendRunner(private val context: Context) {
         job: SendJob,
         sha: String,
         size: Long,
+        startOffset: Long,
         shouldStop: () -> Boolean,
     ): Boolean {
-        var offset = try {
-            queryDropResumeOffset(lan, job, sha, size)
-        } catch (e: LanUnavailable) {
-            throw e
-        } catch (_: IOException) {
-            0L
-        }
+        var offset = startOffset
         for (attempt in 0 until 4) {
             try {
                 when (
@@ -545,7 +619,7 @@ class SendRunner(private val context: Context) {
                         name = job.name,
                         modified = job.createdAt,
                         objectId = null,
-                        open = { file.inputStream().buffered() },
+                        open = { file.inputStream() },
                         shouldStop = shouldStop,
                         delivery = job.delivery.wire,
                     )
@@ -572,6 +646,11 @@ class SendRunner(private val context: Context) {
             }
         }
         throw LanUnavailable("Direct send did not finish")
+    }
+
+    private companion object {
+        /** Parallel uploads for a multi-file share. */
+        const val DIRECT_STREAMS = 2
     }
 }
 
