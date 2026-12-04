@@ -118,6 +118,9 @@ folder (temp file → rename; a body shorter than `Content-Length` leaves nothin
 Response 200: the item. 404 `unknown_category`, 403 `private_category`. **Idempotent by `client_id`**: a retry returns
 the same item (200) without storing the body again. (If the item was deleted on the PC in between, a retry adds it
 again.) Phone items land in the category with source `Phone (<device name>)` and show up on the PC shelf at once.
+They are **not Quick Send items**: they are stored in the shelf folder (not the Quick Send `Temp` folder), never
+expire, and use the same lane as a file dropped onto a category on the PC, so they don't appear in the Quick Send
+tab, its badge, or the Quick Send arrival auto-reveal. Quick Send from the phone keeps using `PUT /lan/v1/file/…?delivery=quick`.
 
 ### `POST /lan/v1/shelf/items/{id}/update`
 
