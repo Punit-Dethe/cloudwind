@@ -292,6 +292,9 @@ class LanClient(
                 401, 403 -> throwAuthError(code, r.text())
                 else -> throw IOException("PC replied HTTP $code")
             }
+            val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
+                ?: Outbox.normalizeSha256(r.header("etag"))
+            val rangeTotal = if (append) Outbox.contentRangeTotal(r.header("content-range")) else null
             var total = if (append) offset else 0L
             sink(append).use { out ->
                 val buf = ByteArray(BUF)
@@ -304,7 +307,10 @@ class LanClient(
                     onBytes(total)
                 }
             }
-            return OutboxFetch.Done(total)
+            if (rangeTotal != null && total != rangeTotal) {
+                throw IOException("outbox download truncated ($total != $rangeTotal)")
+            }
+            return OutboxFetch.Done(total, headerSha)
         }
     }
 
@@ -363,10 +369,11 @@ class LanFinder(
     private val token: String,
     private val port: Int,
     private val deviceName: String? = null,
+    private val openSocket: () -> java.net.Socket = { java.net.Socket() },
 ) {
     fun find(candidates: List<String>, hintPort: Int? = null): LanClient? {
         for (host in candidates.distinct()) {
-            val c = LanClient(host, hintPort ?: port, pin, token, deviceName = deviceName)
+            val c = LanClient(host, hintPort ?: port, pin, token, deviceName = deviceName, openSocket = openSocket)
             if (c.hello()) return c
             c.close()
         }

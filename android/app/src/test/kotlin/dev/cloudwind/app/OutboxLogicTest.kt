@@ -114,10 +114,88 @@ class OutboxLogicTest {
         assertEquals("PC answered instantly with nothing", 3 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(0, 0), 0, 100))
         assertEquals(0L, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(2, 2), 0, 100))
         assertEquals("stuck item: slow down", 15 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(1, 0), 0, 100))
+        assertEquals(
+            "only >100 MB files waiting for a Download tap: don't re-ask the PC every few seconds",
+            5 * 60 * s,
+            OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(2, 0, 0, deferred = 2), 0, 100),
+        )
+        assertEquals(15 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(3, 0, 0, deferred = 2), 0, 100))
         assertEquals(20 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.PcNotFound, 10 * s, 0))
         assertEquals(120 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.PcNotFound, 100 * s, 0))
         assertTrue(OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.OffNetwork, 0, 0) >= 10 * s)
         assertTrue(OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Unsupported, 0, 0) >= 5 * 60 * s)
         assertEquals(0L, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Revoked, 10 * s, 0))
+    }
+
+    @Test fun download_integrity_verifies_sha256_size_reserve_and_100mb_threshold() {
+        val hundredMb = 100L * 1024L * 1024L
+        assertTrue(DownloadIntegrity.shouldAutoDownloadOutbox(hundredMb))
+        assertFalse(DownloadIntegrity.shouldAutoDownloadOutbox(hundredMb + 1L))
+
+        val reserve = DownloadIntegrity.FREE_SPACE_RESERVE_BYTES
+        assertEquals(128L * 1024L * 1024L, reserve)
+        assertTrue(DownloadIntegrity.hasEnoughSpace(availableBytes = reserve + 10_000L, neededBytes = 10_000L))
+        assertFalse(DownloadIntegrity.hasEnoughSpace(availableBytes = reserve + 9_999L, neededBytes = 10_000L))
+
+        // Simulate a Range-resumed file written in two halves and verify full-file SHA-256 + size.
+        val tmp = java.io.File.createTempFile("cw-verify-", ".bin")
+        val cacheDir = java.nio.file.Files.createTempDirectory("cw-cache-prune").toFile()
+        try {
+            val part1 = ByteArray(4096) { (it * 3 % 251).toByte() }
+            val part2 = ByteArray(4096) { (it * 7 % 251).toByte() }
+            val full = part1 + part2
+            val goodSha = dev.cloudwind.core.Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(full))
+            tmp.writeBytes(part1)
+            java.io.FileOutputStream(tmp, true).use { it.write(part2) }
+
+            assertEquals(DownloadIntegrity.VerifyResult.Ok, DownloadIntegrity.verifyFile(tmp, full.size.toLong(), goodSha))
+            assertTrue(DownloadIntegrity.verifyFile(tmp, full.size.toLong() + 1L, goodSha) is DownloadIntegrity.VerifyResult.SizeMismatch)
+            assertTrue(DownloadIntegrity.verifyFile(tmp, full.size.toLong(), "0".repeat(64)) is DownloadIntegrity.VerifyResult.HashMismatch)
+
+            // Cache pruning evicts oldest complete files and stale >24h .part files, keeping the active file.
+            val oldFile = java.io.File(cacheDir, "old.bin").apply { writeBytes(ByteArray(100)); setLastModified(1_000L) }
+            val freshFile = java.io.File(cacheDir, "fresh.bin").apply { writeBytes(ByteArray(100)); setLastModified(100_000_000L) }
+            val stalePart = java.io.File(cacheDir, "abandoned.part").apply { writeBytes(ByteArray(50)); setLastModified(1_000L) }
+            ShelfCache.pruneDir(cacheDir, maxBytes = 120L, keep = freshFile, nowMs = 200_000_000L)
+            assertFalse(oldFile.exists())
+            assertFalse(stalePart.exists())
+            assertTrue(freshFile.exists())
+        } finally {
+            tmp.delete()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test fun outbox_drain_loop_fetches_multiple_pages_up_to_500_items() {
+        // 250 items across 3 pages (100, 100, 50) all drain in a single worker run.
+        val pages250 = ArrayDeque(
+            listOf(
+                OutboxReceiver.Outcome.Checked(offered = 100, received = 100, acknowledged = 100),
+                OutboxReceiver.Outcome.Checked(offered = 100, received = 100, acknowledged = 100),
+                OutboxReceiver.Outcome.Checked(offered = 50, received = 50, acknowledged = 50),
+            ),
+        )
+        val res250 = OutboxDrainLoop.drain { pages250.removeFirst() }
+        assertEquals(3, res250.pages)
+        assertEquals(250, res250.totalReceived)
+        assertEquals(250, res250.totalAcknowledged)
+
+        // Burst > 500 caps cleanly at 500 items per run.
+        var calls = 0
+        val resCap = OutboxDrainLoop.drain {
+            calls++
+            OutboxReceiver.Outcome.Checked(offered = 100, received = 100, acknowledged = 100)
+        }
+        assertEquals(5, calls)
+        assertEquals(500, resCap.totalReceived)
+
+        // Zero-progress page (e.g. only deferred >100 MB items) stops immediately without spinning.
+        var stuckCalls = 0
+        val resStuck = OutboxDrainLoop.drain {
+            stuckCalls++
+            OutboxReceiver.Outcome.Checked(offered = 100, received = 0, acknowledged = 0, deferred = 100)
+        }
+        assertEquals(1, stuckCalls)
+        assertEquals(0, resStuck.totalReceived)
     }
 }

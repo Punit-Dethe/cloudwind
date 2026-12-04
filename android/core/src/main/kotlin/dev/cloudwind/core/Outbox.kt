@@ -20,6 +20,7 @@ data class OutboxItem(
     val mime: String? = null,
     val text: String? = null,
     val created: Long = 0,
+    val sha256: String? = null,
 )
 
 /** The PC runs an agent that predates the outbox (the endpoint answered 404). */
@@ -28,7 +29,7 @@ class OutboxUnsupported : IOException("this PC can't send to the phone yet")
 /** Result of fetching one outbox file. */
 sealed interface OutboxFetch {
     /** Every byte is in the sink; [total] is the full length written (including any resumed part). */
-    data class Done(val total: Long) : OutboxFetch
+    data class Done(val total: Long, val sha256: String? = null) : OutboxFetch
 
     /** The PC no longer has it (cancelled or expired): drop it locally and don't ack. */
     data object Gone : OutboxFetch
@@ -48,9 +49,16 @@ object Outbox {
     const val MAX_LISTED = 100
 
     private val ID = Regex("^[0-9a-fA-F]{32}$")
+    private val SHA256 = Regex("^[0-9a-fA-F]{64}$")
     private val json = Json { ignoreUnknownKeys = true }
 
     fun isValidId(id: String) = ID.matches(id)
+
+    /** Extracts a normalized lowercase 64-hex SHA-256 digest (stripping optional ETag quotes), or null. */
+    fun normalizeSha256(raw: String?): String? {
+        val clean = raw?.trim()?.removePrefix("W/")?.trim()?.trim('"') ?: return null
+        return if (SHA256.matches(clean)) clean.lowercase() else null
+    }
 
     fun clampWait(secs: Int) = secs.coerceIn(0, MAX_WAIT_SECS)
 
@@ -70,7 +78,7 @@ object Outbox {
             }
             item.takeIf {
                 it.kind in KINDS && isValidId(it.id) && it.size >= 0 && (it.kind == FILE || it.text != null)
-            }
+            }?.copy(sha256 = normalizeSha256(item.sha256))
         }
     }
 
@@ -80,5 +88,10 @@ object Outbox {
     /** First byte of a `Content-Range: bytes N-M/T` reply, or null if it isn't one. */
     fun contentRangeStart(header: String?): Long? =
         header?.trim()?.let { Regex("^bytes\\s+(\\d+)-\\d+/(\\d+|\\*)$", RegexOption.IGNORE_CASE).find(it) }
+            ?.groupValues?.get(1)?.toLongOrNull()
+
+    /** Total length `T` of a `Content-Range: bytes N-M/T` reply, or null if `*` or absent. */
+    fun contentRangeTotal(header: String?): Long? =
+        header?.trim()?.let { Regex("^bytes\\s+\\d+-\\d+/(\\d+)$", RegexOption.IGNORE_CASE).find(it) }
             ?.groupValues?.get(1)?.toLongOrNull()
 }

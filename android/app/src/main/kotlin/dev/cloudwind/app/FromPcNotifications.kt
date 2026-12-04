@@ -14,6 +14,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import dev.cloudwind.core.Outbox
+import dev.cloudwind.core.OutboxItem
 
 /** Intents for acting on something that came from the PC; shared by the notification and the in-app list. */
 object FromPcIntents {
@@ -47,7 +48,9 @@ object FromPcNotifications {
     private const val SUMMARY_ID = 999
     private const val FAILURE_ID = 998
     const val ACTION_COPY = "dev.cloudwind.app.FROM_PC_COPY"
+    const val ACTION_DOWNLOAD = "dev.cloudwind.app.FROM_PC_DOWNLOAD"
     const val EXTRA_TEXT = "text"
+    const val EXTRA_OUTBOX_ID = "outbox_id"
     const val EXTRA_NOTIFICATION = "notification"
 
     /** Notifications are allowed for the app and the "From your PC" channel isn't switched off. */
@@ -131,15 +134,59 @@ object FromPcNotifications {
         }
     }
 
-    /** Shown once per item after repeated failures to save it. */
-    fun showFailure(ctx: Context, noSpace: Boolean) {
+    private fun downloadIntent(ctx: Context, outboxId: String, notifId: Int): PendingIntent = PendingIntent.getBroadcast(
+        ctx, notifId * 4 + 3,
+        Intent(ctx, FromPcActionReceiver::class.java)
+            .setAction(ACTION_DOWNLOAD)
+            .putExtra(EXTRA_OUTBOX_ID, outboxId)
+            .putExtra(EXTRA_NOTIFICATION, notifId),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    /**
+     * Prompt shown for PC -> phone outbox files larger than 100 MB instead of auto-downloading.
+     * Returns false when it couldn't be shown (notifications off), so the caller asks again next time.
+     */
+    fun showLargeFilePrompt(ctx: Context, item: OutboxItem): Boolean {
+        if (!enabled(ctx)) return false
+        return try {
+            Notifications.ensureChannel(ctx)
+            val id = OutboxActions.notificationId(item.id)
+            val pcLabel = Settings(ctx).pcName ?: "your PC"
+            val name = ReceivedNaming.sanitize(item.name)
+            val download = downloadIntent(ctx, item.id, id)
+            val n = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setContentTitle("Large file from $pcLabel")
+                .setContentText("$name (${formatBytes(item.size)})")
+                .setAutoCancel(true)
+                .setGroup(GROUP)
+                .setContentIntent(download)
+                .addAction(0, "Download", download)
+                .build()
+            NotificationManagerCompat.from(ctx).notify(id, n)
+            true
+        } catch (_: SecurityException) {
+            false // POST_NOTIFICATIONS not granted.
+        }
+    }
+
+    /** Shown once per item after repeated failures to save it (or immediately on integrity failure). */
+    fun showFailure(ctx: Context, noSpace: Boolean, integrityError: Boolean = false) {
         try {
             Notifications.ensureChannel(ctx)
             val pcLabel = Settings(ctx).pcName ?: "your PC"
+            val body = when {
+                noSpace -> "Your phone is low on space (at least 128 MB free required). Free some up and it will try again."
+                integrityError -> "The downloaded file didn't match the PC's checksum or size and was deleted. Try sending it again."
+                else -> "It will keep trying while you're on home Wi-Fi."
+            }
             val n = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle("Couldn't save something from $pcLabel")
-                .setContentText(if (noSpace) "Your phone is low on space. Free some up and it will try again." else "It will keep trying while you're on home Wi-Fi.")
+                .setContentText(body)
                 .setAutoCancel(true)
                 .setSilent(true)
                 .build()
@@ -161,10 +208,21 @@ object FromPcNotifications {
  */
 class FromPcActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != FromPcNotifications.ACTION_COPY) return
-        val text = intent.getStringExtra(FromPcNotifications.EXTRA_TEXT) ?: return
-        FromPcIntents.copy(context, text)
         val id = intent.getIntExtra(FromPcNotifications.EXTRA_NOTIFICATION, 0)
-        if (id != 0) FromPcNotifications.dismiss(context, id)
+        when (intent.action) {
+            FromPcNotifications.ACTION_COPY -> {
+                val text = intent.getStringExtra(FromPcNotifications.EXTRA_TEXT) ?: return
+                FromPcIntents.copy(context, text)
+                if (id != 0) FromPcNotifications.dismiss(context, id)
+            }
+            FromPcNotifications.ACTION_DOWNLOAD -> {
+                val outboxId = intent.getStringExtra(FromPcNotifications.EXTRA_OUTBOX_ID) ?: return
+                OutboxStore(context).approveDownload(outboxId)
+                if (id != 0) FromPcNotifications.dismiss(context, id)
+                val msg = if (Device.onLocalNetwork(context)) "Downloading from PC…" else "Will download when on Wi-Fi"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                OutboxScheduler.checkSoon(context)
+            }
+        }
     }
 }

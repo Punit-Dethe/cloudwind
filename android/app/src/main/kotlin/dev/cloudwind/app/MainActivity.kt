@@ -113,8 +113,11 @@ import dev.cloudwind.app.ui.springClickable
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfItem
 import dev.cloudwind.core.ShelfSync
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -196,12 +199,36 @@ fun formatBytes(b: Long): String = when {
 fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}, onReceiveNotifications: () -> Unit = {}) {
     val ui by vm.state.collectAsState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    // Keep status fresh while the screen is visible.
+    // Refresh once on resume, then react immediately to in-process data change notifications
+    // instead of polling SQLite and thumbnail files every 4 seconds while idle.
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
-                vm.refresh()
-                delay(4000)
+            vm.refresh()
+            // StateFlows conflate, so the short pause coalesces a burst of writes (a sync page, a
+            // replay) into one re-read instead of one per row.
+            launch {
+                DataChangeBus.shelfVersion.drop(1).collect {
+                    delay(150)
+                    withContext(Dispatchers.IO) { vm.refreshShelf(force = true) }
+                }
+            }
+            launch {
+                DataChangeBus.outboxVersion.drop(1).collect {
+                    vm.refreshFromPcNow()
+                }
+            }
+            // A backup pass notifies per file; the full status refresh is heavier, so at most every 4 s.
+            launch {
+                DataChangeBus.backupVersion.drop(1).collect {
+                    vm.refresh()
+                    delay(4000)
+                }
+            }
+            launch {
+                while (true) {
+                    delay(60_000)
+                    vm.tickClock()
+                }
             }
         }
     }
@@ -439,6 +466,7 @@ fun ClipboardFirstHost(
 
     var route by remember { mutableStateOf<MainRoute>(MainRoute.Home) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
+    var movingQuarantined by remember { mutableStateOf<QuarantinedShelfOp?>(null) }
     var editingCategory by remember { mutableStateOf<ShelfCategory?>(null) }
     var showNewCategory by remember { mutableStateOf(false) }
     var homePcSheetOpen by remember { mutableStateOf(false) }
@@ -468,8 +496,16 @@ fun ClipboardFirstHost(
                 onOpenSettings = { route = MainRoute.Settings },
                 onOpenBackup = { route = MainRoute.Backup },
                 onSyncNow = {
-                    vm.syncShelfNow()
                     showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
+                    vm.syncShelfNow { msg -> showToast(msg) }
+                },
+                onMoveQuarantined = { q -> movingQuarantined = q },
+                onQuickSendQuarantined = { q ->
+                    vm.quickSendQuarantined(q) { msg -> showToast(msg) }
+                },
+                onDeleteQuarantined = { q ->
+                    vm.deleteQuarantined(q.opId)
+                    showToast("Removed unsynced item")
                 },
             )
 
@@ -491,8 +527,8 @@ fun ClipboardFirstHost(
                     showToast("Device name updated")
                 },
                 onSyncNow = {
-                    vm.syncShelfNow()
                     showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
+                    vm.syncShelfNow { msg -> showToast(msg) }
                 },
                 onOpenHomePc = { homePcSheetOpen = true },
                 onOpenNotifications = homeActions.notificationSettings,
@@ -534,12 +570,12 @@ fun ClipboardFirstHost(
                             ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
                                 val pcLabel = ui.pcName.ifBlank { "PC" }
                                 showToast("Downloading from $pcLabel…")
-                                val file = vm.downloadClipFile(selectedClip)
-                                if (file == null) {
-                                    showToast("Couldn't reach $pcLabel to download file")
-                                } else {
-                                    val saved = copyFileToDownloads(ctx, file, selectedClip.name ?: file.name, selectedClip.mime)
-                                    showToast(if (saved) "Saved to Downloads" else "Downloaded to cache")
+                                when (val res = vm.downloadClipFileResult(selectedClip)) {
+                                    is ShelfFileResult.Failed -> showToast(res.message)
+                                    is ShelfFileResult.Ready -> {
+                                        val saved = copyFileToDownloads(ctx, res.file, selectedClip.name ?: res.file.name, selectedClip.mime)
+                                        showToast(if (saved) "Saved to Downloads" else "Downloaded to cache")
+                                    }
                                 }
                             }
                             else -> {
@@ -570,19 +606,19 @@ fun ClipboardFirstHost(
                         } else {
                             val pcLabel = ui.pcName.ifBlank { "PC" }
                             showToast("Downloading from $pcLabel…")
-                            val file = vm.downloadClipFile(selectedClip)
-                            if (file == null) {
-                                showToast("Couldn't reach $pcLabel to download file")
-                            } else {
-                                val uri = fileUriFor(ctx, file)
-                                val mime = selectedClip.mime ?: "application/octet-stream"
-                                val intent = Intent(Intent.ACTION_VIEW)
-                                    .setDataAndType(uri, mime)
-                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                try {
-                                    ctx.startActivity(intent)
-                                } catch (_: Exception) {
-                                    showToast("No app on this phone can open that")
+                            when (val res = vm.downloadClipFileResult(selectedClip)) {
+                                is ShelfFileResult.Failed -> showToast(res.message)
+                                is ShelfFileResult.Ready -> {
+                                    val uri = fileUriFor(ctx, res.file)
+                                    val mime = selectedClip.mime ?: "application/octet-stream"
+                                    val intent = Intent(Intent.ACTION_VIEW)
+                                        .setDataAndType(uri, mime)
+                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    try {
+                                        ctx.startActivity(intent)
+                                    } catch (_: Exception) {
+                                        showToast("No app on this phone can open that")
+                                    }
                                 }
                             }
                         }
@@ -594,18 +630,18 @@ fun ClipboardFirstHost(
                             ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
                                 val pcLabel = ui.pcName.ifBlank { "PC" }
                                 showToast("Downloading from $pcLabel…")
-                                val file = vm.downloadClipFile(selectedClip)
-                                if (file == null) {
-                                    showToast("Couldn't reach $pcLabel to download file")
-                                } else {
-                                    val uri = fileUriFor(ctx, file)
-                                    val mime = selectedClip.mime ?: "*/*"
-                                    val intent = Intent(Intent.ACTION_SEND).apply {
-                                        type = mime
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                when (val res = vm.downloadClipFileResult(selectedClip)) {
+                                    is ShelfFileResult.Failed -> showToast(res.message)
+                                    is ShelfFileResult.Ready -> {
+                                        val uri = fileUriFor(ctx, res.file)
+                                        val mime = selectedClip.mime ?: "*/*"
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = mime
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        ctx.startActivity(Intent.createChooser(intent, "Share clip"))
                                     }
-                                    ctx.startActivity(Intent.createChooser(intent, "Share clip"))
                                 }
                             }
                             else -> {
@@ -649,6 +685,27 @@ fun ClipboardFirstHost(
                         editingCategory = null
                         showToast("Deleted ${cat.name}")
                     }
+                },
+            )
+        }
+
+        // ---- Move Quarantined Item to Category Sheet ----
+        val movingOp = movingQuarantined
+        if (movingOp != null) {
+            CategoryPickerSheet(
+                title = "Move to collection",
+                previewText = movingOp.title,
+                categories = ui.shelfCategories,
+                recentOrder = ui.recentCategoryIds,
+                onDismiss = { movingQuarantined = null },
+                onPick = { cat ->
+                    movingQuarantined = null
+                    vm.moveQuarantinedToCategory(movingOp.opId, cat.id)
+                    showToast("Moved to ${cat.name}")
+                },
+                onCreateNew = {
+                    movingQuarantined = null
+                    showNewCategory = true
                 },
             )
         }

@@ -1,6 +1,7 @@
 package dev.cloudwind.app
 
 import android.content.Context
+import android.net.Network
 import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Pairing
@@ -18,6 +19,7 @@ object LanSession {
 
     @Volatile private var cached: LanClient? = null
     @Volatile private var cachedDeviceName: String? = null
+    @Volatile private var cachedNetwork: Network? = null
 
     /**
      * Best-effort immediate per-device enrollment right when a QR code is scanned on home Wi-Fi.
@@ -30,12 +32,12 @@ object LanSession {
         val fp = pairing.lanFingerprint ?: return pairing
         val port = pairing.lanPort ?: return pairing
         val pairToken = pairing.pairToken ?: return pairing
-        if (!Device.onLocalNetwork(app)) return pairing
+        val boundSocket = Device.localSocketFactory(app) ?: return pairing
 
         val settings = Settings(app)
         val outboxStore = OutboxStore(app)
         for (host in pairing.lanAddrs) {
-            val probe = LanClient(host, port, fp, "", deviceName = deviceName, onPcName = { settings.pcName = it })
+            val probe = LanClient(host, port, fp, "", deviceName = deviceName, onPcName = { settings.pcName = it }, openSocket = boundSocket)
             try {
                 val reply = probe.pair(pairToken, deviceName)
                 probe.close()
@@ -69,19 +71,21 @@ object LanSession {
         val app = ctx.applicationContext
         val secure = SecureStore(app)
         if (!secure.hasPairing()) return null
-        if (openSocket == null && !Device.onLocalNetwork(app)) return null
+        val localNet = if (openSocket == null) Device.localNetwork(app) ?: return null else null
+        val socketFactory: () -> Socket = openSocket ?: { localNet!!.socketFactory.createSocket() }
 
         val settings = Settings(app)
         val wantedName = settings.effectiveDeviceName()
 
         if (openSocket == null) synchronized(lock) {
             val existing = cached
-            if (existing != null && cachedDeviceName == wantedName) {
+            if (existing != null && cachedDeviceName == wantedName && cachedNetwork == localNet) {
                 return existing
             }
             if (existing != null) {
                 existing.close()
                 cached = null
+                cachedNetwork = null
             }
         }
 
@@ -95,11 +99,11 @@ object LanSession {
             pairing.lanAddrs.forEach { add(it to qrPort) }
         }
         for ((host, port) in candidates) {
-            connectOrEnroll(host, port, fp, pairing, wantedName, secure, settings, outboxStore, openSocket ?: { Socket() })?.let { c ->
+            connectOrEnroll(host, port, fp, pairing, wantedName, secure, settings, outboxStore, socketFactory)?.let { c ->
                 settings.lastLanHost = host
                 outboxStore.lastPort = port
                 settings.pcOnNetwork = true
-                return if (openSocket == null) cache(c, wantedName) else c
+                return if (openSocket == null) cache(c, wantedName, localNet) else c
             }
         }
         settings.pcOnNetwork = false
@@ -176,6 +180,7 @@ object LanSession {
                 cached?.close()
                 cached = null
                 cachedDeviceName = null
+                cachedNetwork = null
             }
         }
     }
@@ -186,14 +191,16 @@ object LanSession {
             cached?.close()
             cached = null
             cachedDeviceName = null
+            cachedNetwork = null
         }
     }
 
-    private fun cache(client: LanClient, deviceName: String): LanClient {
+    private fun cache(client: LanClient, deviceName: String, network: Network?): LanClient {
         synchronized(lock) {
             cached?.takeIf { it !== client }?.close()
             cached = client
             cachedDeviceName = deviceName
+            cachedNetwork = network
             return client
         }
     }

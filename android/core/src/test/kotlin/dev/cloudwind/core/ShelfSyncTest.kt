@@ -428,4 +428,81 @@ class ShelfSyncClientTest {
             assertFailsWith<LanRevoked> { lan.deleteShelfCategory("cat1") }
         }
     }
+
+    @Test
+    fun permanent_and_transient_http_errors_are_typed() {
+        val pc = startPc { ex, _ ->
+            when (ex.requestURI.path) {
+                "/lan/v1/shelf/items" -> when {
+                    ex.requestURI.rawQuery.orEmpty().contains("kind=file") -> ex.reply(413, """{"error":"too_large"}""".toByteArray())
+                    else -> ex.reply(400, """{"error":"bad_request"}""".toByteArray())
+                }
+                "/lan/v1/shelf/categories" -> ex.reply(422, """{"error":"invalid_name"}""".toByteArray())
+                "/lan/v1/shelf/items/i500/delete" -> ex.reply(500, """{"error":"internal"}""".toByteArray())
+                "/lan/v1/shelf/items/i429/update" -> ex.reply(429)
+                "/lan/v1/shelf/categories/c408/update" -> ex.reply(408)
+                else -> ex.reply(404)
+            }
+        }
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val e413 = assertFailsWith<ShelfOpPermanentError> {
+                lan.addShelfFileItem("c1", "cat1", "file", "big.bin", "application/octet-stream", 3, { ByteArrayInputStream(byteArrayOf(1, 2, 3)) })
+            }
+            assertEquals(413, e413.status)
+            assertEquals("too_large", e413.code)
+
+            val e400 = assertFailsWith<ShelfOpPermanentError> { lan.addShelfTextItem("c2", "cat1", "text", "bad") }
+            assertEquals(400, e400.status)
+            assertEquals("bad_request", e400.code)
+
+            val e422 = assertFailsWith<ShelfOpPermanentError> { lan.createShelfCategory("c3", "bad") }
+            assertEquals(422, e422.status)
+
+            assertEquals(500, assertFailsWith<ShelfOpTransientError> { lan.deleteShelfItem("i500") }.status)
+            assertEquals(429, assertFailsWith<ShelfOpTransientError> { lan.updateShelfItem("i429", favorite = true) }.status)
+            assertEquals(408, assertFailsWith<ShelfOpTransientError> { lan.updateShelfCategory("c408", name = "x") }.status)
+        }
+    }
+
+    @Test
+    fun lan_client_and_finder_use_bound_socket_factory_with_keepalive() {
+        val pc = startPc { ex, _ ->
+            if (ex.requestURI.path == "/lan/v1/hello") ex.reply(200, """{"v":2,"service":"cloudwind"}""".toByteArray())
+            else ex.reply(404)
+        }
+        val opened = CopyOnWriteArrayList<java.net.Socket>()
+        val finder = LanFinder(pc.pin, token, pc.port) { java.net.Socket().also { sock -> opened += sock } }
+        val client = finder.find(listOf("127.0.0.1"))
+        assertTrue(client != null)
+        client.use {
+            assertEquals(1, opened.size)
+            assertTrue(opened.single().keepAlive, "SO_KEEPALIVE must be enabled on bound LAN sockets")
+        }
+    }
+
+    @Test
+    fun parked_shelf_long_poll_can_be_interrupted_via_onSocket_without_waiting_25s() {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val pc = startPc { ex, _ ->
+            // Simulate a 25-second parked long-poll on the PC.
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            ex.reply(200, """{"v":1,"cursor":"c1","full":false,"more":false,"categories":[],"items":[]}""".toByteArray())
+        }
+        val activeSock = java.util.concurrent.atomic.AtomicReference<java.net.Socket?>(null)
+        val started = System.nanoTime()
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val killer = Thread {
+                while (activeSock.get() == null) Thread.sleep(10)
+                Thread.sleep(60)
+                activeSock.get()?.close()
+            }.apply { start() }
+            assertFailsWith<java.io.IOException> {
+                lan.shelfChanges(since = "c0", waitSecs = 25) { s -> activeSock.set(s) }
+            }
+            killer.join(1000)
+            gate.countDown()
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        assertTrue(elapsedMs < 3_000L, "Long-poll interrupt must unblock immediately (took ${elapsedMs}ms)")
+    }
 }

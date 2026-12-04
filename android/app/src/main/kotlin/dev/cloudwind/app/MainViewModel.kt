@@ -103,6 +103,7 @@ data class UiState(
     val shelfCategories: List<ShelfCategory> = emptyList(),
     val shelfItems: List<ShelfItem> = emptyList(),
     val shelfPendingCount: Int = 0,
+    val quarantinedOps: List<QuarantinedShelfOp> = emptyList(),
     val shelfLastSyncedAtMs: Long = 0L,
     val shelfUnsupported: Boolean = false,
     val shelfThumbPaths: Map<String, String> = emptyMap(),
@@ -146,7 +147,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val shelfDb = ShelfDb(app)
     private val shelfSync = ShelfSyncManager(app)
     private val replayNudge = Channel<Unit>(Channel.CONFLATED)
+    private val manualSyncRunning = AtomicBoolean(false)
     @Volatile private var fromPcStamp = -1L
+    @Volatile private var observedShelfVersion = -1L
+
+    /**
+     * PC status lives in [Settings] and changes from workers / LAN sessions; react to those writes
+     * (delivered on the main thread, only when a value really changes) instead of polling.
+     */
+    private val statusListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key in STATUS_KEYS) {
+            _state.update {
+                it.copy(
+                    pcOnNetwork = settings.pcOnNetwork,
+                    pcName = settings.pcName.orEmpty(),
+                    pcHost = settings.lastLanHost,
+                    revokedByPc = settings.revokedByPc,
+                    revokedPcName = settings.revokedPcName.orEmpty(),
+                )
+            }
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -154,7 +175,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (seq > 0L) onRevokedInUi()
             }
         }
+        settings.addChangeListener(statusListener)
         refresh()
+    }
+
+    override fun onCleared() {
+        settings.removeChangeListener(statusListener)
+        super.onCleared()
     }
 
     private fun onRevokedInUi() {
@@ -180,36 +207,69 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(fromPc = list ?: it.fromPc, notificationsOn = notifOn) }
     }
 
-    /** Refreshes the local shelf mirror (with optimistic pending ops overlaid) and cached thumb paths. */
-    fun refreshShelf() {
+    /** Triggered by [DataChangeBus.outboxVersion] when a background worker or Instant Receive saves an item. */
+    fun refreshFromPcNow() {
+        viewModelScope.launch(Dispatchers.IO) { refreshFromPc() }
+    }
+
+    /** Pure in-memory clock tick for relative timestamps ("2 min ago") with zero DB or disk I/O. */
+    fun tickClock() {
+        _state.update { it.copy(nowSecs = System.currentTimeMillis() / 1000) }
+    }
+
+    /**
+     * Refreshes the local shelf mirror (with optimistic pending ops overlaid) and cached thumb paths.
+     * Skips SQLite reads and thumbnail filesystem stats when [DataChangeBus.shelfVersion] hasn't moved
+     * unless [force] is true.
+     */
+    fun refreshShelf(force: Boolean = false) {
+        val curVersion = DataChangeBus.shelfVersion.value
+        val curPcOnNetwork = settings.pcOnNetwork
+        val curPcName = settings.pcName.orEmpty()
+        val curDeviceName = settings.effectiveDeviceName()
+        val curHost = settings.lastLanHost
+        val prev = _state.value
+        if (!force &&
+            observedShelfVersion == curVersion &&
+            prev.pcOnNetwork == curPcOnNetwork &&
+            prev.pcName == curPcName &&
+            prev.deviceName == curDeviceName &&
+            prev.pcHost == curHost
+        ) {
+            return
+        }
         val app = getApplication<Application>()
         val mirror = shelfDb.readEffectiveMirror()
         val cats = mirror.categories.values.sortedWith(compareBy<ShelfCategory> { it.order }.thenBy { it.name.lowercase() })
         val items = mirror.items.values.sortedWith(compareByDescending<ShelfItem> { it.created }.thenByDescending { it.updated })
         val pending = shelfDb.pendingCount()
+        val quarantined = shelfDb.listQuarantinedOps()
         val syncedAt = shelfDb.lastSyncedAtMs
         val unsupported = shelfDb.pcUnsupported
         val recents = shelfDb.recentCategoryOrder()
+        val knownThumbs = prev.shelfThumbPaths
         val thumbs = HashMap<String, String>()
         for (item in items) {
-            if (item.has_thumb) {
+            if (item.has_thumb && item.id !in knownThumbs) {
                 ShelfCache.existingThumbPath(app, item.id)?.let { thumbs[item.id] = it }
             }
         }
+        observedShelfVersion = curVersion
         _state.update {
             it.copy(
                 shelfCategories = cats,
                 shelfItems = items,
                 shelfPendingCount = pending,
+                quarantinedOps = quarantined,
                 shelfLastSyncedAtMs = syncedAt,
                 shelfUnsupported = unsupported,
-                shelfThumbPaths = it.shelfThumbPaths + thumbs,
+                shelfThumbPaths = if (thumbs.isEmpty()) it.shelfThumbPaths else it.shelfThumbPaths + thumbs,
                 recentCategoryIds = recents,
-                deviceName = settings.effectiveDeviceName(),
+                deviceName = curDeviceName,
                 darkTheme = settings.darkTheme,
-                pcHost = settings.lastLanHost,
-                pcName = settings.pcName.orEmpty(),
-                pcOnNetwork = settings.pcOnNetwork,
+                pcHost = curHost,
+                pcName = curPcName,
+                pcOnNetwork = curPcOnNetwork,
                 revokedByPc = settings.revokedByPc,
                 revokedPcName = settings.revokedPcName.orEmpty(),
             )
@@ -272,16 +332,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // 3. Immediate pending-op replay when the user makes an edit while the app is open
+        // 3. Immediate pending-op replay when the user makes an edit while the app is open,
+        // with live transient backoff (1s → 3s → 10s → 30s → 60s + up to 20% jitter).
         launch {
             for (unit in replayNudge) {
-                val summary = withContext(Dispatchers.IO) { shelfSync.replayPendingNow() }
-                if (summary.revoked) {
-                    onRevokedInUi()
-                    return@launch
+                var attempt = 0
+                while (currentCoroutineContext().isActive) {
+                    val summary = withContext(Dispatchers.IO) { shelfSync.replayPendingNow() }
+                    if (summary.revoked) {
+                        onRevokedInUi()
+                        return@launch
+                    }
+                    withContext(Dispatchers.IO) { refreshShelf() }
+                    if (summary.remaining == 0) break
+                    if (!summary.stoppedByNetwork) break
+                    OutboxScheduler.checkSoon(app)
+                    val waitMs = ShelfRetryBackoff.delayMs(attempt)
+                    attempt++
+                    delay(waitMs)
+                    if (!Device.onLocalNetwork(app)) break
                 }
-                withContext(Dispatchers.IO) { refreshShelf() }
-                if (summary.remaining > 0) OutboxScheduler.checkSoon(app)
             }
         }
     }
@@ -293,13 +363,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Two-way shelf actions (optimistic local overlay + queued replay) ----
 
-    fun syncShelfNow() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val r = shelfSync.syncOnce(waitSecs = 0)
-            if (r == ShelfSyncManager.Outcome.Revoked) {
-                onRevokedInUi()
-            } else {
-                refreshShelf()
+    fun syncShelfNow(onResult: (String) -> Unit = {}) {
+        if (!manualSyncRunning.compareAndSet(false, true)) {
+            onResult("Already syncing")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val r = withContext(Dispatchers.IO) {
+                    val outcome = shelfSync.syncNow()
+                    if (outcome == ShelfSyncManager.Outcome.Revoked) {
+                        outcome
+                    } else {
+                        // Also piggyback a non-blocking outbox check unless Instant Receive already owns it.
+                        if (!InstantReceiveService.listening.value) {
+                            val outboxOutcome = OutboxReceiver(app).check(waitSecs = 0)
+                            if (outboxOutcome is OutboxReceiver.Outcome.Checked && outboxOutcome.received > 0) {
+                                refreshFromPc()
+                            }
+                        }
+                        refreshShelf()
+                        outcome
+                    }
+                }
+                if (r == ShelfSyncManager.Outcome.Revoked) {
+                    onRevokedInUi()
+                }
+                onResult(SyncNowStatus.messageFor(r, settings.pcName.orEmpty()))
+            } finally {
+                manualSyncRunning.set(false)
             }
         }
     }
@@ -379,6 +472,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun moveQuarantinedToCategory(opId: Long, newCategoryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.requeueQuarantinedOpToCategory(opId, newCategoryId)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+            OutboxScheduler.checkSoon(getApplication())
+        }
+    }
+
+    fun quickSendQuarantined(q: QuarantinedShelfOp, onResult: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val msg = withContext(Dispatchers.IO) {
+                try {
+                    val queue = SendQueue(app)
+                    when (val op = q.op) {
+                        is PendingShelfOp.AddFileItem -> {
+                            val file = File(op.stagedPath)
+                            if (!file.exists()) {
+                                shelfDb.deleteQuarantinedOp(q.opId, deleteStagedFile = false)
+                                return@withContext "Staged file is no longer available"
+                            }
+                            queue.enqueueStagedFile(op.name, file, SendDelivery.QUICK)
+                            shelfDb.deleteQuarantinedOp(q.opId, deleteStagedFile = false)
+                        }
+                        is PendingShelfOp.AddTextItem -> {
+                            queue.stageText(op.text, SendDelivery.QUICK)
+                            shelfDb.deleteQuarantinedOp(q.opId, deleteStagedFile = false)
+                        }
+                        else -> return@withContext "This edit can't be sent via Quick Send"
+                    }
+                    SendScheduler.enqueueBackground(app)
+                    if (Device.onLocalNetwork(app)) "Queued for Quick Send" else waitingForPc(settings)
+                } catch (e: Exception) {
+                    e.message ?: "Couldn't queue Quick Send"
+                }
+            }
+            withContext(Dispatchers.IO) { refreshShelf() }
+            onResult(msg)
+        }
+    }
+
+    fun deleteQuarantined(opId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.deleteQuarantinedOp(opId, deleteStagedFile = true)
+            refreshShelf()
+        }
+    }
+
     /** Lazily fetches a visible card's thumbnail over LAN and updates UI state when ready. */
     fun requestThumb(itemId: String) {
         if (_state.value.shelfThumbPaths.containsKey(itemId)) return
@@ -391,13 +533,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Downloads full text for a truncated (>64 KiB) clip on demand when opened or copied. */
     suspend fun loadFullText(item: ShelfItem): String? = withContext(Dispatchers.IO) {
         if (!item.has_file || PendingShelfOp.isPendingId(item.id)) return@withContext item.text
-        ShelfCache.fetchFullText(getApplication(), item.id, item.size)
+        ShelfCache.fetchFullText(getApplication(), item.id, item.size, item.sha256)
     }
 
     /** Downloads the full file for a clip on demand (never called in background). */
-    suspend fun downloadClipFile(item: ShelfItem): File? = withContext(Dispatchers.IO) {
-        if (PendingShelfOp.isPendingId(item.id)) return@withContext null
-        ShelfCache.fetchFullFile(getApplication(), item.id, item.name, item.size)
+    suspend fun downloadClipFile(item: ShelfItem): File? =
+        (downloadClipFileResult(item) as? ShelfFileResult.Ready)?.file
+
+    /** Downloads the full file for a clip on demand, preserving a user-facing error reason on failure. */
+    suspend fun downloadClipFileResult(item: ShelfItem): ShelfFileResult = withContext(Dispatchers.IO) {
+        if (PendingShelfOp.isPendingId(item.id)) return@withContext ShelfFileResult.Failed("Item hasn't synced yet")
+        ShelfCache.fetchFullFileResult(getApplication(), item.id, item.name, item.size, item.sha256)
     }
 
     /** Fast FTS4 search across synced items plus in-memory matching for pending optimistic items. */
@@ -652,6 +798,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 cachedPairing = enrolled
                 pairingChecked = true
                 db.clear()
+                SendQueue.clearAll(app)
+                OutboxStore(app).clearPendingDownloads(app)
                 shelfDb.clearAll()
                 ShelfCache.clearAll(app)
                 LanSession.reset()
@@ -681,9 +829,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun unpair() {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
+            InstantReceiveService.disable(app)
             Scheduler.cancelAll(app)
             SendScheduler.cancel(app)
-            OutboxStore(app).clearAll()
+            SendQueue.clearAll(app)
+            OutboxStore(app).clearAll(app)
             shelfDb.clearAll()
             ShelfCache.clearAll(app)
             LanSession.reset()
@@ -933,5 +1083,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pendingUris.clear()
         refresh()
         return null
+    }
+
+    private companion object {
+        val STATUS_KEYS = setOf("pc_on_network", "pc_name", "last_lan_host", "revoked_by_pc", "revoked_pc_name")
     }
 }

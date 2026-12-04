@@ -1,8 +1,10 @@
 package dev.cloudwind.app
 
 import android.content.Context
+import android.os.StatFs
 import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanRevoked
+import dev.cloudwind.core.Outbox
 import dev.cloudwind.core.ShelfFileFetch
 import dev.cloudwind.core.ShelfThumbFetch
 import dev.cloudwind.core.fetchShelfFile
@@ -12,6 +14,11 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
+sealed interface ShelfFileResult {
+    data class Ready(val file: File) : ShelfFileResult
+    data class Failed(val message: String) : ShelfFileResult
+}
+
 /**
  * Disk caches for shelf thumbnails (lazy, visible cards only, bounded LRU cap) and on-demand full
  * clip files (never fetched until the user explicitly opens, copies, or shares a clip).
@@ -19,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
 object ShelfCache {
     private const val THUMB_MAX_BYTES = 20L * 1024 * 1024 // 20 MiB
     private const val FILE_MAX_BYTES = 64L * 1024 * 1024 // 64 MiB
+    private const val STALE_PART_MS = 24L * 60L * 60L * 1000L // 24 hours
 
     private val inFlightThumbs = ConcurrentHashMap.newKeySet<String>()
 
@@ -74,34 +82,55 @@ object ShelfCache {
     }
 
     /**
-     * Downloads a clip's full payload on demand (supports HTTP Range resume).
-     * Never called by background sync — only when the user opens/copies/shares a clip with `has_file=true`.
+     * Downloads a clip's full payload on demand (supports HTTP Range resume), verifying expected size
+     * and optional SHA-256 across resumes, checking StatFs free space with a 128 MiB reserve, and
+     * evicting old cached files sensibly before reporting an error.
      */
-    fun fetchFullFile(
+    fun fetchFullFileResult(
         ctx: Context,
         itemId: String,
         displayName: String?,
         expectedSize: Long,
+        expectedSha256: String? = null,
         shouldStop: () -> Boolean = { false },
-    ): File? {
+    ): ShelfFileResult {
+        val dir = fileDir(ctx)
         val safeName = ReceivedNaming.sanitize(displayName ?: itemId)
-        val dst = File(fileDir(ctx), "${safeKey(itemId)}-$safeName")
-        if (dst.exists() && expectedSize > 0L && dst.length() == expectedSize) {
-            dst.setLastModified(System.currentTimeMillis())
-            return dst
+        val dst = File(dir, "${safeKey(itemId)}-$safeName")
+        if (dst.exists()) {
+            val cachedCheck = DownloadIntegrity.verifyFile(dst, expectedSize, expectedSha256)
+            if (cachedCheck is DownloadIntegrity.VerifyResult.Ok && (expectedSize > 0L || dst.length() > 0L)) {
+                dst.setLastModified(System.currentTimeMillis())
+                return ShelfFileResult.Ready(dst)
+            }
+            dst.delete()
         }
-        val lan = try {
-            LanSession.obtain(ctx) ?: return null
-        } catch (_: LanRevoked) {
-            RevocationHandler.handleRevoked(ctx)
-            return null
-        }
-        val part = File(fileDir(ctx), "${safeKey(itemId)}.part")
+
+        val part = File(dir, "${safeKey(itemId)}.part")
         var offset = if (part.exists()) part.length() else 0L
         if (expectedSize > 0L && offset > expectedSize) {
             part.delete()
             offset = 0L
         }
+
+        // Check StatFs free space with 128 MiB reserve before downloading; evict cache first if tight.
+        val needed = (expectedSize - offset).coerceAtLeast(0L)
+        if (needed > 0L && !DownloadIntegrity.hasEnoughSpace(availableBytes(dir), needed)) {
+            pruneDir(dir, maxBytes = 0L, keep = part)
+            pruneDir(thumbDir(ctx), maxBytes = THUMB_MAX_BYTES / 2)
+            if (!DownloadIntegrity.hasEnoughSpace(availableBytes(dir), needed)) {
+                part.delete()
+                return ShelfFileResult.Failed("Not enough free space on this phone")
+            }
+        }
+
+        val lan = try {
+            LanSession.obtain(ctx) ?: return ShelfFileResult.Failed("Couldn't reach PC to download file")
+        } catch (_: LanRevoked) {
+            RevocationHandler.handleRevoked(ctx)
+            return ShelfFileResult.Failed("This phone was unpaired from the PC")
+        }
+
         fun download(lanClient: LanClient, start: Long): ShelfFileFetch =
             lanClient.fetchShelfFile(
                 id = itemId,
@@ -114,41 +143,102 @@ object ShelfCache {
             download(lan, offset)
         } catch (_: LanRevoked) {
             RevocationHandler.handleRevoked(ctx)
-            return null
+            return ShelfFileResult.Failed("This phone was unpaired from the PC")
+        } catch (_: IOException) {
+            return ShelfFileResult.Failed("Couldn't reach PC to download file")
         }
         if (res == ShelfFileFetch.RangeRejected) {
             part.delete()
+            if (expectedSize > 0L && !DownloadIntegrity.hasEnoughSpace(availableBytes(dir), expectedSize)) {
+                pruneDir(dir, maxBytes = 0L)
+                if (!DownloadIntegrity.hasEnoughSpace(availableBytes(dir), expectedSize)) {
+                    return ShelfFileResult.Failed("Not enough free space on this phone")
+                }
+            }
             res = try {
                 download(lan, 0L)
             } catch (_: LanRevoked) {
                 RevocationHandler.handleRevoked(ctx)
-                return null
+                return ShelfFileResult.Failed("This phone was unpaired from the PC")
+            } catch (_: IOException) {
+                return ShelfFileResult.Failed("Couldn't reach PC to download file")
             }
         }
         return when (res) {
             is ShelfFileFetch.Done -> {
-                if (!part.renameTo(dst)) {
-                    part.copyTo(dst, overwrite = true)
-                    part.delete()
+                val effectiveSha = Outbox.normalizeSha256(expectedSha256) ?: Outbox.normalizeSha256(res.sha256)
+                when (val check = DownloadIntegrity.verifyFile(part, expectedSize, effectiveSha)) {
+                    DownloadIntegrity.VerifyResult.Ok -> {
+                        if (!part.renameTo(dst)) {
+                            part.copyTo(dst, overwrite = true)
+                            part.delete()
+                        }
+                        pruneDir(dir, FILE_MAX_BYTES, keep = dst)
+                        ShelfFileResult.Ready(dst)
+                    }
+                    is DownloadIntegrity.VerifyResult.SizeMismatch -> {
+                        part.delete()
+                        ShelfFileResult.Failed("Downloaded file was incomplete and was deleted")
+                    }
+                    is DownloadIntegrity.VerifyResult.HashMismatch -> {
+                        part.delete()
+                        ShelfFileResult.Failed("Downloaded file failed checksum verification and was deleted")
+                    }
                 }
-                pruneDir(fileDir(ctx), FILE_MAX_BYTES, keep = dst)
-                dst
             }
-            ShelfFileFetch.Gone, ShelfFileFetch.RangeRejected -> {
+            ShelfFileFetch.Gone -> {
                 part.delete()
-                null
+                ShelfFileResult.Failed("File is no longer available on your PC")
+            }
+            ShelfFileFetch.RangeRejected -> {
+                part.delete()
+                ShelfFileResult.Failed("Download couldn't resume; please try again")
             }
         }
     }
 
+    /** Convenience wrapper returning the cached [File] or null on failure. */
+    fun fetchFullFile(
+        ctx: Context,
+        itemId: String,
+        displayName: String?,
+        expectedSize: Long,
+        expectedSha256: String? = null,
+        shouldStop: () -> Boolean = { false },
+    ): File? = (fetchFullFileResult(ctx, itemId, displayName, expectedSize, expectedSha256, shouldStop) as? ShelfFileResult.Ready)?.file
+
     /** Fetches the full UTF-8 text of a truncated (>64 KiB) text/code item on demand. */
-    fun fetchFullText(ctx: Context, itemId: String, expectedSize: Long): String? {
-        val f = fetchFullFile(ctx, itemId, "clip.txt", expectedSize) ?: return null
+    fun fetchFullText(ctx: Context, itemId: String, expectedSize: Long, expectedSha256: String? = null): String? {
+        val f = fetchFullFile(ctx, itemId, "clip.txt", expectedSize, expectedSha256) ?: return null
         return try {
             f.readText(Charsets.UTF_8)
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun availableBytes(dir: File): Long = try {
+        StatFs(dir.path).availableBytes
+    } catch (_: Exception) {
+        val usable = dir.usableSpace
+        if (usable > 0L) usable else Long.MAX_VALUE
+    }
+
+    fun clearPartials(ctx: Context) {
+        deleteIncompleteFilesIn(thumbDir(ctx))
+        deleteIncompleteFilesIn(fileDir(ctx))
+        stageDir(ctx).deleteRecursively()
+    }
+
+    internal fun deleteIncompleteFilesIn(dir: File): Int {
+        val files = dir.listFiles() ?: return 0
+        var deleted = 0
+        for (f in files) {
+            if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".tmp"))) {
+                if (f.delete()) deleted++
+            }
+        }
+        return deleted
     }
 
     fun clearAll(ctx: Context) {
@@ -157,8 +247,18 @@ object ShelfCache {
         stageDir(ctx).deleteRecursively()
     }
 
-    private fun pruneDir(dir: File, maxBytes: Long, keep: File? = null) {
-        val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") } ?: return
+    internal fun pruneDir(dir: File, maxBytes: Long, keep: File? = null, nowMs: Long = System.currentTimeMillis()) {
+        val all = dir.listFiles() ?: return
+        // Clean up stale abandoned partial files (>24h old).
+        for (f in all) {
+            if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".tmp")) &&
+                (keep == null || f.absolutePath != keep.absolutePath) &&
+                nowMs - f.lastModified() >= STALE_PART_MS
+            ) {
+                f.delete()
+            }
+        }
+        val files = all.filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") }
         var total = files.sumOf { it.length() }
         if (total <= maxBytes) return
         val oldestFirst = files.sortedBy { it.lastModified() }

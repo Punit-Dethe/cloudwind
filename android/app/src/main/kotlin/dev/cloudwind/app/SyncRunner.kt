@@ -262,8 +262,9 @@ class SyncRunner(private val context: Context) {
         val devName = settings.effectiveDeviceName()
         val onPcName: (String) -> Unit = { name -> settings.pcName = name }
         val token = pairing.effectiveLanToken() ?: return null
+        val socketFactory = Device.localSocketFactory(context) ?: return null
         for (host in candidates.distinct()) {
-            val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName)
+            val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName, openSocket = socketFactory)
             try {
                 if (c.hello()) {
                     settings.lastLanHost = host
@@ -454,6 +455,7 @@ class SyncRunner(private val context: Context) {
         val outcome = Outcome.Paused(deadlineHit = !isStopped(), uploaded = pass.direct + pass.cloud)
         // Pausing with progress counts as a healthy pass for the "backups stopped" warning.
         if (pass.direct + pass.cloud > 0) settings.lastRunAt = System.currentTimeMillis() / 1000
+        DataChangeBus.notifyBackupChanged()
         return outcome
     }
 
@@ -469,10 +471,13 @@ class SyncRunner(private val context: Context) {
             is Outcome.AuthFailed -> o.message
             else -> null
         }
+        DataChangeBus.notifyBackupChanged()
         return o
     }
 
     private fun recordHistoryItem(p: Photo, route: String, status: String, transferredAt: Long, verifiedAt: Long?) {
+        // Every caller just moved a file: lets a visible screen refresh (the screen throttles these).
+        DataChangeBus.notifyBackupChanged()
         if (p.isFileBackup) return
         val thumb = ThumbCache.ensureThumbnail(context, p)
         val dur = ThumbCache.queryDurationMs(context.contentResolver, p.mediaId, p.isVideo, p.docUri)
@@ -489,6 +494,7 @@ class SyncRunner(private val context: Context) {
         settings.lastError = null
         settings.lastRunAt = System.currentTimeMillis() / 1000
         ThumbCache.prune(context, db)
+        DataChangeBus.notifyBackupChanged()
     }
 
     private fun stagedFile(p: Photo) = File(stagingDir, "${p.objectId}.enc")

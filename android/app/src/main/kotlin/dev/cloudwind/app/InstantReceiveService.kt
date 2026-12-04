@@ -140,7 +140,7 @@ class InstantReceiveService : Service() {
                 OutboxReceiver.Outcome.Busy -> delay(250)
                 is OutboxReceiver.Outcome.Checked -> {
                     if (outcome.offered < Outbox.MAX_LISTED || outcome.acknowledged == 0) {
-                        return outcome.offered == outcome.acknowledged
+                        return outcome.offered == outcome.acknowledged + outcome.deferred
                     }
                 }
                 OutboxReceiver.Outcome.Revoked, OutboxReceiver.Outcome.Unpaired -> {

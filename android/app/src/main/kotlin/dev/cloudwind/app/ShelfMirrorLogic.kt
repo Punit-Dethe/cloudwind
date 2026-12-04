@@ -8,9 +8,45 @@ import dev.cloudwind.core.ShelfCategoryPrivate
 import dev.cloudwind.core.ShelfChanges
 import dev.cloudwind.core.ShelfItem
 import dev.cloudwind.core.ShelfItemGone
+import dev.cloudwind.core.ShelfOpPermanentError
+import dev.cloudwind.core.ShelfOpTransientError
 import dev.cloudwind.core.ShelfSync
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Lightweight in-process change notifications so the foreground UI reacts immediately to mutations
+ * from sync loops, Share sheet, Instant Receive, and workers without unconditional idle polling.
+ */
+object DataChangeBus {
+    private val shelfSeq = AtomicLong(0L)
+    private val outboxSeq = AtomicLong(0L)
+    private val backupSeq = AtomicLong(0L)
+
+    private val _shelfVersion = MutableStateFlow(0L)
+    private val _outboxVersion = MutableStateFlow(0L)
+    private val _backupVersion = MutableStateFlow(0L)
+
+    val shelfVersion: StateFlow<Long> = _shelfVersion.asStateFlow()
+    val outboxVersion: StateFlow<Long> = _outboxVersion.asStateFlow()
+    val backupVersion: StateFlow<Long> = _backupVersion.asStateFlow()
+
+    fun notifyShelfChanged() {
+        _shelfVersion.value = shelfSeq.incrementAndGet()
+    }
+
+    fun notifyOutboxChanged() {
+        _outboxVersion.value = outboxSeq.incrementAndGet()
+    }
+
+    fun notifyBackupChanged() {
+        _backupVersion.value = backupSeq.incrementAndGet()
+    }
+}
 
 /**
  * Pure mirror state & pending-operation queue engine for the local clipboard shelf.
@@ -247,6 +283,268 @@ object ShelfMirrorEngine {
     }
 }
 
+/** Why a queued local shelf operation was quarantined instead of retried. */
+enum class QuarantineReason(val wire: String, val summary: String) {
+    CATEGORY_UNAVAILABLE("category_unavailable", "Category was deleted or made private on PC"),
+    TOO_LARGE("too_large", "Too large for a category (50 MB max)"),
+    REJECTED("rejected", "Rejected by PC");
+
+    companion object {
+        fun fromWire(value: String?): QuarantineReason =
+            entries.firstOrNull { it.wire == value } ?: REJECTED
+    }
+}
+
+/** A pending operation moved out of the FIFO replay queue so user data is never silently lost. */
+data class QuarantinedShelfOp(
+    val op: PendingShelfOp,
+    val reason: QuarantineReason,
+    val error: String? = null,
+    /** Whether an add's staged file is still on disk; checked when the row is read (off the UI thread). */
+    val stagedFileExists: Boolean = true,
+) {
+    val opId: Long get() = op.opId
+    val createdAt: Long get() = op.createdAt
+
+    /** Computed once per row, not per recomposition. */
+    val title: String = when (op) {
+        is PendingShelfOp.AddFileItem -> op.name
+        is PendingShelfOp.AddTextItem -> op.text.trim().replace(WHITESPACE, " ").take(80).ifEmpty { "Text clip" }
+        is PendingShelfOp.CreateCategory -> "Category “${op.name}”"
+        is PendingShelfOp.UpdateCategory -> op.name?.let { "Rename category to “$it”" } ?: "Category update"
+        is PendingShelfOp.DeleteCategory -> "Delete category"
+        is PendingShelfOp.UpdateItem -> "Clip update"
+        is PendingShelfOp.DeleteItem -> "Delete clip"
+    }
+
+    val canMoveToCategory: Boolean
+        // Another category has the same size cap, so a too-large item can only be Quick Sent.
+        get() = reason != QuarantineReason.TOO_LARGE && canQuickSend
+
+    val canQuickSend: Boolean
+        get() = op is PendingShelfOp.AddTextItem || (op is PendingShelfOp.AddFileItem && stagedFileExists)
+
+    private companion object {
+        val WHITESPACE = Regex("\\s+")
+    }
+}
+
+/** Size limits for sharing from the phone directly into a synced shelf category (owner decision 2026-12-05). */
+object ShelfShareLimits {
+    const val MAX_CATEGORY_FILE_BYTES: Long = 50L * 1024L * 1024L
+    const val MAX_CATEGORY_TEXT_BYTES: Int = 1024 * 1024
+    const val STAGE_FREE_RESERVE_BYTES: Long = 128L * 1024L * 1024L
+
+    fun isFileTooLarge(sizeBytes: Long): Boolean = sizeBytes > MAX_CATEGORY_FILE_BYTES
+    fun isTextTooLarge(text: String): Boolean = text.toByteArray(Charsets.UTF_8).size > MAX_CATEGORY_TEXT_BYTES
+}
+
+/**
+ * Live transient retry backoff: 1s → 3s → 10s → 30s → 60s plus up to +20% jitter.
+ * Pure & deterministic when [jitterUnit] (0.0..1.0) is supplied in unit tests.
+ */
+object ShelfRetryBackoff {
+    val STEPS_MS = longArrayOf(1_000L, 3_000L, 10_000L, 30_000L, 60_000L)
+    const val JITTER_FRACTION = 0.20
+
+    fun delayMs(attempt: Int, jitterUnit: Double = Math.random()): Long {
+        val idx = attempt.coerceIn(0, STEPS_MS.lastIndex)
+        val base = STEPS_MS[idx]
+        val clampedJitter = jitterUnit.coerceIn(0.0, 1.0)
+        return base + (base * JITTER_FRACTION * clampedJitter).toLong()
+    }
+}
+
+sealed interface ShelfOpErrorKind {
+    data object Revoked : ShelfOpErrorKind
+    data class CategoryUnavailable(val status: Int) : ShelfOpErrorKind
+    data object ItemGone : ShelfOpErrorKind
+    data class Permanent(val status: Int, val reason: String?) : ShelfOpErrorKind
+    data class Transient(val status: Int? = null) : ShelfOpErrorKind
+}
+
+/** Classifies errors thrown by [ShelfOpTransport] so permanent errors never wedge the FIFO queue. */
+object ShelfOpErrorClassifier {
+    private val HTTP_CODE_RE = Regex("\\bHTTP\\s+(\\d{3})\\b", RegexOption.IGNORE_CASE)
+
+    fun classify(e: Throwable): ShelfOpErrorKind = when (e) {
+        is LanRevoked -> ShelfOpErrorKind.Revoked
+        is ShelfCategoryPrivate -> ShelfOpErrorKind.CategoryUnavailable(403)
+        is ShelfCategoryNotFound -> ShelfOpErrorKind.CategoryUnavailable(404)
+        is ShelfItemGone -> ShelfOpErrorKind.ItemGone
+        is ShelfOpPermanentError -> ShelfOpErrorKind.Permanent(e.status, e.code ?: e.message)
+        is ShelfOpTransientError -> ShelfOpErrorKind.Transient(e.status)
+        is LanUnavailable -> ShelfOpErrorKind.Transient(null)
+        is IOException -> {
+            val code = e.message?.let { HTTP_CODE_RE.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            when (code) {
+                400, 411, 413, 422 -> ShelfOpErrorKind.Permanent(code, e.message)
+                403 -> ShelfOpErrorKind.CategoryUnavailable(403)
+                404 -> ShelfOpErrorKind.CategoryUnavailable(404)
+                408, 429, in 500..599 -> ShelfOpErrorKind.Transient(code)
+                else -> ShelfOpErrorKind.Transient(null)
+            }
+        }
+        else -> ShelfOpErrorKind.Transient(null)
+    }
+}
+
+/** Result of compacting redundant offline operations prior to replay. */
+data class OpCompactionResult(
+    val ops: List<PendingShelfOp>,
+    val changed: Boolean,
+    val filesToDelete: List<String>,
+)
+
+/**
+ * Compacts redundant pending operations in FIFO order without changing the final observable state:
+ * - Add(pending:X) + Delete(pending:X) cancels out (and marks any staged file for cleanup).
+ * - Add(pending:X) + UpdateItem(pending:X, categoryId=C, favorite=null) folds category into the Add.
+ * - Multiple UpdateItem ops for the same itemId merge their fields.
+ * - UpdateItem(I) + DeleteItem(I) drops the superseded UpdateItem.
+ * - CreateCategory(pending:C) + DeleteCategory(pending:C) cancels out the category, its updates,
+ *   and any pending adds targeting pending:C.
+ * - CreateCategory(pending:C) + UpdateCategory(pending:C) folds name/color into CreateCategory.
+ * - Multiple UpdateCategory ops for the same categoryId merge; UpdateCategory + DeleteCategory drops the update.
+ */
+object ShelfOpCompactor {
+    fun compact(ops: List<PendingShelfOp>): OpCompactionResult {
+        if (ops.size < 2) return OpCompactionResult(ops, changed = false, filesToDelete = emptyList())
+        val out = ArrayList<PendingShelfOp>(ops.size)
+        val filesToDelete = mutableListOf<String>()
+        var changed = false
+
+        for (op in ops) {
+            when (op) {
+                is PendingShelfOp.DeleteItem -> {
+                    val target = op.itemId
+                    if (PendingShelfOp.isPendingId(target)) {
+                        val addIdx = out.indexOfFirst {
+                            (it is PendingShelfOp.AddTextItem && PendingShelfOp.pendingId(it.clientId) == target) ||
+                                (it is PendingShelfOp.AddFileItem && PendingShelfOp.pendingId(it.clientId) == target)
+                        }
+                        if (addIdx >= 0) {
+                            val removed = out.removeAt(addIdx)
+                            if (removed is PendingShelfOp.AddFileItem) filesToDelete += removed.stagedPath
+                            out.removeAll { it is PendingShelfOp.UpdateItem && it.itemId == target }
+                            changed = true
+                            continue
+                        }
+                    }
+                    // Drop any earlier UpdateItem or duplicate DeleteItem for the same server item.
+                    val removedPrior = out.removeAll {
+                        (it is PendingShelfOp.UpdateItem && it.itemId == target) ||
+                            (it is PendingShelfOp.DeleteItem && it.itemId == target)
+                    }
+                    if (removedPrior) changed = true
+                    out += op
+                }
+
+                is PendingShelfOp.UpdateItem -> {
+                    val target = op.itemId
+                    // Fold pure category move directly into a pending Add* if the new category isn't created after the add.
+                    if (PendingShelfOp.isPendingId(target) && op.favorite == null && op.categoryId != null) {
+                        val addIdx = out.indexOfFirst {
+                            (it is PendingShelfOp.AddTextItem && PendingShelfOp.pendingId(it.clientId) == target) ||
+                                (it is PendingShelfOp.AddFileItem && PendingShelfOp.pendingId(it.clientId) == target)
+                        }
+                        val newCatCreatedLater = PendingShelfOp.isPendingId(op.categoryId) && out.indexOfFirst {
+                            it is PendingShelfOp.CreateCategory && PendingShelfOp.pendingId(it.clientId) == op.categoryId
+                        } > addIdx
+                        if (addIdx >= 0 && !newCatCreatedLater) {
+                            out[addIdx] = when (val cur = out[addIdx]) {
+                                is PendingShelfOp.AddTextItem -> cur.copy(categoryId = op.categoryId)
+                                is PendingShelfOp.AddFileItem -> cur.copy(categoryId = op.categoryId)
+                                else -> cur
+                            }
+                            changed = true
+                            continue
+                        }
+                    }
+                    val prevIdx = out.indexOfLast { it is PendingShelfOp.UpdateItem && it.itemId == target }
+                    if (prevIdx >= 0) {
+                        val prev = out[prevIdx] as PendingShelfOp.UpdateItem
+                        out.removeAt(prevIdx)
+                        out += op.copy(
+                            favorite = op.favorite ?: prev.favorite,
+                            categoryId = op.categoryId ?: prev.categoryId,
+                        )
+                        changed = true
+                    } else {
+                        out += op
+                    }
+                }
+
+                is PendingShelfOp.DeleteCategory -> {
+                    val target = op.categoryId
+                    if (PendingShelfOp.isPendingId(target)) {
+                        val createIdx = out.indexOfFirst {
+                            it is PendingShelfOp.CreateCategory && PendingShelfOp.pendingId(it.clientId) == target
+                        }
+                        if (createIdx >= 0) {
+                            out.removeAt(createIdx)
+                            val iter = out.iterator()
+                            while (iter.hasNext()) {
+                                val existing = iter.next()
+                                when {
+                                    existing is PendingShelfOp.UpdateCategory && existing.categoryId == target -> iter.remove()
+                                    existing is PendingShelfOp.AddTextItem && existing.categoryId == target -> iter.remove()
+                                    existing is PendingShelfOp.AddFileItem && existing.categoryId == target -> {
+                                        filesToDelete += existing.stagedPath
+                                        iter.remove()
+                                    }
+                                }
+                            }
+                            changed = true
+                            continue
+                        }
+                    }
+                    val removedPrior = out.removeAll {
+                        (it is PendingShelfOp.UpdateCategory && it.categoryId == target) ||
+                            (it is PendingShelfOp.DeleteCategory && it.categoryId == target)
+                    }
+                    if (removedPrior) changed = true
+                    out += op
+                }
+
+                is PendingShelfOp.UpdateCategory -> {
+                    val target = op.categoryId
+                    if (PendingShelfOp.isPendingId(target)) {
+                        val createIdx = out.indexOfFirst {
+                            it is PendingShelfOp.CreateCategory && PendingShelfOp.pendingId(it.clientId) == target
+                        }
+                        if (createIdx >= 0) {
+                            val cur = out[createIdx] as PendingShelfOp.CreateCategory
+                            out[createIdx] = cur.copy(
+                                name = op.name ?: cur.name,
+                                color = op.color ?: cur.color,
+                            )
+                            changed = true
+                            continue
+                        }
+                    }
+                    val prevIdx = out.indexOfLast { it is PendingShelfOp.UpdateCategory && it.categoryId == target }
+                    if (prevIdx >= 0) {
+                        val prev = out[prevIdx] as PendingShelfOp.UpdateCategory
+                        out.removeAt(prevIdx)
+                        out += op.copy(
+                            name = op.name ?: prev.name,
+                            color = op.color ?: prev.color,
+                        )
+                        changed = true
+                    } else {
+                        out += op
+                    }
+                }
+
+                else -> out += op
+            }
+        }
+
+        return OpCompactionResult(ops = out, changed = changed, filesToDelete = filesToDelete)
+    }
+}
+
 /** Narrow transport interface for pending-op replay (implemented by `LanClient`, mocked in unit tests). */
 interface ShelfOpTransport {
     fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem
@@ -262,6 +560,13 @@ interface ShelfOpTransport {
 interface ShelfOpStore {
     fun listPendingOps(): List<PendingShelfOp>
     fun removePendingOp(opId: Long)
+    /** Moves the op out of the replay queue, keeping its payload (and staged file) for the user. */
+    fun quarantinePendingOp(opId: Long, reason: QuarantineReason, error: String? = null)
+    /** Bumps and returns the op's server-error retry count. */
+    fun incrementOpRetry(opId: Long): Int
+    /** Applies a compaction of [original] (see [ShelfOpCompactor]); must leave ops outside [original] alone. */
+    fun replacePendingOps(original: List<PendingShelfOp>, compacted: List<PendingShelfOp>)
+    fun listQuarantinedOps(): List<QuarantinedShelfOp>
     fun remapPendingCategory(oldCategoryId: String, newCategoryId: String)
     fun remapPendingItem(oldItemId: String, newItemId: String)
     fun upsertCategory(cat: ShelfCategory)
@@ -276,26 +581,47 @@ data class ReplaySummary(
     val remaining: Int = 0,
     val stoppedByNetwork: Boolean = false,
     val revoked: Boolean = false,
+    val quarantined: Int = 0,
+    val transientStatus: Int? = null,
 )
 
 /**
  * Replays queued local edits in FIFO order against the PC.
+ * - Compacts redundant offline ops before replay (e.g. add+delete cancels out).
  * - Preserves `client_id` across retries so creates are idempotent.
  * - Remaps offline-created `pending:<clientId>` category/item ids once the PC assigns real ids.
- * - Stops immediately on network errors (`IOException` / `LanUnavailable`) without dropping the op.
- * - Drops permanently rejected ops (403 private category, 404 unknown category/item) so the queue never jams.
+ * - Stops immediately on transient errors (network / 408 / 429 / 5xx) for caller backoff retry;
+ *   quarantines repeated 5xx errors after [MAX_SERVER_ERROR_RETRIES] so a broken item never wedges the queue.
+ * - Quarantines permanent rejections (400 / 413 / 422) AND offline adds whose category disappeared or
+ *   became private (403 / 404) while preserving staged files, so user data is never silently lost and
+ *   subsequent ops continue syncing.
  */
 object ShelfOpReplayer {
+    const val MAX_SERVER_ERROR_RETRIES = 5
+
     fun replayAll(
         store: ShelfOpStore,
         transport: ShelfOpTransport,
         shouldStop: () -> Boolean = { false },
     ): ReplaySummary {
+        // Compact redundant offline ops once before starting replay.
+        val initialOps = store.listPendingOps()
+        if (initialOps.size >= 2) {
+            val compacted = ShelfOpCompactor.compact(initialOps)
+            if (compacted.changed) {
+                store.replacePendingOps(initialOps, compacted.ops)
+                for (path in compacted.filesToDelete) {
+                    try { File(path).delete() } catch (_: Exception) {}
+                }
+            }
+        }
+
         var applied = 0
         var dropped = 0
+        var quarantined = 0
         while (!shouldStop()) {
             val ops = store.listPendingOps()
-            if (ops.isEmpty()) return ReplaySummary(applied, dropped, 0, false)
+            if (ops.isEmpty()) return ReplaySummary(applied, dropped, 0, stoppedByNetwork = false, quarantined = quarantined)
             val op = ops.first()
             try {
                 when (op) {
@@ -326,7 +652,9 @@ object ShelfOpReplayer {
                     }
                     is PendingShelfOp.AddTextItem -> {
                         if (PendingShelfOp.isPendingId(op.categoryId)) {
-                            store.removePendingOp(op.opId); dropped++; continue
+                            store.quarantinePendingOp(op.opId, QuarantineReason.CATEGORY_UNAVAILABLE, "Target category did not sync")
+                            quarantined++
+                            continue
                         }
                         val created = transport.addTextItem(op.clientId, op.categoryId, op.kind, op.text)
                         val tempId = PendingShelfOp.pendingId(op.clientId)
@@ -337,10 +665,15 @@ object ShelfOpReplayer {
                     }
                     is PendingShelfOp.AddFileItem -> {
                         val file = File(op.stagedPath)
-                        if (PendingShelfOp.isPendingId(op.categoryId) || !file.exists()) {
-                            file.delete()
+                        if (!file.exists()) {
                             store.removePendingOp(op.opId)
                             dropped++
+                            continue
+                        }
+                        if (PendingShelfOp.isPendingId(op.categoryId)) {
+                            // Keep staged file intact so user can move or Quick Send it.
+                            store.quarantinePendingOp(op.opId, QuarantineReason.CATEGORY_UNAVAILABLE, "Target category did not sync")
+                            quarantined++
                             continue
                         }
                         val created = transport.addFileItem(
@@ -371,32 +704,61 @@ object ShelfOpReplayer {
                         applied++
                     }
                 }
-            } catch (_: ShelfCategoryPrivate) {
-                cleanupStagedFile(op)
-                store.removePendingOp(op.opId)
-                dropped++
-            } catch (_: ShelfCategoryNotFound) {
-                cleanupStagedFile(op)
-                store.removePendingOp(op.opId)
-                dropped++
-            } catch (_: ShelfItemGone) {
-                cleanupStagedFile(op)
-                store.removePendingOp(op.opId)
-                dropped++
-            } catch (_: LanRevoked) {
-                return ReplaySummary(applied, dropped, store.listPendingOps().size, stoppedByNetwork = false, revoked = true)
-            } catch (_: LanUnavailable) {
-                return ReplaySummary(applied, dropped, store.listPendingOps().size, stoppedByNetwork = true)
-            } catch (_: IOException) {
-                return ReplaySummary(applied, dropped, store.listPendingOps().size, stoppedByNetwork = true)
+            } catch (e: IOException) {
+                when (val kind = ShelfOpErrorClassifier.classify(e)) {
+                    ShelfOpErrorKind.Revoked -> {
+                        return ReplaySummary(
+                            applied = applied,
+                            dropped = dropped,
+                            remaining = store.listPendingOps().size,
+                            stoppedByNetwork = false,
+                            revoked = true,
+                            quarantined = quarantined,
+                        )
+                    }
+                    is ShelfOpErrorKind.CategoryUnavailable -> {
+                        if (op is PendingShelfOp.AddTextItem || op is PendingShelfOp.AddFileItem) {
+                            // Never silently delete user content whose target category was deleted/made private.
+                            val detail = if (kind.status == 403) "Category is private on PC" else "Category was deleted on PC"
+                            store.quarantinePendingOp(op.opId, QuarantineReason.CATEGORY_UNAVAILABLE, detail)
+                            quarantined++
+                        } else {
+                            store.removePendingOp(op.opId)
+                            dropped++
+                        }
+                    }
+                    ShelfOpErrorKind.ItemGone -> {
+                        store.removePendingOp(op.opId)
+                        dropped++
+                    }
+                    is ShelfOpErrorKind.Permanent -> {
+                        val reason = if (kind.status == 413) QuarantineReason.TOO_LARGE else QuarantineReason.REJECTED
+                        // Preserve staged file on quarantine so the user can Quick Send or delete it.
+                        // User-facing text: the summary covers 413; otherwise name the status, never a raw error code.
+                        store.quarantinePendingOp(op.opId, reason, if (kind.status == 413) null else "Your PC rejected this (HTTP ${kind.status})")
+                        quarantined++
+                    }
+                    is ShelfOpErrorKind.Transient -> {
+                        if (kind.status != null && kind.status in 500..599) {
+                            val retries = store.incrementOpRetry(op.opId)
+                            if (retries >= MAX_SERVER_ERROR_RETRIES) {
+                                store.quarantinePendingOp(op.opId, QuarantineReason.REJECTED, "PC server error (HTTP ${kind.status})")
+                                quarantined++
+                                continue
+                            }
+                        }
+                        return ReplaySummary(
+                            applied = applied,
+                            dropped = dropped,
+                            remaining = store.listPendingOps().size,
+                            stoppedByNetwork = true,
+                            quarantined = quarantined,
+                            transientStatus = kind.status,
+                        )
+                    }
+                }
             }
         }
-        return ReplaySummary(applied, dropped, store.listPendingOps().size, stoppedByNetwork = false)
-    }
-
-    private fun cleanupStagedFile(op: PendingShelfOp) {
-        if (op is PendingShelfOp.AddFileItem) {
-            try { File(op.stagedPath).delete() } catch (_: Exception) {}
-        }
+        return ReplaySummary(applied, dropped, store.listPendingOps().size, stoppedByNetwork = false, quarantined = quarantined)
     }
 }

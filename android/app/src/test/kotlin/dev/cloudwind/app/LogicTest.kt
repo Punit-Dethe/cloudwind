@@ -303,4 +303,79 @@ class LogicTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun unpair_cleanup_clears_send_queue_and_incomplete_cache_partials() {
+        val sendDir = java.nio.file.Files.createTempDirectory("cw-unpair-send").toFile()
+        val cacheDir = java.nio.file.Files.createTempDirectory("cw-unpair-cache").toFile()
+        try {
+            val q = SendQueue(sendDir)
+            val j1 = q.stageText("secret for PC A", SendDelivery.QUICK)
+            java.io.File(sendDir, "stage-orphan.tmp").writeText("half")
+            assertEquals(1, q.list().size)
+            assertTrue(q.fileFor(j1).exists())
+
+            q.clearAll()
+            assertEquals(emptyList<SendJob>(), SendQueue(sendDir).list())
+            assertEquals(0, sendDir.listFiles()?.size ?: 0)
+
+            val done = java.io.File(cacheDir, "item-done.png").apply { writeBytes(byteArrayOf(1, 2)) }
+            val part = java.io.File(cacheDir, "item-partial.part").apply { writeBytes(byteArrayOf(3)) }
+            val tmp = java.io.File(cacheDir, "item-thumb.img.tmp").apply { writeBytes(byteArrayOf(4)) }
+            assertEquals(2, ShelfCache.deleteIncompleteFilesIn(cacheDir))
+            assertTrue(done.exists())
+            assertFalse(part.exists())
+            assertFalse(tmp.exists())
+        } finally {
+            sendDir.deleteRecursively()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test fun send_queue_enforces_item_cap_byte_cap_and_7_day_ttl() {
+        val dir = java.nio.file.Files.createTempDirectory("cw-send-caps").toFile()
+        try {
+            val q = SendQueue(dir)
+            val t0 = 1_700_000_000L
+
+            // 1. 7-day TTL expires stale jobs, deletes their files, and reports them via SendRunner.onExpired.
+            val stale = q.stageText("week old", SendDelivery.QUICK, nowSecs = t0)
+            val fresh = q.stageText("recent", SendDelivery.QUICK, nowSecs = t0 + SendQueue.TTL_SECS - 60L)
+            val expiredNotified = mutableListOf<String>()
+            val runner = SendRunner(q) { null }
+            val outcome = runner.sendJobs(
+                shouldStop = { false },
+                nowSecs = t0 + SendQueue.TTL_SECS + 1L,
+                onExpired = { list -> expiredNotified += list.map { it.id } },
+            )
+            assertEquals(listOf(stale.id), expiredNotified)
+            assertEquals(1, outcome.expired)
+            assertTrue(outcome.retry)
+            assertFalse(q.fileFor(stale).exists())
+            assertEquals(listOf(fresh.id), q.list().map { it.id })
+
+            // 2. 2 GiB byte cap rejects oversized additions before staging.
+            var byteCapHit = false
+            try {
+                q.checkCapacity(SendQueue.MAX_TOTAL_BYTES, nowSecs = t0 + SendQueue.TTL_SECS + 1L)
+            } catch (_: SendQueueLimitException) {
+                byteCapHit = true
+            }
+            assertTrue("Exceeding 2 GiB total must throw SendQueueLimitException", byteCapHit)
+
+            // 3. 100-item cap rejects the 101st item.
+            for (i in 1 until SendQueue.MAX_ITEMS) {
+                q.stageText("item $i", SendDelivery.QUICK, nowSecs = t0 + SendQueue.TTL_SECS + 10L)
+            }
+            assertEquals(SendQueue.MAX_ITEMS, q.list().size)
+            var itemCapHit = false
+            try {
+                q.stageText("item 101", SendDelivery.QUICK, nowSecs = t0 + SendQueue.TTL_SECS + 10L)
+            } catch (_: SendQueueLimitException) {
+                itemCapHit = true
+            }
+            assertTrue("Exceeding 100 items must throw SendQueueLimitException", itemCapHit)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

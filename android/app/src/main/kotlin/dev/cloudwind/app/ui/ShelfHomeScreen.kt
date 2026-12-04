@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cloudwind.app.QuarantinedShelfOp
 import dev.cloudwind.app.UiState
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfSync
@@ -63,6 +64,9 @@ fun ShelfHomeScreen(
     onOpenSettings: () -> Unit,
     onOpenBackup: () -> Unit,
     onSyncNow: () -> Unit,
+    onMoveQuarantined: (QuarantinedShelfOp) -> Unit = {},
+    onQuickSendQuarantined: (QuarantinedShelfOp) -> Unit = {},
+    onDeleteQuarantined: (QuarantinedShelfOp) -> Unit = {},
 ) {
     val col = CwTheme.colors
     val nowMs = if (ui.nowSecs > 0L) ui.nowSecs * 1000L else System.currentTimeMillis()
@@ -130,6 +134,17 @@ fun ShelfHomeScreen(
             nowMs = nowMs,
             onSyncNow = onSyncNow,
         )
+
+        // ---- Quarantined ("Not synced") Banner / List ----
+        if (ui.quarantinedOps.isNotEmpty()) {
+            NotSyncedBannerCard(
+                ops = ui.quarantinedOps,
+                hasCategories = ui.shelfCategories.isNotEmpty(),
+                onMove = onMoveQuarantined,
+                onQuickSend = onQuickSendQuarantined,
+                onDelete = onDeleteQuarantined,
+            )
+        }
 
         // ---- Smart Lists: All Clips / Favorites / From your PC ----
         InsetCard {
@@ -457,3 +472,97 @@ private fun HomeListRow(
         ChevronIcon(col.ink3, Modifier.size(12.dp))
     }
 }
+
+@Composable
+private fun NotSyncedBannerCard(
+    ops: List<QuarantinedShelfOp>,
+    hasCategories: Boolean,
+    onMove: (QuarantinedShelfOp) -> Unit,
+    onQuickSend: (QuarantinedShelfOp) -> Unit,
+    onDelete: (QuarantinedShelfOp) -> Unit,
+) {
+    val col = CwTheme.colors
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(col.amberSolid),
+            )
+            Text(
+                text = "Not synced (${ops.size})",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = col.amber,
+            )
+        }
+        InsetCard {
+            // The header shows the full count; handling a row reveals the next one. Keeps the card short.
+            ops.take(MAX_NOT_SYNCED_ROWS).forEachIndexed { idx, q ->
+                if (idx > 0) Hairline(indent = 16.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = q.title,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = col.ink1,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = q.error?.takeIf { it.isNotBlank() } ?: q.reason.summary,
+                            fontSize = 12.5.sp,
+                            color = col.ink2,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (q.canMoveToCategory && hasCategories) {
+                            TintedBluePill(
+                                text = "Move",
+                                onClick = { onMove(q) },
+                            )
+                        }
+                        if (q.canQuickSend) {
+                            TintedBluePill(
+                                text = "Quick Send",
+                                onClick = { onQuickSend(q) },
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(col.fillSecondary)
+                                .clickable { onDelete(q) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "Delete",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = col.red,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private const val MAX_NOT_SYNCED_ROWS = 5

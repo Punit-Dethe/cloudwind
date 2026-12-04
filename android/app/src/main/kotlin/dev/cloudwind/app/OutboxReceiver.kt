@@ -12,12 +12,10 @@ import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.work.BackoffPolicy
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -34,6 +32,7 @@ import dev.cloudwind.core.WorkerClient
 import dev.cloudwind.core.lanAuthToken
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -70,6 +69,7 @@ class OutboxStore(context: Context) {
 
     fun addReceived(e: ReceivedEntry) = synchronized(LOCK) {
         write(receivedFile, ReceivedEntry.encode(ReceivedEntry.prepend(received(), e)))
+        DataChangeBus.notifyOutboxChanged()
     }
 
     /** Changes whenever the list does; lets the UI skip re-reading it. */
@@ -80,6 +80,15 @@ class OutboxStore(context: Context) {
 
     /** Ids with an in-flight download row. */
     fun partialIds(): List<String> = sp.all.keys.filter { it.startsWith("partial_") }.map { it.removePrefix("partial_") }
+
+    fun clearPartial(id: String) = sp.edit().remove("partial_$id").apply()
+
+    /** Large (>100 MB) outbox files wait for explicit user tap on the Download notification action. */
+    fun isDownloadApproved(id: String): Boolean = sp.getBoolean("approved_$id", false)
+    fun approveDownload(id: String) = sp.edit().putBoolean("approved_$id", true).apply()
+    fun isLargePrompted(id: String): Boolean = sp.getBoolean("prompted_$id", false)
+    fun markLargePrompted(id: String) = sp.edit().putBoolean("prompted_$id", true).apply()
+    fun promptedIds(): List<String> = sp.all.keys.filter { it.startsWith("prompted_") }.map { it.removePrefix("prompted_") }
 
     fun noteFailure(id: String): Int {
         val n = sp.getInt("fail_$id", 0) + 1
@@ -95,16 +104,43 @@ class OutboxStore(context: Context) {
     }
 
     /** Forget in-flight state for an item (done, or gone from the PC). */
-    fun clearWork(id: String) = sp.edit().remove("partial_$id").remove("fail_$id").remove("failnote_$id").apply()
+    fun clearWork(id: String) = sp.edit()
+        .remove("partial_$id")
+        .remove("fail_$id")
+        .remove("failnote_$id")
+        .remove("approved_$id")
+        .remove("prompted_$id")
+        .apply()
 
     /** Port the PC was last reached on (the cloud hint can move it away from the pairing port). */
     var lastPort: Int
         get() = sp.getInt("last_port", 0)
         set(v) = sp.edit().putInt("last_port", v).apply()
 
-    fun clearAll() {
+    /** Deletes incomplete MediaStore `IS_PENDING` rows and clears in-flight per-PC outbox state. */
+    fun clearPendingDownloads(context: Context) {
+        val writer = DownloadsWriter(context.applicationContext)
+        for (id in partialIds()) {
+            partialUri(id)?.let {
+                try { writer.delete(Uri.parse(it)) } catch (_: Exception) {}
+            }
+        }
+        val editor = sp.edit()
+        for (key in sp.all.keys) {
+            if (key.startsWith("partial_") || key.startsWith("fail_") || key.startsWith("failnote_") ||
+                key.startsWith("approved_") || key.startsWith("prompted_")
+            ) {
+                editor.remove(key)
+            }
+        }
+        editor.apply()
+    }
+
+    fun clearAll(context: Context? = null) {
+        if (context != null) clearPendingDownloads(context)
         sp.edit().clear().apply()
         synchronized(LOCK) { deliveredFile.delete(); receivedFile.delete() }
+        DataChangeBus.notifyOutboxChanged()
     }
 
     companion object {
@@ -164,6 +200,10 @@ class DownloadsWriter(context: Context) {
         return out
     }
 
+    /** Read back the downloaded bytes (used to verify SHA-256 across Range resumes before publishing). */
+    fun openRead(uri: Uri): InputStream =
+        resolver.openInputStream(uri) ?: throw IOException("Couldn't read the Downloads file for verification")
+
     /** Make it visible in Downloads. Returns the name MediaStore actually gave it. */
     fun publish(uri: Uri): String? {
         resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
@@ -182,6 +222,7 @@ class DownloadsWriter(context: Context) {
 }
 
 private class NoSpace : IOException("Not enough free space on this phone")
+private class DownloadIntegrityException(message: String) : IOException(message)
 
 /**
  * Pulls what the PC's shelf queued for this phone over the paired LAN link and lands it: files in Downloads,
@@ -212,7 +253,12 @@ class OutboxReceiver(context: Context) {
         /** Asked to stop mid-download; the partial is kept for next time. */
         data object Stopped : Outcome
         /** [received] items were saved this pass. [acknowledged] includes retries for items already saved. */
-        data class Checked(val offered: Int, val received: Int, val acknowledged: Int = received) : Outcome
+        data class Checked(
+            val offered: Int,
+            val received: Int,
+            val acknowledged: Int = received,
+            val deferred: Int = 0,
+        ) : Outcome
     }
 
     fun check(
@@ -275,17 +321,33 @@ class OutboxReceiver(context: Context) {
             store.partialUri(id)?.let { downloads.delete(Uri.parse(it)) }
             store.clearWork(id)
         }
+        for (id in store.promptedIds()) {
+            if (id in listed) continue
+            FromPcNotifications.dismiss(ctx, OutboxActions.notificationId(id))
+            store.clearWork(id)
+        }
     }
 
     private fun process(lan: LanClient, items: List<OutboxItem>, shouldStop: () -> Boolean, onLargeDownload: () -> Unit): Outcome {
         var received = 0
         var acknowledged = 0
+        var deferred = 0
         val shown = mutableListOf<ReceivedEntry>()
         try {
             for (item in items) {
                 if (shouldStop()) throw UploadInterrupted()
                 if (store.isDelivered(item.id)) {
                     if (ack(lan, item.id)) acknowledged++
+                    continue
+                }
+                if (item.kind == Outbox.FILE &&
+                    !DownloadIntegrity.shouldAutoDownloadOutbox(item.size) &&
+                    !store.isDownloadApproved(item.id)
+                ) {
+                    deferred++
+                    if (!store.isLargePrompted(item.id) && FromPcNotifications.showLargeFilePrompt(ctx, item)) {
+                        store.markLargePrompted(item.id)
+                    }
                     continue
                 }
                 val entry = try {
@@ -298,9 +360,16 @@ class OutboxReceiver(context: Context) {
                     throw e
                 } catch (e: LanRevoked) {
                     throw e
+                } catch (e: DownloadIntegrityException) {
+                    store.noteFailure(item.id)
+                    FromPcNotifications.showFailure(ctx, noSpace = false, integrityError = true)
+                    Log.w(TAG, "outbox integrity failed for ${item.id}: ${e.message}")
+                    null
                 } catch (e: Exception) { // IOException, or MediaStore refusing something: try again next time
                     store.noteFailure(item.id)
-                    if (store.shouldAnnounceFailure(item.id)) FromPcNotifications.showFailure(ctx, e is NoSpace)
+                    if (e is NoSpace || store.shouldAnnounceFailure(item.id)) {
+                        FromPcNotifications.showFailure(ctx, noSpace = e is NoSpace)
+                    }
                     if (e is dev.cloudwind.core.LanUnavailable) throw e
                     Log.d(TAG, "outbox item failed: ${e.javaClass.simpleName}")
                     null
@@ -314,7 +383,7 @@ class OutboxReceiver(context: Context) {
             if (shown.isNotEmpty()) FromPcNotifications.updateSummary(ctx)
         }
         if (received > 0) Log.d(TAG, "received $received item(s) from the PC")
-        return Outcome.Checked(items.size, received, acknowledged)
+        return Outcome.Checked(items.size, received, acknowledged, deferred)
     }
 
     private fun ack(lan: LanClient, id: String): Boolean = try {
@@ -354,18 +423,55 @@ class OutboxReceiver(context: Context) {
         } else {
             ensureSpace(item.size - have)
         }
-        if (item.size > 0 && have > item.size) have = 0L // stale partial: start over
+        if (item.size > 0 && have > item.size) {
+            // Stale oversized partial: delete and start clean.
+            downloads.delete(uri)
+            store.clearPartial(item.id)
+            ensureSpace(item.size)
+            uri = downloads.createPending(name, mime)
+            store.setPartialUri(item.id, uri.toString())
+            have = 0L
+        }
+        var headerSha: String? = null
         val complete = item.size > 0 && have == item.size
         if (!complete) {
             if (item.size - have > LARGE_BYTES) onLargeDownload()
             var r = fetch(lan, item.id, uri, have, shouldStop)
-            if (r == OutboxFetch.RangeRejected) r = fetch(lan, item.id, uri, 0, shouldStop)
+            if (r == OutboxFetch.RangeRejected) {
+                ensureSpace(item.size)
+                r = fetch(lan, item.id, uri, 0, shouldStop)
+            }
             when (r) {
                 OutboxFetch.Gone -> {
                     downloads.delete(uri); store.clearWork(item.id); return null
                 }
-                OutboxFetch.RangeRejected -> throw IOException("PC refused to resume")
-                is OutboxFetch.Done -> if (item.size > 0 && r.total != item.size) throw IOException("size mismatch")
+                OutboxFetch.RangeRejected -> {
+                    downloads.delete(uri); store.clearPartial(item.id)
+                    throw IOException("PC refused to resume")
+                }
+                is OutboxFetch.Done -> {
+                    headerSha = r.sha256
+                    if (item.size > 0 && r.total != item.size) {
+                        downloads.delete(uri); store.clearPartial(item.id)
+                        throw DownloadIntegrityException("size mismatch (${r.total} != ${item.size})")
+                    }
+                }
+            }
+        }
+        // Verify final file length and SHA-256 (across Range resumes too) before publishing to Downloads.
+        val actualLen = downloads.length(uri) ?: -1L
+        if (item.size > 0 && actualLen != item.size) {
+            downloads.delete(uri); store.clearPartial(item.id)
+            throw DownloadIntegrityException("disk size mismatch ($actualLen != ${item.size})")
+        }
+        val expectedSha = Outbox.normalizeSha256(item.sha256) ?: Outbox.normalizeSha256(headerSha)
+        if (expectedSha != null) {
+            val check = downloads.openRead(uri).buffered().use {
+                DownloadIntegrity.verifyStream(it, item.size, expectedSha)
+            }
+            if (check !is DownloadIntegrity.VerifyResult.Ok) {
+                downloads.delete(uri); store.clearPartial(item.id)
+                throw DownloadIntegrityException("SHA-256 mismatch")
             }
         }
         val shownName = downloads.publish(uri) ?: name
@@ -383,13 +489,13 @@ class OutboxReceiver(context: Context) {
         lan.fetchOutbox(id, offset, { append -> downloads.open(uri, append, offset) }, shouldStop)
 
     private fun ensureSpace(needed: Long) {
-        if (needed > 0 && downloads.freeBytes() < needed + RESERVE_BYTES) throw NoSpace()
+        if (!DownloadIntegrity.hasEnoughSpace(downloads.freeBytes(), needed, RESERVE_BYTES)) throw NoSpace()
     }
 
     companion object {
         private const val TAG = "CloudwindOutbox"
         private const val LARGE_BYTES = 16L shl 20
-        private const val RESERVE_BYTES = 64L shl 20
+        private const val RESERVE_BYTES = DownloadIntegrity.FREE_SPACE_RESERVE_BYTES
         private val lock = ReentrantLock()
 
         /** Forget the remembered PC link (after unpairing). */
@@ -406,24 +512,25 @@ object OutboxScheduler {
     private const val PERIODIC = "cloudwind-outbox-periodic"
     private const val NOW = "cloudwind-outbox-now"
 
-    // No network constraint: like backups, the LAN may have no internet. The worker checks Wi-Fi itself.
-    private fun constraints() = Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build()
+    // Requires Wi-Fi or Ethernet (no INTERNET capability required), so work queued off-Wi-Fi runs
+    // promptly when the phone arrives on home Wi-Fi instead of finishing immediately with nothing done.
+    private fun constraints() = Device.localNetworkConstraints()
 
     fun schedule(context: Context) {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            PERIODIC, ExistingPeriodicWorkPolicy.KEEP,
+            PERIODIC, ExistingPeriodicWorkPolicy.UPDATE,
             PeriodicWorkRequestBuilder<OutboxWorker>(15, TimeUnit.MINUTES).setConstraints(constraints()).build(),
         )
     }
 
-    /** Check right away (the PC was just reachable, or the app went to background mid-download). */
+    /** Check as soon as Wi-Fi/Ethernet is available (e.g. after sharing into a category or backgrounding mid-download). */
     fun checkSoon(context: Context) {
         WorkManager.getInstance(context).enqueueUniqueWork(
-            NOW, ExistingWorkPolicy.KEEP,
+            NOW, ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<OutboxWorker>()
                 .setConstraints(constraints())
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build(),
         )
     }
@@ -440,33 +547,50 @@ class OutboxWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val ctx = applicationContext
+        if (!SecureStore(ctx).hasPairing()) return@withContext Result.success()
+        if (!Device.onLocalNetwork(ctx)) return@withContext Result.retry()
+
         val budget = FgBudget(ctx)
         var fgStart = 0L
-        val outcome = try {
-            OutboxReceiver(ctx).check(
-                waitSecs = 0,
+        val receiver = OutboxReceiver(ctx)
+        val drain = try {
+            OutboxDrainLoop.drain(
+                maxItems = OutboxDrainLoop.MAX_ITEMS_PER_RUN,
+                pageLimit = Outbox.MAX_LISTED,
                 shouldStop = { isStopped },
-                onLargeDownload = {
-                    // Big files get a foreground run like backups do, while the daily allowance lasts.
-                    if (fgStart == 0L && budget.remainingMs() > 20 * 60_000L) {
-                        try {
-                            setForegroundAsync(Notifications.foreground(ctx, "Receiving from your PC…", 0, 0, id = Notifications.RECEIVE_FG_ID)).get()
-                            fgStart = System.currentTimeMillis()
-                        } catch (_: Exception) { /* not allowed right now: carry on in the background */ }
-                    }
-                },
-            )
+            ) {
+                receiver.check(
+                    waitSecs = 0,
+                    shouldStop = { isStopped },
+                    onLargeDownload = {
+                        // Big files get a foreground run like backups do, while the daily allowance lasts.
+                        if (fgStart == 0L && budget.remainingMs() > 20 * 60_000L) {
+                            try {
+                                setForegroundAsync(Notifications.foreground(ctx, "Receiving from your PC…", 0, 0, id = Notifications.RECEIVE_FG_ID)).get()
+                                fgStart = System.currentTimeMillis()
+                            } catch (_: Exception) { /* not allowed right now: carry on in the background */ }
+                        }
+                    },
+                )
+            }
         } finally {
             if (fgStart != 0L) budget.record(fgStart, System.currentTimeMillis())
         }
+        val outcome = drain.lastOutcome
         if (outcome == OutboxReceiver.Outcome.Revoked || outcome == OutboxReceiver.Outcome.Unpaired) {
             return@withContext Result.success()
         }
         // Piggyback a single cheap shelf sync + pending-op replay on Wi-Fi (no thumbnails or files).
+        var shelfOutcome: ShelfSyncManager.Outcome? = null
         if (!isStopped && Device.onLocalNetwork(ctx)) {
-            ShelfSyncManager(ctx).syncOnce(waitSecs = 0, shouldStop = { isStopped })
+            shelfOutcome = ShelfSyncManager(ctx).syncOnce(waitSecs = 0, shouldStop = { isStopped })
+            if (shelfOutcome == ShelfSyncManager.Outcome.Revoked) return@withContext Result.success()
         }
-        // Stopped mid-file: try again soon; the partial download resumes where it left off.
-        if (outcome == OutboxReceiver.Outcome.Stopped) Result.retry() else Result.success()
+        // The PC answered but replay stopped on a transient error: retry with WorkManager backoff. When the PC
+        // isn't on this Wi-Fi at all, don't: the periodic check covers it without back-off wakeups on a
+        // network where the PC will never appear.
+        val pendingShelfRetry = shelfOutcome is ShelfSyncManager.Outcome.Synced && shelfOutcome.pendingRemaining > 0
+        // Stopped mid-file, or pending shelf edits the PC couldn't take yet: retry with exponential backoff.
+        if (outcome == OutboxReceiver.Outcome.Stopped || pendingShelfRetry) Result.retry() else Result.success()
     }
 }

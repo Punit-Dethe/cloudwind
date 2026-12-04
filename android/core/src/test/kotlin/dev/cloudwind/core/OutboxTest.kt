@@ -70,6 +70,17 @@ class OutboxParsingTest {
         assertEquals(25, Outbox.clampWait(60))
         assertEquals(10, Outbox.clampWait(10))
     }
+
+    @Test
+    fun parses_valid_sha256_and_content_range_total() {
+        val validSha = "A".repeat(64)
+        val body = """{"v":1,"items":[{"id":"$a","kind":"file","name":"a.bin","size":10,"sha256":"$validSha"}]}"""
+        assertEquals(validSha.lowercase(), Outbox.parse(body).single().sha256)
+        assertEquals(validSha.lowercase(), Outbox.normalizeSha256("\"$validSha\""))
+        assertNull(Outbox.normalizeSha256("not-a-sha"))
+        assertEquals(10000L, Outbox.contentRangeTotal("bytes 4096-9999/10000"))
+        assertNull(Outbox.contentRangeTotal("bytes 10-19/*"))
+    }
 }
 
 /**
