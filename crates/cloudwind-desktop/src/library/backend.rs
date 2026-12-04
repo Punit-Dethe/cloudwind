@@ -184,6 +184,7 @@ pub struct Detail {
     pub truncated: bool,
     pub path: Option<String>,
     pub file_exists: bool,
+    pub file_provenance: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]

@@ -753,6 +753,17 @@ impl SqliteStore {
         Some(canon)
     }
 
+    /// Classify shelf-local stored paths and in-place references, including missing files.
+    pub fn file_provenance(&self, path: &Path) -> crate::model::FileProvenance {
+        use crate::model::FileProvenance;
+        if self.owned_file(path).is_some() || (!path.exists() && path.starts_with(&self.shelf_dir))
+        {
+            FileProvenance::Owned
+        } else {
+            FileProvenance::Referenced
+        }
+    }
+
     /// Remove the owned files of items that were just deleted (rows already gone), unless a
     /// remaining item still references the same path. Errors are ignored (best effort; a file
     /// open in a viewer on Windows stays behind).

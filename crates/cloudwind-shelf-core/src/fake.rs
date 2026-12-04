@@ -435,8 +435,9 @@ impl ShelfApi for FakeShelfApi {
         self.record(FakeCall::Reveal(id.clone()));
     }
 
-    fn copy_to_clipboard(&self, id: &ItemId) {
+    fn copy_to_clipboard(&self, id: &ItemId) -> Result<()> {
         self.record(FakeCall::CopyToClipboard(id.clone()));
+        Ok(())
     }
 }
 
@@ -1153,7 +1154,7 @@ mod tests {
         ));
         api.open(&items[0]);
         api.reveal(&items[0]);
-        api.copy_to_clipboard(&items[1]);
+        api.copy_to_clipboard(&items[1]).unwrap();
         assert_eq!(
             api.calls(),
             vec![

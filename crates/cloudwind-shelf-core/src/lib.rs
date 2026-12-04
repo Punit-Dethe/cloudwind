@@ -50,7 +50,8 @@ pub use error::{Result, ShelfError};
 pub use kind::{detect_kind, kind_for_file, normalize_hex};
 pub use library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter};
 pub use model::{
-    Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload, SourceApp,
+    Category, CategoryId, FileProvenance, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin,
+    Payload, SourceApp,
 };
 pub use retention::{
     clipboard_survivors, is_exempt, items_to_expire, quick_send_expires_at, RetentionPolicy,
