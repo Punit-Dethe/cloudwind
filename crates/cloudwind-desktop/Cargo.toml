@@ -1,0 +1,29 @@
+[package]
+name = "cloudwind-desktop"
+description = "Cloudwind desktop app (Slint): library, send, devices, settings. Runs only while open."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Slint is used under its Royalty-Free license (AboutSlint / badge). See docs/SHELF_PLAN.md 3.
+# This is a separate executable from the always-running agent: it starts when the user opens it,
+# talks to the agent over the local dashboard API (127.0.0.1), and exits completely when closed.
+
+[[bin]]
+name = "cloudwind-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "renderer-software",
+] }
+
+[build-dependencies]
+slint-build = { version = "1.19.1", default-features = false, features = ["compat-1-18"] }

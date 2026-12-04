@@ -1,0 +1,54 @@
+// Cloudwind desktop app shell. Pages live in ui/pages/*.slint; each page is owned by one work package.
+import { Theme } from "../../cloudwind-shelf-ui/ui/theme.slint";
+import { LibraryPage } from "pages/library.slint";
+import { SendPage } from "pages/send.slint";
+import { DevicesPage } from "pages/devices.slint";
+import { SettingsPage } from "pages/settings.slint";
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    height: 32px;
+    border-radius: 8px;
+    background: active ? Theme.chip-active-bg : ta.has-hover ? Theme.chip-hover : transparent;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Text {
+        x: 12px;
+        text: root.label;
+        color: root.active ? Theme.ink : Theme.ink-2;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Cloudwind";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 720px;
+    min-height: 480px;
+    background: #000000;
+
+    // "library" | "send" | "devices" | "settings"
+    in-out property <string> page: "library";
+
+    HorizontalLayout {
+        sidebar := VerticalLayout {
+            width: 200px;
+            padding: 12px;
+            spacing: 4px;
+            alignment: start;
+            NavItem { label: "Library"; active: root.page == "library"; clicked => { root.page = "library"; } }
+            NavItem { label: "Send"; active: root.page == "send"; clicked => { root.page = "send"; } }
+            NavItem { label: "Devices"; active: root.page == "devices"; clicked => { root.page = "devices"; } }
+            NavItem { label: "Settings"; active: root.page == "settings"; clicked => { root.page = "settings"; } }
+        }
+        Rectangle {
+            if root.page == "library": LibraryPage { }
+            if root.page == "send": SendPage { }
+            if root.page == "devices": DevicesPage { }
+            if root.page == "settings": SettingsPage { }
+        }
+    }
+}
