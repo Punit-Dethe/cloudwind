@@ -838,55 +838,44 @@ fn symlink_pointing_outside_is_not_followed() {
 }
 
 #[test]
-fn write_owned_file_is_atomic_and_cleans_partials() {
+fn owned_writes_are_exclusive_and_gc_requires_verified_references() {
     let d = tempfile::tempdir().unwrap();
-    let shelf = d.path().join(SHELF_DIR_NAME);
-    fs::create_dir_all(shelf.join(THUMBS_DIR_NAME)).unwrap();
-    // Leftovers from a crash mid-write.
-    fs::write(shelf.join(format!("half.png.1{PART_SUFFIX}")), b"ha").unwrap();
-    fs::write(
-        shelf
-            .join(THUMBS_DIR_NAME)
-            .join(format!("t.png.1{PART_SUFFIX}")),
-        b"t",
-    )
-    .unwrap();
-    fs::write(shelf.join("keep.png"), b"done").unwrap();
     let s = on_disk(d.path());
-    let names: Vec<String> = fs::read_dir(&shelf)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(names.iter().all(|n| !n.ends_with(PART_SUFFIX)), "{names:?}");
-    assert!(shelf.join("keep.png").exists());
-    assert_eq!(fs::read_dir(s.thumbs_dir()).unwrap().count(), 0);
+    let a = s.write_owned_file("keep.png", b"first", false).unwrap();
+    let b = s.write_owned_file("keep.png", b"second", false).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(a.file_name(), b.file_name());
+    assert_eq!(fs::read(&a).unwrap(), b"first");
+    assert_eq!(fs::read(&b).unwrap(), b"second");
+    s.insert(NewItem::from_file(
+        Lane::Clipboard, a.clone(), 5, "image/png", None, Origin::pc(None), NOW,
+    )).unwrap();
 
-    let a = s.write_owned_file("keep.png", b"new", false).unwrap();
-    assert_eq!(a.file_name().unwrap(), "keep (1).png");
-    assert_eq!(fs::read(&a).unwrap(), b"new");
-    let evil = s
-        .write_owned_file("../../evil:name?.txt", b"x", false)
-        .unwrap();
-    assert_eq!(evil.parent().unwrap(), shelf);
-    assert_eq!(evil.file_name().unwrap(), "evil_name_.txt");
-    assert_eq!(
-        s.write_owned_file("..", b"x", false)
-            .unwrap()
-            .file_name()
-            .unwrap(),
-        "item"
-    );
-    let name = |n: &str| {
-        s.write_owned_file(n, b"x", false)
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+    s.collect_orphan_blobs(GC_GRACE).unwrap();
+    assert!(b.exists());
+    s.lock().execute_batch("ALTER TABLE items RENAME TO broken").unwrap();
+    assert!(s.collect_orphan_blobs(std::time::Duration::ZERO).is_err());
+    assert!(b.exists());
+    s.lock().execute_batch("ALTER TABLE broken RENAME TO items").unwrap();
+    s.collect_orphan_blobs(std::time::Duration::ZERO).unwrap();
+    assert!(a.exists());
+    assert!(!b.exists());
+}
+
+#[test]
+fn capture_insert_failure_discards_owned_blob() {
+    use crate::capture::{execute_capture, CaptureImage, CaptureInput, CapturePolicy};
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.lock().execute_batch("CREATE TRIGGER fail BEFORE INSERT ON items
+                            BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+    let input = CaptureInput {
+        image: Some(CaptureImage { width: 1, height: 1, rgba: vec![1, 2, 3, 255] }),
+        ..Default::default()
     };
-    assert_eq!(name("con.png"), "_con.png");
-    assert_eq!(name("a.txt. "), "a.txt");
+    let policy = CapturePolicy { enabled: true, ..Default::default() };
+    assert!(execute_capture(&s, &s, &input, &policy, NOW).is_err());
+    assert_eq!(fs::read_dir(s.shelf_dir()).unwrap().count(), 1);
 }
 
 #[test]

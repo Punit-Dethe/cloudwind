@@ -567,6 +567,10 @@ fn mime_for_file_name(name: &str) -> &'static str {
 /// `Fn(&str, &[u8]) -> Result<PathBuf>` in tests.
 pub trait OwnedFileWriter {
     fn write_owned_file(&self, file_name: &str, data: &[u8]) -> Result<PathBuf>;
+
+    fn discard_written_file(&self, path: &Path) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -574,6 +578,10 @@ impl OwnedFileWriter for crate::sqlite::SqliteStore {
     fn write_owned_file(&self, file_name: &str, data: &[u8]) -> Result<PathBuf> {
         crate::sqlite::SqliteStore::write_owned_file(self, file_name, data, false)
     }
+    fn discard_written_file(&self, path: &Path) {
+        self.discard_blob(path);
+    }
+
 }
 
 impl<F> OwnedFileWriter for F
@@ -672,11 +680,12 @@ where
                     origin,
                     created_at,
                 );
-                let stored = store.insert(new_item)?;
-                let inserted = stored_matches_written_path(&stored, &path);
+                let result = store.insert(new_item);
+                let inserted = result.as_ref().is_ok_and(|item| stored_matches_written_path(item, &path));
                 if !inserted {
-                    let _ = fs::remove_file(&path);
+                    writer.discard_written_file(&path);
                 }
+                let stored = result?;
                 results.push(CaptureItemResult {
                     item: stored,
                     inserted,
@@ -724,11 +733,12 @@ where
                             origin,
                             created_at,
                         );
-                        let stored = store.insert(new_item)?;
-                        let inserted = stored_matches_written_path(&stored, &path);
+                        let result = store.insert(new_item);
+                        let inserted = result.as_ref().is_ok_and(|item| stored_matches_written_path(item, &path));
                         if !inserted {
-                            let _ = fs::remove_file(&path);
+                            writer.discard_written_file(&path);
                         }
+                        let stored = result?;
                         results.push(CaptureItemResult {
                             item: stored,
                             inserted,

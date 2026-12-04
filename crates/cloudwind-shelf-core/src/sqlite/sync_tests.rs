@@ -466,10 +466,10 @@ fn streamed_owned_files_check_their_length() {
     let names: Vec<_> = fs::read_dir(s.shelf_dir())
         .unwrap()
         .flatten()
-        .filter(|e| e.file_type().unwrap().is_file())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| e.path())
+        .filter(|p| *p != s.thumbs_dir())
         .collect();
-    assert_eq!(names, ["photo.jpg"], "failed writes leave nothing behind");
+    assert_eq!(names, [path.parent().unwrap()], "failed writes leave nothing behind");
 }
 
 #[test]

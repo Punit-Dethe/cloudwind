@@ -71,6 +71,10 @@ pub const THUMBS_DIR_NAME: &str = "thumbs";
 /// Suffix of in-progress files written by [`SqliteStore::write_owned_file`].
 pub const PART_SUFFIX: &str = ".part";
 
+const BLOB_PREFIX: &str = ".cloudwind-blob-";
+const GC_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+const GC_BATCH: usize = 64;
+
 const SEARCH_SEP: char = '\u{1f}';
 const FTS_MIN_CHARS: usize = 3;
 
@@ -94,6 +98,7 @@ pub struct SqliteStore {
     /// Canonical database path (never deleted, even if it sits in the shelf folder).
     db_canon: Option<PathBuf>,
     fts: bool,
+    gc_scan: Mutex<Option<(fs::ReadDir, fs::ReadDir)>>,
 }
 
 trait DbResult<T> {
@@ -329,15 +334,19 @@ impl SqliteStore {
         conn.pragma_update(None, "synchronous", "NORMAL").db()?;
         let fts = schema::migrate(&mut conn)?;
         sync::ensure_triggers(&mut conn).db()?;
-        remove_partials(shelf_dir);
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             subscribers: Mutex::new(Vec::new()),
             shelf_dir: shelf_dir.to_path_buf(),
             shelf_dir_canon,
             db_canon,
             fts,
-        })
+            gc_scan: Mutex::new(None),
+        };
+        if let Err(err) = store.collect_orphan_blobs(GC_GRACE) {
+            eprintln!("warning: shelf blob cleanup deferred: {err}");
+        }
+        Ok(store)
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -403,45 +412,82 @@ impl SqliteStore {
         self.len() == 0
     }
 
-    /// Crash-safe write of a new file into the shelf folder (or `thumbs/` when `thumb` is true):
-    /// writes `<name>.part`, flushes it to disk, then renames it to a free name based on
-    /// `file_name` (`a.png`, `a (1).png`, ...). Insert the item **after** this returns.
+    /// Publish a file under an exclusive, unique directory, preserving its basename.
     pub fn write_owned_file(&self, file_name: &str, data: &[u8], thumb: bool) -> Result<PathBuf> {
-        let dir = if thumb {
-            self.thumbs_dir()
-        } else {
-            self.shelf_dir.clone()
-        };
-        fs::create_dir_all(&dir)?;
-        let clean = clean_file_name(file_name);
-        let (stem, ext) = match clean.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-            _ => (clean.clone(), String::new()),
-        };
-        let part = dir.join(format!("{clean}.{}{PART_SUFFIX}", crate::now_secs()));
-        {
-            let mut f = fs::File::create(&part)?;
-            f.write_all(data)?;
-            f.sync_all()?;
+        let dir = if thumb { self.thumbs_dir() } else { self.shelf_dir.clone() };
+        self.publish_blob(&dir, file_name, |file| {
+            file.write_all(data)?;
+            Ok(())
+        }).map(|(path, ())| path)
+    }
+
+    fn publish_blob<T>(
+        &self,
+        root: &Path,
+        file_name: &str,
+        write: impl FnOnce(&mut fs::File) -> Result<T>,
+    ) -> Result<(PathBuf, T)> {
+        let dir = tempfile::Builder::new().prefix(BLOB_PREFIX).tempdir_in(root)?;
+        let mut staging = tempfile::Builder::new().suffix(PART_SUFFIX).tempfile_in(dir.path())?;
+        let value = write(staging.as_file_mut())?;
+        staging.as_file().sync_all()?;
+        let path = dir.path().join(clean_file_name(file_name));
+        staging.persist_noclobber(&path).map_err(|err| err.error)?;
+        dir.keep();
+        Ok((path, value))
+    }
+
+    /// Discard a candidate from a failed or deduplicated publication.
+    pub fn discard_blob(&self, path: &Path) {
+        remove_blob(path);
+    }
+
+    /// Scan a bounded number of entries per call. Retain the cursor so large stores
+    /// progress across idle ticks without collecting a directory listing in memory.
+    fn collect_orphan_blobs(&self, grace: std::time::Duration) -> Result<()> {
+        let mut scan = self.gc_scan.lock().unwrap_or_else(|err| err.into_inner());
+        if scan.is_none() {
+            *scan = Some((fs::read_dir(&self.shelf_dir)?, fs::read_dir(self.thumbs_dir())?));
         }
-        for n in 0u32.. {
-            let candidate = if n == 0 {
-                dir.join(&clean)
-            } else {
-                dir.join(format!("{stem} ({n}){ext}"))
+        let (payloads, previews) = scan.as_mut().expect("scan initialized");
+        let conn = self.lock();
+        // Resolve references before touching disk. The unique directory identity remains
+        // the same when a row uses a relative path.
+        let mut candidates = std::collections::HashMap::new();
+        for _ in 0..GC_BATCH {
+            let Some(entry) = payloads.next().or_else(|| previews.next()) else {
+                *scan = None;
+                break;
             };
-            if candidate.exists() {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with(BLOB_PREFIX)
+                || !entry.file_type()?.is_dir()
+                || !entry.metadata()?.modified()?.elapsed().is_ok_and(|age| age >= grace)
+            {
                 continue;
             }
-            return match fs::rename(&part, &candidate) {
-                Ok(()) => Ok(candidate),
-                Err(e) => {
-                    let _ = fs::remove_file(&part);
-                    Err(e.into())
-                }
-            };
+            candidates.insert(entry.file_name().to_string_lossy().to_ascii_lowercase(), entry.path());
         }
-        unreachable!("u32 range exhausted")
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // One query for the entire candidate batch, and no deletion after a failed read.
+        let mut stmt = conn.prepare("SELECT file_path, thumb, link_image FROM items
+                                      WHERE file_path IS NOT NULL OR thumb IS NOT NULL OR link_image IS NOT NULL").db()?;
+        let mut rows = stmt.query([]).db()?;
+        while let Some(row) = rows.next().db()? {
+            for idx in 0..3 {
+                if let Some(path) = row.get::<_, Option<String>>(idx).db()? {
+                    if let Some(dir) = Path::new(&path).parent().and_then(Path::file_name) {
+                        candidates.remove(&dir.to_string_lossy().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        for path in candidates.into_values() {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(())
     }
 
     /// Read a `meta` value (integrators may keep small markers here, e.g. one-time imports).
@@ -783,7 +829,7 @@ impl SqliteStore {
                     continue;
                 }
                 if let Some(canon) = self.owned_file(p) {
-                    let _ = fs::remove_file(canon);
+                    remove_blob(&canon);
                 }
             }
         }
@@ -1004,16 +1050,12 @@ fn clean_file_name(name: &str) -> String {
     }
 }
 
-/// Remove `*.part` files left by a crash in [`SqliteStore::write_owned_file`].
-fn remove_partials(shelf_dir: &Path) {
-    for dir in [shelf_dir.to_path_buf(), shelf_dir.join(THUMBS_DIR_NAME)] {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let is_part = e.file_name().to_string_lossy().ends_with(PART_SUFFIX);
-            if is_part && e.file_type().is_ok_and(|t| t.is_file()) {
-                let _ = fs::remove_file(e.path());
-            }
-        }
+fn remove_blob(path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Some(dir) = path.parent().filter(|dir| {
+        dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(BLOB_PREFIX))
+    }) {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -1143,7 +1185,18 @@ impl ItemStore for SqliteStore {
     }
 
     fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize {
-        self.try_sweep(now, policy).unwrap_or(0)
+        match self.try_sweep(now, policy) {
+            Ok(removed) => {
+                if let Err(err) = self.collect_orphan_blobs(GC_GRACE) {
+                    eprintln!("warning: shelf blob cleanup deferred: {err}");
+                }
+                removed
+            }
+            Err(err) => {
+                eprintln!("warning: shelf retention deferred: {err}");
+                0
+            }
+        }
     }
 
     fn subscribe(&self) -> Receiver<ShelfEvent> {

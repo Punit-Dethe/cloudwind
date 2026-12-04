@@ -21,7 +21,6 @@
 //!   a cursor that was already handed out.
 
 use std::{
-    fs,
     io::{Read, Write},
     path::PathBuf,
 };
@@ -30,7 +29,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
 use super::{
-    clean_file_name, row_to_item_at, DbResult, SqliteStore, COLS, PART_SUFFIX,
+    row_to_item_at, DbResult, SqliteStore, COLS,
 };
 use crate::{
     error::{Result, ShelfError},
@@ -629,15 +628,7 @@ impl SqliteStore {
         reader: &mut dyn Read,
         expected_len: u64,
     ) -> Result<(PathBuf, String)> {
-        let dir = self.shelf_dir.clone();
-        fs::create_dir_all(&dir)?;
-        let clean = clean_file_name(file_name);
-        let part = dir.join(format!(
-            "{clean}.{}{PART_SUFFIX}",
-            random_hex(&self.lock(), 4).db()?
-        ));
-        let result = (|| -> Result<String> {
-            let mut f = fs::File::create(&part)?;
+        self.publish_blob(&self.shelf_dir, file_name, |f| {
             let mut hasher = Sha256::new();
             let mut limited = reader.take(expected_len.saturating_add(1));
             let mut buf = vec![0u8; 64 * 1024];
@@ -659,38 +650,8 @@ impl SqliteStore {
                     "body length {total} does not match Content-Length {expected_len}"
                 )));
             }
-            f.sync_all()?;
             Ok(to_hex(&hasher.finalize()))
-        })();
-        let sha = match result {
-            Ok(sha) => sha,
-            Err(e) => {
-                let _ = fs::remove_file(&part);
-                return Err(e);
-            }
-        };
-        let (stem, ext) = match clean.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-            _ => (clean.clone(), String::new()),
-        };
-        for n in 0u32.. {
-            let candidate = if n == 0 {
-                dir.join(&clean)
-            } else {
-                dir.join(format!("{stem} ({n}){ext}"))
-            };
-            if candidate.exists() {
-                continue;
-            }
-            return match fs::rename(&part, &candidate) {
-                Ok(()) => Ok((candidate, sha)),
-                Err(e) => {
-                    let _ = fs::remove_file(&part);
-                    Err(e.into())
-                }
-            };
-        }
-        unreachable!("u32 range exhausted")
+        })
     }
 }
 
