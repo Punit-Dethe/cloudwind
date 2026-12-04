@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::Result;
-use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, Lane, ItemStore, ShelfApi, ShelfEvent};
+use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, ItemStore, Lane, ShelfApi, ShelfEvent};
 
 use crate::{
     drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge,
@@ -164,6 +164,7 @@ impl ShelfRuntime {
         let store = Arc::new(SqliteStore::open_in_state_dir(state_dir)?);
         let bridge = Arc::new(ShelfBridge::new(store, runtime.quick_send_ttl_secs()));
         bridge.import_drops_json(state_dir)?;
+        bridge.recover_protected_drops(&drops, &runtime.receive_dir())?;
         bridge.reconcile(&drops)?;
         bridge.set_quick_ttl(runtime.quick_send_ttl_secs())?;
 
@@ -234,11 +235,20 @@ impl ShelfRuntime {
                     }
                     let now = Instant::now();
                     let policy = worker_api.settings().retention;
-                    if now >= idle_sweep || policy != retention || burst_start.is_some_and(|start| {
-                        now >= quiet_until || now.duration_since(start) >= RETENTION_MAX_DELAY
-                    }) {
+                    let idle_due = now >= idle_sweep;
+                    if idle_due
+                        || policy != retention
+                        || burst_start.is_some_and(|start| {
+                            now >= quiet_until || now.duration_since(start) >= RETENTION_MAX_DELAY
+                        })
+                    {
                         store.sweep(cloudwind_shelf_core::now_secs(), &policy);
-                        idle_sweep = Instant::now() + RETENTION_INTERVAL;
+                        if idle_due {
+                            if let Err(err) = store.maintain_idle(policy.preview_max_bytes) {
+                                eprintln!("warning: shelf idle maintenance deferred: {err}");
+                            }
+                            idle_sweep = Instant::now() + RETENTION_INTERVAL;
+                        }
                         retention = policy;
                         burst_start = None;
                     }

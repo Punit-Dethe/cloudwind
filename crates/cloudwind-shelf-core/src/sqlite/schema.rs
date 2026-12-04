@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 /// The schema version this build writes. Databases with a higher version are refused (a newer
 /// Cloudwind created them), lower versions are migrated step by step.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// `meta` key: `"1"` when the FTS5 index exists, `"0"` when this SQLite lacks FTS5 (search then
 /// uses the `instr()` fallback).
@@ -98,6 +98,23 @@ CREATE INDEX items_thumb_path ON items(thumb) WHERE thumb IS NOT NULL;
 CREATE INDEX items_link_image_path ON items(link_image) WHERE link_image IS NOT NULL;
 ";
 
+const V5: &str = "
+ALTER TABLE items ADD COLUMN payload_bytes INTEGER GENERATED ALWAYS AS (
+    CASE WHEN ptype = 'file' THEN
+        CASE WHEN file_size < 0 THEN 9223372036854775807 ELSE coalesce(file_size, 0) END
+    ELSE coalesce(length(CAST(text AS BLOB)), 0) END
+) VIRTUAL;
+CREATE INDEX items_history_bytes ON items(created_at DESC, id DESC, payload_bytes)
+    WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL;
+ALTER TABLE items ADD COLUMN thumb_bytes INTEGER;
+ALTER TABLE items ADD COLUMN link_image_bytes INTEGER;
+CREATE INDEX items_preview_budget ON items(created_at, id, thumb_bytes, link_image_bytes)
+    WHERE thumb IS NOT NULL OR link_image IS NOT NULL;
+CREATE INDEX items_preview_pending ON items(seq)
+    WHERE (thumb IS NOT NULL AND thumb_bytes IS NULL)
+       OR (link_image IS NOT NULL AND link_image_bytes IS NULL);
+";
+
 pub(crate) fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
     conn.pragma_query_value(None, "user_version", |r| r.get(0))
 }
@@ -143,6 +160,7 @@ fn apply(step: i32, tx: &Transaction<'_>) -> anyhow::Result<()> {
         // v3: shared-category sync (rev counter, tombstones, triggers); see `super::sync`.
         3 => super::sync::migrate_v3(tx)?,
         4 => tx.execute_batch(V4)?,
+        5 => tx.execute_batch(V5)?,
         _ => anyhow::bail!("unknown shelf schema step {step}"),
     }
     Ok(())

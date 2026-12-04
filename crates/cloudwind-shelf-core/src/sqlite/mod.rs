@@ -29,6 +29,7 @@
 //! empty value if the database fails; mutations return `ShelfError::Other`.
 
 mod library;
+mod maintenance;
 mod schema;
 mod sync;
 #[cfg(test)]
@@ -331,7 +332,12 @@ impl SqliteStore {
         // WAL with synchronous=NORMAL: a commit no longer fsyncs a rollback journal and the database
         // several times (about 4 ms per received file on Windows, docs/LAN_SPEED.md). Still crash-safe;
         // a power cut can lose only the last commits. In-memory databases answer "memory" and stay so.
-        let _ = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
+        if schema::user_version(&conn).db()? == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .db()?;
+        }
+        let _ =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
         conn.pragma_update(None, "synchronous", "NORMAL").db()?;
         let fts = schema::migrate(&mut conn)?;
         sync::ensure_triggers(&mut conn).db()?;
@@ -587,7 +593,8 @@ impl SqliteStore {
                     file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
                     created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
                     link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
-                    dedupe_key=?23, search_body=?24, is_code=?25
+                    dedupe_key=?23, search_body=?24, is_code=?25,
+                    thumb_bytes=?26, link_image_bytes=?27
                  WHERE id=?1",
                 params![
                     item.id.0,
@@ -615,6 +622,8 @@ impl SqliteStore {
                     dedupe_key(&item.payload),
                     search_body(item),
                     library::payload_is_code(&item.payload),
+                    self.preview_size(item.thumb.as_deref()),
+                    self.preview_size(link.and_then(|m| m.image.as_deref())),
                 ],
             )
             .db()?;
@@ -713,7 +722,7 @@ impl SqliteStore {
         let body = search_body(&item);
         tx.execute(
             "UPDATE items SET link_present=?2, link_title=?3, link_image=?4,
-                link_fetched_at=?5, search_body=?6
+                link_fetched_at=?5, search_body=?6, link_image_bytes=?7
              WHERE id=?1",
             params![
                 id.0,
@@ -722,6 +731,7 @@ impl SqliteStore {
                 link_image,
                 link.map(|m| to_db(m.fetched_at)),
                 body,
+                self.preview_size(link.and_then(|m| m.image.as_deref())),
             ],
         )
         .db()?;
@@ -912,6 +922,13 @@ impl SqliteStore {
             let n = self.sweep_batch(now, policy)?;
             total += n;
             if n < RETENTION_BATCH {
+                break;
+            }
+        }
+        loop {
+            let n = self.sweep_payload_budget(policy.clipboard_max_bytes)?;
+            total += n;
+            if n < RETENTION_BATCH {
                 return Ok(total);
             }
         }
@@ -923,7 +940,8 @@ impl SqliteStore {
         let age_cutoff = if policy.clipboard_max_age_secs == 0 {
             Some(i64::MAX)
         } else {
-            now.checked_sub(policy.clipboard_max_age_secs).map(|t| t.min(i64::MAX as u64) as i64)
+            now.checked_sub(policy.clipboard_max_age_secs)
+                .map(|t| t.min(i64::MAX as u64) as i64)
         };
         let now = to_db(now);
         let gone = {
@@ -955,33 +973,66 @@ impl SqliteStore {
                         AND seq NOT IN (SELECT seq FROM evictions)
                  ) ORDER BY phase, sort_time, id LIMIT ?4"
             ).db()?;
-            let rows = stmt.query_map(params![now, to_db_limit(policy.clipboard_max_items), age_cutoff, RETENTION_BATCH, if now < 0 { i64::MAX } else { now }, i64::MIN], |r| {
-                Ok((ItemId(r.get(0)?), [
-                    r.get::<_, Option<String>>(1)?.map(PathBuf::from),
-                    r.get::<_, Option<String>>(2)?.map(PathBuf::from),
-                    r.get::<_, Option<String>>(3)?.map(PathBuf::from),
-                ]))
-            }).db()?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        now,
+                        to_db_limit(policy.clipboard_max_items),
+                        age_cutoff,
+                        RETENTION_BATCH,
+                        if now < 0 { i64::MAX } else { now },
+                        i64::MIN
+                    ],
+                    read_eviction,
+                )
+                .db()?;
             rows.collect::<rusqlite::Result<Vec<_>>>().db()?
         };
+        let count = Self::delete_evictions(tx, &gone)?;
+        self.finish_evictions(&conn, gone);
+        Ok(count)
+    }
+
+    fn delete_evictions(tx: rusqlite::Transaction<'_>, gone: &[Eviction]) -> Result<usize> {
         if gone.is_empty() {
             return Ok(0);
         }
         {
             let mut stmt = tx.prepare("DELETE FROM items WHERE id = ?1").db()?;
-            for (id, _) in &gone {
+            for (id, _) in gone {
                 stmt.execute([&id.0]).db()?;
             }
         }
         tx.commit().db()?;
-        for (_, paths) in &gone {
-            self.remove_owned_paths(&conn, paths.iter().flatten().map(PathBuf::as_path));
-        }
-        let count = gone.len();
-        self.emit(gone.into_iter().map(|(id, _)| ShelfEvent::Removed(id))
-            .chain([ShelfEvent::CountsChanged]));
-        Ok(count)
+        Ok(gone.len())
     }
+
+    fn finish_evictions(&self, conn: &Connection, gone: Vec<Eviction>) {
+        if gone.is_empty() {
+            return;
+        }
+        for (_, paths) in &gone {
+            self.remove_owned_paths(conn, paths.iter().flatten().map(PathBuf::as_path));
+        }
+        self.emit(
+            gone.into_iter()
+                .map(|(id, _)| ShelfEvent::Removed(id))
+                .chain([ShelfEvent::CountsChanged]),
+        );
+    }
+}
+
+type Eviction = (ItemId, [Option<PathBuf>; 3]);
+
+fn read_eviction(row: &Row<'_>) -> rusqlite::Result<Eviction> {
+    Ok((
+        ItemId(row.get(0)?),
+        [
+            row.get::<_, Option<String>>(1)?.map(PathBuf::from),
+            row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+            row.get::<_, Option<String>>(3)?.map(PathBuf::from),
+        ],
+    ))
 }
 
 fn check_category(conn: &Connection, c: &Option<CategoryId>) -> Result<()> {
@@ -1180,12 +1231,13 @@ impl ItemStore for SqliteStore {
     }
 
     fn set_thumb(&self, id: &ItemId, thumb: Option<&Path>) -> Result<()> {
+        let bytes = self.preview_size(thumb);
         let thumb = thumb.map(path_str).transpose()?;
         let conn = self.lock();
         let n = conn
             .execute(
-                "UPDATE items SET thumb = ?1 WHERE id = ?2",
-                params![thumb, id.0],
+                "UPDATE items SET thumb = ?1, thumb_bytes = ?3 WHERE id = ?2",
+                params![thumb, id.0, bytes],
             )
             .db()?;
         if n == 0 {
@@ -1240,12 +1292,7 @@ impl ItemStore for SqliteStore {
 
     fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize {
         match self.try_sweep(now, policy) {
-            Ok(removed) => {
-                if let Err(err) = self.collect_orphan_blobs(GC_GRACE) {
-                    eprintln!("warning: shelf blob cleanup deferred: {err}");
-                }
-                removed
-            }
+            Ok(removed) => removed,
             Err(err) => {
                 eprintln!("warning: shelf retention deferred: {err}");
                 0
