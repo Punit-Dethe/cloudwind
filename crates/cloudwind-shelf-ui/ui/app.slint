@@ -53,6 +53,8 @@ component IconChip inherits Rectangle {
 
     height: 26px;
     border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: active ? Theme.chip-active-border : transparent;
     background:
         active ? Theme.chip-active-bg :
         ta.has-hover ? Theme.chip-hover :
@@ -94,6 +96,8 @@ component TextTabChip inherits Rectangle {
         tab.active ? Theme.chip-active-bg :
         ta.has-hover ? Theme.chip-hover :
         Theme.chip-bg;
+    border-width: 1px;
+    border-color: tab.active ? Theme.chip-active-border : transparent;
 
     animate background { duration: Theme.anim-fast; }
 
@@ -606,7 +610,7 @@ export component ShelfWindow inherits Window {
                             border-radius: 0.75px;
                             width: search-input.has-focus ? parent.width : 0px;
                             opacity: search-input.has-focus ? 1 : 0;
-                            background: Theme.accent;
+                            background: Theme.search-underline;
                             animate width { duration: Theme.anim-med; easing: ease-out; }
                             animate opacity { duration: Theme.anim-fast; }
                         }
