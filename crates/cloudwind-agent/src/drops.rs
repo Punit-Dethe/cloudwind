@@ -372,27 +372,37 @@ impl DropStore {
     /// Immediately delete a Quick Send file from `Temp` and remove its tracking record.
     pub fn delete_quick(&self, id: &str) -> Result<bool> {
         let mut events = Vec::new();
-        let r = self.delete_quick_locked(id, &mut events);
+        let r = self.delete_locked(id, false, &mut events);
         self.notify(events);
         r
     }
 
-    fn delete_quick_locked(&self, id: &str, events: &mut Vec<DropEvent>) -> Result<bool> {
+    /// Remove any drop from the Shelf, retaining the user's saved copy.
+    #[cfg(feature = "shelf")]
+    pub fn delete_from_shelf(&self, id: &str) -> Result<bool> {
+        let mut events = Vec::new();
+        let result = self.delete_locked(id, true, &mut events);
+        self.notify(events);
+        result
+    }
+
+    fn delete_locked(&self, id: &str, allow_saved: bool, events: &mut Vec<DropEvent>) -> Result<bool> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let Some(idx) = items.iter().position(|it| it.id == id) else {
             return Ok(false);
         };
-        if items[idx].mode != DropMode::Quick {
+        if !allow_saved && items[idx].mode != DropMode::Quick {
             bail!("only temporary Quick Send files can be deleted from Cloudwind");
         }
         let path = items[idx].path.clone();
-        if path.exists() && is_inside_temp_dir(&path) {
+        if items[idx].mode == DropMode::Quick && path.exists() && is_inside_temp_dir(&path) {
             fs::remove_file(&path)?;
         }
-        items.remove(idx);
-        // The file is gone at this point, so the observer hears about it even if persisting fails.
+        let mut next = items.clone();
+        next.remove(idx);
+        Self::persist(&self.manifest_path, &next)?;
+        *items = next;
         events.push(DropEvent::Removed(id.to_string()));
-        Self::persist(&self.manifest_path, &items)?;
         Ok(true)
     }
 

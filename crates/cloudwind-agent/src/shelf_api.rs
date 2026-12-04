@@ -170,7 +170,8 @@ impl ShelfApi for AgentShelfApi {
     fn delete(&self, id: &ItemId) -> Result<()> {
         let _settings = self.runtime.lock_settings();
         if let Some(drop_id) = self.bridge.drop_id_for(id) {
-            self.drops.delete_quick(&drop_id)?;
+            self.drops.delete_from_shelf(&drop_id)?;
+            self.bridge.remove(&drop_id)?;
             Ok(())
         } else {
             self.bridge.store().delete(id)
@@ -381,7 +382,10 @@ mod tests {
             recv.join("save.txt")
         );
         assert_eq!(api.store().get(&saved_item.id).unwrap().expires_at, None);
-        assert!(api.delete(&saved_item.id).is_err());
+        api.delete(&saved_item.id).unwrap();
+        assert!(api.store().get(&saved_item.id).is_none());
+        bridge.reconcile(&drops).unwrap();
+        assert!(api.store().get(&saved_item.id).is_none());
         assert!(recv.join("save.txt").is_file());
 
         let now = now_secs();
