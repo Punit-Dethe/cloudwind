@@ -196,6 +196,112 @@ fn thumbnails_for_existing_and_new_file_items() {
     drop(services);
 }
 
+#[test]
+fn thumbnail_completion_preserves_concurrent_user_edits_and_drops_deleted_thumb() {
+    use cloudwind_shelf_core::Category;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    let store = Arc::new(SqliteStore::open_in_state_dir(dir.path()).unwrap());
+    store
+        .upsert_category(Category {
+            id: "assets".into(),
+            name: "Assets".into(),
+            position: 0,
+        })
+        .unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel::<PathBuf>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let thumbnailer: Thumbnailer = Box::new(move |path, _max| {
+        let _ = started_tx.send(path.to_path_buf());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        Ok(Thumbnail::from_raw(4, 3, vec![255; 4 * 3 * 4]).unwrap())
+    });
+
+    let services = ShelfServices::start_with(
+        rt,
+        store.clone(),
+        ServiceOptions {
+            thumbnailer,
+            link_config: LinkPreviewConfig::default(),
+            os_clipboard: false,
+        },
+    );
+
+    // 1. User favorites, categorizes, and saves a Quick Send item while its thumbnail generates.
+    let edited_path = dir.path().join("edited.png");
+    std::fs::write(&edited_path, b"img").unwrap();
+    let edited = store
+        .insert(
+            NewItem::from_file(
+                Lane::QuickSend,
+                &edited_path,
+                3,
+                "image/png",
+                None,
+                Origin::device("Phone"),
+                now_secs(),
+            )
+            .expiring_at(Some(now_secs() + 3600)),
+        )
+        .unwrap();
+    assert_eq!(
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        edited_path
+    );
+    store.set_favorite(&edited.id, true).unwrap();
+    store
+        .set_category(&edited.id, Some("assets".into()))
+        .unwrap();
+    store.set_expires_at(&edited.id, None).unwrap();
+    release_tx.send(()).unwrap();
+
+    wait_for("thumbnail written for edited item", || {
+        store
+            .get(&edited.id)
+            .and_then(|i| i.thumb)
+            .is_some_and(|p| p.is_file())
+    });
+    let after = store.get(&edited.id).unwrap();
+    assert!(after.thumb.as_ref().is_some_and(|p| p.is_file()));
+    assert!(after.favorite);
+    assert_eq!(after.category, Some("assets".into()));
+    assert_eq!(after.expires_at, None);
+
+    // 2. Item deleted while thumbnailing: no resurrection and generated PNG is dropped.
+    let deleted_path = dir.path().join("deleted.png");
+    std::fs::write(&deleted_path, b"img").unwrap();
+    let deleted = store
+        .insert(NewItem::from_file(
+            Lane::Clipboard,
+            &deleted_path,
+            3,
+            "image/png",
+            None,
+            Origin::pc(None),
+            now_secs(),
+        ))
+        .unwrap();
+    assert_eq!(
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        deleted_path
+    );
+    store.delete(&deleted.id).unwrap();
+    release_tx.send(()).unwrap();
+    drop(services);
+
+    assert!(store.get(&deleted.id).is_none());
+    assert!(
+        !store
+            .thumbs_dir()
+            .join(format!("{}.png", deleted.id.0))
+            .exists(),
+        "orphan thumbnail PNG must be removed when item was deleted"
+    );
+}
+
 /// A loopback page with a title and an `og:image`, counting requests.
 struct PreviewServer {
     url: String,

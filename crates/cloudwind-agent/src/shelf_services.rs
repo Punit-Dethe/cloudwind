@@ -279,11 +279,7 @@ fn thumb_job(item: &Item) -> Option<(ItemId, PathBuf, Kind)> {
 /// Thumbnail-ready callback: point the item at its new PNG. `false` (item gone) makes the cache
 /// delete the file.
 fn set_thumb(store: &SqliteStore, id: &ItemId, path: &Path) -> bool {
-    let Some(mut item) = store.get(id) else {
-        return false;
-    };
-    item.thumb = Some(path.to_path_buf());
-    store.update_item(&item).is_ok()
+    store.set_thumb(id, Some(path)).is_ok()
 }
 
 impl Shared {

@@ -1,6 +1,6 @@
 //! The [`ItemStore`] contract, queries, counts and change events.
 
-use std::{collections::BTreeMap, sync::mpsc::Receiver};
+use std::{collections::BTreeMap, path::Path, sync::mpsc::Receiver};
 
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +130,8 @@ pub enum ShelfEvent {
 /// - `insert` / `set_category` with an unknown category fail with `ShelfError::CategoryNotFound`.
 /// - Unknown item ids fail with `ShelfError::ItemNotFound`.
 /// - `sweep` removes exactly [`crate::items_to_expire`] and returns how many it removed.
-/// - Mutations emit `Added` / `Removed` / `Changed` for the item, then `CountsChanged`.
+/// - Mutations emit `Added` / `Removed` / `Changed` for the item, plus `CountsChanged` when
+///   counts or categories may have changed (`set_thumb` emits `Changed` only).
 ///   Receivers that were dropped are silently forgotten.
 pub trait ItemStore: Send + Sync {
     fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item>;
@@ -139,6 +140,9 @@ pub trait ItemStore: Send + Sync {
     fn insert(&self, item: NewItem) -> Result<Item>;
     fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()>;
     fn set_favorite(&self, id: &ItemId, fav: bool) -> Result<()>;
+    /// Update only an item's cached thumbnail path without touching any other fields.
+    /// Fails with `ShelfError::ItemNotFound` if the item does not exist. Emits `Changed`.
+    fn set_thumb(&self, id: &ItemId, thumb: Option<&Path>) -> Result<()>;
     fn delete(&self, id: &ItemId) -> Result<()>;
     /// Categories sorted by `position`, then name.
     fn categories(&self) -> Vec<Category>;

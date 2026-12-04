@@ -30,8 +30,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use cloudwind_shelf_core::{
-    kind_for_file, now_secs, quick_send_expires_at, sqlite::SqliteStore, Item, ItemId, ItemStore,
-    Lane, NewItem, Origin, Payload, Query, RetentionPolicy,
+    kind_for_file, now_secs, quick_send_expires_at, sqlite::SqliteStore, Item, ItemId, Lane,
+    NewItem, Origin, Payload, RetentionPolicy,
 };
 
 use crate::drops::{DropItem, DropMode, DropObserver, DropStore};
@@ -143,22 +143,7 @@ impl ShelfBridge {
         let ttl = self.quick_ttl_secs.lock().unwrap_or_else(|e| e.into_inner());
         let ext = external_id(&d.id);
         let n = Self::new_item_for(d, *ttl);
-        let Some(existing) = self.store.find_external(&ext) else {
-            return Ok(self.store.insert_external(&ext, n)?.0);
-        };
-        let updated = Item {
-            kind: n.kind,
-            lane: n.lane,
-            payload: n.payload,
-            origin: n.origin,
-            created_at: n.created_at,
-            expires_at: n.expires_at,
-            ..existing.clone()
-        };
-        if updated != existing {
-            self.store.update_item(&updated)?;
-        }
-        Ok(updated)
+        Ok(self.store.upsert_external(&ext, n)?)
     }
 
     /// Remove the item for a drop. Returns whether one existed.
@@ -189,17 +174,9 @@ impl ShelfBridge {
             quick_send_ttl_secs: ttl_secs,
             ..RetentionPolicy::default()
         };
-        let mut changed = 0;
-        for mut item in self.store.list(&Query::Lane(Lane::QuickSend), usize::MAX, 0) {
-            let Some(old) = item.expires_at else { continue };
-            let new = quick_send_expires_at(item.created_at, &policy);
-            if old != new {
-                item.expires_at = Some(new);
-                self.store.update_item(&item)?;
-                changed += 1;
-            }
-        }
-        Ok(changed)
+        Ok(self
+            .store
+            .update_quick_send_expiry(|created_at| quick_send_expires_at(created_at, &policy))?)
     }
 
     /// One-time import of `<state_dir>/drops.json` (first run with the shelf). Idempotent: a
@@ -271,7 +248,7 @@ impl DropObserver for ShelfBridge {
 mod tests {
     use std::path::PathBuf;
 
-    use cloudwind_shelf_core::{Kind, ShelfEvent};
+    use cloudwind_shelf_core::{ItemStore, Kind, Query, ShelfEvent};
 
     use super::*;
 

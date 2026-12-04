@@ -135,7 +135,7 @@ impl AgentShelfApi {
             return Ok(());
         }
         let store = self.bridge.store();
-        let mut item = store
+        let item = store
             .get(id)
             .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
         if item.lane != Lane::QuickSend {
@@ -143,8 +143,8 @@ impl AgentShelfApi {
                 "only Quick Send items can be saved".into(),
             ));
         }
-        if item.expires_at.take().is_some() {
-            store.update_item(&item)?;
+        if item.expires_at.is_some() {
+            store.set_expires_at(id, None)?;
         }
         Ok(())
     }
