@@ -247,12 +247,21 @@ mod windows {
     }
 
     impl NativeInputs {
-        pub(crate) fn refresh(&mut self, runtime: &Arc<Runtime>, ui: &Arc<dyn ShelfUiHandle>) {
+        pub(crate) fn refresh(
+            &mut self,
+            runtime: &Arc<Runtime>,
+            ui: &Arc<dyn ShelfUiHandle>,
+            notch_mapped: bool,
+        ) {
             let (hotkey_change, edge) = runtime.with_shelf_settings(|s| {
                 let hotkey = s.enabled.then_some(s.hotkey.as_str());
                 let hotkey_change =
                     (hotkey != self.hotkey_spec.as_deref()).then(|| hotkey.map(str::to_owned));
-                let edge = (s.enabled && s.hot_zone_enabled).then_some(s.hot_zone_edge);
+                // The OLE strip itself hit-tests even before a drag enters it. While
+                // the notch is mapped its own alpha mask owns the shelf's hit area.
+                let edge = (s.enabled && s.hot_zone_enabled
+                    && !(notch_mapped && s.hot_zone_edge == ShelfEdge::Top))
+                    .then_some(s.hot_zone_edge);
                 (hotkey_change, edge)
             });
             if let Some(spec) = hotkey_change {

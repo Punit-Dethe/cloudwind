@@ -108,7 +108,6 @@ impl ShelfUiHandle for SlintShelfUi {
 }
 
 pub(crate) struct DesktopShelf {
-    _inputs: Rc<RefCell<NativeInputs>>,
     _settings: Timer,
 }
 
@@ -121,21 +120,17 @@ impl DesktopShelf {
                 window: RefCell::new(None),
                 pending: RefCell::new(None),
                 creating: Cell::new(false),
+                inputs: RefCell::new(NativeInputs::default()),
             }));
         });
         let ui: Arc<dyn ShelfUiHandle> = Arc::new(SlintShelfUi);
-        let _ = runtime.shelf_ui.set(ui.clone());
-        let inputs = Rc::new(RefCell::new(NativeInputs::default()));
+        let _ = runtime.shelf_ui.set(ui);
         // Create the first guard on the running loop, after winit has initialized.
-        let current_inputs = inputs.clone();
         let settings = Timer::default();
-        settings.start(TimerMode::Repeated, Duration::from_millis(200), move || {
-            current_inputs.borrow_mut().refresh(&runtime, &ui);
+        settings.start(TimerMode::Repeated, Duration::from_millis(200), || {
+            with_host(Host::refresh_inputs);
         });
-        Self {
-            _inputs: inputs,
-            _settings: settings,
-        }
+        Self { _settings: settings }
     }
 }
 
@@ -167,9 +162,21 @@ struct Host {
     window: RefCell<Option<Rc<DesktopWindow>>>,
     pending: RefCell<Option<Reveal>>,
     creating: Cell<bool>,
+    inputs: RefCell<NativeInputs>,
 }
 
 impl Host {
+    fn refresh_inputs(&self) {
+        let notch_mapped = self
+            .window
+            .borrow()
+            .as_ref()
+            .is_some_and(|window| window.mapped.get());
+        if let Some(ui) = self.runtime.shelf_ui.get() {
+            self.inputs.borrow_mut().refresh(&self.runtime, ui, notch_mapped);
+        }
+    }
+
     fn is_shown(&self) -> bool {
         self.window
             .borrow()
@@ -364,7 +371,8 @@ impl DesktopWindow {
         let reduced = !client_area_animations();
         self.controller.set_reduced_motion(reduced);
         self.motion.open(reduced);
-        if !self.mapped.get() {
+        if !self.mapped.replace(true) {
+            with_host(Host::refresh_inputs);
             // Install the alpha mask before making the HWND visible, including on reopen.
             let opened = self
                 .surface
@@ -372,12 +380,9 @@ impl DesktopWindow {
                 .and_then(|()| self.show_native());
             if let Err(error) = opened {
                 self.motion.stop();
-                let _ = self.set_visible(false);
-                self.surface.release_buffer();
-                self.controller.suspend();
+                self.finish_hide();
                 return Err(error);
             }
-            self.mapped.set(true);
         }
         self.shown.set(true);
         self.update_search_hotkey();
@@ -481,6 +486,7 @@ impl DesktopWindow {
         }
         self.surface.release_buffer();
         self.controller.suspend();
+        with_host(Host::refresh_inputs);
         trim_memory();
     }
 
