@@ -40,6 +40,10 @@ Cloudwind is turning into a **clipboard-first app with fast two-way phone ↔ PC
   2. **Add to a category** — pick a category (shared categories sync to the PC).
   Keep this as simple as possible (e.g. separate share targets, or category direct-share targets), not a
   multi-step flow.
+- **PC → phone while the app is closed:** an opt-in **Instant receive** toggle on the phone (a small
+  `connectedDevice` foreground service holding one LAN connection to the PC, like Sefirah / KDE Connect,
+  with the quietest possible notification). Off by default; the 15-minute check stays as the fallback.
+  No FCM / cloud wake-ups. Research: docs/research/BACKGROUND_DELIVERY.md.
 - **Runtime memory is the top priority**, then speed. Binary/download size comes last: never trade RAM or
   speed for a smaller binary, and don't spend testing effort on size-only wins that touch speed. If a trim's
   gain is small, keep the previous working version. The desktop app stays a separate on-demand exe so the
