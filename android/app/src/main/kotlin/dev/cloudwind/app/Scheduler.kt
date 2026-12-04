@@ -131,6 +131,7 @@ object Scheduler {
     }
 
     fun cancelAll(context: Context) {
+        InstantReceiveService.disable(context)
         cancelBackup(context)
         OutboxScheduler.cancel(context)
         OutboxReceiver.reset()

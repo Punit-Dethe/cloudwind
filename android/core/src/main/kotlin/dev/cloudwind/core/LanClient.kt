@@ -31,6 +31,7 @@ fun lanAuthToken(key: ByteArray): String {
 @Serializable data class LanHelloInfo(val v: Int = 1, val pc_name: String? = null, val device_id: String? = null)
 @Serializable data class LanPairReply(val v: Int = 1, val device_id: String, val lan_token: String, val pc_name: String? = null)
 @Serializable private data class LanPairRequest(val pair_token: String, val device_name: String? = null)
+@Serializable private data class OutboxEvent(val v: Int, val generation: String)
 @Serializable private data class LanErrorBody(val error: String? = null)
 @Serializable private data class LanPlanRequest(val items: List<LanPlanItem>)
 @Serializable private data class HaveBody(val have: Long = 0)
@@ -63,9 +64,10 @@ class LanClient(
     internal val readTimeoutMs: Int = 30_000,
     val deviceName: String? = null,
     private val onPcName: ((String) -> Unit)? = null,
+    openSocket: () -> java.net.Socket = { java.net.Socket() },
 ) : java.io.Closeable {
     private val json = Json { ignoreUnknownKeys = true }
-    internal val http = LanHttp(host, port, pinnedFactory(pinSha256Hex.lowercase()), connectTimeoutMs, readTimeoutMs)
+    internal val http = LanHttp(host, port, pinnedFactory(pinSha256Hex.lowercase()), connectTimeoutMs, readTimeoutMs, openSocket)
     internal val auth: List<Pair<String, String>> = buildList {
         add("Authorization" to "Bearer $token")
         deviceName?.let { ShelfSync.encodeDeviceName(it) }?.takeIf { it.isNotEmpty() }?.let {
@@ -219,6 +221,28 @@ class LanClient(
             423 -> LanSend.Busy
             401, 403 -> throwAuthError(code, text)
             else -> throw IOException("PC replied HTTP $code")
+        }
+    }
+
+    /** Snapshot the event cursor, or wait for it to change (60-second heartbeat). */
+    fun outboxEvent(after: ULong?): ULong {
+        val query = after?.let { "?after=$it" }.orEmpty()
+        val r = http.exchange("GET", "/lan/v1/outbox/events$query", auth, readTimeoutMs = 75_000)
+        val body = r.text()
+        return when (r.code) {
+            200 -> {
+                observePcNameHeader(r)
+                val event = try {
+                    json.decodeFromString<OutboxEvent>(body)
+                } catch (e: kotlinx.serialization.SerializationException) {
+                    throw IOException("Invalid outbox event", e)
+                }
+                event.generation.toULongOrNull()?.takeIf { event.v == 1 }
+                    ?: throw IOException("Invalid outbox event cursor")
+            }
+            404 -> throw OutboxUnsupported()
+            401, 403 -> throwAuthError(r.code, body)
+            else -> throw IOException("Event endpoint replied HTTP ${r.code}")
         }
     }
 

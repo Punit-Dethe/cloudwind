@@ -685,6 +685,34 @@ impl Lan {
                     return;
                 }
             }
+            if req.method == "GET" && path == "/lan/v1/outbox/events" {
+                if req.has_body() {
+                    req.close_after();
+                    req.respond_json(400, r#"{"error":"unexpected_body"}"#);
+                    return;
+                }
+                let after = query.split('&')
+                    .find_map(|part| part.strip_prefix("after="))
+                    .and_then(|value| value.parse::<u64>().ok());
+                match self.outbox.as_ref().map(|outbox| outbox.event(&device_id, after, event_wait(&query))) {
+                    Some(Some(generation)) => match self.authenticate(req) {
+                        AuthOutcome::Authorized { .. } => req.respond_json(
+                            200,
+                            &format!(r#"{{"v":1,"generation":"{generation}"}}"#),
+                        ),
+                        _ => {
+                            req.close_after();
+                            req.respond_json(401, r#"{"error":"device_revoked"}"#);
+                        }
+                    },
+                    Some(None) => {
+                        req.close_after();
+                        req.respond_json(409, r#"{"error":"event_listener_busy"}"#);
+                    }
+                    None => req.respond_json(404, r#"{"error":"outbox_unavailable"}"#),
+                }
+                return;
+            }
             if let Some(suffix) = path
                 .strip_prefix("/lan/v1/outbox")
                 .filter(|s| s.is_empty() || s.starts_with('/'))
@@ -764,6 +792,15 @@ pub(crate) fn percent_encode_header(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(feature = "shelf")]
+fn event_wait(query: &str) -> Duration {
+    let seconds = query.split('&')
+        .find_map(|part| part.strip_prefix("wait="))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(60);
+    Duration::from_secs(seconds.min(60))
 }
 
 #[cfg(feature = "shelf")]

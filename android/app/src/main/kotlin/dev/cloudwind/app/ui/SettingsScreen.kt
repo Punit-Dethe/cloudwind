@@ -23,9 +23,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,11 +36,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cloudwind.app.InstantReceiveService
+import dev.cloudwind.app.Settings
 import dev.cloudwind.app.UiState
 
 /**
@@ -61,6 +66,7 @@ fun SettingsScreen(
     onOpenNotifications: () -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
     onOpenBackup: () -> Unit,
+    onReceiveNotifications: () -> Unit = {},
 ) {
     val col = CwTheme.colors
     var editingName by remember { mutableStateOf(false) }
@@ -194,6 +200,8 @@ fun SettingsScreen(
                 }
             }
         }
+
+        if (ui.directAvailable) InstantReceiveSetting(onReceiveNotifications)
 
         // ---- Notifications & Theme ----
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -333,5 +341,41 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
             }
         }
+    }
+}
+
+
+@Composable
+private fun InstantReceiveSetting(onReceiveNotifications: () -> Unit) {
+    val context = LocalContext.current
+    val settings = remember(context) { Settings(context) }
+    var enabled by remember(settings) { mutableStateOf(settings.instantReceive) }
+    DisposableEffect(settings) {
+        val observer = settings.observeInstantReceive { enabled = it }
+        onDispose { observer.close() }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        InsetCard {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Instant receive", fontSize = 16.sp, color = CwTheme.colors.ink1)
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { checked ->
+                        if (checked) {
+                            settings.instantReceive = true
+                            InstantReceiveService.startIfEnabled(context)
+                            onReceiveNotifications()
+                        } else {
+                            InstantReceiveService.disable(context)
+                        }
+                    },
+                )
+            }
+        }
+        SectionFootnote("Receive from your PC over Wi-Fi while Cloudwind is in the background.")
     }
 }

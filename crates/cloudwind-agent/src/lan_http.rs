@@ -342,6 +342,11 @@ impl<'a> Request<'a> {
     }
 
     /// Answer now and close the connection afterwards (used for unauthenticated requests).
+    #[cfg(feature = "shelf")]
+    pub fn has_body(&self) -> bool {
+        self.remaining != 0
+    }
+
     pub fn close_after(&mut self) {
         self.keep_alive = false;
     }

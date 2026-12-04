@@ -20,6 +20,8 @@ const ONLINE_SECS: u64 = 90;
 const INLINE_LIMIT: usize = 64 * 1024;
 const LIST_LIMIT: usize = 100;
 const POLL_LIMIT: usize = 2;
+// Leave room in the LAN server's 32-connection limit for ordinary requests.
+const EVENT_LIMIT: usize = 4;
 
 pub(crate) enum Outgoing {
     File {
@@ -176,6 +178,8 @@ struct State {
     known_phone: bool,
     last_seen: Option<u64>,
     waiters: usize,
+    generation: u64,
+    event_devices: HashSet<String>,
 }
 
 pub(crate) struct Outbox {
@@ -252,6 +256,8 @@ impl Outbox {
             known_phone: dir.join("phone-seen").is_file(),
             last_seen: None,
             waiters: 0,
+            generation: OsRng.next_u64(),
+            event_devices: HashSet::new(),
         };
         let outbox = Self {
             dir,
@@ -385,6 +391,25 @@ impl Outbox {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn event_waiters(&self) -> usize {
+        self.lock().event_devices.len()
+    }
+
+    pub(crate) fn event(&self, device: &str, after: Option<u64>, wait: Duration) -> Option<u64> {
+        let mut state = self.lock();
+        if state.event_devices.len() >= EVENT_LIMIT || state.event_devices.contains(device) {
+            return None;
+        }
+        state.event_devices.insert(device.to_owned());
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, wait, |s| after == Some(s.generation))
+            .unwrap_or_else(|e| e.into_inner());
+        state.event_devices.remove(device);
+        Some(state.generation)
+    }
+
     pub(crate) fn enqueue(&self, items: Vec<Outgoing>) -> Result<String> {
         self.enqueue_at(items, now_secs())
     }
@@ -427,6 +452,7 @@ impl Outbox {
                 id: id.clone(),
                 tickets,
             });
+            state.generation = state.generation.wrapping_add(1);
             self.ready.notify_all();
             Ok(id)
         })();

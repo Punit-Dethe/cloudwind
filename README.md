@@ -224,8 +224,9 @@ the licenses of every bundled library.
 
 Pair the Android app and open it once on the same Wi-Fi as the PC. Then drag files, text, or a link onto the Shelf's
 **Quick Send** box and choose **Your phone (Cloudwind)**. You can queue items while the phone is offline. It picks them up
-over the encrypted home Wi-Fi connection it uses for backups, right away while the app is open or on its next
-background check (about every 15 minutes on Wi-Fi). LocalSend can stay off.
+over the encrypted home Wi-Fi connection it uses for backups. Sends arrive right away while the app is open.
+Enable **Settings ? Instant receive** to receive within seconds in the background while the Wi-Fi link is live.
+The periodic check (scheduled every 15 minutes) remains available in both modes. LocalSend can stay off.
 
 Files land in **Downloads**, with a numbered suffix if the name is taken. Interrupted downloads can resume. Short
 text and links arrive as notifications and appear under **Sync → From your PC**. Longer text arrives as `message.txt`.

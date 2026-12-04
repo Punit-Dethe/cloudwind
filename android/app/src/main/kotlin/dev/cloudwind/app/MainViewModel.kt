@@ -25,6 +25,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -228,6 +229,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val job = currentCoroutineContext()[Job]
             var idleMs = 0L
             while (currentCoroutineContext().isActive) {
+                if (InstantReceiveService.listening.value) {
+                    InstantReceiveService.listening.first { !it }
+                    continue
+                }
                 val started = android.os.SystemClock.elapsedRealtime()
                 val r = withContext(Dispatchers.IO + NonCancellable) {
                     receiver.check(Outbox.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
