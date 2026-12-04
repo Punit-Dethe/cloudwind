@@ -156,7 +156,20 @@ Cloudwind's full phone backup stays built in as an optional add-on under **Setti
 
 ### 1. Set up the PC
 
-Download `cloudwind-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) (or [build from source](#build-from-source) with `--features shelf` for the Shelf preview) and extract `cloudwind.exe`, `cloudwind-app.exe`, and `cloudwind-desktop.exe`. Then in PowerShell:
+Download `cloudwind-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) (or [build from source](#build-from-source) with `--features shelf` for the Shelf preview) and extract `cloudwind.exe`, `cloudwind-app.exe`, and `cloudwind-desktop.exe` anywhere: the zip is portable.
+
+**First run needs no terminal:** double-click `cloudwind-app.exe`. If there is no config yet, it creates one with the same defaults as `cloudwind init` (a fresh library key, LAN only, Shelf on, no cloud backup), starts in the system tray, and opens the desktop window once. Where things live:
+
+| What | Where |
+| --- | --- |
+| Config, library key, TLS certificate, Shelf database | `%USERPROFILE%\.config\cloudwind` (`config.json` and `state\`) |
+| Files received from the phone (Save to PC, Quick Send) | `%USERPROFILE%\Downloads\Cloudwind` |
+| Other backed-up files (documents, audio, …) | `%USERPROFILE%\Documents\Cloudwind` |
+| Backed-up photos and videos | `%USERPROFILE%\Pictures\Cloudwind` |
+
+The three folders can be changed later in Settings. An existing config is never overwritten; if it can't be read, Cloudwind shows an error instead of replacing it. Deleting the program folder doesn't remove your data; delete `%USERPROFILE%\.config\cloudwind` too for a clean slate.
+
+To choose the photo folder yourself, or to start with Windows, use PowerShell instead:
 
 ```powershell
 .\cloudwind.exe init --library D:\Photos

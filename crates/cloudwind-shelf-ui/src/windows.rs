@@ -19,7 +19,7 @@ use std::{
         mpsc::{self, SyncSender},
         Arc, Mutex, Once,
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -299,7 +299,6 @@ struct Win32Platform {
     wake_hwnd: HWND,
     frame_pending: Cell<bool>,
     clock: Option<SyncSender<()>>,
-    clock_thread: Option<JoinHandle<()>>,
 }
 
 impl Win32Platform {
@@ -333,7 +332,8 @@ impl Win32Platform {
         });
         let (clock, requests) = mpsc::sync_channel(1);
         let frame_loop = Arc::clone(&shared);
-        let clock_thread = match thread::Builder::new()
+        // Detached: it exits once `clock` is dropped (see `Drop`).
+        if let Err(error) = thread::Builder::new()
             .name("shelf-compositor".into())
             .spawn(move || {
                 while requests.recv().is_ok() {
@@ -343,19 +343,15 @@ impl Win32Platform {
                 }
             })
         {
-            Ok(thread) => thread,
-            Err(error) => {
-                unsafe { DestroyWindow(wake_hwnd) };
-                return Err(error).context("starting shelf compositor clock");
-            }
-        };
+            unsafe { DestroyWindow(wake_hwnd) };
+            return Err(error).context("starting shelf compositor clock");
+        }
         Ok(Self {
             shared,
             hinstance,
             wake_hwnd,
             frame_pending: Cell::new(false),
             clock: Some(clock),
-            clock_thread: Some(clock_thread),
         })
     }
 
@@ -413,10 +409,12 @@ impl Win32Platform {
 impl Drop for Win32Platform {
     fn drop(&mut self) {
         self.shared.wake_hwnd.store(0, Ordering::Release);
+        // Closing the channel ends the clock thread on its own; it owns nothing that needs it
+        // joined. Never join here: Slint keeps the platform in a thread-local, so this runs from
+        // the main thread's TLS destructors at process exit, after Windows has already killed every
+        // other thread. Joining a killed thread panics ("threads should not terminate
+        // unexpectedly"), and a panic in a TLS destructor aborts the process.
         self.clock.take();
-        if let Some(thread) = self.clock_thread.take() {
-            let _ = thread.join();
-        }
         if !self.wake_hwnd.is_null() {
             unsafe { DestroyWindow(self.wake_hwnd) };
         }

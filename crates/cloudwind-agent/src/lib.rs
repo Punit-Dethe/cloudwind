@@ -190,6 +190,68 @@ fn open_inbox(cfg: &Config) -> Result<Box<dyn Inbox>> {
     }
 }
 
+impl Config {
+    /// The defaults `cloudwind init` writes: a fresh library key, LAN only unless a backup inbox
+    /// is given, shelf on, and the other folders at their defaults (`Downloads\Cloudwind` for
+    /// received files, `Documents\Cloudwind` for other files), created when first used.
+    fn new(library: PathBuf, inbox: Option<PathBuf>, worker: Option<WorkerCfg>) -> Self {
+        Config {
+            key: LibraryKey::generate().to_base64(),
+            library,
+            inbox,
+            worker,
+            lan_port: None,
+            sync_interval_secs: None,
+            ui_port: None,
+            organize_by_folder: Some(true),
+            files_dir: None,
+            receive_dir: None,
+            quick_send_ttl_secs: None,
+            device_name: None,
+            theme: None,
+            shelf: Default::default(),
+        }
+    }
+}
+
+/// Write a brand-new config. Never replaces an existing file: its key could not be recovered.
+fn create_config(path: &Path, cfg: &Config) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("could not create {parent:?}"))?;
+    }
+    write_private(path, &serde_json::to_vec_pretty(cfg)?)
+        .with_context(|| format!("could not create {path:?}"))
+}
+
+/// Where backed-up phone photos land when the config was made without `init --library`.
+fn default_library_dir() -> PathBuf {
+    match std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        Some(home) => PathBuf::from(home).join("Pictures").join("Cloudwind"),
+        None => PathBuf::from("Cloudwind-Photos"),
+    }
+}
+
+/// First run of the portable app: create the default config when there is none, returning `true`
+/// if it did. An existing config is never touched, even one that fails to parse (`load` reports
+/// that instead of replacing the key).
+fn ensure_default_config(path: &Path) -> Result<bool> {
+    if path.try_exists().with_context(|| format!("could not check {path:?}"))? {
+        return Ok(false);
+    }
+    let created = create_config(path, &Config::new(default_library_dir(), None, None));
+    match created {
+        Ok(()) => Ok(true),
+        // Another instance created it first; use that one.
+        Err(e) if is_already_exists(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_already_exists(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
 fn default_config_path() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     Ok(PathBuf::from(home.context("no home directory")?).join(".config/cloudwind/config.json"))
@@ -418,6 +480,37 @@ fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
+/// Ctrl+C / Ctrl+Break in a console `run` take the same path as Quit, so the shelf database and
+/// settings close normally. A second press while shutdown is still running falls through to the
+/// default handler, which ends the process at once.
+#[cfg(windows)]
+fn handle_console_ctrl(rt: &Arc<runtime::Runtime>) {
+    use std::sync::{OnceLock, Weak};
+    use windows_sys::{
+        core::BOOL,
+        Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
+    };
+
+    static RUNTIME: OnceLock<Weak<runtime::Runtime>> = OnceLock::new();
+
+    unsafe extern "system" fn on_ctrl(kind: u32) -> BOOL {
+        if kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT {
+            return 0;
+        }
+        match RUNTIME.get().and_then(Weak::upgrade) {
+            Some(rt) if !rt.is_shutdown() => {
+                rt.request_shutdown();
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    if RUNTIME.set(Arc::downgrade(rt)).is_ok() {
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+    }
+}
+
 struct RunOpts<'a> {
     config_path: PathBuf,
     bind: &'a str,
@@ -498,6 +591,8 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         None,
         ui_url.clone(),
     ));
+    #[cfg(windows)]
+    handle_console_ctrl(&rt);
     rt.load_identity_prefs(cfg.device_name.clone(), cfg.theme.clone());
     // The port actually bound (e.g. `run --port`), not just the configured default.
     rt.set_pairing_source(cfg.pairing_source(&identity, addr.port()));
@@ -729,6 +824,11 @@ pub fn run_desktop_app() -> Result<()> {
     }
     let custom_config = config.is_some();
     let path = config.map_or_else(default_config_path, Ok)?;
+    // A double-clicked portable copy needs no terminal: create the defaults `init` would, then
+    // show the desktop window once so the user sees Cloudwind started.
+    if !custom_config && ensure_default_config(&path)? {
+        open = true;
+    }
     let (cfg, key) = load(&path)?;
     daemon(
         cfg,
@@ -766,7 +866,6 @@ pub fn run_cli() -> Result<()> {
             if path.exists() {
                 bail!("{path:?} already exists; refusing to overwrite the key");
             }
-            let key = LibraryKey::generate();
             let worker = match (worker_url, agent_token) {
                 (Some(url), Some(t)) => Some(WorkerCfg {
                     url: url.trim_end_matches('/').to_string(),
@@ -775,24 +874,8 @@ pub fn run_cli() -> Result<()> {
                 }),
                 _ => None,
             };
-            let cfg = Config {
-                key: key.to_base64(),
-                library,
-                inbox,
-                worker,
-                lan_port: None,
-                sync_interval_secs: None,
-                ui_port: None,
-                organize_by_folder: Some(true),
-                files_dir: None,
-                receive_dir: None,
-                quick_send_ttl_secs: None,
-                device_name: None,
-                theme: None,
-                shelf: Default::default(),
-            };
-            fs::create_dir_all(path.parent().unwrap())?;
-            write_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;
+            let cfg = Config::new(library, inbox, worker);
+            create_config(&path, &cfg)?;
             println!("Created {path:?}\nLibrary key (keep a copy somewhere safe): {}", cfg.key);
         }
         Cmd::Install { autostart } => {
@@ -918,16 +1001,17 @@ pub fn run_cli() -> Result<()> {
     Ok(())
 }
 
-fn write_private(path: &PathBuf, data: &[u8]) -> Result<()> {
+/// Write a new file readable only by this user; fails if `path` already exists.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        f.write_all(data)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    fs::write(path, data)?;
-    Ok(())
+    options.open(path)?.write_all(data)
 }
 
 const PHONE_QUIET_WARN_SECS: u64 = 48 * 3600;
@@ -987,6 +1071,39 @@ mod tests {
         assert!(!phone_stalled(&health(Some(1000), 1000 + day)));
         assert!(phone_stalled(&health(Some(1000), 1000 + 2 * day + 1)));
         assert!(!phone_stalled(&health(None, 9_999_999)), "never seen is not 'stalled'");
+    }
+
+    #[test]
+    fn first_run_creates_default_config_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".config/cloudwind/config.json");
+        assert!(ensure_default_config(&path).unwrap());
+        let (cfg, _key) = load(&path).unwrap();
+        assert!(cfg.worker.is_none() && cfg.inbox.is_none(), "cloud backup stays off");
+        assert_eq!(cfg.library, default_library_dir());
+        assert_eq!(cfg.files_dir, None, "defaults to Documents\\Cloudwind");
+        assert_eq!(cfg.receive_dir, None, "defaults to Downloads\\Cloudwind");
+        assert_eq!(cfg.organize_by_folder, Some(true));
+        #[cfg(feature = "shelf")]
+        assert!(cfg.shelf.enabled);
+        // A second start keeps the key it made the first time.
+        let first = fs::read(&path).unwrap();
+        assert!(!ensure_default_config(&path).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn first_run_leaves_existing_config_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for existing in [&b"{ not json"[..], &br#"{"key":"x","library":"D:\\Photos"}"#[..]] {
+            fs::write(&path, existing).unwrap();
+            assert!(!ensure_default_config(&path).unwrap());
+            assert_eq!(fs::read(&path).unwrap(), existing);
+        }
+        assert!(load(&path).is_err(), "a broken config is reported, not replaced");
+        let err = create_config(&path, &Config::new(dir.path().into(), None, None)).unwrap_err();
+        assert!(is_already_exists(&err), "{err:#}");
     }
 
     #[test]
