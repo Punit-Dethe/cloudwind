@@ -109,19 +109,33 @@ Built with `./gradlew :app:assembleDebug :app:assembleRelease` (`minSdk = 30`, `
 
 ## 6. Recommendations (Bigger Opportunities for Future Milestones)
 
-1. **Replace duplicate `cloudwind-app.exe` with a tiny GUI launcher stub (~6.3 MB off the Windows zip, ~12.8 MB unpacked).**
-   Currently `cloudwind.exe` (13.13 MB) and `cloudwind-app.exe` (12.82 MB) compile and ship the entire agent, Slint UI, SQLite, and TLS stack twice solely for `windows_subsystem = "console"` vs `"windows"`. Making `cloudwind-app.exe` a ~150 KB GUI-subsystem stub that spawns sibling `cloudwind.exe run` with `CREATE_NO_WINDOW` cuts the release zip by **~34% (~6.3 MB)**.
-2. **Port `cloudwind-desktop` to a native Win32 Slint platform and drop `std-widgets.slint` (~2.5–3.5 MB off `cloudwind-desktop.exe`).**
-   `cloudwind-desktop.exe` currently uses Slint's `backend-winit`, which pulls in `winit`, `softbuffer`, `resvg`/`usvg`/`tiny-skia`, `fontdb`, `muda`, `arboard`, `webbrowser`, and `i-slint-core/default` (`i_slint_core` is 1.8 MiB vs 588 KiB in the Shelf). Reusing a shared native Win32 Slint platform (like WP-S1 did for the Shelf) would mirror the -3.6 MB S1 win.
-3. **Cut idle agent wakeups from ~240–310 ctx/s to < 30 ctx/s.**
+**Priority order for every trade-off: runtime memory first, then speed, then binary/download size.** Disk size
+is cheap; RAM and responsiveness are what users feel. A change that only shrinks the binary is not worth a
+speed risk or much testing.
+
+Decision 2026-12-04: the `opt-level = "z"` trim (row 4 above) was **reverted** to `opt-level = "s"`. It saved
+~1.3 MiB of disk but risks slower UI/runtime code for no meaningful memory gain. Fat LTO (row 3) and the
+Android R8/resource shrinking (rows 1–2, which also cut loaded classes and so RAM) are kept.
+
+Worth doing (memory or CPU wins):
+
+1. **Cut idle agent wakeups from ~240–310 ctx/s to < 30 ctx/s.**
    - `crates/cloudwind-platform/src/windows/hot_zone.rs` runs a `32 ms` `SetTimer` unconditionally (~165–220 ctx/s); switch to an adaptive backoff (or only poll fast while a mouse button is held / cursor approaches the edge, like `hover_zone.rs`).
    - `crates/cloudwind-agent/src/shelf_runtime.rs` (`recv_timeout(32 ms)`), `shelf_services.rs` (`TICK = 50 ms`), and `shelf_ui.rs`/`tray.rs` (`200 ms`/`250 ms` timers) can switch to event-driven condvars/channels or longer idle timeouts (e.g., 500–1000 ms).
-4. **Fallback to primary monitor in `place_notch_top_center(MonitorChoice::UnderCursor)` when `GetCursorPos` returns `ERROR_ACCESS_DENIED`.**
+2. **Fallback to primary monitor in `place_notch_top_center(MonitorChoice::UnderCursor)` when `GetCursorPos` returns `ERROR_ACCESS_DENIED`.**
    Prevents error log spam if a hotkey or arrival fires while the workstation is locked / on a secure desktop, and makes headless/locked-session automated shelf tests clean.
-5. **Investigate trimming Slint's ICU4X data or sharing a single binary (`cloudwind.exe --desktop`).**
-   Both `cloudwind.exe` and `cloudwind-desktop.exe` independently bundle Slint's Parley/ICU4X/HarfRust/Skrifa stack (~4–5 MB each). A single binary with a `--desktop` subcommand (or thin `cloudwind-desktop.exe` stub launching `cloudwind.exe --desktop`) would eliminate the duplicate Slint + `image` + `ureq` copy in the release zip (~5–6 MB compressed savings) while keeping the desktop UI in its own short-lived process that exits completely on close.
-6. **Android `debug` APK size (28.5 MB) is expected for unminified Compose debug builds.**
-   No action needed for release users now that release is **3.31 MB**; for internal debug sharing (e.g. `docs/HANDOFF.md`), consider shipping a signed release APK or an internal `staging` buildType with `isMinifyEnabled = true`.
+
+Deferred decision (later):
+
+3. **Port `cloudwind-desktop` to the native Win32 Slint platform the Shelf uses and drop `std-widgets.slint`.**
+   `backend-winit` pulls in `winit`, `softbuffer`, `resvg`/`usvg`/`tiny-skia`, `fontdb`, `muda`, `arboard`, `webbrowser`, and `i-slint-core/default` (~2.5–3.5 MB of code). Mainly a size win; do it only if it also lowers the desktop window's RAM.
+
+Rejected (wrong direction for memory):
+
+- **Merging the desktop UI into `cloudwind.exe` (`--desktop`) or turning `cloudwind-desktop.exe` into a stub of it.** The separate exe exists so the always-running agent never maps the desktop UI's code and the window's memory is fully returned when it closes. Shipping Slint twice costs disk only.
+- **Rewriting `cloudwind-app.exe` as a tiny launcher stub** just to shrink the zip. Disk-only win; not worth a new component now.
+
+Note: the Android `debug` APK (28.5 MB) is expected for unminified Compose debug builds; release is **3.31 MB**.
 
 ---
 

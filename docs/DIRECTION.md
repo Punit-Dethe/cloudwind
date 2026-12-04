@@ -27,5 +27,22 @@ Cloudwind is turning into a **clipboard-first app with fast two-way phone ↔ PC
 - Shelf items need stable ids that can later be synced (avoid ids that only make sense in one SQLite file).
 - Keep the phone side tiny: no always-running service; background work stays cheap.
 
-Not decided yet: the sync model for shared categories (conflicts, deletes, offline edits), whether the cloud inbox
-carries shared-category sync when away from home, and private-category UX.
+## Decisions (2026-12-04, from the owner)
+
+- **The cloud is for backup only.** The cloud worker / encrypted cloud inbox carries phone backup (photos and
+  files) and nothing else. Clipboard, Shelf categories, shared-category sync, Quick Send, Send to PC and
+  PC → phone sends are **LAN-only**: if the PC isn't reachable on the local network they wait (queued) or
+  fail with a clear message; they never fall back to the cloud.
+- **No phone keyboard and no phone clipboard capture.** Don't build an IME or read the phone's clipboard to
+  collect items. (Copy *to* the clipboard from a received item is fine.) Things get onto the phone side
+  through the Android **share sheet**, with exactly two outcomes:
+  1. **Quick Send** — sends straight to the PC.
+  2. **Add to a category** — pick a category (shared categories sync to the PC).
+  Keep this as simple as possible (e.g. separate share targets, or category direct-share targets), not a
+  multi-step flow.
+- **Runtime memory is the top priority**, then speed. Binary/download size comes last: never trade RAM or
+  speed for a smaller binary, and don't spend testing effort on size-only wins that touch speed. If a trim's
+  gain is small, keep the previous working version. The desktop app stays a separate on-demand exe so the
+  always-running agent never carries its UI.
+
+Not decided yet: private-category UX details. (Shared-category sync is LAN-only, see Decisions.)
