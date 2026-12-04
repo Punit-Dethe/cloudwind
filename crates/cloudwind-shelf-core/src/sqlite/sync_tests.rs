@@ -404,8 +404,14 @@ fn migrates_a_v2_database_with_categories_and_items() {
         .unwrap();
     }
     let s = SqliteStore::open(&db, &d.path().join(SHELF_DIR_NAME)).unwrap();
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), schema::SCHEMA_VERSION);
-    assert!(s.sync_categories().iter().all(|c| c.shared && c.color.is_none()));
+    assert_eq!(
+        schema::user_version(&s.lock()).unwrap(),
+        schema::SCHEMA_VERSION
+    );
+    assert!(s
+        .sync_categories()
+        .iter()
+        .all(|c| c.shared && c.color.is_none()));
     let p = s.sync_changes(None, 500).unwrap();
     // Categories by position, old ids preserved, updated = created time.
     assert_eq!(
@@ -469,7 +475,11 @@ fn streamed_owned_files_check_their_length() {
         .map(|e| e.path())
         .filter(|p| *p != s.thumbs_dir())
         .collect();
-    assert_eq!(names, [path.parent().unwrap()], "failed writes leave nothing behind");
+    assert_eq!(
+        names,
+        [path.parent().unwrap()],
+        "failed writes leave nothing behind"
+    );
 }
 
 #[test]
@@ -731,7 +741,10 @@ fn existing_v3_database_with_old_triggers_is_upgraded_on_open() {
     }
     // Reopening upgrades the triggers in place without bumping schema version.
     let s = SqliteStore::open(&db, &shelf).unwrap();
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), schema::SCHEMA_VERSION);
+    assert_eq!(
+        schema::user_version(&s.lock()).unwrap(),
+        schema::SCHEMA_VERSION
+    );
     s.upsert_category(cat("c", "C", 0)).unwrap();
     let it = s.insert(text_in("x", Some("c"))).unwrap();
     let mut m = Mirror::default();

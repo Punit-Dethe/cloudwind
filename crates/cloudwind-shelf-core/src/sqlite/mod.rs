@@ -14,10 +14,9 @@
 //! # Files and crash safety
 //! The store never writes item files itself during `insert`; producers place the file first and
 //! insert the row afterwards. Contract for callers storing a file in the shelf folder:
-//! **write to a temp file -> flush -> rename into place -> `insert`**. [`SqliteStore::write_owned_file`]
-//! does the first three steps (`*.part` temp files left by a crash are removed on the next open),
-//! so a half-written file never appears as an item. A crash between rename and insert leaves an
-//! unreferenced file in the shelf folder but never a broken item.
+//! **write to an exclusive staging file -> flush -> publish -> insert**. The producer
+//! discards its candidate when inserting fails or deduplicates. Startup and idle maintenance
+//! reclaim old, unreferenced files in Store-owned publication directories.
 //!
 //! Deleting an item (via `delete` or `sweep`) removes its payload file, thumbnail and link preview
 //! image **only if** they resolve (after following symlinks and `..`) to a file strictly inside the
@@ -421,11 +420,16 @@ impl SqliteStore {
 
     /// Publish a file under an exclusive, unique directory, preserving its basename.
     pub fn write_owned_file(&self, file_name: &str, data: &[u8], thumb: bool) -> Result<PathBuf> {
-        let dir = if thumb { self.thumbs_dir() } else { self.shelf_dir.clone() };
+        let dir = if thumb {
+            self.thumbs_dir()
+        } else {
+            self.shelf_dir.clone()
+        };
         self.publish_blob(&dir, file_name, |file| {
             file.write_all(data)?;
             Ok(())
-        }).map(|(path, ())| path)
+        })
+        .map(|(path, ())| path)
     }
 
     fn publish_blob<T>(
@@ -434,8 +438,12 @@ impl SqliteStore {
         file_name: &str,
         write: impl FnOnce(&mut fs::File) -> Result<T>,
     ) -> Result<(PathBuf, T)> {
-        let dir = tempfile::Builder::new().prefix(BLOB_PREFIX).tempdir_in(root)?;
-        let mut staging = tempfile::Builder::new().suffix(PART_SUFFIX).tempfile_in(dir.path())?;
+        let dir = tempfile::Builder::new()
+            .prefix(BLOB_PREFIX)
+            .tempdir_in(root)?;
+        let mut staging = tempfile::Builder::new()
+            .suffix(PART_SUFFIX)
+            .tempfile_in(dir.path())?;
         let value = write(staging.as_file_mut())?;
         staging.as_file().sync_all()?;
         let path = dir.path().join(clean_file_name(file_name));
@@ -454,7 +462,10 @@ impl SqliteStore {
     fn collect_orphan_blobs(&self, grace: std::time::Duration) -> Result<()> {
         let mut scan = self.gc_scan.lock().unwrap_or_else(|err| err.into_inner());
         if scan.is_none() {
-            *scan = Some((fs::read_dir(&self.shelf_dir)?, fs::read_dir(self.thumbs_dir())?));
+            *scan = Some((
+                fs::read_dir(&self.shelf_dir)?,
+                fs::read_dir(self.thumbs_dir())?,
+            ));
         }
         let (payloads, previews) = scan.as_mut().expect("scan initialized");
         let conn = self.lock();
@@ -469,11 +480,18 @@ impl SqliteStore {
             let entry = entry?;
             if !entry.file_name().to_string_lossy().starts_with(BLOB_PREFIX)
                 || !entry.file_type()?.is_dir()
-                || !entry.metadata()?.modified()?.elapsed().is_ok_and(|age| age >= grace)
+                || !entry
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|age| age >= grace)
             {
                 continue;
             }
-            candidates.insert(entry.file_name().to_string_lossy().to_ascii_lowercase(), entry.path());
+            candidates.insert(
+                entry.file_name().to_string_lossy().to_ascii_lowercase(),
+                entry.path(),
+            );
         }
         if candidates.is_empty() {
             return Ok(());
@@ -483,10 +501,21 @@ impl SqliteStore {
                                       WHERE file_path IS NOT NULL OR thumb IS NOT NULL OR link_image IS NOT NULL").db()?;
         let mut rows = stmt.query([]).db()?;
         while let Some(row) = rows.next().db()? {
+            if candidates.is_empty() {
+                return Ok(());
+            }
             for idx in 0..3 {
                 if let Some(path) = row.get::<_, Option<String>>(idx).db()? {
-                    if let Some(dir) = Path::new(&path).parent().and_then(Path::file_name) {
-                        candidates.remove(&dir.to_string_lossy().to_ascii_lowercase());
+                    let path = Path::new(&path);
+                    let protected = path.ancestors().skip(1).filter_map(Path::file_name).any(|name| {
+                        candidates.remove(&name.to_string_lossy().to_ascii_lowercase()).is_some()
+                    });
+                    if !protected {
+                        if let Ok(resolved) = fs::canonicalize(path) {
+                            for name in resolved.ancestors().skip(1).filter_map(Path::file_name) {
+                                candidates.remove(&name.to_string_lossy().to_ascii_lowercase());
+                            }
+                        }
                     }
                 }
             }
@@ -1175,7 +1204,8 @@ fn clean_file_name(name: &str) -> String {
 fn remove_blob(path: &Path) {
     let _ = fs::remove_file(path);
     if let Some(dir) = path.parent().filter(|dir| {
-        dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(BLOB_PREFIX))
+        dir.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(BLOB_PREFIX))
     }) {
         let _ = fs::remove_dir(dir);
     }

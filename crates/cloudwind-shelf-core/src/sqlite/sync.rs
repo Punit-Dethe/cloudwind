@@ -28,9 +28,7 @@ use std::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
-use super::{
-    row_to_item_at, DbResult, SqliteStore, COLS,
-};
+use super::{row_to_item_at, DbResult, SqliteStore, COLS};
 use crate::{
     error::{Result, ShelfError},
     model::{CategoryId, Item, ItemId},

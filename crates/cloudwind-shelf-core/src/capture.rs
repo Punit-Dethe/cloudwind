@@ -581,7 +581,6 @@ impl OwnedFileWriter for crate::sqlite::SqliteStore {
     fn discard_written_file(&self, path: &Path) {
         self.discard_blob(path);
     }
-
 }
 
 impl<F> OwnedFileWriter for F
@@ -681,7 +680,9 @@ where
                     created_at,
                 );
                 let result = store.insert(new_item);
-                let inserted = result.as_ref().is_ok_and(|item| stored_matches_written_path(item, &path));
+                let inserted = result
+                    .as_ref()
+                    .is_ok_and(|item| stored_matches_written_path(item, &path));
                 if !inserted {
                     writer.discard_written_file(&path);
                 }
@@ -734,7 +735,9 @@ where
                             created_at,
                         );
                         let result = store.insert(new_item);
-                        let inserted = result.as_ref().is_ok_and(|item| stored_matches_written_path(item, &path));
+                        let inserted = result
+                            .as_ref()
+                            .is_ok_and(|item| stored_matches_written_path(item, &path));
                         if !inserted {
                             writer.discard_written_file(&path);
                         }

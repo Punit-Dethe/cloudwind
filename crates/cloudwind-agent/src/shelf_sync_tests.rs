@@ -535,8 +535,14 @@ fn audit_deleting_promoted_quick_send_in_shared_category_returns_204() {
         .unwrap();
 
     // 3. Phone deletes that item from the shared category. The saved file stays on disk.
-    let status = e.status(e.req("POST", &format!("/shelf/items/{}/delete", item_id.0)).call());
-    assert_eq!(status, 204, "deleting a promoted Quick Send item from a shared category must return 204");
+    let status = e.status(
+        e.req("POST", &format!("/shelf/items/{}/delete", item_id.0))
+            .call(),
+    );
+    assert_eq!(
+        status, 204,
+        "deleting a promoted Quick Send item from a shared category must return 204"
+    );
 }
 
 /// Regression (audit P0): when an authenticated request is rejected without reading its body

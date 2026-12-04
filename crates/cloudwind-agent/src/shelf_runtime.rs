@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::Result;
-use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, ItemStore, Lane, ShelfApi, ShelfEvent};
+use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, ItemStore, Lane, ShelfEvent};
 
 use crate::{
     drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge,
@@ -203,7 +203,7 @@ impl ShelfRuntime {
                 let mut idle_sweep = Instant::now();
                 let mut burst_start = None;
                 let mut quiet_until = Instant::now();
-                let mut retention = worker_api.settings().retention;
+                let mut retention = worker_rt.with_shelf_settings(|s| s.retention);
                 let mut was_enabled = worker_rt.with_shelf_settings(|s| s.enabled);
                 while !worker_stop.load(Ordering::Relaxed) && !worker_rt.is_shutdown() {
                     let enabled = worker_rt.with_shelf_settings(|s| s.enabled);
@@ -236,8 +236,8 @@ impl ShelfRuntime {
                         }
                     }
                     let now = Instant::now();
-                    let policy = worker_api.settings().retention;
-                    let idle_due = now >= idle_sweep;
+                    let policy = worker_rt.with_shelf_settings(|s| s.retention);
+                    let idle_due = now >= idle_sweep && now >= quiet_until;
                     if idle_due
                         || policy != retention
                         || burst_start.is_some_and(|start| {

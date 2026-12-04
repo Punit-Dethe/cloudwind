@@ -162,6 +162,7 @@ impl ShelfBridge {
     }
 
     /// The shelf item mirroring a drop.
+    #[cfg(test)]
     pub fn item_for_drop(&self, drop_id: &str) -> Option<Item> {
         self.store.find_external(&external_id(drop_id))
     }

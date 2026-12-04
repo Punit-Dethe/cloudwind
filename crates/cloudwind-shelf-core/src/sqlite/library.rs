@@ -21,21 +21,27 @@ impl SqliteStore {
             let mut conn = self.lock();
             let tx = conn.transaction().db()?;
             let pending = {
-                let mut stmt = tx.prepare(
-                    "SELECT seq, text FROM items WHERE is_code IS NULL AND ptype = 'text'
-                     ORDER BY seq LIMIT 32"
-                ).db()?;
-                let rows = stmt.query_map([], |row| {
-                    let text = row.get_ref(1)?.as_str()?;
-                    Ok((row.get::<_, i64>(0)?, looks_like_code(text)))
-                }).db()?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().db()?
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, text FROM items WHERE is_code IS NULL AND ptype = 'text'
+                     ORDER BY seq LIMIT 32",
+                    )
+                    .db()?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        let text = row.get_ref(1)?.as_str()?;
+                        Ok((row.get::<_, i64>(0)?, looks_like_code(text)))
+                    })
+                    .db()?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().db()?
             };
             if pending.is_empty() {
                 return Ok(());
             }
             {
-                let mut stmt = tx.prepare("UPDATE items SET is_code = ?1 WHERE seq = ?2").db()?;
+                let mut stmt = tx
+                    .prepare("UPDATE items SET is_code = ?1 WHERE seq = ?2")
+                    .db()?;
                 for (seq, is_code) in pending {
                     stmt.execute(params![is_code, seq]).db()?;
                 }
@@ -126,15 +132,25 @@ mod tests {
 
     #[test]
     fn code_filter_backfills_legacy_rows_and_pages_in_sql() {
-        use crate::{Payload, ItemStore};
+        use crate::{ItemStore, Payload};
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open_in_memory(dir.path()).unwrap();
-        let item = store.insert(NewItem::from_text(
-            Lane::Clipboard, "fn main() {\n    let a = 1;\n    println!(\"{}\", a);\n}",
-            Origin::pc(None), 1,
-        )).unwrap();
-        store.lock().execute("UPDATE items SET is_code = NULL", []).unwrap();
-        let filter = LibraryFilter { kind: Some(TypeFilter::Code), ..Default::default() };
+        let item = store
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "fn main() {\n    let a = 1;\n    println!(\"{}\", a);\n}",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+        store
+            .lock()
+            .execute("UPDATE items SET is_code = NULL", [])
+            .unwrap();
+        let filter = LibraryFilter {
+            kind: Some(TypeFilter::Code),
+            ..Default::default()
+        };
         let page = store.library_page(&filter, 1, 0).unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].id, item.id);

@@ -389,7 +389,10 @@ fn ten_thousand_history_rows_prune_in_bounded_batches() {
         let start = Instant::now();
         let full = query_many(&conn, "WHERE favorite = 0 AND category IS NULL", &[]).unwrap();
         let ids = crate::retention::items_to_expire(&full, NOW, &policy);
-        let removed = full.into_iter().filter(|item| ids.contains(&item.id)).count();
+        let removed = full
+            .into_iter()
+            .filter(|item| ids.contains(&item.id))
+            .count();
         assert_eq!(removed, 9_500);
         start.elapsed()
     };
@@ -884,18 +887,41 @@ fn owned_writes_are_exclusive_and_gc_requires_verified_references() {
     assert_eq!(fs::read(&a).unwrap(), b"first");
     assert_eq!(fs::read(&b).unwrap(), b"second");
     s.insert(NewItem::from_file(
-        Lane::Clipboard, a.clone(), 5, "image/png", None, Origin::pc(None), NOW,
-    )).unwrap();
+        Lane::Clipboard,
+        a.clone(),
+        5,
+        "image/png",
+        None,
+        Origin::pc(None),
+        NOW,
+    ))
+    .unwrap();
 
     s.collect_orphan_blobs(GC_GRACE).unwrap();
     assert!(b.exists());
-    s.lock().execute_batch("ALTER TABLE items RENAME TO broken").unwrap();
+    s.lock()
+        .execute_batch("ALTER TABLE items RENAME TO broken")
+        .unwrap();
     assert!(s.collect_orphan_blobs(std::time::Duration::ZERO).is_err());
     assert!(b.exists());
-    s.lock().execute_batch("ALTER TABLE broken RENAME TO items").unwrap();
+    s.lock()
+        .execute_batch("ALTER TABLE broken RENAME TO items")
+        .unwrap();
     s.collect_orphan_blobs(std::time::Duration::ZERO).unwrap();
     assert!(a.exists());
     assert!(!b.exists());
+}
+
+#[test]
+fn full_disk_after_partial_write_discards_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = mem(dir.path());
+    let result = store.publish_blob(store.shelf_dir(), "write.bin", |f| -> Result<()> {
+        f.write_all(b"first chunk")?;
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(store.shelf_dir()).unwrap().count(), 1);
 }
 
 #[test]
@@ -903,13 +929,24 @@ fn capture_insert_failure_discards_owned_blob() {
     use crate::capture::{execute_capture, CaptureImage, CaptureInput, CapturePolicy};
     let d = tempfile::tempdir().unwrap();
     let s = mem(d.path());
-    s.lock().execute_batch("CREATE TRIGGER fail BEFORE INSERT ON items
-                            BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+    s.lock()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON items
+                            BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        )
+        .unwrap();
     let input = CaptureInput {
-        image: Some(CaptureImage { width: 1, height: 1, rgba: vec![1, 2, 3, 255] }),
+        image: Some(CaptureImage {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+        }),
         ..Default::default()
     };
-    let policy = CapturePolicy { enabled: true, ..Default::default() };
+    let policy = CapturePolicy {
+        enabled: true,
+        ..Default::default()
+    };
     assert!(execute_capture(&s, &s, &input, &policy, NOW).is_err());
     assert_eq!(fs::read_dir(s.shelf_dir()).unwrap().count(), 1);
 }
