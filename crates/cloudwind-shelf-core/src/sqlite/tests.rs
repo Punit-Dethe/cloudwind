@@ -1302,3 +1302,360 @@ fn rejects_non_utf8_paths() {
         ));
     }
 }
+
+#[test]
+fn locked_db_reports_read_only_or_locked_without_moving_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE_NAME);
+    let shelf = dir.path().join(SHELF_DIR_NAME);
+    {
+        let store = SqliteStore::open(&db, &shelf).unwrap();
+        store
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "existing",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+    }
+
+    let locker = Connection::open(&db).unwrap();
+    locker
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             BEGIN EXCLUSIVE;
+             INSERT INTO meta(key, value) VALUES ('lock_test', '1');",
+        )
+        .unwrap();
+
+    let err = SqliteStore::open_with_busy_timeout(&db, &shelf, std::time::Duration::from_millis(50))
+        .err()
+        .expect("opening exclusively locked DB must fail");
+    assert_eq!(err.storage_kind(), Some(crate::StorageHealthKind::ReadOnlyOrLocked));
+    assert!(db.exists(), "locked DB must not be moved aside");
+    let corrupt_files: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+        .collect();
+    assert!(corrupt_files.is_empty(), "locked DB must not create corrupt backups");
+
+    drop(locker);
+    let reopened = SqliteStore::open(&db, &shelf).unwrap();
+    assert!(reopened.health().is_ok());
+    assert_eq!(reopened.len(), 1);
+}
+
+#[test]
+fn corrupt_db_at_open_is_moved_aside_with_wal_and_preserves_owned_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE_NAME);
+    let owned_file;
+    {
+        let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+        owned_file = store
+            .write_owned_file("kept.txt", b"precious-payload", false)
+            .unwrap();
+        store
+            .insert(NewItem::from_file(
+                Lane::Clipboard,
+                owned_file.clone(),
+                16,
+                "text/plain",
+                None,
+                Origin::pc(None),
+                10,
+            ))
+            .unwrap();
+    }
+
+    // Overwrite shelf.db with garbage and place WAL/SHM sidecars alongside it.
+    fs::write(&db, b"definitely-not-a-sqlite-database").unwrap();
+    let wal = append_os_suffix(&db, "-wal");
+    let shm = append_os_suffix(&db, "-shm");
+    fs::write(&wal, b"stale-wal-bytes").unwrap();
+    fs::write(&shm, b"stale-shm-bytes").unwrap();
+
+    let recovered = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+    let health = recovered.health();
+    assert!(health.is_ok(), "fresh recovered DB should be usable");
+    let backup_name = health
+        .recovered_backup
+        .as_deref()
+        .expect("recovery must record moved-aside filename");
+    assert!(
+        backup_name.starts_with("shelf.corrupt-") && backup_name.ends_with(".db"),
+        "unexpected backup name: {backup_name}"
+    );
+    let backup_db = dir.path().join(backup_name);
+    assert_eq!(
+        fs::read(&backup_db).unwrap(),
+        b"definitely-not-a-sqlite-database"
+    );
+    assert_eq!(
+        fs::read(append_os_suffix(&backup_db, "-wal")).unwrap(),
+        b"stale-wal-bytes"
+    );
+    assert_eq!(
+        fs::read(append_os_suffix(&backup_db, "-shm")).unwrap(),
+        b"stale-shm-bytes"
+    );
+
+    // Fresh DB accepts new items normally.
+    let fresh = recovered
+        .insert(NewItem::from_text(
+            Lane::Clipboard,
+            "works after recovery",
+            Origin::pc(None),
+            20,
+        ))
+        .unwrap();
+    assert_eq!(recovered.try_get_item(&fresh.id).unwrap(), Some(fresh));
+
+    // Owned payload files from before corruption must stay untouched even after idle GC.
+    recovered.collect_orphan_blobs(std::time::Duration::ZERO).unwrap();
+    recovered.maintain_idle(u64::MAX).unwrap();
+    assert_eq!(fs::read(&owned_file).unwrap(), b"precious-payload");
+}
+
+#[test]
+fn corrupt_db_with_prior_error_marker_caught_by_quick_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE_NAME);
+    {
+        let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+        for i in 0..40 {
+            store
+                .insert(NewItem::from_text(
+                    Lane::Clipboard,
+                    format!("entry-{i:02}-{}", "x".repeat(512)),
+                    Origin::pc(None),
+                    100 + i,
+                ))
+                .unwrap();
+        }
+        // Checkpoint WAL into the main DB file so interior pages live in shelf.db.
+        store
+            .lock()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    // Corrupt page 3 (past the SQLite header on page 1 so user_version stays 6).
+    let mut bytes = fs::read(&db).unwrap();
+    assert!(bytes.len() > 4096 * 3, "expected multi-page DB");
+    for byte in &mut bytes[4096 * 2..4096 * 3] {
+        *byte = 0xFF;
+    }
+    fs::write(&db, &bytes).unwrap();
+    // Simulate a previous run recording a storage error marker.
+    let marker = check_marker_path(&db);
+    fs::write(&marker, "corrupt\n").unwrap();
+
+    let recovered = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+    assert!(
+        recovered.health().recovered_backup.is_some(),
+        "quick_check triggered by prior-error marker must detect interior corruption and recover"
+    );
+    assert!(!marker.exists(), "marker should be cleared after recovery");
+    assert!(recovered
+        .insert(NewItem::from_text(
+            Lane::Clipboard,
+            "fresh",
+            Origin::pc(None),
+            200,
+        ))
+        .is_ok());
+}
+
+#[test]
+fn read_error_is_never_treated_as_empty_and_records_typed_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE_NAME);
+    let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+    store.set_busy_timeout(std::time::Duration::from_millis(40));
+    let item = store
+        .insert(NewItem::from_text(
+            Lane::Clipboard,
+            "do not hide me",
+            Origin::pc(None),
+            10,
+        ))
+        .unwrap();
+    // Switch to rollback journal mode so another connection can hold an exclusive lock
+    // that blocks reads (in WAL mode readers aren't blocked by a writer).
+    store
+        .lock()
+        .pragma_update(None, "journal_mode", "DELETE")
+        .unwrap();
+
+    let locker = Connection::open(&db).unwrap();
+    locker
+        .execute_batch(
+            "BEGIN EXCLUSIVE;
+             INSERT INTO meta(key, value) VALUES ('blocked', '1');",
+        )
+        .unwrap();
+
+    let list_err = store.try_list_items(&Query::All, 10, 0).unwrap_err();
+    assert_eq!(
+        list_err.storage_kind(),
+        Some(crate::StorageHealthKind::ReadOnlyOrLocked)
+    );
+    assert_eq!(
+        store.try_counts_snapshot().unwrap_err().storage_kind(),
+        Some(crate::StorageHealthKind::ReadOnlyOrLocked)
+    );
+    assert_eq!(
+        store.try_get_item(&item.id).unwrap_err().storage_kind(),
+        Some(crate::StorageHealthKind::ReadOnlyOrLocked)
+    );
+    assert_eq!(
+        store.try_categories_list().unwrap_err().storage_kind(),
+        Some(crate::StorageHealthKind::ReadOnlyOrLocked)
+    );
+    assert_eq!(
+        store
+            .library_page(&crate::LibraryFilter::default(), 10, 0)
+            .unwrap_err()
+            .storage_kind(),
+        Some(crate::StorageHealthKind::ReadOnlyOrLocked)
+    );
+    assert_eq!(
+        store.health().kind,
+        crate::StorageHealthKind::ReadOnlyOrLocked
+    );
+
+    // Releasing the lock allows reads to succeed and clears the transient lock state.
+    drop(locker);
+    let items = store.try_list_items(&Query::All, 10, 0).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, item.id);
+    assert!(store.health().is_ok());
+}
+
+#[test]
+fn gc_and_retention_are_skipped_while_unhealthy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+    let owned = store.write_owned_file("item.bin", b"data", false).unwrap();
+    let orphan = store.write_owned_file("orphan.bin", b"unreferenced", false).unwrap();
+    let item = store
+        .insert(
+            NewItem::from_file(
+                Lane::Clipboard,
+                owned.clone(),
+                4,
+                "application/octet-stream",
+                None,
+                Origin::pc(None),
+                1,
+            )
+            .expiring_at(Some(2)),
+        )
+        .unwrap();
+
+    // Mark the store unhealthy (e.g. disk full or corrupt detected on a prior operation).
+    store.record_storage_error(crate::StorageHealthKind::DiskFull, "disk full", true);
+    assert_eq!(store.health().kind, crate::StorageHealthKind::DiskFull);
+
+    let policy = RetentionPolicy {
+        clipboard_max_items: 0,
+        clipboard_max_age_secs: 1,
+        clipboard_max_bytes: 0,
+        preview_max_bytes: 0,
+        quick_send_ttl_secs: 1,
+    };
+    assert_eq!(
+        store.try_sweep(100, &policy).unwrap_err().storage_kind(),
+        Some(crate::StorageHealthKind::DiskFull)
+    );
+    assert_eq!(store.sweep(100, &policy), 0);
+    assert_eq!(
+        store
+            .collect_orphan_blobs(std::time::Duration::ZERO)
+            .unwrap_err()
+            .storage_kind(),
+        Some(crate::StorageHealthKind::DiskFull)
+    );
+    assert_eq!(
+        store.maintain_idle(0).unwrap_err().storage_kind(),
+        Some(crate::StorageHealthKind::DiskFull)
+    );
+
+    // Neither the expired item nor its owned file nor the orphan blob were deleted while unhealthy.
+    assert_eq!(store.try_get_item(&item.id).unwrap(), Some(item));
+    assert!(owned.is_file());
+    assert!(orphan.is_file());
+}
+
+#[test]
+fn newer_schema_reports_typed_newer_schema_without_moving_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE_NAME);
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+    }
+    let err = SqliteStore::open_in_state_dir(dir.path())
+        .err()
+        .expect("newer schema must be refused");
+    assert_eq!(err.storage_kind(), Some(crate::StorageHealthKind::NewerSchema));
+    assert!(db.exists(), "newer-schema DB must never be moved aside");
+}
+
+#[test]
+fn wal_maintenance_failure_is_recorded_in_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE_NAME);
+    let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+    assert!(store.health().wal_warning.is_none());
+    store.set_busy_timeout(std::time::Duration::from_millis(30));
+
+    // Seed an unmeasured preview so maintain_idle attempts a write transaction, then block writes.
+    let item = store
+        .insert(NewItem::from_text(
+            Lane::Clipboard,
+            "preview item",
+            Origin::pc(None),
+            1,
+        ))
+        .unwrap();
+    let thumb = store.write_owned_file("t.webp", b"1234", true).unwrap();
+    store
+        .lock()
+        .execute(
+            "UPDATE items SET thumb = ?2, thumb_bytes = NULL WHERE id = ?1",
+            params![item.id.0, thumb.to_str().unwrap()],
+        )
+        .unwrap();
+
+    let locker = Connection::open(&db).unwrap();
+    locker
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO meta(key, value) VALUES ('wal_block', '1');",
+        )
+        .unwrap();
+    assert!(store.maintain_idle(u64::MAX).is_err());
+    assert_eq!(
+        store.health().kind,
+        crate::StorageHealthKind::ReadOnlyOrLocked
+    );
+
+    // Releasing the writer lock lets writes and WAL checkpoint recover; explicit WAL warnings
+    // surface through banner_text and clear after a clean checkpoint.
+    drop(locker);
+    store.set_meta("unlock", "1").unwrap();
+    assert!(store.health().is_ok());
+    store.record_wal_warning(Some("WAL checkpoint failed: simulated".into()));
+    assert!(store
+        .health()
+        .banner_text()
+        .unwrap()
+        .contains("WAL checkpoint failed"));
+    store.maintain_idle(u64::MAX).unwrap();
+    assert!(store.health().wal_warning.is_none());
+}

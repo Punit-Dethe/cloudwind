@@ -451,6 +451,40 @@ export component LibraryPage inherits Rectangle {
                 }
             }
 
+            // Storage health notice / error banner (wraps cleanly in dark style)
+            if LibraryState.health-banner != "" : Rectangle {
+                border-radius: 10px;
+                background: LibraryState.health-error ? Theme.red-tint : Theme.orange-tint;
+                border-width: 1px;
+                border-color: LibraryState.health-error ? #ff453a48 : #ff9f0a48;
+                min-width: 0px;
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 5px;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: LibraryState.health-error ? Theme.red : Theme.orange;
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: LibraryState.health-banner;
+                        wrap: word-wrap;
+                        color: LibraryState.health-error ? Theme.red : Theme.orange;
+                        font-family: Theme.font-sans;
+                        font-size: 12px;
+                    }
+                }
+            }
+
             // Grid + detail panel
             HorizontalLayout {
                 vertical-stretch: 1;

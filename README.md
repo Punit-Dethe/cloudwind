@@ -220,6 +220,39 @@ Then pass `--worker-url https://cloudwind.<you>.workers.dev` (with `CLOUDWIND_AG
 
 ---
 
+## Backup and restore of the shelf
+
+The PC Shelf stores its index and app-owned files under `%USERPROFILE%\.config\cloudwind\state\` (or beside your `--config` file if you use a custom config path):
+
+- **`state\shelf.db`** — SQLite metadata index (text clips, links, colors, favorites, categories, and file links). Runs in WAL mode (`shelf.db-wal`, `shelf.db-shm`).
+- **`state\shelf\`** — Owned payload files (captured screenshots, small copied files, and `thumbs\` preview cache).
+- **`%USERPROFILE%\Downloads\Cloudwind\`** *(optional)* — Quick Send and saved phone files linked from the shelf.
+
+### Backing up consistently
+
+Always copy **`shelf.db` and `state\shelf\` together** so database rows and owned files stay in sync. Do not raw-copy `shelf.db` while Cloudwind is running without using the SQLite backup API, as uncommitted WAL frames can leave an inconsistent copy.
+
+- **Option 1 — Stop the agent (simplest):**
+  1. Right-click the Cloudwind tray icon and choose **Quit** so `shelf.db` checkpoints its WAL and closes cleanly.
+  2. Copy `%USERPROFILE%\.config\cloudwind\state\shelf.db` and `%USERPROFILE%\.config\cloudwind\state\shelf\` to your backup location (plus `shelf.db-wal` / `shelf.db-shm` if present).
+- **Option 2 — Online backup while running (SQLite Backup API):**
+  1. Snapshot the database consistently with SQLite's online backup API (for example via `sqlite3`):
+     ```powershell
+     sqlite3 "$env:USERPROFILE\.config\cloudwind\state\shelf.db" ".backup 'D:\Backup\cloudwind-shelf\shelf.db'"
+     ```
+  2. Copy `%USERPROFILE%\.config\cloudwind\state\shelf\` alongside the backed-up `shelf.db`.
+
+### Restoring
+
+1. **Quit** Cloudwind from the system tray so no process holds `shelf.db` open.
+2. Delete any leftover `shelf.db-wal` and `shelf.db-shm` files in `%USERPROFILE%\.config\cloudwind\state\`.
+3. Copy your backed-up `shelf.db` and `shelf\` folder back into `%USERPROFILE%\.config\cloudwind\state\`.
+4. Start Cloudwind again.
+
+> **Automatic corruption recovery:** If `shelf.db` is ever damaged at startup, Cloudwind never deletes it. It moves the database and its WAL/SHM files aside to `shelf.corrupt-<timestamp>.db*`, leaves `state\shelf\` untouched on disk, starts a fresh database, and shows a banner in the desktop app and Shelf so you can inspect or restore from a backup.
+
+---
+
 ## Troubleshooting
 
 **The phone can't reach the PC on Wi-Fi.**

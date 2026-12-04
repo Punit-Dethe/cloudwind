@@ -37,6 +37,7 @@ mod sync_tests;
 mod tests;
 
 use std::{
+    ffi::OsString,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -45,6 +46,7 @@ use std::{
         mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError},
         Arc, Mutex, MutexGuard,
     },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{params, Connection, OptionalExtension, Row, ToSql};
@@ -55,6 +57,7 @@ pub use sync::{CreatedCategory, SyncCategory, SyncChanges, SyncItem, TOMBSTONE_R
 use crate::{
     dedupe::{dedupe_key, DEDUPE_WINDOW_SECS},
     error::{Result, ShelfError},
+    health::{default_message, StorageHealth, StorageHealthKind},
     model::{
         Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload,
         SourceApp,
@@ -76,6 +79,7 @@ const BLOB_PREFIX: &str = ".cloudwind-blob-";
 const GC_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 const GC_BATCH: usize = 64;
 const RETENTION_BATCH: usize = 64;
+const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SEARCH_SEP: char = '\u{1f}';
 const FTS_MIN_CHARS: usize = 3;
@@ -113,6 +117,11 @@ impl EventSender {
 /// Item identity, source path and kind needed to generate a thumbnail.
 pub type ThumbnailJob = (ItemId, PathBuf, Kind);
 
+struct HealthState {
+    snapshot: StorageHealth,
+    write_blocked: bool,
+}
+
 /// Persistent, thread-safe [`ItemStore`] backed by SQLite.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -123,18 +132,68 @@ pub struct SqliteStore {
     shelf_dir_canon: PathBuf,
     /// Canonical database path (never deleted, even if it sits in the shelf folder).
     db_canon: Option<PathBuf>,
+    /// Marker file beside `shelf.db` written on storage errors so the next open runs `quick_check`.
+    check_marker: Option<PathBuf>,
+    /// If this DB was recreated after corruption, orphan GC never deletes blobs modified at or
+    /// before this time so previously owned payload files remain untouched on disk.
+    recovered_at: Option<SystemTime>,
+    health: Mutex<HealthState>,
     fts: bool,
     gc_scan: Mutex<Option<(fs::ReadDir, fs::ReadDir)>>,
 }
 
-trait DbResult<T> {
+pub(super) fn classify_rusqlite_error(err: &rusqlite::Error) -> Option<StorageHealthKind> {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, _) => match ffi.code {
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                Some(StorageHealthKind::Corrupt)
+            }
+            rusqlite::ErrorCode::DiskFull => Some(StorageHealthKind::DiskFull),
+            rusqlite::ErrorCode::DatabaseBusy
+            | rusqlite::ErrorCode::DatabaseLocked
+            | rusqlite::ErrorCode::ReadOnly
+            | rusqlite::ErrorCode::CannotOpen
+            | rusqlite::ErrorCode::PermissionDenied => Some(StorageHealthKind::ReadOnlyOrLocked),
+            rusqlite::ErrorCode::SystemIoFailure => {
+                if ffi.extended_code == rusqlite::ffi::SQLITE_IOERR_CORRUPTFS {
+                    Some(StorageHealthKind::Corrupt)
+                } else {
+                    Some(StorageHealthKind::ReadOnlyOrLocked)
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) trait DbResult<T> {
     fn db(self) -> Result<T>;
 }
 
 impl<T> DbResult<T> for rusqlite::Result<T> {
     fn db(self) -> Result<T> {
-        self.map_err(|e| ShelfError::Other(e.into()))
+        self.map_err(|e| match classify_rusqlite_error(&e) {
+            Some(kind) => ShelfError::storage(kind, e.to_string()),
+            None => ShelfError::Other(e.into()),
+        })
     }
+}
+
+/// Collect decoded rows, skipping only unknown-value conversion errors (forward compat) while
+/// surfacing every SQLite storage error instead of returning an empty result.
+pub(super) fn collect_decoded<T>(
+    rows: impl IntoIterator<Item = rusqlite::Result<T>>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            Ok(item) => out.push(item),
+            Err(rusqlite::Error::FromSqlConversionFailure(_, _, _)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
 }
 
 /// `u64` <-> SQLite `INTEGER` by bit pattern (every value round-trips).
@@ -330,38 +389,138 @@ impl SqliteStore {
 
     /// Open (or create) the database at `db_path`; `shelf_dir` is the app-owned file folder
     /// (created if missing, together with its `thumbs/` subfolder). Runs migrations.
+    ///
+    /// If the database is corrupt (detected at open or via `PRAGMA quick_check(1)` after an open
+    /// error or a previous run's error marker), the database and its WAL/SHM files are moved aside
+    /// to `shelf.corrupt-<timestamp>.db*` (never deleted), a fresh database is created, and the
+    /// recovery is recorded in [`Self::health`]. Owned payload files under `shelf_dir` are left
+    /// untouched.
     pub fn open(db_path: &Path, shelf_dir: &Path) -> Result<Self> {
+        Self::open_with_busy_timeout(db_path, shelf_dir, DEFAULT_BUSY_TIMEOUT)
+    }
+
+    /// Open with a custom SQLite busy timeout (useful for tests exercising locked databases).
+    pub fn open_with_busy_timeout(
+        db_path: &Path,
+        shelf_dir: &Path,
+        busy_timeout: Duration,
+    ) -> Result<Self> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path).db()?;
-        let db_canon = fs::canonicalize(db_path).ok();
-        Self::with_connection(conn, shelf_dir, db_canon)
+        fs::create_dir_all(shelf_dir.join(THUMBS_DIR_NAME))?;
+        let shelf_dir_canon = fs::canonicalize(shelf_dir)?;
+        let marker = check_marker_path(db_path);
+        let marker_exists = marker.exists();
+
+        match try_open_file(db_path, busy_timeout, marker_exists) {
+            Ok((conn, fts, wal_warning)) => {
+                if marker_exists {
+                    let _ = fs::remove_file(&marker);
+                }
+                let recovered_at = read_recovered_at(&conn);
+                let db_canon = fs::canonicalize(db_path).ok();
+                if let Some(warn) = &wal_warning {
+                    eprintln!("warning: shelf WAL: {warn}");
+                }
+                let snapshot = StorageHealth {
+                    kind: StorageHealthKind::Ok,
+                    message: None,
+                    recovered_backup: None,
+                    wal_warning,
+                };
+                let store = Self {
+                    conn: Mutex::new(conn),
+                    subscribers: Mutex::new(Vec::new()),
+                    shelf_dir: shelf_dir.to_path_buf(),
+                    shelf_dir_canon,
+                    db_canon,
+                    check_marker: Some(marker),
+                    recovered_at,
+                    health: Mutex::new(HealthState {
+                        snapshot,
+                        write_blocked: false,
+                    }),
+                    fts,
+                    gc_scan: Mutex::new(None),
+                };
+                if let Err(err) = store.collect_orphan_blobs(GC_GRACE) {
+                    eprintln!("warning: shelf blob cleanup deferred: {err}");
+                }
+                Ok(store)
+            }
+            Err(err) => {
+                let is_corrupt = match err.storage_kind() {
+                    Some(StorageHealthKind::Corrupt) => true,
+                    Some(
+                        StorageHealthKind::NewerSchema
+                        | StorageHealthKind::ReadOnlyOrLocked
+                        | StorageHealthKind::DiskFull,
+                    ) => return Err(err),
+                    Some(StorageHealthKind::Ok) | None => {
+                        if db_path.is_file()
+                            && fs::metadata(db_path).is_ok_and(|meta| meta.len() > 0)
+                        {
+                            match probe_quick_check(db_path, busy_timeout) {
+                                Ok(()) => false,
+                                Err(check_err) => match check_err.storage_kind() {
+                                    Some(StorageHealthKind::Corrupt) => true,
+                                    Some(
+                                        StorageHealthKind::ReadOnlyOrLocked
+                                        | StorageHealthKind::DiskFull
+                                        | StorageHealthKind::NewerSchema,
+                                    ) => return Err(check_err),
+                                    _ => false,
+                                },
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if !is_corrupt || !db_path.exists() {
+                    return Err(err);
+                }
+
+                let backup_name = move_corrupt_aside(db_path)?;
+                let _ = fs::remove_file(&marker);
+                let (conn, fts, wal_warning) = try_open_file(db_path, busy_timeout, false)?;
+                let recovered_secs = crate::now_secs();
+                let _ = schema::set_meta(&conn, schema::META_RECOVERED_AT, &recovered_secs.to_string());
+                let db_canon = fs::canonicalize(db_path).ok();
+                if let Some(warn) = &wal_warning {
+                    eprintln!("warning: shelf WAL: {warn}");
+                }
+                eprintln!(
+                    "warning: shelf database was corrupted and moved aside to {backup_name}; started a fresh database"
+                );
+                Ok(Self {
+                    conn: Mutex::new(conn),
+                    subscribers: Mutex::new(Vec::new()),
+                    shelf_dir: shelf_dir.to_path_buf(),
+                    shelf_dir_canon,
+                    db_canon,
+                    check_marker: Some(marker),
+                    recovered_at: Some(SystemTime::now()),
+                    health: Mutex::new(HealthState {
+                        snapshot: StorageHealth::recovered(backup_name, wal_warning),
+                        write_blocked: false,
+                    }),
+                    fts,
+                    gc_scan: Mutex::new(None),
+                })
+            }
+        }
     }
 
     /// An in-memory database (tests, previews). Files are still owned under `shelf_dir`.
     pub fn open_in_memory(shelf_dir: &Path) -> Result<Self> {
-        Self::with_connection(Connection::open_in_memory().db()?, shelf_dir, None)
-    }
-
-    fn with_connection(
-        mut conn: Connection,
-        shelf_dir: &Path,
-        db_canon: Option<PathBuf>,
-    ) -> Result<Self> {
         fs::create_dir_all(shelf_dir.join(THUMBS_DIR_NAME))?;
         let shelf_dir_canon = fs::canonicalize(shelf_dir)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).db()?;
+        let mut conn = Connection::open_in_memory().db()?;
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT).db()?;
         conn.pragma_update(None, "foreign_keys", true).db()?;
-        // WAL with synchronous=NORMAL: a commit no longer fsyncs a rollback journal and the database
-        // several times (about 4 ms per received file on Windows, docs/LAN_SPEED.md). Still crash-safe;
-        // a power cut can lose only the last commits. In-memory databases answer "memory" and stay so.
-        if schema::user_version(&conn).db()? == 0 {
-            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
-                .db()?;
-        }
-        let _ =
-            conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL").db()?;
         conn.pragma_update(None, "synchronous", "NORMAL").db()?;
         let fts = schema::migrate(&mut conn)?;
         sync::ensure_triggers(&mut conn).db()?;
@@ -370,7 +529,13 @@ impl SqliteStore {
             subscribers: Mutex::new(Vec::new()),
             shelf_dir: shelf_dir.to_path_buf(),
             shelf_dir_canon,
-            db_canon,
+            db_canon: None,
+            check_marker: None,
+            recovered_at: None,
+            health: Mutex::new(HealthState {
+                snapshot: StorageHealth::ok(),
+                write_blocked: false,
+            }),
             fts,
             gc_scan: Mutex::new(None),
         };
@@ -378,6 +543,128 @@ impl SqliteStore {
             eprintln!("warning: shelf blob cleanup deferred: {err}");
         }
         Ok(store)
+    }
+
+    /// Current typed storage health snapshot.
+    pub fn health(&self) -> StorageHealth {
+        self.health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot
+            .clone()
+    }
+
+    pub(super) fn ensure_healthy(&self) -> Result<()> {
+        let snapshot = self.health();
+        if snapshot.is_ok() {
+            Ok(())
+        } else {
+            Err(ShelfError::storage(
+                snapshot.kind,
+                snapshot
+                    .banner_text()
+                    .unwrap_or_else(|| default_message(snapshot.kind)),
+            ))
+        }
+    }
+
+    pub(super) fn observe<T>(&self, res: Result<T>, is_write: bool) -> Result<T> {
+        match res {
+            Ok(val) => {
+                self.note_success(is_write);
+                Ok(val)
+            }
+            Err(err) => {
+                if let Some(kind) = err.storage_kind() {
+                    self.record_storage_error(kind, &err.to_string(), is_write);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn record_storage_error(&self, kind: StorageHealthKind, detail: &str, is_write: bool) {
+        if kind.is_ok() {
+            return;
+        }
+        let changed = {
+            let mut state = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            let sticky = matches!(
+                state.snapshot.kind,
+                StorageHealthKind::Corrupt | StorageHealthKind::NewerSchema
+            );
+            let prev = state.snapshot.kind;
+            if !sticky || matches!(kind, StorageHealthKind::Corrupt | StorageHealthKind::NewerSchema)
+            {
+                state.snapshot.kind = kind;
+                state.snapshot.message = Some(default_message(kind));
+            }
+            if is_write
+                || matches!(
+                    kind,
+                    StorageHealthKind::DiskFull
+                        | StorageHealthKind::Corrupt
+                        | StorageHealthKind::NewerSchema
+                )
+                || detail.to_ascii_lowercase().contains("readonly")
+            {
+                state.write_blocked = true;
+            }
+            state.snapshot.kind != prev
+        };
+        if matches!(kind, StorageHealthKind::Corrupt | StorageHealthKind::DiskFull) {
+            if let Some(marker) = &self.check_marker {
+                let _ = fs::write(marker, format!("{kind}\n"));
+            }
+        }
+        if changed {
+            self.emit([ShelfEvent::CountsChanged]);
+        }
+    }
+
+    fn note_success(&self, is_write: bool) {
+        let changed = {
+            let mut state = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            match state.snapshot.kind {
+                StorageHealthKind::ReadOnlyOrLocked | StorageHealthKind::DiskFull
+                    if is_write || !state.write_blocked =>
+                {
+                    state.snapshot.kind = StorageHealthKind::Ok;
+                    state.snapshot.message = state.snapshot.recovered_backup.as_ref().map(|b| {
+                        StorageHealth::recovered(b.clone(), None)
+                            .message
+                            .unwrap_or_default()
+                    });
+                    state.write_blocked = false;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.emit([ShelfEvent::CountsChanged]);
+        }
+    }
+
+    pub(super) fn record_wal_warning(&self, warning: Option<String>) {
+        let changed = {
+            let mut state = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            if state.snapshot.wal_warning == warning {
+                false
+            } else {
+                state.snapshot.wal_warning = warning;
+                true
+            }
+        };
+        if changed {
+            self.emit([ShelfEvent::CountsChanged]);
+        }
+    }
+
+    /// Record a storage error marker explicitly (or adjust busy timeout in tests).
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout(&self, timeout: Duration) {
+        let _ = self.lock().busy_timeout(timeout);
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -522,18 +809,27 @@ impl SqliteStore {
         file_name: &str,
         write: impl FnOnce(&mut fs::File) -> Result<T>,
     ) -> Result<(PathBuf, T)> {
-        let dir = tempfile::Builder::new()
-            .prefix(BLOB_PREFIX)
-            .tempdir_in(root)?;
-        let mut staging = tempfile::Builder::new()
-            .suffix(PART_SUFFIX)
-            .tempfile_in(dir.path())?;
-        let value = write(staging.as_file_mut())?;
-        staging.as_file().sync_all()?;
-        let path = dir.path().join(clean_file_name(file_name));
-        staging.persist_noclobber(&path).map_err(|err| err.error)?;
-        let _ = dir.keep();
-        Ok((path, value))
+        let run = || -> Result<(PathBuf, T)> {
+            let dir = tempfile::Builder::new()
+                .prefix(BLOB_PREFIX)
+                .tempdir_in(root)?;
+            let mut staging = tempfile::Builder::new()
+                .suffix(PART_SUFFIX)
+                .tempfile_in(dir.path())?;
+            let value = write(staging.as_file_mut())?;
+            staging.as_file().sync_all()?;
+            let path = dir.path().join(clean_file_name(file_name));
+            staging.persist_noclobber(&path).map_err(|err| err.error)?;
+            let _ = dir.keep();
+            Ok((path, value))
+        };
+        let res = run();
+        if let Err(err) = &res {
+            if let Some(kind) = err.storage_kind() {
+                self.record_storage_error(kind, &err.to_string(), true);
+            }
+        }
+        res
     }
 
     /// Discard a candidate from a failed or deduplicated publication.
@@ -543,7 +839,10 @@ impl SqliteStore {
 
     /// Scan a bounded number of entries per call. Retain the cursor so large stores
     /// progress across idle ticks without collecting a directory listing in memory.
-    fn collect_orphan_blobs(&self, grace: std::time::Duration) -> Result<()> {
+    /// Skipped immediately when storage is unhealthy, and never deletes owned payload blobs
+    /// that pre-date a corruption recovery.
+    pub(super) fn collect_orphan_blobs(&self, grace: std::time::Duration) -> Result<()> {
+        self.ensure_healthy()?;
         let mut scan = self.gc_scan.lock().unwrap_or_else(|err| err.into_inner());
         if scan.is_none() {
             *scan = Some((
@@ -564,12 +863,14 @@ impl SqliteStore {
             let entry = entry?;
             if !entry.file_name().to_string_lossy().starts_with(BLOB_PREFIX)
                 || !entry.file_type()?.is_dir()
-                || !entry
-                    .metadata()?
-                    .modified()?
-                    .elapsed()
-                    .is_ok_and(|age| age >= grace)
             {
+                continue;
+            }
+            let modified = entry.metadata()?.modified()?;
+            if self.recovered_at.is_some_and(|at| modified <= at) {
+                continue;
+            }
+            if !modified.elapsed().is_ok_and(|age| age >= grace) {
                 continue;
             }
             candidates.insert(
@@ -581,29 +882,46 @@ impl SqliteStore {
             return Ok(());
         }
         // One query for the entire candidate batch, and no deletion after a failed read.
-        let mut stmt = conn.prepare("SELECT file_path, thumb, link_image FROM items
-                                      WHERE file_path IS NOT NULL OR thumb IS NOT NULL OR link_image IS NOT NULL").db()?;
-        let mut rows = stmt.query([]).db()?;
-        while let Some(row) = rows.next().db()? {
-            if candidates.is_empty() {
-                return Ok(());
-            }
-            for idx in 0..3 {
-                if let Some(path) = row.get::<_, Option<String>>(idx).db()? {
-                    let path = Path::new(&path);
-                    let protected = path.ancestors().skip(1).filter_map(Path::file_name).any(|name| {
-                        candidates.remove(&name.to_string_lossy().to_ascii_lowercase()).is_some()
-                    });
-                    if !protected {
-                        if let Ok(resolved) = fs::canonicalize(path) {
-                            for name in resolved.ancestors().skip(1).filter_map(Path::file_name) {
-                                candidates.remove(&name.to_string_lossy().to_ascii_lowercase());
+        let query_res: Result<()> = (|| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT file_path, thumb, link_image FROM items
+                     WHERE file_path IS NOT NULL OR thumb IS NOT NULL OR link_image IS NOT NULL",
+                )
+                .db()?;
+            let mut rows = stmt.query([]).db()?;
+            while let Some(row) = rows.next().db()? {
+                if candidates.is_empty() {
+                    return Ok(());
+                }
+                for idx in 0..3 {
+                    if let Some(path) = row.get::<_, Option<String>>(idx).db()? {
+                        let path = Path::new(&path);
+                        let protected =
+                            path.ancestors()
+                                .skip(1)
+                                .filter_map(Path::file_name)
+                                .any(|name| {
+                                    candidates
+                                        .remove(&name.to_string_lossy().to_ascii_lowercase())
+                                        .is_some()
+                                });
+                        if !protected {
+                            if let Ok(resolved) = fs::canonicalize(path) {
+                                for name in
+                                    resolved.ancestors().skip(1).filter_map(Path::file_name)
+                                {
+                                    candidates
+                                        .remove(&name.to_string_lossy().to_ascii_lowercase());
+                                }
                             }
                         }
                     }
                 }
             }
-        }
+            Ok(())
+        })();
+        self.observe(query_res, false)?;
         for path in candidates.into_values() {
             let _ = fs::remove_dir_all(path);
         }
@@ -612,12 +930,17 @@ impl SqliteStore {
 
     /// Read a `meta` value (integrators may keep small markers here, e.g. one-time imports).
     pub fn meta(&self, key: &str) -> Option<String> {
-        schema::get_meta(&self.lock(), key).ok().flatten()
+        self.try_meta(key).ok().flatten()
+    }
+
+    /// Fallible `meta` read that records and surfaces storage errors.
+    pub fn try_meta(&self, key: &str) -> Result<Option<String>> {
+        self.observe(schema::get_meta(&self.lock(), key).db(), false)
     }
 
     /// Write a `meta` value. Keys starting with `"shelf."` are reserved for the store itself.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        schema::set_meta(&self.lock(), key, value).db()
+        self.observe(schema::set_meta(&self.lock(), key, value).db(), true)
     }
 
     /// Insert an item linked to an outside record (`external_id`, unique). Idempotent: if the
@@ -625,19 +948,22 @@ impl SqliteStore {
     /// Unlike [`ItemStore::insert`] this does **not** de-duplicate by content (the outside record
     /// is the identity, e.g. one `DropStore` file = one item).
     pub fn insert_external(&self, external_id: &str, item: NewItem) -> Result<(Item, bool)> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().db()?;
-        if let Some(existing) = query_one(&tx, "WHERE external_id = ?1", &[&external_id])? {
-            return Ok((existing, false));
-        }
-        check_category(&tx, &item.category)?;
-        let stored = insert_row(&tx, item, Some(external_id))?;
-        tx.commit().db()?;
-        self.emit([
-            ShelfEvent::Added(stored.id.clone()),
-            ShelfEvent::CountsChanged,
-        ]);
-        Ok((stored, true))
+        let res = (|| {
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            if let Some(existing) = query_one(&tx, "WHERE external_id = ?1", &[&external_id])? {
+                return Ok((existing, false));
+            }
+            check_category(&tx, &item.category)?;
+            let stored = insert_row(&tx, item, Some(external_id))?;
+            tx.commit().db()?;
+            self.emit([
+                ShelfEvent::Added(stored.id.clone()),
+                ShelfEvent::CountsChanged,
+            ]);
+            Ok((stored, true))
+        })();
+        self.observe(res, true)
     }
 
     /// The item linked to `external_id`, if any.
@@ -646,53 +972,61 @@ impl SqliteStore {
     }
 
     pub fn try_find_external(&self, external_id: &str) -> Result<Option<Item>> {
-        query_one(&self.lock(), "WHERE external_id = ?1", &[&external_id])
+        self.observe(
+            query_one(&self.lock(), "WHERE external_id = ?1", &[&external_id]),
+            false,
+        )
     }
 
     /// External identities only, with read errors surfaced to reconcilers.
     pub fn external_ids(&self, prefix: &str) -> Result<Vec<String>> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT external_id FROM items WHERE external_id IS NOT NULL
-             AND substr(external_id, 1, ?1) = ?2",
-            )
-            .db()?;
-        let rows = stmt
-            .query_map(params![prefix.chars().count(), prefix], |row| row.get(0))
-            .db()?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().db()
+        let res = (|| {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT external_id FROM items WHERE external_id IS NOT NULL
+                 AND substr(external_id, 1, ?1) = ?2",
+                )
+                .db()?;
+            let rows = stmt
+                .query_map(params![prefix.chars().count(), prefix], |row| row.get(0))
+                .db()?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().db()
+        })();
+        self.observe(res, false)
     }
 
     /// The external id linked to an item, if any.
     pub fn external_id_of(&self, id: &ItemId) -> Option<String> {
-        self.lock()
+        let res = self
+            .lock()
             .query_row(
                 "SELECT external_id FROM items WHERE id = ?1",
                 [&id.0],
-                |r| r.get(0),
+                |r| r.get::<_, Option<String>>(0),
             )
             .optional()
-            .ok()
-            .flatten()
-            .flatten()
+            .db();
+        self.observe(res, false).ok().flatten().flatten()
     }
 
     /// All items whose external id starts with `prefix`, with their external ids.
     pub fn external_items(&self, prefix: &str) -> Vec<(String, Item)> {
-        let conn = self.lock();
-        let sql = format!(
-            "SELECT external_id, {COLS} FROM items WHERE substr(external_id, 1, ?1) = ?2 ORDER BY seq"
-        );
-        let run = || -> rusqlite::Result<Vec<(String, Item)>> {
-            let mut st = conn.prepare(&sql)?;
-            let rows = st.query_map(params![prefix.chars().count() as i64, prefix], |r| {
-                let ext: String = r.get(0)?;
-                Ok((ext, row_to_item_at(r, 1)?))
-            })?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
-        };
-        run().unwrap_or_default()
+        let res: Result<Vec<(String, Item)>> = (|| {
+            let conn = self.lock();
+            let sql = format!(
+                "SELECT external_id, {COLS} FROM items WHERE substr(external_id, 1, ?1) = ?2 ORDER BY seq"
+            );
+            let mut st = conn.prepare(&sql).db()?;
+            let rows = st
+                .query_map(params![prefix.chars().count() as i64, prefix], |r| {
+                    let ext: String = r.get(0)?;
+                    Ok((ext, row_to_item_at(r, 1)?))
+                })
+                .db()?;
+            collect_decoded(rows).db()
+        })();
+        self.observe(res, false).unwrap_or_default()
     }
 
     /// Delete the item linked to `external_id` (same file rules as `delete`). Returns whether an
@@ -712,60 +1046,63 @@ impl SqliteStore {
     /// favorite, category, thumbnail, link preview) except its id. Emits `Changed` and
     /// `CountsChanged`. Used by the DropStore bridge (promote) and for link previews (WP-J).
     pub fn update_item(&self, item: &Item) -> Result<()> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().db()?;
-        check_category(&tx, &item.category)?;
-        let c = Cols::of(item)?;
-        let link = item.link_meta.as_ref();
-        let n = tx
-            .execute(
-                "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
-                    file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
-                    created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
-                    link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
-                    dedupe_key=?23, search_body=?24, is_code=?25,
-                    thumb_bytes=?26, link_image_bytes=?27
-                 WHERE id=?1",
-                params![
-                    item.id.0,
-                    item.kind.as_str(),
-                    item.lane.as_str(),
-                    c.ptype,
-                    c.text,
-                    c.file_path,
-                    c.file_name,
-                    c.file_size,
-                    c.mime,
-                    c.sha256,
-                    item.origin.device,
-                    item.origin.app.as_ref().map(|a| &a.name),
-                    item.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
-                    to_db(item.created_at),
-                    item.expires_at.map(to_db),
-                    item.favorite,
-                    item.category.as_ref().map(|c| &c.0),
-                    c.thumb,
-                    link.is_some(),
-                    link.and_then(|m| m.title.as_ref()),
-                    c.link_image,
-                    link.map(|m| to_db(m.fetched_at)),
-                    dedupe_key(&item.payload),
-                    search_body(item),
-                    library::payload_is_code(&item.payload),
-                    self.preview_size(item.thumb.as_deref()),
-                    self.preview_size(link.and_then(|m| m.image.as_deref())),
-                ],
-            )
-            .db()?;
-        if n == 0 {
-            return Err(ShelfError::ItemNotFound(item.id.0.clone()));
-        }
-        tx.commit().db()?;
-        self.emit([
-            ShelfEvent::Changed(item.id.clone()),
-            ShelfEvent::CountsChanged,
-        ]);
-        Ok(())
+        let res = (|| {
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            check_category(&tx, &item.category)?;
+            let c = Cols::of(item)?;
+            let link = item.link_meta.as_ref();
+            let n = tx
+                .execute(
+                    "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
+                        file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
+                        created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
+                        link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
+                        dedupe_key=?23, search_body=?24, is_code=?25,
+                        thumb_bytes=?26, link_image_bytes=?27
+                     WHERE id=?1",
+                    params![
+                        item.id.0,
+                        item.kind.as_str(),
+                        item.lane.as_str(),
+                        c.ptype,
+                        c.text,
+                        c.file_path,
+                        c.file_name,
+                        c.file_size,
+                        c.mime,
+                        c.sha256,
+                        item.origin.device,
+                        item.origin.app.as_ref().map(|a| &a.name),
+                        item.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+                        to_db(item.created_at),
+                        item.expires_at.map(to_db),
+                        item.favorite,
+                        item.category.as_ref().map(|c| &c.0),
+                        c.thumb,
+                        link.is_some(),
+                        link.and_then(|m| m.title.as_ref()),
+                        c.link_image,
+                        link.map(|m| to_db(m.fetched_at)),
+                        dedupe_key(&item.payload),
+                        search_body(item),
+                        library::payload_is_code(&item.payload),
+                        self.preview_size(item.thumb.as_deref()),
+                        self.preview_size(link.and_then(|m| m.image.as_deref())),
+                    ],
+                )
+                .db()?;
+            if n == 0 {
+                return Err(ShelfError::ItemNotFound(item.id.0.clone()));
+            }
+            tx.commit().db()?;
+            self.emit([
+                ShelfEvent::Changed(item.id.clone()),
+                ShelfEvent::CountsChanged,
+            ]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     /// Insert or update an item linked to `external_id` atomically under one lock. On update,
@@ -773,159 +1110,171 @@ impl SqliteStore {
     /// `created_at`, `expires_at`) and preserves user/background fields (`favorite`, `category`,
     /// `thumb`, `link_meta`). Emits nothing if nothing changed.
     pub fn upsert_external(&self, external_id: &str, item: NewItem) -> Result<Item> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().db()?;
-        let Some(existing) = query_one(&tx, "WHERE external_id = ?1", &[&external_id])? else {
-            check_category(&tx, &item.category)?;
-            let stored = insert_row(&tx, item, Some(external_id))?;
+        let res = (|| {
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            let Some(existing) = query_one(&tx, "WHERE external_id = ?1", &[&external_id])? else {
+                check_category(&tx, &item.category)?;
+                let stored = insert_row(&tx, item, Some(external_id))?;
+                tx.commit().db()?;
+                self.emit([
+                    ShelfEvent::Added(stored.id.clone()),
+                    ShelfEvent::CountsChanged,
+                ]);
+                return Ok(stored);
+            };
+            let updated = Item {
+                kind: item.kind,
+                lane: item.lane,
+                payload: item.payload,
+                origin: item.origin,
+                created_at: item.created_at,
+                expires_at: item.expires_at,
+                ..existing.clone()
+            };
+            if updated == existing {
+                return Ok(existing);
+            }
+            let c = Cols::of(&updated)?;
+            tx.execute(
+                "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
+                    file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
+                    created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18
+                 WHERE id=?1",
+                params![
+                    updated.id.0,
+                    updated.kind.as_str(),
+                    updated.lane.as_str(),
+                    c.ptype,
+                    c.text,
+                    c.file_path,
+                    c.file_name,
+                    c.file_size,
+                    c.mime,
+                    c.sha256,
+                    updated.origin.device,
+                    updated.origin.app.as_ref().map(|a| &a.name),
+                    updated.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+                    to_db(updated.created_at),
+                    updated.expires_at.map(to_db),
+                    dedupe_key(&updated.payload),
+                    search_body(&updated),
+                    library::payload_is_code(&updated.payload),
+                ],
+            )
+            .db()?;
             tx.commit().db()?;
-            self.emit([
-                ShelfEvent::Added(stored.id.clone()),
-                ShelfEvent::CountsChanged,
-            ]);
-            return Ok(stored);
-        };
-        let updated = Item {
-            kind: item.kind,
-            lane: item.lane,
-            payload: item.payload,
-            origin: item.origin,
-            created_at: item.created_at,
-            expires_at: item.expires_at,
-            ..existing.clone()
-        };
-        if updated == existing {
-            return Ok(existing);
-        }
-        let c = Cols::of(&updated)?;
-        tx.execute(
-            "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
-                file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
-                created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18
-             WHERE id=?1",
-            params![
-                updated.id.0,
-                updated.kind.as_str(),
-                updated.lane.as_str(),
-                c.ptype,
-                c.text,
-                c.file_path,
-                c.file_name,
-                c.file_size,
-                c.mime,
-                c.sha256,
-                updated.origin.device,
-                updated.origin.app.as_ref().map(|a| &a.name),
-                updated.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
-                to_db(updated.created_at),
-                updated.expires_at.map(to_db),
-                dedupe_key(&updated.payload),
-                search_body(&updated),
-                library::payload_is_code(&updated.payload),
-            ],
-        )
-        .db()?;
-        tx.commit().db()?;
-        if updated.lane != existing.lane {
-            self.emit([
-                ShelfEvent::Changed(updated.id.clone()),
-                ShelfEvent::CountsChanged,
-            ]);
-        } else {
-            self.emit([ShelfEvent::Changed(updated.id.clone())]);
-        }
-        Ok(updated)
+            if updated.lane != existing.lane {
+                self.emit([
+                    ShelfEvent::Changed(updated.id.clone()),
+                    ShelfEvent::CountsChanged,
+                ]);
+            } else {
+                self.emit([ShelfEvent::Changed(updated.id.clone())]);
+            }
+            Ok(updated)
+        })();
+        self.observe(res, true)
     }
 
     /// Replace an item's link preview (WP-J). Updates only the link preview and search columns
     /// atomically under the store lock so concurrent changes to other fields are preserved.
     /// Emits `Changed`.
     pub fn set_link_meta(&self, id: &ItemId, meta: Option<LinkMeta>) -> Result<()> {
-        let _ = opt_path_str(meta.as_ref().and_then(|m| m.image.as_ref()))?;
-        let mut conn = self.lock();
-        let tx = conn.transaction().db()?;
-        let mut item = query_one(&tx, "WHERE id = ?1", &[&id.0])?
-            .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
-        item.link_meta = meta;
-        let link = item.link_meta.as_ref();
-        let link_image = opt_path_str(link.and_then(|m| m.image.as_ref()))?;
-        let body = search_body(&item);
-        tx.execute(
-            "UPDATE items SET link_present=?2, link_title=?3, link_image=?4,
-                link_fetched_at=?5, search_body=?6, link_image_bytes=?7
-             WHERE id=?1",
-            params![
-                id.0,
-                link.is_some(),
-                link.and_then(|m| m.title.as_ref()),
-                link_image,
-                link.map(|m| to_db(m.fetched_at)),
-                body,
-                self.preview_size(link.and_then(|m| m.image.as_deref())),
-            ],
-        )
-        .db()?;
-        tx.commit().db()?;
-        self.emit([ShelfEvent::Changed(id.clone())]);
-        Ok(())
+        let res = (|| {
+            let _ = opt_path_str(meta.as_ref().and_then(|m| m.image.as_ref()))?;
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            let mut item = query_one(&tx, "WHERE id = ?1", &[&id.0])?
+                .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
+            item.link_meta = meta;
+            let link = item.link_meta.as_ref();
+            let link_image = opt_path_str(link.and_then(|m| m.image.as_ref()))?;
+            let body = search_body(&item);
+            tx.execute(
+                "UPDATE items SET link_present=?2, link_title=?3, link_image=?4,
+                    link_fetched_at=?5, search_body=?6, link_image_bytes=?7
+                 WHERE id=?1",
+                params![
+                    id.0,
+                    link.is_some(),
+                    link.and_then(|m| m.title.as_ref()),
+                    link_image,
+                    link.map(|m| to_db(m.fetched_at)),
+                    body,
+                    self.preview_size(link.and_then(|m| m.image.as_deref())),
+                ],
+            )
+            .db()?;
+            tx.commit().db()?;
+            self.emit([ShelfEvent::Changed(id.clone())]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     /// Update only an item's `expires_at` timestamp (for promoting Quick Send items without
     /// clobbering concurrent changes to other columns). Emits `Changed`.
     pub fn set_expires_at(&self, id: &ItemId, expires_at: Option<u64>) -> Result<()> {
-        let conn = self.lock();
-        let n = conn
-            .execute(
-                "UPDATE items SET expires_at = ?1 WHERE id = ?2",
-                params![expires_at.map(to_db), id.0],
-            )
-            .db()?;
-        if n == 0 {
-            return Err(ShelfError::ItemNotFound(id.0.clone()));
-        }
-        self.emit([ShelfEvent::Changed(id.clone())]);
-        Ok(())
+        let res = (|| {
+            let conn = self.lock();
+            let n = conn
+                .execute(
+                    "UPDATE items SET expires_at = ?1 WHERE id = ?2",
+                    params![expires_at.map(to_db), id.0],
+                )
+                .db()?;
+            if n == 0 {
+                return Err(ShelfError::ItemNotFound(id.0.clone()));
+            }
+            self.emit([ShelfEvent::Changed(id.clone())]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     /// Recompute `expires_at` for every unsaved (`expires_at IS NOT NULL`) Quick Send item
     /// atomically in one transaction, touching only the `expires_at` column. Returns how many
     /// items changed and emits `Changed` for each.
     pub fn update_quick_send_expiry(&self, compute: impl Fn(u64) -> u64) -> Result<usize> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().db()?;
-        let rows: Vec<(String, i64, i64)> = {
-            let mut st = tx
-                .prepare(
-                    "SELECT id, created_at, expires_at FROM items
-                     WHERE lane = ?1 AND expires_at IS NOT NULL",
-                )
-                .db()?;
-            let mapped = st
-                .query_map([Lane::QuickSend.as_str()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .db()?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>().db()?
-        };
-        let mut changed = Vec::new();
-        {
-            let mut st = tx
-                .prepare("UPDATE items SET expires_at = ?1 WHERE id = ?2")
-                .db()?;
-            for (id, created_at, old_expires_at) in rows {
-                let new_expires_at = compute(from_db(created_at));
-                if from_db(old_expires_at) != new_expires_at {
-                    st.execute(params![to_db(new_expires_at), &id]).db()?;
-                    changed.push(ItemId(id));
+        let res = (|| {
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            let rows: Vec<(String, i64, i64)> = {
+                let mut st = tx
+                    .prepare(
+                        "SELECT id, created_at, expires_at FROM items
+                         WHERE lane = ?1 AND expires_at IS NOT NULL",
+                    )
+                    .db()?;
+                let mapped = st
+                    .query_map([Lane::QuickSend.as_str()], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .db()?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>().db()?
+            };
+            let mut changed = Vec::new();
+            {
+                let mut st = tx
+                    .prepare("UPDATE items SET expires_at = ?1 WHERE id = ?2")
+                    .db()?;
+                for (id, created_at, old_expires_at) in rows {
+                    let new_expires_at = compute(from_db(created_at));
+                    if from_db(old_expires_at) != new_expires_at {
+                        st.execute(params![to_db(new_expires_at), &id]).db()?;
+                        changed.push(ItemId(id));
+                    }
                 }
             }
-        }
-        tx.commit().db()?;
-        let count = changed.len();
-        if count > 0 {
-            self.emit(changed.into_iter().map(ShelfEvent::Changed));
-        }
-        Ok(count)
+            tx.commit().db()?;
+            let count = changed.len();
+            if count > 0 {
+                self.emit(changed.into_iter().map(ShelfEvent::Changed));
+            }
+            Ok(count)
+        })();
+        self.observe(res, true)
     }
 
     /// Whether `path` resolves to a regular file strictly inside the shelf folder; returns the
@@ -992,83 +1341,113 @@ impl SqliteStore {
         }
     }
 
-    fn try_list(&self, q: &Query, limit: usize, offset: usize) -> rusqlite::Result<Vec<Item>> {
-        let conn = self.lock();
-        let (filter, arg): (&str, Option<Box<dyn ToSql>>) = match q {
-            Query::All => ("", None),
-            Query::Lane(l) => ("WHERE lane = ?3", Some(Box::new(l.as_str()))),
-            Query::Category(c) => ("WHERE category = ?3", Some(Box::new(c.0.clone()))),
-            Query::Favorites => ("WHERE favorite = 1", None),
-            Query::Search(needle) => {
-                let n = needle.trim().to_lowercase();
-                if n.is_empty() {
-                    ("", None)
-                } else if self.fts && n.chars().count() >= FTS_MIN_CHARS {
-                    (
-                        "WHERE seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?3)",
-                        Some(Box::new(fts_phrase(&n))),
-                    )
-                } else {
-                    ("WHERE instr(search_body, ?3) > 0", Some(Box::new(n)))
+    pub fn try_list_items(&self, q: &Query, limit: usize, offset: usize) -> Result<Vec<Item>> {
+        let res = (|| -> rusqlite::Result<Vec<Item>> {
+            let conn = self.lock();
+            let (filter, arg): (&str, Option<Box<dyn ToSql>>) = match q {
+                Query::All => ("", None),
+                Query::Lane(l) => ("WHERE lane = ?3", Some(Box::new(l.as_str()))),
+                Query::Category(c) => ("WHERE category = ?3", Some(Box::new(c.0.clone()))),
+                Query::Favorites => ("WHERE favorite = 1", None),
+                Query::Search(needle) => {
+                    let n = needle.trim().to_lowercase();
+                    if n.is_empty() {
+                        ("", None)
+                    } else if self.fts && n.chars().count() >= FTS_MIN_CHARS {
+                        (
+                            "WHERE seq IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?3)",
+                            Some(Box::new(fts_phrase(&n))),
+                        )
+                    } else {
+                        ("WHERE instr(search_body, ?3) > 0", Some(Box::new(n)))
+                    }
                 }
+            };
+            let sql = format!("SELECT {COLS} FROM items {filter} {ORDER_NEWEST} LIMIT ?1 OFFSET ?2");
+            let mut st = conn.prepare(&sql)?;
+            let limit = to_db_limit(limit);
+            let offset = to_db_limit(offset);
+            let rows = match &arg {
+                Some(a) => st
+                    .query_map(params![limit, offset, a], row_to_item)?
+                    .collect::<Vec<_>>(),
+                None => st
+                    .query_map(params![limit, offset], row_to_item)?
+                    .collect::<Vec<_>>(),
+            };
+            collect_decoded(rows)
+        })()
+        .db();
+        self.observe(res, false)
+    }
+
+    pub fn try_counts_snapshot(&self) -> Result<Counts> {
+        let res = (|| -> rusqlite::Result<Counts> {
+            let conn = self.lock();
+            let mut c = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(lane = 'quick_send'), 0),
+                        COALESCE(SUM(lane = 'clipboard'), 0), COALESCE(SUM(favorite), 0)
+                 FROM items",
+                [],
+                |r| {
+                    Ok(Counts {
+                        all: r.get::<_, i64>(0)? as u32,
+                        quick_send: r.get::<_, i64>(1)? as u32,
+                        clipboard: r.get::<_, i64>(2)? as u32,
+                        favorites: r.get::<_, i64>(3)? as u32,
+                        ..Default::default()
+                    })
+                },
+            )?;
+            let mut st = conn.prepare(
+                "SELECT c.id, COUNT(i.seq) FROM categories c
+                 LEFT JOIN items i ON i.category = c.id GROUP BY c.id",
+            )?;
+            for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (id, n) = row?;
+                c.by_category.insert(CategoryId(id), n as u32);
             }
-        };
-        let sql = format!("SELECT {COLS} FROM items {filter} {ORDER_NEWEST} LIMIT ?1 OFFSET ?2");
-        let mut st = conn.prepare(&sql)?;
-        let limit = to_db_limit(limit);
-        let offset = to_db_limit(offset);
-        let rows = match &arg {
-            Some(a) => st
-                .query_map(params![limit, offset, a], row_to_item)?
-                .collect::<Vec<_>>(),
-            None => st
-                .query_map(params![limit, offset], row_to_item)?
-                .collect::<Vec<_>>(),
-        };
-        // Skip rows that fail to decode (e.g. written by a newer build) instead of failing all.
-        Ok(rows.into_iter().filter_map(|r| r.ok()).collect())
+            Ok(c)
+        })()
+        .db();
+        self.observe(res, false)
     }
 
-    fn try_counts(&self) -> rusqlite::Result<Counts> {
-        let conn = self.lock();
-        let mut c = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(lane = 'quick_send'), 0),
-                    COALESCE(SUM(lane = 'clipboard'), 0), COALESCE(SUM(favorite), 0)
-             FROM items",
-            [],
-            |r| {
-                Ok(Counts {
-                    all: r.get::<_, i64>(0)? as u32,
-                    quick_send: r.get::<_, i64>(1)? as u32,
-                    clipboard: r.get::<_, i64>(2)? as u32,
-                    favorites: r.get::<_, i64>(3)? as u32,
-                    ..Default::default()
+    pub fn try_get_item(&self, id: &ItemId) -> Result<Option<Item>> {
+        self.observe(query_one(&self.lock(), "WHERE id = ?1", &[&id.0]), false)
+    }
+
+    pub fn try_categories_list(&self) -> Result<Vec<Category>> {
+        let res = (|| -> rusqlite::Result<Vec<Category>> {
+            let conn = self.lock();
+            let mut st =
+                conn.prepare("SELECT id, name, position FROM categories ORDER BY position, name")?;
+            let rows = st.query_map([], |r| {
+                Ok(Category {
+                    id: CategoryId(r.get(0)?),
+                    name: r.get(1)?,
+                    position: r.get::<_, i64>(2)? as u32,
                 })
-            },
-        )?;
-        let mut st = conn.prepare(
-            "SELECT c.id, COUNT(i.seq) FROM categories c
-             LEFT JOIN items i ON i.category = c.id GROUP BY c.id",
-        )?;
-        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-            let (id, n) = row?;
-            c.by_category.insert(CategoryId(id), n as u32);
-        }
-        Ok(c)
+            })?;
+            rows.collect()
+        })()
+        .db();
+        self.observe(res, false)
     }
 
-    fn try_sweep(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
+    pub fn try_sweep(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
+        self.ensure_healthy()?;
         let policy = &policy.normalized();
         let mut total = 0;
         loop {
-            let n = self.sweep_batch(now, policy)?;
+            let n = self.observe(self.sweep_batch(now, policy), true)?;
             total += n;
             if n < RETENTION_BATCH {
                 break;
             }
         }
         loop {
-            let n = self.sweep_payload_budget(policy.clipboard_max_bytes)?;
+            let n = self.observe(self.sweep_payload_budget(policy.clipboard_max_bytes), true)?;
             total += n;
             if n < RETENTION_BATCH {
                 return Ok(total);
@@ -1195,7 +1574,7 @@ fn query_many(conn: &Connection, filter_and_order: &str, args: &[&dyn ToSql]) ->
     let sql = format!("SELECT {COLS} FROM items {filter_and_order}");
     let mut st = conn.prepare(&sql).db()?;
     let rows = st.query_map(args, row_to_item).db()?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    collect_decoded(rows).db()
 }
 
 fn query_one(conn: &Connection, filter: &str, args: &[&dyn ToSql]) -> Result<Option<Item>> {
@@ -1310,176 +1689,360 @@ fn remove_blob(path: &Path) {
     }
 }
 
+fn check_marker_path(db_path: &Path) -> PathBuf {
+    db_path.with_extension("needs-check")
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn read_recovered_at(conn: &Connection) -> Option<SystemTime> {
+    let secs: u64 = schema::get_meta(conn, schema::META_RECOVERED_AT)
+        .ok()
+        .flatten()?
+        .parse()
+        .ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+fn run_quick_check(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA quick_check(1)").db()?;
+    let mut rows = stmt.query([]).db()?;
+    let first: Option<String> = match rows.next().db()? {
+        Some(row) => Some(row.get(0).db()?),
+        None => None,
+    };
+    match first.as_deref() {
+        Some("ok") => Ok(()),
+        Some(reason) => Err(ShelfError::storage(
+            StorageHealthKind::Corrupt,
+            format!("shelf database failed quick_check: {reason}"),
+        )),
+        None => Err(ShelfError::storage(
+            StorageHealthKind::Corrupt,
+            "shelf database failed quick_check: empty result",
+        )),
+    }
+}
+
+fn probe_quick_check(db_path: &Path, busy_timeout: Duration) -> Result<()> {
+    let conn = Connection::open(db_path).db()?;
+    conn.busy_timeout(busy_timeout).db()?;
+    run_quick_check(&conn)
+}
+
+fn has_corrupt_header(db_path: &Path) -> Result<bool> {
+    use std::io::Read;
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+    let mut file = match fs::File::open(db_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut header = [0u8; 16];
+    if len < 16 {
+        return Ok(true);
+    }
+    file.read_exact(&mut header)?;
+    Ok(&header != SQLITE_MAGIC)
+}
+
+fn try_open_file(
+    db_path: &Path,
+    busy_timeout: Duration,
+    run_check: bool,
+) -> Result<(Connection, bool, Option<String>)> {
+    // Detect non-SQLite / truncated headers before SQLite opens the file, so SQLite cannot
+    // delete or alter `-wal`/`-shm` sidecars before we move everything aside.
+    if has_corrupt_header(db_path)? {
+        return Err(ShelfError::storage(
+            StorageHealthKind::Corrupt,
+            "shelf database header is not a valid SQLite 3 database",
+        ));
+    }
+    let mut conn = Connection::open(db_path).db()?;
+    conn.busy_timeout(busy_timeout).db()?;
+    conn.pragma_update(None, "foreign_keys", true).db()?;
+    let version = schema::user_version(&conn).db()?;
+    if version > SCHEMA_VERSION {
+        return Err(ShelfError::storage(
+            StorageHealthKind::NewerSchema,
+            format!(
+                "shelf database schema version {version} is newer than this Cloudwind supports \
+                 ({SCHEMA_VERSION}); update Cloudwind"
+            ),
+        ));
+    }
+    if run_check && version > 0 {
+        run_quick_check(&conn)?;
+    }
+    // WAL with synchronous=NORMAL: a commit no longer fsyncs a rollback journal and the database
+    // several times (about 4 ms per received file on Windows, docs/LAN_SPEED.md). Still crash-safe;
+    // a power cut can lose only the last commits.
+    if version == 0 {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .db()?;
+    }
+    let wal_warning = match conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| {
+        r.get::<_, String>(0)
+    }) {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => None,
+        Ok(mode) => Some(format!(
+            "SQLite stayed in '{mode}' journal mode instead of WAL"
+        )),
+        Err(err) => {
+            if let Some(kind) = classify_rusqlite_error(&err) {
+                return Err(ShelfError::storage(kind, err.to_string()));
+            }
+            Some(format!("Could not enable WAL journal mode: {err}"))
+        }
+    };
+    conn.pragma_update(None, "synchronous", "NORMAL").db()?;
+    let fts = schema::migrate(&mut conn)?;
+    sync::ensure_triggers(&mut conn).db()?;
+    Ok((conn, fts, wal_warning))
+}
+
+/// Move `<db>`, `<db>-wal`, `<db>-shm`, and `<db>-journal` aside to
+/// `<stem>.corrupt-<timestamp>.<ext>*` without deleting or overwriting anything.
+fn move_corrupt_aside(db_path: &Path) -> Result<String> {
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shelf");
+    let ext = db_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("db");
+    let ts = crate::now_secs();
+    let mut backup_path = parent.join(format!("{stem}.corrupt-{ts}.{ext}"));
+    let mut seq = 1u32;
+    while backup_path.exists() {
+        backup_path = parent.join(format!("{stem}.corrupt-{ts}-{seq}.{ext}"));
+        seq += 1;
+    }
+    fs::rename(db_path, &backup_path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let src = append_os_suffix(db_path, suffix);
+        if src.exists() {
+            let dst = append_os_suffix(&backup_path, suffix);
+            if let Err(err) = fs::rename(&src, &dst) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+    Ok(backup_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| backup_path.display().to_string()))
+}
+
 impl ItemStore for SqliteStore {
+    fn health(&self) -> StorageHealth {
+        SqliteStore::health(self)
+    }
+
+    fn try_list(&self, q: &Query, limit: usize, offset: usize) -> Result<Vec<Item>> {
+        self.try_list_items(q, limit, offset)
+    }
+
+    fn try_counts(&self) -> Result<Counts> {
+        self.try_counts_snapshot()
+    }
+
+    fn try_get(&self, id: &ItemId) -> Result<Option<Item>> {
+        self.try_get_item(id)
+    }
+
+    fn try_categories(&self) -> Result<Vec<Category>> {
+        self.try_categories_list()
+    }
+
     fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item> {
-        self.try_list(q, limit, offset).unwrap_or_default()
+        self.try_list_items(q, limit, offset).unwrap_or_default()
     }
 
     fn counts(&self) -> Counts {
-        self.try_counts().unwrap_or_default()
+        self.try_counts_snapshot().unwrap_or_default()
     }
 
     fn get(&self, id: &ItemId) -> Option<Item> {
-        query_one(&self.lock(), "WHERE id = ?1", &[&id.0])
-            .ok()
-            .flatten()
+        self.try_get_item(id).ok().flatten()
     }
 
     fn insert_with_status(&self, item: NewItem, refresh_history: bool) -> Result<(Item, bool)> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().db()?;
-        check_category(&tx, &item.category)?;
-        if let Some(key) = dedupe_key(&item.payload) {
-            let name = match &item.payload {
-                Payload::File { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            let lo = to_db(item.created_at.saturating_sub(DEDUPE_WINDOW_SECS));
-            let hi = to_db(item.created_at.saturating_add(DEDUPE_WINDOW_SECS));
-            // Re-copying something already in uncategorized History moves it to the top at any
-            // age (Ditto/CopyQ/Maccy behaviour); everything else only dedupes within the window.
-            let history =
-                refresh_history && item.lane == Lane::Clipboard && item.category.is_none();
-            // Signed storage wraps once within the u64 time domain.
-            let time = if history {
-                "?6 = ?6 AND ?7 = ?7 ORDER BY created_at DESC, seq DESC"
-            } else if lo <= hi {
-                "created_at BETWEEN ?6 AND ?7 ORDER BY seq"
-            } else {
-                "(created_at >= ?6 OR created_at <= ?7) ORDER BY seq"
-            };
-            if let Some(mut dup) = query_one(
-                &tx,
-                &format!(
-                    "WHERE dedupe_key = ?1 AND lane = ?2 AND category IS ?3
-                          AND origin_device = ?4 AND file_name IS ?5 AND {time}"
-                ),
-                &[
-                    &key,
-                    &item.lane.as_str(),
-                    &item.category.as_ref().map(|c| &c.0),
-                    &item.origin.device,
-                    &name,
-                    &lo,
-                    &hi,
-                ],
-            )? {
-                if refresh_history
-                    && item.lane == Lane::Clipboard
-                    && item.category.is_none()
-                    && item.created_at >= dup.created_at
-                {
-                    dup.created_at = item.created_at;
-                    let order = next_order(&tx)?;
-                    tx.execute(
-                        "UPDATE items SET created_at = ?1, refreshed_order = ?2 WHERE id = ?3",
-                        params![to_db(dup.created_at), order, dup.id.0],
-                    )
-                    .db()?;
-                    tx.commit().db()?;
-                    self.emit([ShelfEvent::Changed(dup.id.clone())]);
+        let res = (|| -> Result<(Item, bool)> {
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            check_category(&tx, &item.category)?;
+            if let Some(key) = dedupe_key(&item.payload) {
+                let name = match &item.payload {
+                    Payload::File { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                let lo = to_db(item.created_at.saturating_sub(DEDUPE_WINDOW_SECS));
+                let hi = to_db(item.created_at.saturating_add(DEDUPE_WINDOW_SECS));
+                // Re-copying something already in uncategorized History moves it to the top at
+                // any age (Ditto/CopyQ/Maccy behaviour); everything else only dedupes within the
+                // window.
+                let history =
+                    refresh_history && item.lane == Lane::Clipboard && item.category.is_none();
+                // Signed storage wraps once within the u64 time domain.
+                let time = if history {
+                    "?6 = ?6 AND ?7 = ?7 ORDER BY created_at DESC, seq DESC"
+                } else if lo <= hi {
+                    "created_at BETWEEN ?6 AND ?7 ORDER BY seq"
+                } else {
+                    "(created_at >= ?6 OR created_at <= ?7) ORDER BY seq"
+                };
+                if let Some(mut dup) = query_one(
+                    &tx,
+                    &format!(
+                        "WHERE dedupe_key = ?1 AND lane = ?2 AND category IS ?3
+                              AND origin_device = ?4 AND file_name IS ?5 AND {time}"
+                    ),
+                    &[
+                        &key,
+                        &item.lane.as_str(),
+                        &item.category.as_ref().map(|c| &c.0),
+                        &item.origin.device,
+                        &name,
+                        &lo,
+                        &hi,
+                    ],
+                )? {
+                    if refresh_history
+                        && item.lane == Lane::Clipboard
+                        && item.category.is_none()
+                        && item.created_at >= dup.created_at
+                    {
+                        dup.created_at = item.created_at;
+                        let order = next_order(&tx)?;
+                        tx.execute(
+                            "UPDATE items SET created_at = ?1, refreshed_order = ?2 WHERE id = ?3",
+                            params![to_db(dup.created_at), order, dup.id.0],
+                        )
+                        .db()?;
+                        tx.commit().db()?;
+                        self.emit([ShelfEvent::Changed(dup.id.clone())]);
+                    }
+                    return Ok((dup, false));
                 }
-                return Ok((dup, false));
             }
-        }
-        let stored = insert_row(&tx, item, None)?;
-        tx.commit().db()?;
-        self.emit([
-            ShelfEvent::Added(stored.id.clone()),
-            ShelfEvent::CountsChanged,
-        ]);
-        Ok((stored, true))
+            let stored = insert_row(&tx, item, None)?;
+            tx.commit().db()?;
+            self.emit([
+                ShelfEvent::Added(stored.id.clone()),
+                ShelfEvent::CountsChanged,
+            ]);
+            Ok((stored, true))
+        })();
+        self.observe(res, true)
     }
 
     fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()> {
-        let conn = self.lock();
-        check_category(&conn, &c)?;
-        let n = conn
-            .execute(
-                "UPDATE items SET category = ?1 WHERE id = ?2",
-                params![c.as_ref().map(|c| &c.0), id.0],
-            )
-            .db()?;
-        if n == 0 {
-            return Err(ShelfError::ItemNotFound(id.0.clone()));
-        }
-        self.emit([ShelfEvent::Changed(id.clone()), ShelfEvent::CountsChanged]);
-        Ok(())
+        let res = (|| {
+            let conn = self.lock();
+            check_category(&conn, &c)?;
+            let n = conn
+                .execute(
+                    "UPDATE items SET category = ?1 WHERE id = ?2",
+                    params![c.as_ref().map(|c| &c.0), id.0],
+                )
+                .db()?;
+            if n == 0 {
+                return Err(ShelfError::ItemNotFound(id.0.clone()));
+            }
+            self.emit([ShelfEvent::Changed(id.clone()), ShelfEvent::CountsChanged]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     fn set_favorite(&self, id: &ItemId, fav: bool) -> Result<()> {
-        let conn = self.lock();
-        let n = conn
-            .execute(
-                "UPDATE items SET favorite = ?1 WHERE id = ?2",
-                params![fav, id.0],
-            )
-            .db()?;
-        if n == 0 {
-            return Err(ShelfError::ItemNotFound(id.0.clone()));
-        }
-        self.emit([ShelfEvent::Changed(id.clone()), ShelfEvent::CountsChanged]);
-        Ok(())
+        let res = (|| {
+            let conn = self.lock();
+            let n = conn
+                .execute(
+                    "UPDATE items SET favorite = ?1 WHERE id = ?2",
+                    params![fav, id.0],
+                )
+                .db()?;
+            if n == 0 {
+                return Err(ShelfError::ItemNotFound(id.0.clone()));
+            }
+            self.emit([ShelfEvent::Changed(id.clone()), ShelfEvent::CountsChanged]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     fn set_thumb(&self, id: &ItemId, thumb: Option<&Path>) -> Result<()> {
-        let bytes = self.preview_size(thumb);
-        let thumb = thumb.map(path_str).transpose()?;
-        let conn = self.lock();
-        let n = conn
-            .execute(
-                "UPDATE items SET thumb = ?1, thumb_bytes = ?3 WHERE id = ?2",
-                params![thumb, id.0, bytes],
-            )
-            .db()?;
-        if n == 0 {
-            return Err(ShelfError::ItemNotFound(id.0.clone()));
-        }
-        self.emit([ShelfEvent::Changed(id.clone())]);
-        Ok(())
+        let res = (|| {
+            let bytes = self.preview_size(thumb);
+            let thumb = thumb.map(path_str).transpose()?;
+            let conn = self.lock();
+            let n = conn
+                .execute(
+                    "UPDATE items SET thumb = ?1, thumb_bytes = ?3 WHERE id = ?2",
+                    params![thumb, id.0, bytes],
+                )
+                .db()?;
+            if n == 0 {
+                return Err(ShelfError::ItemNotFound(id.0.clone()));
+            }
+            self.emit([ShelfEvent::Changed(id.clone())]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     fn delete(&self, id: &ItemId) -> Result<()> {
-        let conn = self.lock();
-        let item = query_one(&conn, "WHERE id = ?1", &[&id.0])?
-            .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
-        conn.execute("DELETE FROM items WHERE id = ?1", [&id.0])
-            .db()?;
-        self.remove_owned_files(&conn, std::slice::from_ref(&item));
-        self.emit([ShelfEvent::Removed(id.clone()), ShelfEvent::CountsChanged]);
-        Ok(())
+        let res = (|| {
+            let conn = self.lock();
+            let item = query_one(&conn, "WHERE id = ?1", &[&id.0])?
+                .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
+            conn.execute("DELETE FROM items WHERE id = ?1", [&id.0])
+                .db()?;
+            self.remove_owned_files(&conn, std::slice::from_ref(&item));
+            self.emit([ShelfEvent::Removed(id.clone()), ShelfEvent::CountsChanged]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     fn categories(&self) -> Vec<Category> {
-        let conn = self.lock();
-        let run = || -> rusqlite::Result<Vec<Category>> {
-            let mut st =
-                conn.prepare("SELECT id, name, position FROM categories ORDER BY position, name")?;
-            let rows = st.query_map([], |r| {
-                Ok(Category {
-                    id: CategoryId(r.get(0)?),
-                    name: r.get(1)?,
-                    position: r.get::<_, i64>(2)? as u32,
-                })
-            })?;
-            rows.collect()
-        };
-        run().unwrap_or_default()
+        self.try_categories_list().unwrap_or_default()
     }
 
     fn upsert_category(&self, c: Category) -> Result<()> {
-        if c.name.trim().is_empty() {
-            return Err(ShelfError::InvalidInput("category name is empty".into()));
-        }
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO categories (id, name, position) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, position = excluded.position",
-            params![c.id.0, c.name, i64::from(c.position)],
-        )
-        .db()?;
-        self.emit([ShelfEvent::CountsChanged]);
-        Ok(())
+        let res = (|| {
+            if c.name.trim().is_empty() {
+                return Err(ShelfError::InvalidInput("category name is empty".into()));
+            }
+            let conn = self.lock();
+            conn.execute(
+                "INSERT INTO categories (id, name, position) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, position = excluded.position",
+                params![c.id.0, c.name, i64::from(c.position)],
+            )
+            .db()?;
+            self.emit([ShelfEvent::CountsChanged]);
+            Ok(())
+        })();
+        self.observe(res, true)
     }
 
     fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize {

@@ -159,6 +159,7 @@ struct State {
     pending_pages: HashSet<usize>,
     loading: bool,
     offline: bool,
+    storage_error: Option<String>,
     capture_off: bool,
 
     overview: Overview,
@@ -378,6 +379,7 @@ impl Library {
                     }
                     st.loading = !st.pending_pages.is_empty() && st.items.iter().all(Option::is_none);
                     st.offline = false;
+                    st.storage_error = None;
                     if let Some(i) = st.select_index {
                         if let Some(Some(s)) = st.items.get(i.min(st.total.saturating_sub(1))) {
                             st.selected = Some(s.id.clone());
@@ -391,14 +393,19 @@ impl Library {
                     st.loading = false;
                     st.offline = is_offline(&e);
                     if st.offline {
+                        st.storage_error = None;
                         st.items.clear();
                         st.total = 0;
+                        st.stale = false;
+                    } else {
+                        st.storage_error = Some(error_text(&e));
                         st.stale = false;
                     }
                 }
             }
         }
         self.after_selection_change(false);
+        self.update_health_banner();
         self.render();
         self.update_empty();
     }
@@ -412,18 +419,44 @@ impl Library {
                     let deleted_tab = {
                         let mut st = l.st.borrow_mut();
                         st.overview = ov;
-                        st.tab.strip_prefix("cat:").is_some_and(|id| {
-                            !st.overview.categories.iter().any(|c| c.id == id)
-                        })
+                        st.overview.available
+                            && st.tab.strip_prefix("cat:").is_some_and(|id| {
+                                !st.overview.categories.iter().any(|c| c.id == id)
+                            })
                     };
                     if deleted_tab {
                         l.select_tab("history");
                     }
+                    l.update_health_banner();
                     l.update_tabs();
                     l.update_category_options();
+                    l.update_empty();
                 }
             },
         );
+    }
+
+    fn update_health_banner(&self) {
+        let Some(ui) = self.ui() else { return };
+        let st = self.st.borrow();
+        let (banner, is_error) = if st.offline {
+            (String::new(), false)
+        } else if let Some(health) = st.overview.storage_health.as_ref() {
+            match health.banner_text() {
+                Some(text) => (text, !health.is_ok()),
+                None => match &st.storage_error {
+                    Some(err) => (format!("Couldn't read Shelf storage: {err}"), true),
+                    None => (String::new(), false),
+                },
+            }
+        } else if let Some(err) = &st.storage_error {
+            (format!("Couldn't read Shelf storage: {err}"), true)
+        } else {
+            (String::new(), false)
+        };
+        let state = ui.global::<LibraryState>();
+        state.set_health_banner(banner.into());
+        state.set_health_error(is_error);
     }
 
     fn load_settings(&self) {
@@ -490,6 +523,7 @@ impl Library {
             st.total = 0;
         }
         self.close_detail();
+        self.update_health_banner();
         self.render();
         self.update_empty();
     }
@@ -750,8 +784,29 @@ impl Library {
     fn update_empty(&self) {
         let Some(ui) = self.ui() else { return };
         let st = self.st.borrow();
+        let unhealthy = st
+            .overview
+            .storage_health
+            .as_ref()
+            .filter(|h| !h.is_ok());
         let (title, body) = if st.offline {
             ("Cloudwind isn't running", "Start Cloudwind. This window reconnects on its own.".to_owned())
+        } else if let Some(health) = unhealthy {
+            let title = match health.kind.as_str() {
+                "read_only_or_locked" => "Shelf storage is locked or read-only",
+                "disk_full" => "Disk is full",
+                "corrupt" => "Shelf database is unreadable",
+                "newer_schema" => "Update Cloudwind",
+                _ => "Shelf storage unavailable",
+            };
+            (title, health.banner_text().unwrap_or_default())
+        } else if !st.overview.available || st.storage_error.is_some() {
+            (
+                "Couldn't read Shelf storage",
+                st.storage_error
+                    .clone()
+                    .unwrap_or_else(|| "Cloudwind couldn't read the shelf database. Your items were not deleted.".to_owned()),
+            )
         } else if !st.search.trim().is_empty() {
             ("No matches", format!("Nothing you copied matches \u{201c}{}\u{201d}.", st.search.trim()))
         } else if !st.type_filter.is_empty() {

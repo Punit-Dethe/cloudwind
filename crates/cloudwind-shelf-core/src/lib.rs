@@ -19,6 +19,7 @@ mod api;
 pub mod capture;
 mod dedupe;
 mod error;
+mod health;
 mod kind;
 mod library;
 mod model;
@@ -47,6 +48,7 @@ pub use capture::{
 };
 pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, is_history_recopy, DEDUPE_WINDOW_SECS};
 pub use error::{Result, ShelfError};
+pub use health::{default_message as storage_health_message, StorageHealth, StorageHealthKind};
 pub use kind::{detect_kind, kind_for_file, normalize_hex};
 pub use library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter};
 pub use model::{

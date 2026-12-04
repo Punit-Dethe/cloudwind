@@ -320,9 +320,11 @@ export component ShelfWindow inherits Window {
     // True after arrow-key navigation (shows the focus ring); cleared by pointer clicks.
     in-out property <bool> keyboard-nav: false;
 
-    // Empty state copy
+    // Empty state copy & storage health status
     in property <string> empty-title: "No items yet";
     in property <string> empty-subtitle: "Copy something or send a file from your phone.";
+    in property <string> storage-notice: "";
+    in property <bool> storage-error: false;
 
     // Card menu (opened by the card's "more" button or a right-click). The historical
     // `category-menu-*` names are kept because the agent closes it via `category-menu-open`.
@@ -961,10 +963,44 @@ export component ShelfWindow inherits Window {
                     }
                 }
 
+                // Storage health notice (shown only when unhealthy, recovered, or WAL warning)
+                if root.storage-notice != "" && root.total-card-count > 0 : Rectangle {
+                    border-radius: 8px;
+                    background: root.storage-error ? Theme.red-tint : Theme.orange-tint;
+                    border-width: 1px;
+                    border-color: root.storage-error ? #ff453a48 : #ff9f0a48;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: start;
+                            padding-top: 4px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: root.storage-error ? Theme.red : Theme.orange;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: root.storage-notice;
+                            wrap: word-wrap;
+                            color: root.storage-error ? Theme.red : Theme.orange;
+                            font-family: Theme.font-sans;
+                            font-size: 11px;
+                        }
+                    }
+                }
+
                 // Breathing room between the tab row and the cards. Grows with any extra
                 // window height (the notch host adds ~12-20px), never below 10px.
                 Rectangle {
-                    min-height: 10px;
+                    min-height: root.storage-notice != "" && root.total-card-count > 0 ? 4px : 10px;
                     vertical-stretch: 1;
                 }
 
@@ -980,24 +1016,28 @@ export component ShelfWindow inherits Window {
                     if root.total-card-count == 0 : VerticalLayout {
                         width: 100%;
                         height: 100%;
+                        padding-left: 16px;
+                        padding-right: 16px;
                         alignment: center;
                         spacing: 5px;
 
                         Text {
                             text: root.empty-title;
-                            color: Theme.ink;
+                            color: root.storage-error ? Theme.red : Theme.ink;
                             font-family: Theme.font-sans;
                             font-size: 13px;
                             font-weight: 600;
                             horizontal-alignment: center;
+                            wrap: word-wrap;
                         }
 
                         Text {
                             text: root.empty-subtitle;
-                            color: Theme.ink-2;
+                            color: root.storage-error ? Theme.orange : Theme.ink-2;
                             font-family: Theme.font-sans;
                             font-size: 11px;
                             horizontal-alignment: center;
+                            wrap: word-wrap;
                         }
                     }
 

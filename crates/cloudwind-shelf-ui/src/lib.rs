@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 use cloudwind_platform::{start_drag, ShelfWindowHandle};
 use cloudwind_shelf_core::{
     Category, CategoryId, DeviceId, Item, ItemId, Kind, Result, SendHandle, SendProgress, ShelfApi,
+    StorageHealth, StorageHealthKind,
 };
 pub use slint;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
@@ -119,43 +120,69 @@ impl ControllerState {
             return;
         }
         let store = self.api.store();
-        let counts = store.counts();
-        self.categories = store.categories();
+        let read_result = (|| -> Result<_> {
+            let counts = store.try_counts()?;
+            let categories = store.try_categories()?;
+            let effective_tab = match &self.active_tab {
+                ActiveTab::Category(cid) if !categories.iter().any(|c| c.id.as_str() == cid) => {
+                    ActiveTab::History
+                }
+                other => other.clone(),
+            };
+            let query = effective_tab.to_query(&self.search_query);
+            let items = store.try_list(&query, usize::MAX, 0)?;
+            Ok((counts, categories, effective_tab, items))
+        })();
+        let health = store.health();
 
-        // If the active category was removed, fall back to History.
-        if let ActiveTab::Category(ref cid) = self.active_tab {
-            if !self.categories.iter().any(|c| c.id.as_str() == cid) {
-                self.active_tab = ActiveTab::History;
+        match read_result {
+            Ok((counts, categories, effective_tab, items)) => {
+                self.categories = categories;
+                self.active_tab = effective_tab;
+                self.items = items;
+                self.selection.sync_with_items(&self.items);
+
+                let searching = !self.search_query.trim().is_empty();
+                let tab_chips =
+                    build_tab_chips(&counts, &self.categories, &self.active_tab, searching);
+                let cat_options = build_category_options(&counts, &self.categories);
+                let (empty_title, empty_subtitle) = if !health.is_ok() {
+                    storage_error_copy(&health, None)
+                } else {
+                    empty_state_copy(&self.active_tab, &self.search_query, &self.categories)
+                };
+
+                window.set_active_tab_id(if searching {
+                    "".into()
+                } else {
+                    self.active_tab.tab_id().into()
+                });
+                window.set_favorites_count(counts.favorites.min(i32::MAX as u32) as i32);
+                window.set_all_count(counts.all.min(i32::MAX as u32) as i32);
+                window.set_quick_send_count(counts.quick_send.min(i32::MAX as u32) as i32);
+                window.set_history_count(counts.clipboard.min(i32::MAX as u32) as i32);
+                window.set_tabs(ModelRc::new(VecModel::from(tab_chips)));
+                window.set_categories(ModelRc::new(VecModel::from(cat_options)));
+                window.set_total_card_count(self.items.len().min(i32::MAX as usize) as i32);
+                window.set_empty_title(empty_title.into());
+                window.set_empty_subtitle(empty_subtitle.into());
+                window.set_storage_notice(health.banner_text().unwrap_or_default().into());
+                window.set_storage_error(!health.is_ok());
+
+                self.sync_devices(window);
+                self.sync_visible_cards(window);
+            }
+            Err(err) => {
+                // Never treat a storage read error as an empty shelf or kick the user off a tab.
+                let (title, body) = storage_error_copy(&health, Some(&err.to_string()));
+                window.set_storage_notice(body.clone().into());
+                window.set_storage_error(true);
+                if self.items.is_empty() {
+                    window.set_empty_title(title.into());
+                    window.set_empty_subtitle(body.into());
+                }
             }
         }
-
-        let query = self.active_tab.to_query(&self.search_query);
-        self.items = store.list(&query, usize::MAX, 0);
-        self.selection.sync_with_items(&self.items);
-
-        let searching = !self.search_query.trim().is_empty();
-        let tab_chips = build_tab_chips(&counts, &self.categories, &self.active_tab, searching);
-        let cat_options = build_category_options(&counts, &self.categories);
-        let (empty_title, empty_subtitle) =
-            empty_state_copy(&self.active_tab, &self.search_query, &self.categories);
-
-        window.set_active_tab_id(if searching {
-            "".into()
-        } else {
-            self.active_tab.tab_id().into()
-        });
-        window.set_favorites_count(counts.favorites.min(i32::MAX as u32) as i32);
-        window.set_all_count(counts.all.min(i32::MAX as u32) as i32);
-        window.set_quick_send_count(counts.quick_send.min(i32::MAX as u32) as i32);
-        window.set_history_count(counts.clipboard.min(i32::MAX as u32) as i32);
-        window.set_tabs(ModelRc::new(VecModel::from(tab_chips)));
-        window.set_categories(ModelRc::new(VecModel::from(cat_options)));
-        window.set_total_card_count(self.items.len().min(i32::MAX as usize) as i32);
-        window.set_empty_title(empty_title.into());
-        window.set_empty_subtitle(empty_subtitle.into());
-
-        self.sync_devices(window);
-        self.sync_visible_cards(window);
     }
 
     fn sync_devices(&mut self, window: &ShelfWindow) {
@@ -349,6 +376,22 @@ impl ControllerState {
             hook();
         }
     }
+}
+
+fn storage_error_copy(health: &StorageHealth, fallback_err: Option<&str>) -> (String, String) {
+    let title = match health.kind {
+        StorageHealthKind::ReadOnlyOrLocked => "Shelf storage is locked or read-only",
+        StorageHealthKind::DiskFull => "Disk is full",
+        StorageHealthKind::Corrupt => "Shelf database is unreadable",
+        StorageHealthKind::NewerSchema => "Update Cloudwind",
+        StorageHealthKind::Ok => "Couldn't read Shelf storage",
+    };
+    let body = health.banner_text().unwrap_or_else(|| {
+        fallback_err
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Cloudwind couldn't read the shelf database. Your items were not deleted.".to_owned())
+    });
+    (title.to_owned(), body)
 }
 
 /// Drives a [`ShelfWindow`] against a [`ShelfApi`], keeping the UI synchronized with the store.

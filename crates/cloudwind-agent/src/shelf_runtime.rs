@@ -13,7 +13,9 @@ use std::{
 };
 
 use anyhow::Result;
-use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, ItemStore, Lane, ShelfEvent};
+use cloudwind_shelf_core::{
+    sqlite::SqliteStore, ItemId, ItemStore, Lane, ShelfEvent, StorageHealth,
+};
 
 use crate::{
     drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge,
@@ -161,7 +163,18 @@ impl ShelfRuntime {
         drops: Arc<DropStore>,
         ui: Arc<dyn ShelfUiHandle>,
     ) -> Result<Self> {
-        let store = Arc::new(SqliteStore::open_in_state_dir(state_dir)?);
+        let store = match SqliteStore::open_in_state_dir(state_dir) {
+            Ok(store) => Arc::new(store),
+            Err(err) => {
+                runtime.set_shelf_health(StorageHealth::from_shelf_error(&err));
+                return Err(err.into());
+            }
+        };
+        let initial_health = store.health();
+        runtime.set_shelf_health(initial_health.clone());
+        if let Some(notice) = initial_health.banner_text() {
+            runtime.record_error(notice);
+        }
         let bridge = Arc::new(ShelfBridge::new(store, runtime.quick_send_ttl_secs()));
         bridge.import_drops_json(state_dir)?;
         bridge.recover_protected_drops(&drops, &runtime.receive_dir())?;
@@ -205,7 +218,19 @@ impl ShelfRuntime {
                 let mut quiet_until = Instant::now();
                 let mut retention = worker_rt.with_shelf_settings(|s| s.retention);
                 let mut was_enabled = worker_rt.with_shelf_settings(|s| s.enabled);
+                let mut last_health = store.health();
                 while !worker_stop.load(Ordering::Relaxed) && !worker_rt.is_shutdown() {
+                    let current_health = store.health();
+                    if current_health != last_health {
+                        if current_health.banner_text() != last_health.banner_text() {
+                            if let Some(notice) = current_health.banner_text() {
+                                worker_rt.record_error(notice);
+                            } else if !last_health.is_ok() && current_health.is_ok() {
+                                worker_rt.record_info("Shelf storage recovered".into());
+                            }
+                        }
+                        last_health = current_health.clone();
+                    }
                     let enabled = worker_rt.with_shelf_settings(|s| s.enabled);
                     if was_enabled && !enabled {
                         worker_ui.hide();
@@ -244,22 +269,31 @@ impl ShelfRuntime {
                             now >= quiet_until || now.duration_since(start) >= RETENTION_MAX_DELAY
                         })
                     {
-                        store.sweep(cloudwind_shelf_core::now_secs(), &policy);
-                        if idle_due {
-                            let recovery =
-                                worker_drops.retry_pending_move().and_then(|recovered| {
-                                    if recovered {
-                                        worker_bridge.reconcile(&worker_drops)
-                                    } else {
-                                        worker_bridge.retry_observer(&worker_drops)
+                        if store.health().is_ok() {
+                            store.sweep(cloudwind_shelf_core::now_secs(), &policy);
+                            if idle_due {
+                                let recovery =
+                                    worker_drops.retry_pending_move().and_then(|recovered| {
+                                        if !store.health().is_ok() {
+                                            return Ok(());
+                                        }
+                                        if recovered {
+                                            worker_bridge.reconcile(&worker_drops)
+                                        } else {
+                                            worker_bridge.retry_observer(&worker_drops)
+                                        }
+                                    });
+                                if let Err(err) = recovery {
+                                    eprintln!("warning: shelf drop reconciliation deferred: {err}");
+                                }
+                                if store.health().is_ok() {
+                                    if let Err(err) = store.maintain_idle(policy.preview_max_bytes) {
+                                        eprintln!("warning: shelf idle maintenance deferred: {err}");
                                     }
-                                });
-                            if let Err(err) = recovery {
-                                eprintln!("warning: shelf drop reconciliation deferred: {err}");
+                                }
+                                idle_sweep = Instant::now() + RETENTION_INTERVAL;
                             }
-                            if let Err(err) = store.maintain_idle(policy.preview_max_bytes) {
-                                eprintln!("warning: shelf idle maintenance deferred: {err}");
-                            }
+                        } else if idle_due {
                             idle_sweep = Instant::now() + RETENTION_INTERVAL;
                         }
                         retention = policy;

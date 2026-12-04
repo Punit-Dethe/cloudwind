@@ -100,14 +100,47 @@ impl SqliteStore {
     }
 
     /// Bound preview accounting, preview eviction and free-page reclaim per idle tick.
+    /// Skips all destructive maintenance while storage is unhealthy and records WAL checkpoint
+    /// failures instead of ignoring them.
     pub fn maintain_idle(&self, preview_budget: u64) -> Result<()> {
-        self.backfill_preview_sizes()?;
-        self.sweep_preview_budget(preview_budget)?;
+        self.ensure_healthy()?;
+        self.observe(self.backfill_preview_sizes(), true)?;
+        self.observe(self.sweep_preview_budget(preview_budget), true)?;
         self.collect_orphan_blobs(GC_GRACE)?;
-        let conn = self.lock();
-        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
-            .db()?;
-        reclaim_free_pages(&conn)
+        let checkpoint_res = {
+            let conn = self.lock();
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+        };
+        match checkpoint_res {
+            Ok((busy, log, _checkpointed)) => {
+                if busy == 0 && log >= 0 {
+                    // Clear any previous transient checkpoint warning once a clean WAL checkpoint runs.
+                    if self
+                        .health()
+                        .wal_warning
+                        .as_deref()
+                        .is_some_and(|w| w.starts_with("WAL checkpoint failed"))
+                    {
+                        self.record_wal_warning(None);
+                    }
+                }
+            }
+            Err(err) => {
+                self.record_wal_warning(Some(format!("WAL checkpoint failed: {err}")));
+                return self.observe(Err(err).db(), true);
+            }
+        }
+        let reclaim_res = {
+            let conn = self.lock();
+            reclaim_free_pages(&conn)
+        };
+        self.observe(reclaim_res, true)
     }
 
     fn backfill_preview_sizes(&self) -> Result<()> {

@@ -107,6 +107,8 @@ struct StatusPayload {
     #[serde(default)]
     health: Option<HealthPayload>,
     #[serde(default)]
+    shelf_health: Option<ShelfHealthPayload>,
+    #[serde(default)]
     pipeline: Option<PipelinePayload>,
     #[serde(default)]
     throughput: Option<ThroughputPayload>,
@@ -128,6 +130,46 @@ struct HealthPayload {
     phone_stalled: bool,
     #[serde(default)]
     phone_description: String,
+}
+
+#[derive(Deserialize, Default)]
+struct ShelfHealthPayload {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    recovered_backup: Option<String>,
+    #[serde(default)]
+    wal_warning: Option<String>,
+}
+
+impl ShelfHealthPayload {
+    fn is_ok(&self) -> bool {
+        self.kind.is_empty() || self.kind == "ok"
+    }
+
+    fn banner_text(&self) -> Option<String> {
+        if !self.is_ok() {
+            return Some(
+                self.message
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Shelf storage is unavailable.".to_owned()),
+            );
+        }
+        if let Some(backup) = &self.recovered_backup {
+            return Some(self.message.clone().unwrap_or_else(|| {
+                format!(
+                    "Shelf database was corrupted and reset. Previous copy saved as {backup}; your files on disk were left untouched."
+                )
+            }));
+        }
+        if let Some(wal) = &self.wal_warning {
+            return Some(format!("Shelf WAL warning: {wal}"));
+        }
+        None
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -583,6 +625,14 @@ fn apply_status(w: &MainWindow, st: StatusPayload) {
     .flatten()
     .collect();
     s.set_backup_problem(problems.join(" · ").into());
+    if let Some(health) = st.shelf_health {
+        let banner = health.banner_text().unwrap_or_default();
+        s.set_shelf_health_banner(banner.into());
+        s.set_shelf_health_error(!health.is_ok());
+    } else {
+        s.set_shelf_health_banner("".into());
+        s.set_shelf_health_error(false);
+    }
     let activity: Vec<ActivityView> = st
         .recent
         .iter()

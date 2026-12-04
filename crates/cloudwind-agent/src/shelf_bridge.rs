@@ -197,7 +197,10 @@ impl ShelfBridge {
     /// Entries whose file no longer exists are skipped (DropStore drops them on its next sweep).
     /// Returns how many items were added.
     pub fn import_drops_json(&self, state_dir: &Path) -> Result<usize> {
-        if self.store.meta(IMPORT_MARKER).is_some() {
+        if !self.store.health().is_ok() {
+            anyhow::bail!("shelf storage is unhealthy; skipping drops.json import");
+        }
+        if self.store.try_meta(IMPORT_MARKER)?.is_some() {
             return Ok(0);
         }
         let path = state_dir.join("drops.json");
@@ -218,6 +221,10 @@ impl ShelfBridge {
     /// Make the shelf match `drops` exactly: add/update every tracked drop, remove bridged items
     /// whose drop is gone. Safe to run on every startup.
     pub fn reconcile(&self, drops: &DropStore) -> Result<()> {
+        if !self.store.health().is_ok() {
+            self.observer_failed.store(true, Ordering::Release);
+            anyhow::bail!("shelf storage is unhealthy; skipping drop reconciliation");
+        }
         drops
             .with_verified_items(|current| {
                 let ids: HashSet<&str> = current.iter().map(|d| d.id.as_str()).collect();
@@ -245,6 +252,9 @@ impl ShelfBridge {
 
     /// Older agents only set the Shelf flag when favoriting a received file.
     pub fn recover_protected_drops(&self, drops: &DropStore, receive_dir: &Path) -> Result<()> {
+        if !self.store.health().is_ok() {
+            anyhow::bail!("shelf storage is unhealthy; skipping protected drop recovery");
+        }
         for drop in drops
             .items()
             .into_iter()
@@ -605,6 +615,67 @@ mod tests {
         bridge.reconcile(&drops).unwrap();
         assert!(rx.try_iter().next().is_none());
         assert_eq!(bridge.store().len(), 2);
+    }
+
+    #[test]
+    fn unhealthy_store_skips_reconcile_without_removing_mirrors() {
+        let e = env();
+        let drops = DropStore::load(&e.state).unwrap();
+        let bridge = e.bridge();
+        let item = drops
+            .place(
+                &e.recv,
+                &e.tmp("keep", b"payload"),
+                "keep.txt",
+                DropMode::Quick,
+                "direct",
+                None,
+                "",
+            )
+            .unwrap();
+        let mirror = bridge.upsert(&item).unwrap();
+
+        // Corrupt the DB file on disk so a read fails with a storage error, marking the store
+        // unhealthy, OR lock via a read-only file. Here we make the DB read-only and trigger a write
+        // error, which marks the store ReadOnlyOrLocked.
+        let db_path = e.state.join(cloudwind_shelf_core::sqlite::DB_FILE_NAME);
+        let mut perms = fs::metadata(&db_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&db_path, perms).unwrap();
+        // Force a new store pointing at the read-only DB? Even simpler: drop `bridge` and open
+        // directly? No, on Windows read-only prevents writes on a reopened connection.
+        drop(bridge);
+        // Remove the drop from DropStore while shelf is unhealthy; reconcile must be refused.
+        assert!(drops.delete_quick(&item.id).unwrap());
+
+        let reopen = SqliteStore::open_in_state_dir(&e.state);
+        match reopen {
+            Err(err) => {
+                assert_eq!(
+                    err.storage_kind(),
+                    Some(cloudwind_shelf_core::StorageHealthKind::ReadOnlyOrLocked)
+                );
+            }
+            Ok(ro_store) => {
+                let ro_bridge = ShelfBridge::new(Arc::new(ro_store), TTL);
+                let write_err = ro_bridge.store().set_meta("probe", "1").unwrap_err();
+                assert_eq!(
+                    write_err.storage_kind(),
+                    Some(cloudwind_shelf_core::StorageHealthKind::ReadOnlyOrLocked)
+                );
+                assert!(!ro_bridge.store().health().is_ok());
+                assert!(ro_bridge.reconcile(&drops).is_err());
+            }
+        }
+        // Restore writable permissions so cleanup and verification succeed.
+        let mut perms = fs::metadata(&db_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&db_path, perms).unwrap();
+
+        // Reopen writable: mirror row must still exist because no destructive reconcile ran.
+        let verify = e.bridge();
+        assert!(verify.store().get(&mirror.id).is_some());
     }
 
     #[test]
