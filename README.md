@@ -131,6 +131,7 @@ That's it. Take a photo: within about a minute it should be in your photo folder
 | **Free up space** | Moves verified photos from your phone's media library to the phone's trash (restorable for about 30 days). Android asks you once. Photos you edited after backup and non-media Files Backup items are never deleted. |
 | **Folders — Media &amp; Files** | Two clean tabs: **Media** auto-discovers Camera, WhatsApp, Telegram, Canva, Screenshots, and more (mapped to clean 1-level PC subfolders); **Files** discovers Documents, Downloads, Music, Recordings, WhatsApp Documents, and custom folders (via All Files Access or **+ Add Folder**), backing up non-media files into a separate **Files Backup** PC folder (default `Documents\Cloudwind`) while preserving nested subfolders. Any folder can be mapped to a custom **PC Folder** and optionally marked **Home Wi-Fi Only**. |
 | **Send to PC (Share menu)** | Share any file, photo, video, link, or text from any Android app to **Save to PC** (saved permanently in `Downloads\Cloudwind` by default) or **Quick Send** (stored in `Downloads\Cloudwind\Temp` and auto-deleted after your chosen timer, default 24h). Transfers go directly over Wi-Fi when home, fall back to the encrypted cloud inbox when away, and can continue in the background. |
+| **From your PC** | Recent items from the PC's Shelf appear on the **Sync** tab with **Copy**, **Open**, or **View**, depending on the item. [Send to your phone](#send-to-your-phone-cloudwind-app). |
 | **History** | 4-column photo grid of backed-up items with compact cached WebP previews (capped at 500 items) that stay viewable even after freeing local phone storage, plus single-item **Remove from Phone**. |
 | **Start Delay** | Optional grace period (Off to 10 min, default 1 min) before uploading brand-new shots so quick deletes or edits aren't uploaded twice. |
 | **Large Files** | Size above which a file counts as "large" (default 50 MB). Small photos and home-network transfers always go right away. |
@@ -226,12 +227,14 @@ the licenses of every bundled library.
 ### Send to your phone (Cloudwind app)
 
 Pair the Android app and open it once on the same Wi-Fi as the PC. Then drag files, text, or a link onto the Shelf's
-**Quick Send** box and choose **Your phone (Cloudwind)**. You can queue items while the phone is offline. The phone
-picks them up right away while the app is open, or during its next background check on your home Wi-Fi.
+**Quick Send** box and choose **Your phone (Cloudwind)**. You can queue items while the phone is offline. It picks them up
+over the encrypted home Wi-Fi connection it uses for backups, right away while the app is open or on its next
+background check (about every 15 minutes on Wi-Fi). LocalSend can stay off.
 
-Files land in **Downloads**. Short text and links arrive as notifications. Longer messages arrive as `message.txt`.
-On the PC, **Quick Send & Shelf** in the dashboard shows waiting items and lets you cancel them. Items waiting longer
-than seven days expire. LocalSend can stay off.
+Files land in **Downloads**, with a numbered suffix if the name is taken. Interrupted downloads can resume. Short
+text and links arrive as notifications and appear under **Sync → From your PC**. Longer text arrives as `message.txt`.
+The PC dashboard's **Quick Send & Shelf** section shows progress and lets you cancel pending items. Items expire after
+seven days.
 
 ## Privacy and security
 

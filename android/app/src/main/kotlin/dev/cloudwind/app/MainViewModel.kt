@@ -12,6 +12,12 @@ import dev.cloudwind.core.Pairing
 import dev.cloudwind.core.WorkerClient
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import dev.cloudwind.core.Outbox
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -82,6 +88,10 @@ data class UiState(
     val pairedAt: Long = 0,
     val nowSecs: Long = 0,
     val batteryUnrestricted: Boolean = false,
+    /** Recent things sent from the PC's shelf, newest first. */
+    val fromPc: List<ReceivedEntry> = emptyList(),
+    /** Heads-up notifications for them can be shown (permission granted and channel on). */
+    val notificationsOn: Boolean = true,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -108,10 +118,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val deleteBatches = ArrayDeque<List<Long>>()
     private var activeBatch: List<Long>? = null
 
+    private val outboxStore = OutboxStore(app)
+    @Volatile private var fromPcStamp = -1L
+
     init { refresh() }
+
+    /** Cheap: re-reads the received list only when its file changed. */
+    private fun refreshFromPc() {
+        val app = getApplication<Application>()
+        val stamp = outboxStore.receivedStamp()
+        val list = if (stamp != fromPcStamp) outboxStore.received().also { fromPcStamp = stamp } else null
+        val notifOn = FromPcNotifications.enabled(app)
+        _state.update { it.copy(fromPc = list ?: it.fromPc, notificationsOn = notifOn) }
+    }
+
+    /**
+     * While the app is on screen: long-poll the PC's outbox so things sent from the shelf arrive almost at once.
+     * Runs until the calling coroutine is cancelled (the UI left the STARTED state). Quiet when the PC isn't
+     * around: it backs off instead of spinning.
+     */
+    suspend fun receiveFromPcWhileVisible() {
+        val app = getApplication<Application>()
+        val receiver = OutboxReceiver(app)
+        val job = currentCoroutineContext()[Job]
+        var idleMs = 0L
+        while (currentCoroutineContext().isActive) {
+            val started = android.os.SystemClock.elapsedRealtime()
+            // The poll itself is never cancelled half-way: a file being written is finished or left resumable.
+            val r = withContext(Dispatchers.IO + NonCancellable) {
+                receiver.check(Outbox.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
+            }
+            if (r is OutboxReceiver.Outcome.Checked && r.received > 0) refreshFromPc()
+            if (r == OutboxReceiver.Outcome.Stopped) { OutboxScheduler.checkSoon(app); return }
+            idleMs = OutboxPolling.nextDelayMs(r, idleMs, android.os.SystemClock.elapsedRealtime() - started)
+            if (idleMs > 0) delay(idleMs)
+        }
+    }
+
+    fun copyFromPc(e: ReceivedEntry) { e.text?.let { FromPcIntents.copy(getApplication(), it) } }
 
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
+            refreshFromPc()
             val app = getApplication<Application>()
             // Avoid repeating 5 hardware Keystore decrypts every 4s poll; only re-read on first load or pair/unpair.
             val pairing = if (pairingChecked) {
@@ -347,6 +395,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
             Scheduler.cancelAll(app)
+            OutboxStore(app).clearAll()
+            fromPcStamp = -1L
             store.clear(); settings.clear(); db.clear()
             cachedPairing = null
             pairingChecked = true

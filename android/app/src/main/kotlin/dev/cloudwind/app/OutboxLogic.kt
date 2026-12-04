@@ -1,0 +1,211 @@
+package dev.cloudwind.app
+
+import dev.cloudwind.core.Outbox
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+
+/**
+ * Pure helpers for things arriving from the PC's shelf (no Android types, so they're JVM-tested).
+ * The Android side lives in [OutboxReceiver].
+ */
+object ReceivedNaming {
+    private const val FALLBACK = "From PC"
+    private const val MAX_LEN = 120
+
+    private val KNOWN = mapOf(
+        "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "png" to "image/png", "gif" to "image/gif", "webp" to "image/webp",
+        "heic" to "image/heic", "mp4" to "video/mp4", "mov" to "video/quicktime", "mkv" to "video/x-matroska",
+        "mp3" to "audio/mpeg", "m4a" to "audio/mp4", "pdf" to "application/pdf", "txt" to "text/plain",
+        "zip" to "application/zip", "apk" to "application/vnd.android.package-archive", "csv" to "text/csv",
+        "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    /** A safe single-segment file name: no folders, control or reserved characters, hidden-file dots, or huge length. */
+    fun sanitize(raw: String?): String {
+        val cleaned = raw.orEmpty()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[\\p{Cntrl}<>:\"|?*]"), "_")
+            .trim()
+            .trimStart('.')
+            .trimEnd('.', ' ')
+            .trim()
+        val name = cleaned.ifEmpty { FALLBACK }
+        if (name.length <= MAX_LEN) return name
+        val (stem, ext) = splitExt(name)
+        return stem.take(MAX_LEN - ext.length).trimEnd() + ext
+    }
+
+    /** "photo.jpg" -> ("photo", ".jpg"); "archive" -> ("archive", ""). A leading dot or a long tail isn't an extension. */
+    fun splitExt(name: String): Pair<String, String> {
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0 || dot == name.lastIndex || name.length - dot > 11) return name to ""
+        return name.substring(0, dot) to name.substring(dot)
+    }
+
+    /** "name.ext", or the first free "name (n).ext". */
+    fun unique(name: String, taken: (String) -> Boolean): String {
+        if (!taken(name)) return name
+        val (stem, ext) = splitExt(name)
+        for (n in 1..999) {
+            val candidate = "$stem ($n)$ext"
+            if (!taken(candidate)) return candidate
+        }
+        return "$stem (${System.currentTimeMillis()})$ext"
+    }
+
+    /**
+     * Final (name, mime). When the name has a recognised extension its MIME wins, so Android never "fixes" the
+     * extension behind our back; otherwise the PC's MIME is used and its extension appended.
+     */
+    fun resolve(
+        rawName: String?,
+        mime: String?,
+        extToMime: (String) -> String? = { null },
+        mimeToExt: (String) -> String? = { null },
+    ): Pair<String, String> {
+        val name = sanitize(rawName)
+        val ext = splitExt(name).second.removePrefix(".").lowercase()
+        val fromExt = ext.takeIf { it.isNotEmpty() }?.let { KNOWN[it] ?: extToMime(it) }
+        if (fromExt != null) return name to fromExt
+        val given = mime?.trim()?.lowercase()?.takeIf { Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$").matches(it) && it != "*/*" }
+        if (given != null && ext.isEmpty()) {
+            val add = KNOWN.entries.firstOrNull { it.value == given }?.key ?: mimeToExt(given)
+            if (add != null) return sanitize("$name.$add") to given
+        }
+        return name to (given ?: "application/octet-stream")
+    }
+}
+
+enum class FromPcAction(val label: String) { COPY("Copy"), OPEN("Open"), VIEW("View") }
+
+object OutboxActions {
+    /** An http(s) URL we can hand to a browser. Anything else is treated as plain text. */
+    fun isWebLink(text: String?): Boolean {
+        val t = text?.trim().orEmpty()
+        if (t.isEmpty() || t.any { it.isWhitespace() }) return false
+        return try {
+            val u = URI(t)
+            (u.scheme.equals("http", true) || u.scheme.equals("https", true)) && !u.host.isNullOrEmpty()
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Buttons for an arrived item; the first one is also what tapping the notification body does. */
+    fun forItem(kind: String, text: String?): List<FromPcAction> = when (kind) {
+        Outbox.FILE -> listOf(FromPcAction.VIEW)
+        Outbox.LINK -> if (isWebLink(text)) listOf(FromPcAction.OPEN, FromPcAction.COPY) else listOf(FromPcAction.COPY)
+        else -> listOf(FromPcAction.COPY)
+    }
+
+    /** Stable notification id per outbox item, clear of the app's other notification ids (1..9). */
+    fun notificationId(itemId: String): Int =
+        1000 + ((itemId.take(7).toLongOrNull(16) ?: itemId.hashCode().toLong().and(0x7fffffff)) % 1_000_000).toInt()
+}
+
+/**
+ * Outbox ids already handled, with when (epoch seconds). Kept for [KEEP_SECS] so a lost ack (the PC offers the
+ * item again) produces an ack, not a second file or notification.
+ */
+class DeliveredIds(entries: Map<String, Long> = emptyMap()) {
+    private val map = LinkedHashMap(entries)
+
+    operator fun contains(id: String) = map.containsKey(id.lowercase())
+
+    fun add(id: String, nowSecs: Long) { map.remove(id.lowercase()); map[id.lowercase()] = nowSecs }
+
+    fun prune(nowSecs: Long, keepSecs: Long = KEEP_SECS, max: Int = MAX) {
+        map.entries.removeAll { nowSecs - it.value > keepSecs }
+        while (map.size > max) map.remove(map.keys.first())
+    }
+
+    val size get() = map.size
+
+    fun encode(): String = map.entries.joinToString("\n") { "${it.key}\t${it.value}" }
+
+    companion object {
+        const val KEEP_SECS = 30L * 86400
+        const val MAX = 2000
+
+        fun decode(raw: String?): DeliveredIds = DeliveredIds(
+            raw.orEmpty().lineSequence().mapNotNull { line ->
+                val p = line.trim().split('\t')
+                val at = p.getOrNull(1)?.toLongOrNull()
+                if (p.size == 2 && Outbox.isValidId(p[0]) && at != null) p[0].lowercase() to at else null
+            }.toMap(),
+        )
+    }
+}
+
+/** One row of the "From your PC" list. Files carry their Downloads content URI; text/links carry the text. */
+data class ReceivedEntry(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val text: String? = null,
+    val uri: String? = null,
+    val mime: String? = null,
+    val size: Long = 0,
+    val at: Long = 0,
+) {
+    val actions get() = OutboxActions.forItem(kind, text)
+
+    companion object {
+        const val MAX = 50
+
+        private fun enc(s: String?) = if (s == null) "~" else URLEncoder.encode(s, "UTF-8")
+        private fun dec(s: String) = if (s == "~") null else URLDecoder.decode(s, "UTF-8")
+
+        fun encode(list: List<ReceivedEntry>): String = list.joinToString("\n") { e ->
+            listOf(e.id, e.kind, enc(e.title), enc(e.text), enc(e.uri), enc(e.mime), e.size.toString(), e.at.toString()).joinToString("\t")
+        }
+
+        fun decode(raw: String?): List<ReceivedEntry> = raw.orEmpty().lineSequence().mapNotNull { line ->
+            val p = line.split('\t')
+            if (p.size < 8) return@mapNotNull null
+            try {
+                ReceivedEntry(p[0], p[1], dec(p[2]).orEmpty(), dec(p[3]), dec(p[4]), dec(p[5]), p[6].toLong(), p[7].toLong())
+            } catch (e: Exception) {
+                null
+            }
+        }.toList()
+
+        /** Newest first, one row per id, capped. */
+        fun prepend(list: List<ReceivedEntry>, e: ReceivedEntry, max: Int = MAX) =
+            (listOf(e) + list.filter { it.id != e.id }).take(max)
+
+        /** Short single-line title for a text/link body. */
+        fun titleFor(text: String): String {
+            val one = text.trim().replace(Regex("\\s+"), " ")
+            return if (one.length <= 80) one else one.take(79) + "…"
+        }
+    }
+}
+
+/** How long the visible-app loop rests before the next outbox check. Pure, so the "no busy loop" rule is tested. */
+object OutboxPolling {
+    private const val SEC = 1000L
+
+    /**
+     * [prevMs] is the last rest (for backing off), [elapsedMs] how long this check took. A long-poll that waited
+     * and found nothing goes straight back to waiting; a PC that answers instantly with nothing (or with items we
+     * can't take yet) is not hammered.
+     */
+    fun nextDelayMs(outcome: OutboxReceiver.Outcome, prevMs: Long, elapsedMs: Long): Long = when (outcome) {
+        is OutboxReceiver.Outcome.Checked -> when {
+            outcome.received > 0 -> 0L
+            outcome.offered > 0 -> (prevMs * 2).coerceIn(15 * SEC, 5 * 60 * SEC) // stuck items: retry slowly
+            elapsedMs < 5 * SEC -> 3 * SEC // the PC didn't hold the request open
+            else -> 0L
+        }
+        OutboxReceiver.Outcome.PcNotFound -> (prevMs * 2).coerceIn(10 * SEC, 2 * 60 * SEC)
+        OutboxReceiver.Outcome.OffNetwork -> 15 * SEC
+        OutboxReceiver.Outcome.Unsupported -> 10 * 60 * SEC
+        OutboxReceiver.Outcome.Busy -> 5 * SEC
+        OutboxReceiver.Outcome.Unpaired -> 10 * SEC
+        OutboxReceiver.Outcome.Stopped -> 0L
+    }
+}

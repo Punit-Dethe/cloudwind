@@ -158,20 +158,32 @@ config or open the test Shelf with its tray menu.
 
 - [ ] Before pairing and the first LAN check-in, confirm **Your phone (Cloudwind)** is absent. Open the paired Android
   app on home Wi-Fi and confirm the device appears with an online indicator.
-- [ ] With the phone app open, drop a small file and then a multi-file selection on the phone chip. Confirm immediate
-  pickup, the original names and contents in **Downloads**, and removal from the PC dashboard after delivery.
-- [ ] Drop non-ASCII text and a link. Confirm their notification contents and the link action. Send more than 64 KiB of
-  UTF-8 text and confirm it arrives in **Downloads** as `message.txt`.
+- [ ] With the phone app open, drop a photo on the phone chip. Confirm a **Saved to Downloads** notification within
+  about two seconds, an entry under **Sync → From your PC**, and removal from the PC dashboard after delivery.
+- [ ] Drop three files together. Confirm one grouped notification, original contents and names in **Downloads**, and
+  a numbered suffix such as `name (1).ext` if a name is taken. **View** opens the file or the Downloads screen.
+- [ ] Drop non-ASCII text and a link. Confirm **Copy** preserves the exact text and **Open** launches the link. Send
+  more than 64 KiB of UTF-8 text and confirm it arrives in **Downloads** as `message.txt`.
 - [ ] Take the phone off Wi-Fi for 90 seconds. Confirm the chip is still selectable and shows **Delivers when your phone
   checks in**. Queue an item, dismiss the Shelf's waiting status, queue another, then restart the PC test agent.
   Reconnect the phone on home Wi-Fi with the app in the background and confirm pickup at its next background check
-  (typically around 15 minutes, subject to Android scheduling).
+  (typically around 15 minutes, subject to Android scheduling). Sharing something to the PC from the phone can also
+  trigger a check.
 - [ ] Queue a file while offline, then cancel it from **Quick Send & Shelf** in the PC dashboard before reconnecting.
   Confirm the row disappears and the phone never receives it.
-- [ ] Start a large file download, briefly disconnect Wi-Fi, and reconnect. Confirm the file resumes and opens intact.
-  While the app is polling, confirm an ordinary backup still uploads.
+- [ ] Start a large file download, briefly disconnect Wi-Fi, and reconnect. Confirm the file resumes and becomes
+  visible in **Downloads** once complete. While the app is polling, confirm an ordinary backup still uploads.
+- [ ] Cancel a large file from the PC dashboard while the phone is still downloading it. Confirm the row disappears
+  on the PC and no completed file or success notification appears on the phone.
+- [ ] Stop the PC agent after the phone publishes a file and before the acknowledgement reaches the PC. Restart the
+  agent and confirm the queue clears on the next acknowledgement, with one saved copy and one notification.
+- [ ] Turn Android notifications off and send text. Confirm it appears under **From your PC** with **Copy** and that
+  **Turn On** opens the notification settings.
+- [ ] With under about 64 MB free on the phone, send a large file. Confirm it stays queued, a failure notification
+  appears after three tries, and freeing space allows delivery.
 
 Run the PC-only pinned TLS check with `cargo test -p cloudwind-agent --features shelf phone_outbox_over_pinned_tls`.
+On Android, `adb logcat -s CloudwindOutbox` shows counts without item names or text.
 
 ### Thumbnails
 Copy (or send) each file onto the Shelf and wait a moment.
