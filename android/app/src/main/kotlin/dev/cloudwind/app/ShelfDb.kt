@@ -1,0 +1,585 @@
+package dev.cloudwind.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import dev.cloudwind.core.ShelfCategory
+import dev.cloudwind.core.ShelfChanges
+import dev.cloudwind.core.ShelfItem
+import java.io.File
+import java.util.UUID
+
+/**
+ * Local SQLite mirror of the PC's shared shelf categories & items, FTS4 search index,
+ * offline pending-operations queue, and recently-picked categories for the Share sheet.
+ * Follows the same zero-dependency [SQLiteOpenHelper] pattern as [PhotoDb].
+ */
+class ShelfDb(context: Context) :
+    SQLiteOpenHelper(context.applicationContext, "shelf.db", null, 1),
+    ShelfOpStore {
+
+    private val appCtx = context.applicationContext
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE sync_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )""",
+        )
+        db.execSQL(
+            """CREATE TABLE categories (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                updated INTEGER NOT NULL DEFAULT 0
+            )""",
+        )
+        db.execSQL(
+            """CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                text TEXT,
+                title TEXT,
+                url TEXT,
+                color TEXT,
+                name TEXT,
+                mime TEXT,
+                size INTEGER NOT NULL DEFAULT 0,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                source TEXT,
+                created INTEGER NOT NULL DEFAULT 0,
+                updated INTEGER NOT NULL DEFAULT 0,
+                has_file INTEGER NOT NULL DEFAULT 0,
+                has_thumb INTEGER NOT NULL DEFAULT 0
+            )""",
+        )
+        db.execSQL("CREATE INDEX items_category ON items(category)")
+        db.execSQL("CREATE INDEX items_kind ON items(kind)")
+        db.execSQL("CREATE INDEX items_fav ON items(favorite)")
+        db.execSQL("CREATE INDEX items_created ON items(created DESC)")
+
+        db.execSQL(
+            """CREATE VIRTUAL TABLE items_fts USING fts4(
+                item_id,
+                content,
+                tokenize=unicode61
+            )""",
+        )
+
+        db.execSQL(
+            """CREATE TABLE pending_ops (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                op_type TEXT NOT NULL,
+                client_id TEXT,
+                target_id TEXT,
+                category_id TEXT,
+                kind TEXT,
+                text TEXT,
+                name TEXT,
+                mime TEXT,
+                size INTEGER NOT NULL DEFAULT 0,
+                color TEXT,
+                favorite INTEGER,
+                staged_path TEXT,
+                created_at INTEGER NOT NULL
+            )""",
+        )
+        db.execSQL(
+            """CREATE TABLE recent_categories (
+                category_id TEXT PRIMARY KEY,
+                used_at INTEGER NOT NULL
+            )""",
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Schema v1
+    }
+
+    // ==================== Sync Metadata ====================
+
+    var cursor: String?
+        get() = getMeta(KEY_CURSOR)
+        set(v) = setMeta(KEY_CURSOR, v)
+
+    var lastSyncedAtMs: Long
+        get() = getMeta(KEY_LAST_SYNCED)?.toLongOrNull() ?: 0L
+        set(v) = setMeta(KEY_LAST_SYNCED, v.toString())
+
+    var pcUnsupported: Boolean
+        get() = getMeta(KEY_UNSUPPORTED) == "1"
+        set(v) = setMeta(KEY_UNSUPPORTED, if (v) "1" else "0")
+
+    private fun getMeta(key: String): String? =
+        readableDatabase.rawQuery("SELECT value FROM sync_meta WHERE key=?", arrayOf(key)).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+        }
+
+    private fun setMeta(key: String, value: String?) {
+        val db = writableDatabase
+        if (value == null) {
+            db.delete("sync_meta", "key=?", arrayOf(key))
+        } else {
+            val cv = ContentValues().apply {
+                put("key", key)
+                put("value", value)
+            }
+            db.insertWithOnConflict("sync_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    // ==================== Mirror Read / Write ====================
+
+    fun applyChanges(changes: ShelfChanges, syncedAtMs: Long = System.currentTimeMillis()) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (changes.full) {
+                db.delete("categories", null, null)
+                db.delete("items", null, null)
+                db.delete("items_fts", null, null)
+            }
+            for (catId in changes.deleted.categories) {
+                deleteCategoryLocked(db, catId)
+            }
+            for (itemId in changes.deleted.items) {
+                deleteItemLocked(db, itemId)
+            }
+            for (cat in changes.categories) {
+                upsertCategoryLocked(db, cat)
+            }
+            for (item in changes.items) {
+                upsertItemLocked(db, item)
+            }
+            if (changes.cursor.isNotBlank()) {
+                val cv = ContentValues().apply {
+                    put("key", KEY_CURSOR)
+                    put("value", changes.cursor)
+                }
+                db.insertWithOnConflict("sync_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            val syncCv = ContentValues().apply {
+                put("key", KEY_LAST_SYNCED)
+                put("value", syncedAtMs.toString())
+            }
+            db.insertWithOnConflict("sync_meta", null, syncCv, SQLiteDatabase.CONFLICT_REPLACE)
+            val supCv = ContentValues().apply {
+                put("key", KEY_UNSUPPORTED)
+                put("value", "0")
+            }
+            db.insertWithOnConflict("sync_meta", null, supCv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun readMirror(): ShelfMirrorState {
+        val db = readableDatabase
+        val cats = LinkedHashMap<String, ShelfCategory>()
+        db.rawQuery(
+            "SELECT id, name, color, sort_order, updated FROM categories ORDER BY sort_order ASC, name COLLATE NOCASE ASC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val cat = ShelfCategory(
+                    id = c.getString(0),
+                    name = c.getString(1),
+                    color = if (c.isNull(2)) null else c.getString(2),
+                    order = c.getInt(3),
+                    updated = c.getLong(4),
+                )
+                cats[cat.id] = cat
+            }
+        }
+        val items = LinkedHashMap<String, ShelfItem>()
+        db.rawQuery(
+            """SELECT id, category, kind, text, title, url, color, name, mime, size, favorite,
+                      source, created, updated, has_file, has_thumb
+               FROM items
+               ORDER BY created DESC, updated DESC""",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val item = readItem(c)
+                items[item.id] = item
+            }
+        }
+        return ShelfMirrorState(cursor = cursor, categories = cats, items = items)
+    }
+
+    /** Returns the mirror with optimistic pending operations layered on top for immediate UI display. */
+    fun readEffectiveMirror(): ShelfMirrorState =
+        ShelfMirrorEngine.withOptimisticOps(readMirror(), listPendingOps())
+
+    /** Fast FTS4 search over synced item ids, returning null if query is empty. */
+    fun searchItemIds(query: String): Set<String>? {
+        val expr = ShelfMirrorEngine.ftsQuery(query) ?: return null
+        return try {
+            readableDatabase.rawQuery(
+                "SELECT item_id FROM items_fts WHERE items_fts MATCH ?",
+                arrayOf(expr),
+            ).use { c ->
+                buildSet { while (c.moveToNext()) add(c.getString(0)) }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun upsertCategory(cat: ShelfCategory) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            upsertCategoryLocked(db, cat)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun upsertItem(item: ShelfItem) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            upsertItemLocked(db, item)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun deleteItemLocal(id: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            deleteItemLocked(db, id)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun deleteCategoryLocal(id: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            deleteCategoryLocked(db, id)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun upsertCategoryLocked(db: SQLiteDatabase, cat: ShelfCategory) {
+        val cv = ContentValues().apply {
+            put("id", cat.id)
+            put("name", cat.name)
+            if (cat.color != null) put("color", cat.color) else putNull("color")
+            put("sort_order", cat.order)
+            put("updated", cat.updated)
+        }
+        db.insertWithOnConflict("categories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun upsertItemLocked(db: SQLiteDatabase, item: ShelfItem) {
+        val cv = ContentValues().apply {
+            put("id", item.id)
+            put("category", item.category)
+            put("kind", item.kind)
+            if (item.text != null) put("text", item.text) else putNull("text")
+            if (item.title != null) put("title", item.title) else putNull("title")
+            if (item.url != null) put("url", item.url) else putNull("url")
+            if (item.color != null) put("color", item.color) else putNull("color")
+            if (item.name != null) put("name", item.name) else putNull("name")
+            if (item.mime != null) put("mime", item.mime) else putNull("mime")
+            put("size", item.size)
+            put("favorite", if (item.favorite) 1 else 0)
+            if (item.source != null) put("source", item.source) else putNull("source")
+            put("created", item.created)
+            put("updated", item.updated)
+            put("has_file", if (item.has_file) 1 else 0)
+            put("has_thumb", if (item.has_thumb) 1 else 0)
+        }
+        db.insertWithOnConflict("items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+
+        db.delete("items_fts", "item_id=?", arrayOf(item.id))
+        val searchable = listOfNotNull(item.text, item.title, item.url, item.name, item.source, item.color)
+            .joinToString(" ")
+        val fts = ContentValues().apply {
+            put("item_id", item.id)
+            put("content", searchable)
+        }
+        db.insert("items_fts", null, fts)
+    }
+
+    private fun deleteItemLocked(db: SQLiteDatabase, id: String) {
+        db.delete("items", "id=?", arrayOf(id))
+        db.delete("items_fts", "item_id=?", arrayOf(id))
+    }
+
+    private fun deleteCategoryLocked(db: SQLiteDatabase, categoryId: String) {
+        db.delete("categories", "id=?", arrayOf(categoryId))
+        val itemIds = db.rawQuery("SELECT id FROM items WHERE category=?", arrayOf(categoryId)).use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(0)) }
+        }
+        for (id in itemIds) {
+            deleteItemLocked(db, id)
+        }
+    }
+
+    private fun readItem(c: Cursor) = ShelfItem(
+        id = c.getString(0),
+        category = c.getString(1),
+        kind = c.getString(2),
+        text = if (c.isNull(3)) null else c.getString(3),
+        title = if (c.isNull(4)) null else c.getString(4),
+        url = if (c.isNull(5)) null else c.getString(5),
+        color = if (c.isNull(6)) null else c.getString(6),
+        name = if (c.isNull(7)) null else c.getString(7),
+        mime = if (c.isNull(8)) null else c.getString(8),
+        size = c.getLong(9),
+        favorite = c.getInt(10) == 1,
+        source = if (c.isNull(11)) null else c.getString(11),
+        created = c.getLong(12),
+        updated = c.getLong(13),
+        has_file = c.getInt(14) == 1,
+        has_thumb = c.getInt(15) == 1,
+    )
+
+    // ==================== Pending Operations Queue ====================
+
+    fun enqueueAddTextItem(categoryId: String, kind: String, text: String, clientId: String = UUID.randomUUID().toString()): String {
+        val cv = ContentValues().apply {
+            put("op_type", OP_ADD_TEXT)
+            put("client_id", clientId)
+            put("category_id", categoryId)
+            put("kind", kind)
+            put("text", text)
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("pending_ops", null, cv)
+        recordRecentCategory(categoryId)
+        return clientId
+    }
+
+    fun enqueueAddFileItem(
+        categoryId: String,
+        kind: String,
+        name: String,
+        mime: String,
+        size: Long,
+        stagedPath: String,
+        clientId: String = UUID.randomUUID().toString(),
+    ): String {
+        val cv = ContentValues().apply {
+            put("op_type", OP_ADD_FILE)
+            put("client_id", clientId)
+            put("category_id", categoryId)
+            put("kind", kind)
+            put("name", name)
+            put("mime", mime)
+            put("size", size)
+            put("staged_path", stagedPath)
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("pending_ops", null, cv)
+        recordRecentCategory(categoryId)
+        return clientId
+    }
+
+    fun enqueueUpdateItem(itemId: String, favorite: Boolean? = null, categoryId: String? = null) {
+        val cv = ContentValues().apply {
+            put("op_type", OP_UPDATE_ITEM)
+            put("target_id", itemId)
+            if (favorite != null) put("favorite", if (favorite) 1 else 0) else putNull("favorite")
+            if (categoryId != null) put("category_id", categoryId) else putNull("category_id")
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("pending_ops", null, cv)
+        if (categoryId != null) recordRecentCategory(categoryId)
+    }
+
+    fun enqueueDeleteItem(itemId: String) {
+        val cv = ContentValues().apply {
+            put("op_type", OP_DELETE_ITEM)
+            put("target_id", itemId)
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("pending_ops", null, cv)
+    }
+
+    fun enqueueCreateCategory(name: String, color: String? = null, clientId: String = UUID.randomUUID().toString()): String {
+        val cv = ContentValues().apply {
+            put("op_type", OP_CREATE_CAT)
+            put("client_id", clientId)
+            put("name", name.trim())
+            if (!color.isNullOrBlank()) put("color", color) else putNull("color")
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("pending_ops", null, cv)
+        val tempId = PendingShelfOp.pendingId(clientId)
+        recordRecentCategory(tempId)
+        return tempId
+    }
+
+    fun enqueueUpdateCategory(categoryId: String, name: String? = null, color: String? = null) {
+        val cv = ContentValues().apply {
+            put("op_type", OP_UPDATE_CAT)
+            put("target_id", categoryId)
+            if (name != null) put("name", name.trim()) else putNull("name")
+            if (color != null) put("color", color) else putNull("color")
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("pending_ops", null, cv)
+    }
+
+    fun enqueueDeleteCategory(categoryId: String) {
+        val cv = ContentValues().apply {
+            put("op_type", OP_DELETE_CAT)
+            put("target_id", categoryId)
+            put("created_at", System.currentTimeMillis())
+        }
+        writableDatabase.insert("pending_ops", null, cv)
+    }
+
+    override fun listPendingOps(): List<PendingShelfOp> =
+        readableDatabase.rawQuery(
+            """SELECT id, op_type, client_id, target_id, category_id, kind, text, name, mime, size, color, favorite, staged_path, created_at
+               FROM pending_ops
+               ORDER BY id ASC""",
+            null,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val opId = c.getLong(0)
+                    val type = c.getString(1)
+                    val clientId = if (c.isNull(2)) null else c.getString(2)
+                    val targetId = if (c.isNull(3)) null else c.getString(3)
+                    val categoryId = if (c.isNull(4)) null else c.getString(4)
+                    val kind = if (c.isNull(5)) null else c.getString(5)
+                    val text = if (c.isNull(6)) null else c.getString(6)
+                    val name = if (c.isNull(7)) null else c.getString(7)
+                    val mime = if (c.isNull(8)) null else c.getString(8)
+                    val size = c.getLong(9)
+                    val color = if (c.isNull(10)) null else c.getString(10)
+                    val fav = if (c.isNull(11)) null else (c.getInt(11) == 1)
+                    val stagedPath = if (c.isNull(12)) null else c.getString(12)
+                    val createdAt = c.getLong(13)
+
+                    val op: PendingShelfOp? = when (type) {
+                        OP_ADD_TEXT -> if (clientId != null && categoryId != null && kind != null && text != null) {
+                            PendingShelfOp.AddTextItem(opId, clientId, categoryId, kind, text, createdAt)
+                        } else null
+                        OP_ADD_FILE -> if (clientId != null && categoryId != null && kind != null && name != null && stagedPath != null) {
+                            PendingShelfOp.AddFileItem(opId, clientId, categoryId, kind, name, mime ?: "application/octet-stream", size, stagedPath, createdAt)
+                        } else null
+                        OP_UPDATE_ITEM -> if (targetId != null) {
+                            PendingShelfOp.UpdateItem(opId, targetId, fav, categoryId, createdAt)
+                        } else null
+                        OP_DELETE_ITEM -> if (targetId != null) {
+                            PendingShelfOp.DeleteItem(opId, targetId, createdAt)
+                        } else null
+                        OP_CREATE_CAT -> if (clientId != null && name != null) {
+                            PendingShelfOp.CreateCategory(opId, clientId, name, color, createdAt)
+                        } else null
+                        OP_UPDATE_CAT -> if (targetId != null) {
+                            PendingShelfOp.UpdateCategory(opId, targetId, name, color, createdAt)
+                        } else null
+                        OP_DELETE_CAT -> if (targetId != null) {
+                            PendingShelfOp.DeleteCategory(opId, targetId, createdAt)
+                        } else null
+                        else -> null
+                    }
+                    if (op != null) add(op)
+                }
+            }
+        }
+
+    fun pendingCount(): Int =
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM pending_ops", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+
+    override fun removePendingOp(opId: Long) {
+        writableDatabase.delete("pending_ops", "id=?", arrayOf(opId.toString()))
+    }
+
+    override fun remapPendingCategory(oldCategoryId: String, newCategoryId: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE pending_ops SET category_id=? WHERE category_id=?", arrayOf(newCategoryId, oldCategoryId))
+            db.execSQL(
+                "UPDATE pending_ops SET target_id=? WHERE target_id=? AND op_type IN (?, ?)",
+                arrayOf(newCategoryId, oldCategoryId, OP_UPDATE_CAT, OP_DELETE_CAT),
+            )
+            db.execSQL(
+                "INSERT OR REPLACE INTO recent_categories(category_id, used_at) SELECT ?, used_at FROM recent_categories WHERE category_id=?",
+                arrayOf(newCategoryId, oldCategoryId),
+            )
+            db.delete("recent_categories", "category_id=?", arrayOf(oldCategoryId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun remapPendingItem(oldItemId: String, newItemId: String) {
+        writableDatabase.execSQL(
+            "UPDATE pending_ops SET target_id=? WHERE target_id=? AND op_type IN (?, ?)",
+            arrayOf(newItemId, oldItemId, OP_UPDATE_ITEM, OP_DELETE_ITEM),
+        )
+    }
+
+    // ==================== Recent Categories (for Share Sheet Picker) ====================
+
+    fun recordRecentCategory(categoryId: String, nowMs: Long = System.currentTimeMillis()) {
+        val cv = ContentValues().apply {
+            put("category_id", categoryId)
+            put("used_at", nowMs)
+        }
+        writableDatabase.insertWithOnConflict("recent_categories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun recentCategoryOrder(): Map<String, Long> =
+        readableDatabase.rawQuery("SELECT category_id, used_at FROM recent_categories", null).use { c ->
+            buildMap { while (c.moveToNext()) put(c.getString(0), c.getLong(1)) }
+        }
+
+    fun clearAll() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("sync_meta", null, null)
+            db.delete("categories", null, null)
+            db.delete("items", null, null)
+            db.delete("items_fts", null, null)
+            db.delete("pending_ops", null, null)
+            db.delete("recent_categories", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        File(appCtx.filesDir, "shelf_queue").deleteRecursively()
+    }
+
+    companion object {
+        private const val KEY_CURSOR = "cursor"
+        private const val KEY_LAST_SYNCED = "last_synced_at"
+        private const val KEY_UNSUPPORTED = "pc_unsupported"
+
+        private const val OP_ADD_TEXT = "add_text"
+        private const val OP_ADD_FILE = "add_file"
+        private const val OP_UPDATE_ITEM = "update_item"
+        private const val OP_DELETE_ITEM = "delete_item"
+        private const val OP_CREATE_CAT = "create_cat"
+        private const val OP_UPDATE_CAT = "update_cat"
+        private const val OP_DELETE_CAT = "delete_cat"
+    }
+}

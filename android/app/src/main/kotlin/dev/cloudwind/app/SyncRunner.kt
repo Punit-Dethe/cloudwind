@@ -238,9 +238,11 @@ class SyncRunner(private val context: Context) {
             } catch (e: IOException) { /* the hint is optional */ }
         }
         val port = hintPort ?: pairing.lanPort ?: return null
+        val devName = settings.effectiveDeviceName()
         for (host in candidates.distinct()) {
-            val c = LanClient(host, port, fp, token)
+            val c = LanClient(host, port, fp, token, deviceName = devName)
             if (c.hello()) { settings.lastLanHost = host; return c }
+            c.close()
         }
         return null
     }

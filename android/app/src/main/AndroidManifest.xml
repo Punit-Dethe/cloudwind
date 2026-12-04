@@ -54,6 +54,24 @@
             android:theme="@style/Theme.Cloudwind.Sheet" />
 
         <activity-alias
+            android:name=".AddToCloudwindAlias"
+            android:enabled="true"
+            android:exported="true"
+            android:label="Add to Cloudwind"
+            android:targetActivity=".SendToPcActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
             android:name=".SaveToPcAlias"
             android:enabled="true"
             android:exported="true"
@@ -88,6 +106,16 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity-alias>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- "Copy" on a From-your-PC notification: writes the clipboard, starts nothing. -->
         <receiver

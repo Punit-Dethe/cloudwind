@@ -1,0 +1,337 @@
+package dev.cloudwind.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.cloudwind.app.UiState
+
+/**
+ * Clipboard-first Settings screen:
+ *  - Device name (sent on every LAN request as X-Cloudwind-Device-Name)
+ *  - Home PC pairing info & sync trigger
+ *  - Notifications
+ *  - Appearance (Dark / Light)
+ *  - Backup (add-on) entry
+ *  - About
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    ui: UiState,
+    onBack: () -> Unit,
+    onSetDeviceName: (String) -> Unit,
+    onSyncNow: () -> Unit,
+    onOpenHomePc: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    onToggleDarkTheme: (Boolean) -> Unit,
+    onOpenBackup: () -> Unit,
+) {
+    val col = CwTheme.colors
+    var editingName by remember { mutableStateOf(false) }
+    val nowMs = if (ui.nowSecs > 0L) ui.nowSecs * 1000L else System.currentTimeMillis()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(col.bgApp)
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(col.pillBg)
+                    .border(0.5.dp, col.cardBorder, CircleShape)
+                    .springClickable(onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                BackArrowIcon(col.ink1, Modifier.size(16.dp))
+            }
+        }
+
+        Text(
+            text = "Settings",
+            fontSize = 32.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-1.0).sp,
+            color = col.ink1,
+        )
+
+        // ---- Device Name ----
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            SectionLabel("This Phone")
+            InsetCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .clickable { editingName = true }
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Device Name", fontSize = 16.sp, color = col.ink1)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = ui.deviceName.ifBlank { "Android Phone" },
+                            fontSize = 15.5.sp,
+                            color = col.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        ChevronIcon(col.ink3, Modifier.size(12.dp))
+                    }
+                }
+            }
+            SectionFootnote("Shown on your PC when syncing clips or transferring files over your home network.")
+        }
+
+        // ---- Paired PC ----
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            SectionLabel("Home PC")
+            InsetCard {
+                val pcState = when {
+                    !ui.directAvailable -> "Cloud Only"
+                    ui.pcOnNetwork -> "Connected"
+                    else -> "Offline"
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .clickable(onClick = onOpenHomePc)
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        IosIconTile(col.slateTile) { PcTileIcon(Color.White) }
+                        Text("PC Pairing", fontSize = 16.sp, color = col.ink1)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (ui.pcOnNetwork && !ui.pcHost.isNullOrBlank()) ui.pcHost else pcState,
+                            fontSize = 15.5.sp,
+                            color = if (ui.pcOnNetwork) col.green else col.ink2,
+                        )
+                        ChevronIcon(col.ink3, Modifier.size(12.dp))
+                    }
+                }
+                Hairline(indent = 58.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .clickable(onClick = onSyncNow)
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Sync Clips Now",
+                        fontSize = 16.sp,
+                        color = col.blue,
+                        modifier = Modifier.padding(start = 42.dp),
+                    )
+                    val syncInfo = when {
+                        ui.shelfUnsupported -> "Update PC"
+                        ui.shelfPendingCount > 0 -> "${ui.shelfPendingCount} queued"
+                        ui.shelfLastSyncedAtMs > 0L -> relativeTimeAgo(ui.shelfLastSyncedAtMs, nowMs)
+                        else -> ""
+                    }
+                    if (syncInfo.isNotEmpty()) {
+                        Text(syncInfo, fontSize = 14.sp, color = col.ink2)
+                    }
+                }
+            }
+        }
+
+        // ---- Notifications & Theme ----
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            SectionLabel("Preferences")
+            InsetCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .clickable(onClick = onOpenNotifications)
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Notifications", fontSize = 16.sp, color = col.ink1)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (ui.notificationsOn) "On" else "Off",
+                            fontSize = 15.5.sp,
+                            color = if (ui.notificationsOn) col.ink2 else col.amber,
+                        )
+                        ChevronIcon(col.ink3, Modifier.size(12.dp))
+                    }
+                }
+                Hairline()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .clickable { onToggleDarkTheme(!ui.darkTheme) }
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Dark OLED Theme", fontSize = 16.sp, color = col.ink1)
+                    AppleSwitch(checked = ui.darkTheme, onCheckedChange = onToggleDarkTheme)
+                }
+            }
+        }
+
+        // ---- Backup (Add-on) ----
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            SectionLabel("Add-on")
+            InsetCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .clickable(onClick = onOpenBackup)
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        IosIconTile(col.blue) { SyncTabIcon(Color.White, Modifier.size(17.dp)) }
+                        Column {
+                            Text("Backup (add-on)", fontSize = 16.sp, color = col.ink1)
+                            Text(
+                                text = "Photos, folders, rules & history",
+                                fontSize = 12.5.sp,
+                                color = col.ink2,
+                            )
+                        }
+                    }
+                    ChevronIcon(col.ink3, Modifier.size(12.dp))
+                }
+            }
+        }
+
+        // ---- About ----
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "Cloudwind 0.1.1",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = col.ink2,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = "Private clipboard & fast two-way transfer with your PC.",
+                fontSize = 12.5.sp,
+                color = col.ink3,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+
+    if (editingName) {
+        var draft by remember(ui.deviceName) { mutableStateOf(ui.deviceName) }
+        ModalBottomSheet(
+            onDismissRequest = { editingName = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = col.sheetBg,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text("Device Name", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = col.ink1)
+                Text(
+                    text = "This name is sent to your PC over your home network so you can identify this phone.",
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
+                    color = col.ink2,
+                )
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    placeholder = { Text("Phone name", color = col.ink3) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = col.blue,
+                        unfocusedBorderColor = col.hairline,
+                        focusedTextColor = col.ink1,
+                        unfocusedTextColor = col.ink1,
+                    ),
+                )
+                SheetFullButton(
+                    text = "Save",
+                    onClick = {
+                        onSetDeviceName(draft)
+                        editingName = false
+                    },
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+}

@@ -1,6 +1,8 @@
 package dev.cloudwind.app
 
 import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -10,12 +12,14 @@ import android.provider.Settings as AndroidSettings
 import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -81,8 +85,14 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.cloudwind.app.ui.ActiveSheet
 import dev.cloudwind.app.ui.AppTab
+import dev.cloudwind.app.ui.BackArrowIcon
 import dev.cloudwind.app.ui.BrandGlyphIcon
+import dev.cloudwind.app.ui.CategoryEditorSheet
+import dev.cloudwind.app.ui.CategoryPickerSheet
 import dev.cloudwind.app.ui.CheckSmallIcon
+import dev.cloudwind.app.ui.ClipDetailSheet
+import dev.cloudwind.app.ui.ClipsFilter
+import dev.cloudwind.app.ui.ClipsGridScreen
 import dev.cloudwind.app.ui.CloudwindDesignTheme
 import dev.cloudwind.app.ui.CloudwindSheetHost
 import dev.cloudwind.app.ui.CwMotion
@@ -96,9 +106,14 @@ import dev.cloudwind.app.ui.InsetCard
 import dev.cloudwind.app.ui.PillPrimaryButton
 import dev.cloudwind.app.ui.PillSecondaryButton
 import dev.cloudwind.app.ui.RulesTab
+import dev.cloudwind.app.ui.SettingsScreen
+import dev.cloudwind.app.ui.ShelfHomeScreen
 import dev.cloudwind.app.ui.SyncTab
 import dev.cloudwind.app.ui.ThemeToggleIcon
 import dev.cloudwind.app.ui.springClickable
+import dev.cloudwind.core.ShelfCategory
+import dev.cloudwind.core.ShelfItem
+import dev.cloudwind.core.ShelfSync
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -124,9 +139,8 @@ class MainActivity : ComponentActivity() {
             },
         )
         setContent {
-            val sysDark = isSystemInDarkTheme()
-            var darkOverride by remember { mutableStateOf<Boolean?>(null) }
-            val isDark = darkOverride ?: sysDark
+            val ui by vm.state.collectAsState()
+            val isDark = ui.darkTheme
 
             LaunchedEffect(isDark) {
                 enableEdgeToEdge(
@@ -139,7 +153,7 @@ class MainActivity : ComponentActivity() {
 
             CloudwindTheme(dark = isDark, dynamic = false) {
                 Surface(Modifier.fillMaxSize(), color = CwTheme.colors.bgApp) {
-                    Root(vm, onToggleTheme = { darkOverride = !isDark })
+                    Root(vm, onToggleTheme = { vm.setDarkTheme(!isDark) })
                 }
             }
         }
@@ -174,13 +188,13 @@ fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}) {
             }
         }
     }
-    // While the app is on screen, things sent from the PC's shelf arrive within a second or so.
+    // While the app is on screen, run the shared outbox + shelf-sync loop over one LAN connection pool.
     LaunchedEffect(lifecycle, ui.paired) {
-        if (ui.paired) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.receiveFromPcWhileVisible() }
+        if (ui.paired) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.syncWhileVisible() }
     }
     when {
         !ui.loaded -> Box(Modifier.fillMaxSize().background(CwTheme.colors.bgApp))
-        ui.paired -> Home(vm, ui, onToggleTheme)
+        ui.paired -> ClipboardFirstHost(vm, ui, onToggleTheme)
         else -> Pairing(vm, ui, onToggleTheme)
     }
 }
@@ -246,7 +260,7 @@ fun PairingScreen(
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Private photo backup\nto your own PC.",
+                text = "Your clipboard & files,\nstraight with your PC.",
                 fontSize = 30.sp,
                 lineHeight = 35.sp,
                 fontWeight = FontWeight.Bold,
@@ -254,7 +268,7 @@ fun PairingScreen(
                 color = col.ink1,
             )
             Text(
-                text = "Photos go straight across your home Wi-Fi when you're home, or wait in your encrypted cloud inbox when your PC is off.",
+                text = "Sync shared collections two ways over your home Wi-Fi, send clips either way in an instant, and optionally back up your phone.",
                 fontSize = 15.sp,
                 lineHeight = 21.sp,
                 color = col.ink2,
@@ -352,8 +366,362 @@ data class HomeActions(
     val unpair: () -> Unit = {},
 )
 
+private sealed interface MainRoute {
+    data object Home : MainRoute
+    data class Clips(val filter: ClipsFilter) : MainRoute
+    data object Settings : MainRoute
+    data object Backup : MainRoute
+}
+
+private fun readForegroundClipboardText(ctx: Context): String? {
+    val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return null
+    val clip = cm.primaryClip ?: return null
+    if (clip.itemCount <= 0) return null
+    return clip.getItemAt(0).coerceToText(ctx)?.toString()?.takeIf { it.isNotBlank() }
+}
+
+private fun shareTextIntent(text: String): Intent = Intent.createChooser(
+    Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, text)
+    },
+    "Share clip",
+)
+
+private fun fileUriFor(ctx: Context, file: java.io.File): Uri =
+    FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+
 @Composable
-fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
+fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val col = CwTheme.colors
+
+    var route by remember { mutableStateOf<MainRoute>(MainRoute.Home) }
+    var selectedClipId by remember { mutableStateOf<String?>(null) }
+    var editingCategory by remember { mutableStateOf<ShelfCategory?>(null) }
+    var showNewCategory by remember { mutableStateOf(false) }
+    var pendingPasteText by remember { mutableStateOf<String?>(null) }
+    var homePcSheetOpen by remember { mutableStateOf(false) }
+    var toastText by remember { mutableStateOf<String?>(null) }
+
+    fun showToast(msg: String) {
+        toastText = msg
+        scope.launch {
+            delay(2300)
+            if (toastText == msg) toastText = null
+        }
+    }
+
+    fun handlePaste(preferredCategoryId: String?) {
+        val text = readForegroundClipboardText(ctx)
+        if (text == null) {
+            showToast("Clipboard has no text right now")
+            return
+        }
+        if (preferredCategoryId != null) {
+            vm.addTextClip(preferredCategoryId, text)
+            val catName = ui.shelfCategories.firstOrNull { it.id == preferredCategoryId }?.name ?: "collection"
+            showToast("Added to $catName")
+        } else {
+            pendingPasteText = text
+        }
+    }
+
+    val homeActions = rememberHomeActions(vm, onToggleTheme)
+
+    BackHandler(enabled = route != MainRoute.Home) {
+        route = MainRoute.Home
+    }
+
+    Box(Modifier.fillMaxSize().background(col.bgApp)) {
+        when (val r = route) {
+            MainRoute.Home -> ShelfHomeScreen(
+                ui = ui,
+                onOpenClips = { filter -> route = MainRoute.Clips(filter) },
+                onPasteFromClipboard = { handlePaste(null) },
+                onNewCollection = { showNewCategory = true },
+                onEditCollection = { cat -> editingCategory = cat },
+                onOpenSettings = { route = MainRoute.Settings },
+                onOpenBackup = { route = MainRoute.Backup },
+                onSyncNow = {
+                    vm.syncShelfNow()
+                    showToast("Syncing with PC…")
+                },
+            )
+
+            is MainRoute.Clips -> ClipsGridScreen(
+                ui = ui,
+                filter = r.filter,
+                homeActions = homeActions,
+                onBack = { route = MainRoute.Home },
+                onSelectClip = { item -> selectedClipId = item.id },
+                onPaste = { prefCat -> handlePaste(prefCat) },
+                onRequestThumb = vm::requestThumb,
+                onSearchIds = vm::searchShelfIds,
+            )
+
+            MainRoute.Settings -> SettingsScreen(
+                ui = ui,
+                onBack = { route = MainRoute.Home },
+                onSetDeviceName = { name ->
+                    vm.setDeviceName(name)
+                    showToast("Device name updated")
+                },
+                onSyncNow = {
+                    vm.syncShelfNow()
+                    showToast("Syncing with PC…")
+                },
+                onOpenHomePc = { homePcSheetOpen = true },
+                onOpenNotifications = homeActions.notificationSettings,
+                onToggleDarkTheme = vm::setDarkTheme,
+                onOpenBackup = { route = MainRoute.Backup },
+            )
+
+            MainRoute.Backup -> HomeScreen(
+                ui = ui,
+                a = homeActions,
+                onToggleTheme = onToggleTheme,
+                onBack = { route = MainRoute.Home },
+            )
+        }
+
+        // ---- Clip Detail Bottom Sheet ----
+        val selectedClip = selectedClipId?.let { id -> ui.shelfItems.firstOrNull { it.id == id } }
+        if (selectedClip != null) {
+            ClipDetailSheet(
+                item = selectedClip,
+                categories = ui.shelfCategories,
+                thumbPath = ui.shelfThumbPaths[selectedClip.id],
+                onDismiss = { selectedClipId = null },
+                onMoveCategory = { newCatId ->
+                    vm.moveItemCategory(selectedClip, newCatId)
+                    val targetName = ui.shelfCategories.firstOrNull { it.id == newCatId }?.name ?: "collection"
+                    showToast("Moved to $targetName")
+                },
+                onToggleFavorite = { vm.toggleFavorite(selectedClip) },
+                onDelete = {
+                    selectedClipId = null
+                    vm.deleteItem(selectedClip)
+                    showToast("Clip deleted")
+                },
+                onCopy = { resolvedText ->
+                    scope.launch {
+                        when (selectedClip.kind) {
+                            ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
+                                showToast("Downloading from PC…")
+                                val file = vm.downloadClipFile(selectedClip)
+                                if (file == null) {
+                                    showToast("Couldn't reach PC to download file")
+                                } else {
+                                    val saved = copyFileToDownloads(ctx, file, selectedClip.name ?: file.name, selectedClip.mime)
+                                    showToast(if (saved) "Saved to Downloads" else "Downloaded to cache")
+                                }
+                            }
+                            else -> {
+                                val text = resolvedText
+                                    ?: selectedClip.url
+                                    ?: selectedClip.color
+                                    ?: selectedClip.text
+                                    ?: ""
+                                if (text.isNotEmpty()) {
+                                    FromPcIntents.copy(ctx, text)
+                                    showToast("Copied to clipboard")
+                                }
+                            }
+                        }
+                    }
+                },
+                onOpen = {
+                    scope.launch {
+                        if (selectedClip.kind == ShelfSync.KIND_LINK) {
+                            val url = (selectedClip.url ?: selectedClip.text).orEmpty()
+                            if (url.isNotBlank()) {
+                                try {
+                                    ctx.startActivity(FromPcIntents.openLink(url))
+                                } catch (_: Exception) {
+                                    showToast("Couldn't open link")
+                                }
+                            }
+                        } else {
+                            showToast("Downloading from PC…")
+                            val file = vm.downloadClipFile(selectedClip)
+                            if (file == null) {
+                                showToast("Couldn't reach PC to download file")
+                            } else {
+                                val uri = fileUriFor(ctx, file)
+                                val mime = selectedClip.mime ?: "application/octet-stream"
+                                val intent = Intent(Intent.ACTION_VIEW)
+                                    .setDataAndType(uri, mime)
+                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                try {
+                                    ctx.startActivity(intent)
+                                } catch (_: Exception) {
+                                    showToast("No app on this phone can open that")
+                                }
+                            }
+                        }
+                    }
+                },
+                onShare = { resolvedText ->
+                    scope.launch {
+                        when (selectedClip.kind) {
+                            ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
+                                showToast("Downloading from PC…")
+                                val file = vm.downloadClipFile(selectedClip)
+                                if (file == null) {
+                                    showToast("Couldn't reach PC to download file")
+                                } else {
+                                    val uri = fileUriFor(ctx, file)
+                                    val mime = selectedClip.mime ?: "*/*"
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = mime
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    ctx.startActivity(Intent.createChooser(intent, "Share clip"))
+                                }
+                            }
+                            else -> {
+                                val text = resolvedText
+                                    ?: selectedClip.url
+                                    ?: selectedClip.color
+                                    ?: selectedClip.text
+                                    ?: ""
+                                if (text.isNotEmpty()) ctx.startActivity(shareTextIntent(text))
+                            }
+                        }
+                    }
+                },
+                onLoadFullText = vm::loadFullText,
+            )
+        }
+
+        // ---- Paste Category Picker Sheet ----
+        val pasteDraft = pendingPasteText
+        if (pasteDraft != null) {
+            CategoryPickerSheet(
+                title = "Paste to Collection",
+                previewText = pasteDraft,
+                categories = ui.shelfCategories,
+                recentOrder = ui.recentCategoryIds,
+                onDismiss = { pendingPasteText = null },
+                onPick = { cat ->
+                    vm.addTextClip(cat.id, pasteDraft)
+                    pendingPasteText = null
+                    showToast("Added to ${cat.name}")
+                },
+                onCreateNew = {
+                    showNewCategory = true
+                },
+            )
+        }
+
+        // ---- New / Edit Collection Sheet ----
+        if (showNewCategory || editingCategory != null) {
+            val currentEdit = editingCategory
+            CategoryEditorSheet(
+                editing = currentEdit,
+                onDismiss = {
+                    showNewCategory = false
+                    editingCategory = null
+                },
+                onSave = { name, hex ->
+                    if (currentEdit == null) {
+                        vm.createCategory(name, hex)
+                        showToast("Created $name")
+                    } else {
+                        vm.updateCategory(currentEdit.id, name, hex)
+                        showToast("Updated $name")
+                    }
+                    showNewCategory = false
+                    editingCategory = null
+                },
+                onDelete = currentEdit?.let { cat ->
+                    {
+                        vm.deleteCategory(cat.id)
+                        editingCategory = null
+                        showToast("Deleted ${cat.name}")
+                    }
+                },
+            )
+        }
+
+        // ---- Home PC Pairing Sheet (when opened from Settings) ----
+        if (homePcSheetOpen) {
+            CloudwindSheetHost(
+                sheet = ActiveSheet.HomePc,
+                ui = ui,
+                a = homeActions,
+                onDismiss = { homePcSheetOpen = false },
+                onToast = ::showToast,
+            )
+        }
+
+        // ---- Floating Top Toast ----
+        AnimatedVisibility(
+            visible = toastText != null,
+            enter = fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 0.72f, stiffness = 460f)) { -it },
+            exit = fadeOut(tween(160)) + slideOutVertically(spring(stiffness = 500f)) { -it },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 12.dp, start = 20.dp, end = 20.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .shadow(12.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(col.toastBg)
+                    .padding(horizontal = 15.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(col.greenSolid),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CheckSmallIcon(Color.White, Modifier.size(11.dp))
+                }
+                Text(
+                    text = toastText.orEmpty(),
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = col.toastInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private suspend fun copyFileToDownloads(ctx: Context, src: java.io.File, rawName: String, rawMime: String?): Boolean =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        try {
+            val (name, mime) = ReceivedNaming.resolve(rawName, rawMime)
+            val writer = DownloadsWriter(ctx)
+            val uri = writer.createPending(name, mime)
+            try {
+                writer.open(uri, append = false, offset = 0L).use { out ->
+                    src.inputStream().buffered().use { it.copyTo(out, 64 * 1024) }
+                }
+                writer.publish(uri)
+                true
+            } catch (e: Exception) {
+                writer.delete(uri)
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+@Composable
+private fun rememberHomeActions(vm: MainViewModel, @Suppress("UNUSED_PARAMETER") onToggleTheme: () -> Unit): HomeActions {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -361,11 +729,6 @@ fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
         vm.refresh()
         vm.backUpNow()
     }
-    // Ask for photo access as soon as the home screen first appears, instead of waiting for a tap.
-    LaunchedEffect(Unit) {
-        if (MediaAccess.current(ctx) == MediaAccess.NONE) permLauncher.launch(MediaAccess.requestList(Build.VERSION.SDK_INT))
-    }
-    // One system confirmation per batch of 500 photos (or single item from History).
     lateinit var deleteLauncher: androidx.activity.result.ActivityResultLauncher<IntentSenderRequest>
     deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
         vm.deleteResult(r.resultCode == Activity.RESULT_OK)?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) }
@@ -377,49 +740,50 @@ fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
         if (uri != null) vm.addSafFileTreeUri(uri)
     }
 
-    HomeScreen(
-        ui = ui,
-        a = HomeActions(
-            allowAccess = { permLauncher.launch(MediaAccess.requestList(Build.VERSION.SDK_INT)) },
-            openAppSettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))) },
-            freeUp = { scope.launch { vm.startDelete()?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) } } },
-            removeLocalItem = { item -> scope.launch { vm.startDeleteSingle(item)?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) } } },
-            backUpNow = vm::backUpNow,
-            backUpOlder = vm::backUpOlder,
-            directEnabled = vm::setDirectEnabled,
-            wifiOnly = vm::setWifiOnly,
-            batteryGate = vm::setBatteryGate,
-            batteryMin = vm::setBatteryMin,
-            bigMb = vm::setBigMb,
-            newPhotoDelaySecs = vm::setNewPhotoDelaySecs,
-            folderHomeOnly = vm::setFolderHomeOnly,
-            folderPcDest = vm::setFolderPcDest,
-            addFolder = vm::addFolder,
-            removeFolder = vm::removeFolder,
-            pickFolder = { folderPickerLauncher.launch(null) },
-            addFileFolder = vm::addFileFolder,
-            removeFileFolder = vm::removeFileFolder,
-            pickFileFolder = { fileFolderPickerLauncher.launch(null) },
-            allowAllFiles = { FileAccess.openSettings(ctx) },
-            allFolders = vm::setAllFolders,
-            batterySettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
-            phoneSteps = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com"))) },
-            unpair = vm::unpair,
-            copyFromPc = vm::copyFromPc,
-            openFromPc = { e ->
-                val intent = when {
-                    e.uri != null -> FromPcIntents.view(ctx, e.uri, e.mime)
-                    FromPcAction.OPEN in e.actions -> FromPcIntents.openLink(e.text.orEmpty())
-                    else -> null
-                }
-                if (intent != null) try { ctx.startActivity(intent) } catch (_: android.content.ActivityNotFoundException) { vm.message("No app on this phone can open that.") }
-            },
-            notificationSettings = {
-                ctx.startActivity(Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, ctx.packageName))
-            },
-        ),
-        onToggleTheme = onToggleTheme,
+    return HomeActions(
+        allowAccess = { permLauncher.launch(MediaAccess.requestList(Build.VERSION.SDK_INT)) },
+        openAppSettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))) },
+        freeUp = { scope.launch { vm.startDelete()?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) } } },
+        removeLocalItem = { item -> scope.launch { vm.startDeleteSingle(item)?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) } } },
+        backUpNow = vm::backUpNow,
+        backUpOlder = vm::backUpOlder,
+        directEnabled = vm::setDirectEnabled,
+        wifiOnly = vm::setWifiOnly,
+        batteryGate = vm::setBatteryGate,
+        batteryMin = vm::setBatteryMin,
+        bigMb = vm::setBigMb,
+        newPhotoDelaySecs = vm::setNewPhotoDelaySecs,
+        folderHomeOnly = vm::setFolderHomeOnly,
+        folderPcDest = vm::setFolderPcDest,
+        addFolder = vm::addFolder,
+        removeFolder = vm::removeFolder,
+        pickFolder = { folderPickerLauncher.launch(null) },
+        addFileFolder = vm::addFileFolder,
+        removeFileFolder = vm::removeFileFolder,
+        pickFileFolder = { fileFolderPickerLauncher.launch(null) },
+        allowAllFiles = { FileAccess.openSettings(ctx) },
+        allFolders = vm::setAllFolders,
+        batterySettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
+        phoneSteps = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com"))) },
+        unpair = vm::unpair,
+        copyFromPc = vm::copyFromPc,
+        openFromPc = { e ->
+            val intent = when {
+                e.uri != null -> FromPcIntents.view(ctx, e.uri, e.mime)
+                FromPcAction.OPEN in e.actions -> FromPcIntents.openLink(e.text.orEmpty())
+                else -> null
+            }
+            if (intent != null) try { ctx.startActivity(intent) } catch (_: android.content.ActivityNotFoundException) { vm.message("No app on this phone can open that.") }
+        },
+        notificationSettings = {
+            ctx.startActivity(Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, ctx.packageName))
+        },
     )
+}
+
+@Composable
+fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
+    HomeScreen(ui = ui, a = rememberHomeActions(vm, onToggleTheme), onToggleTheme = onToggleTheme)
 }
 
 @Composable
@@ -428,6 +792,7 @@ fun HomeScreen(
     a: HomeActions,
     onToggleTheme: () -> Unit = {},
     initialTab: AppTab = AppTab.SYNC,
+    onBack: (() -> Unit)? = null,
 ) {
     val col = CwTheme.colors
     var activeTab by remember { mutableStateOf(initialTab) }
@@ -488,16 +853,48 @@ fun HomeScreen(
                         Row(
                             modifier = Modifier.align(Alignment.CenterStart),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            BrandGlyphIcon(col.blue)
-                            Text(
-                                text = "Cloudwind",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = (-0.5).sp,
-                                color = col.ink1,
-                            )
+                            if (onBack != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(col.pillBg)
+                                        .springClickable(onClick = onBack),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    BackArrowIcon(col.ink1, Modifier.size(15.dp))
+                                }
+                                Text(
+                                    text = "Phone Backup",
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = (-0.5).sp,
+                                    color = col.ink1,
+                                )
+                            } else {
+                                BrandGlyphIcon(col.blue)
+                                Text(
+                                    text = "Cloudwind",
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = (-0.5).sp,
+                                    color = col.ink1,
+                                )
+                            }
+                        }
+                    } else if (onBack != null && !showCenterTitle) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(col.pillBg)
+                                .springClickable(onClick = onBack),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BackArrowIcon(col.ink1, Modifier.size(15.dp))
                         }
                     }
 

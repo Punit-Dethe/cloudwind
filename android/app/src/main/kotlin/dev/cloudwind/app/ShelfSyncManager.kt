@@ -1,0 +1,239 @@
+package dev.cloudwind.app
+
+import android.content.Context
+import android.util.Log
+import dev.cloudwind.core.LanClient
+import dev.cloudwind.core.LanUnavailable
+import dev.cloudwind.core.ShelfCategory
+import dev.cloudwind.core.ShelfItem
+import dev.cloudwind.core.ShelfSync
+import dev.cloudwind.core.ShelfSyncUnsupported
+import dev.cloudwind.core.addShelfFileItem
+import dev.cloudwind.core.addShelfTextItem
+import dev.cloudwind.core.createShelfCategory
+import dev.cloudwind.core.deleteShelfCategory
+import dev.cloudwind.core.deleteShelfItem
+import dev.cloudwind.core.shelfChanges
+import dev.cloudwind.core.updateShelfCategory
+import dev.cloudwind.core.updateShelfItem
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.locks.ReentrantLock
+
+/**
+ * Coordinates two-way shelf sync over the shared [LanSession] client:
+ *  - Replays queued offline edits (`pending_ops`) in FIFO order with idempotent `client_id`s.
+ *  - Pulls `/lan/v1/shelf/changes` (long-poll in foreground, `wait=0` in background) and follows
+ *    `more:true` pages immediately.
+ *  - Detects older PCs (404) and records `pcUnsupported` so the UI quietly hides sync features.
+ */
+class ShelfSyncManager(context: Context) {
+    private val ctx = context.applicationContext
+    private val db = ShelfDb(ctx)
+    private val secure = SecureStore(ctx)
+    private val settings = Settings(ctx)
+
+    sealed interface Outcome {
+        data object Unpaired : Outcome
+        data object OffNetwork : Outcome
+        data object PcNotFound : Outcome
+        /** PC returned 404 on `/lan/v1/shelf/changes` (or pairing has no LAN fingerprint). */
+        data object Unsupported : Outcome
+        data object Busy : Outcome
+        data class Synced(
+            val pages: Int,
+            val changed: Boolean,
+            val replayed: Int,
+            val pendingRemaining: Int,
+        ) : Outcome
+    }
+
+    /** Replays any queued local edits right now over the shared LAN link. */
+    fun replayPendingNow(shouldStop: () -> Boolean = { false }): ReplaySummary {
+        if (!secure.hasPairing() || !Device.onLocalNetwork(ctx)) {
+            return ReplaySummary(remaining = db.pendingCount())
+        }
+        if (!replayLock.tryLock()) return ReplaySummary(remaining = db.pendingCount())
+        try {
+            if (db.pendingCount() == 0) return ReplaySummary()
+            val lan = LanSession.obtain(ctx) ?: return ReplaySummary(remaining = db.pendingCount(), stoppedByNetwork = true)
+            val summary = ShelfOpReplayer.replayAll(db, LanTransport(lan, shouldStop), shouldStop)
+            if (summary.stoppedByNetwork) {
+                LanSession.invalidate(lan)
+            } else if (summary.applied > 0) {
+                Log.d(TAG, "replayed ${summary.applied} shelf edit(s)")
+            }
+            return summary
+        } finally {
+            replayLock.unlock()
+        }
+    }
+
+    /**
+     * One sync cycle: replay pending edits (if any), then pull `/lan/v1/shelf/changes` (following `more:true`).
+     * Safe to call from both the foreground long-poll loop (`waitSecs = 25`) and `OutboxWorker` (`waitSecs = 0`).
+     */
+    fun syncOnce(waitSecs: Int, shouldStop: () -> Boolean = { false }): Outcome {
+        if (!syncLock.tryLock()) return Outcome.Busy
+        try {
+            if (!secure.hasPairing()) return Outcome.Unpaired
+            if (!Device.onLocalNetwork(ctx)) return Outcome.OffNetwork
+            if (!LanSession.hasLanPairing(ctx)) {
+                db.pcUnsupported = true
+                return Outcome.Unsupported
+            }
+            var lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
+            val replayed = replayLocked(lan, shouldStop)
+            if (replayed.stoppedByNetwork) {
+                LanSession.invalidate(lan)
+                lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
+            }
+
+            var pages = 0
+            var changed = replayed.applied > 0 || replayed.dropped > 0
+            var currentWait = ShelfSync.clampWait(waitSecs)
+
+            while (!shouldStop() && pages < MAX_PAGES_PER_SYNC) {
+                val res = try {
+                    lan.shelfChanges(since = db.cursor, waitSecs = currentWait)
+                } catch (_: ShelfSyncUnsupported) {
+                    db.pcUnsupported = true
+                    return Outcome.Unsupported
+                } catch (e: IOException) {
+                    LanSession.invalidate(lan)
+                    if (pages > 0) {
+                        return Outcome.Synced(pages, changed, replayed.applied, db.pendingCount())
+                    }
+                    // Retry once on a fresh connection if the pooled socket was stale.
+                    val retryLan = LanSession.obtain(ctx) ?: run {
+                        settings.pcOnNetwork = false
+                        Log.d(TAG, "shelf sync failed: ${e.javaClass.simpleName}")
+                        return Outcome.PcNotFound
+                    }
+                    lan = retryLan
+                    try {
+                        lan.shelfChanges(since = db.cursor, waitSecs = currentWait)
+                    } catch (_: ShelfSyncUnsupported) {
+                        db.pcUnsupported = true
+                        return Outcome.Unsupported
+                    } catch (_: IOException) {
+                        LanSession.invalidate(lan)
+                        settings.pcOnNetwork = false
+                        return Outcome.PcNotFound
+                    }
+                }
+
+                pages++
+                settings.pcOnNetwork = true
+                val hasDelta = res.full ||
+                    res.categories.isNotEmpty() ||
+                    res.items.isNotEmpty() ||
+                    res.deleted.categories.isNotEmpty() ||
+                    res.deleted.items.isNotEmpty()
+                if (hasDelta) changed = true
+                db.applyChanges(res)
+
+                if (!res.more) break
+                currentWait = 0
+            }
+
+            // If new ops arrived while we were waiting in long-poll, flush them now.
+            val tailReplayed = if (!shouldStop() && db.pendingCount() > 0) replayLocked(lan, shouldStop).applied else 0
+            if (changed) {
+                Log.d(TAG, "shelf synced: pages=$pages replayed=${replayed.applied + tailReplayed}")
+            }
+            return Outcome.Synced(
+                pages = pages,
+                changed = changed || tailReplayed > 0,
+                replayed = replayed.applied + tailReplayed,
+                pendingRemaining = db.pendingCount(),
+            )
+        } catch (e: LanUnavailable) {
+            LanSession.invalidate()
+            settings.pcOnNetwork = false
+            Log.d(TAG, "shelf sync unavailable: ${e.javaClass.simpleName}")
+            return Outcome.PcNotFound
+        } catch (e: RuntimeException) {
+            LanSession.invalidate()
+            Log.w(TAG, "shelf sync error: ${e.javaClass.simpleName}")
+            return Outcome.PcNotFound
+        } finally {
+            syncLock.unlock()
+        }
+    }
+
+    private fun replayLocked(lan: LanClient, shouldStop: () -> Boolean): ReplaySummary {
+        if (!replayLock.tryLock()) return ReplaySummary(remaining = db.pendingCount())
+        try {
+            if (db.pendingCount() == 0) return ReplaySummary()
+            return ShelfOpReplayer.replayAll(db, LanTransport(lan, shouldStop), shouldStop)
+        } finally {
+            replayLock.unlock()
+        }
+    }
+
+    private class LanTransport(
+        private val lan: LanClient,
+        private val shouldStop: () -> Boolean,
+    ) : ShelfOpTransport {
+        override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem =
+            lan.addShelfTextItem(clientId, categoryId, kind, text)
+
+        override fun addFileItem(
+            clientId: String,
+            categoryId: String,
+            kind: String,
+            name: String,
+            mime: String,
+            size: Long,
+            file: File,
+        ): ShelfItem = lan.addShelfFileItem(
+            clientId = clientId,
+            categoryId = categoryId,
+            kind = kind,
+            name = name,
+            mime = mime,
+            size = size,
+            openStream = { file.inputStream().buffered() },
+            shouldStop = shouldStop,
+        )
+
+        override fun updateItem(id: String, favorite: Boolean?, categoryId: String?): ShelfItem =
+            lan.updateShelfItem(id, favorite, categoryId)
+
+        override fun deleteItem(id: String): Boolean = lan.deleteShelfItem(id)
+
+        override fun createCategory(clientId: String, name: String, color: String?): ShelfCategory =
+            lan.createShelfCategory(clientId, name, color)
+
+        override fun updateCategory(id: String, name: String?, color: String?): ShelfCategory =
+            lan.updateShelfCategory(id, name, color)
+
+        override fun deleteCategory(id: String): Boolean = lan.deleteShelfCategory(id)
+    }
+
+    companion object {
+        private const val TAG = "CloudwindShelf"
+        private const val MAX_PAGES_PER_SYNC = 50
+        private val syncLock = ReentrantLock()
+        private val replayLock = ReentrantLock()
+    }
+}
+
+/** Backoff schedule for the foreground shelf long-poll loop (pure, JVM-tested). */
+object ShelfPolling {
+    private const val SEC = 1000L
+
+    fun nextDelayMs(outcome: ShelfSyncManager.Outcome, prevMs: Long, elapsedMs: Long): Long = when (outcome) {
+        is ShelfSyncManager.Outcome.Synced -> when {
+            outcome.changed -> 0L
+            elapsedMs < 5 * SEC -> 3 * SEC // PC answered immediately with no changes: avoid tight loop
+            else -> 0L
+        }
+        ShelfSyncManager.Outcome.PcNotFound -> (prevMs * 2).coerceIn(10 * SEC, 2 * 60 * SEC)
+        ShelfSyncManager.Outcome.OffNetwork -> 15 * SEC
+        ShelfSyncManager.Outcome.Unsupported -> 10 * 60 * SEC
+        ShelfSyncManager.Outcome.Busy -> 3 * SEC
+        ShelfSyncManager.Outcome.Unpaired -> 10 * SEC
+    }
+}
