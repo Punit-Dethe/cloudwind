@@ -2,7 +2,21 @@
 
 You need: the Windows PC on your home Wi-Fi (or wired), and the Android phone (Android 11+).
 
-## 1. PC
+## LAN-only pairing and transfer
+
+- [ ] Create a disposable config with `cloudwind init --library <test-folder>`. Start the agent and open
+  **Devices → Pair phone / QR**, or generate the code with `cloudwind pair --svg pair.svg`.
+- [ ] With the PC and phone on the same Wi-Fi and internet disconnected, scan the QR or paste the code.
+  Confirm that the phone appears under **Paired Cloudwind phones**. Test Quick Send, a shared-category edit,
+  and a PC-to-phone send.
+- [ ] Open **Settings → Backup (add-on)**. Confirm it says **Backup needs cloud setup on the PC** and offers no backup actions.
+- [ ] Upgrade an already-paired Android installation and confirm its existing LAN and backup credentials still work.
+
+## Backup setup
+
+Use a configured Worker and phone token for the backup checks below.
+
+### 1. PC
 1. Make a folder, e.g. `C:\Cloudwind`, and put `cloudwind.exe` and `setup.ps1` in it.
 2. Open PowerShell in that folder and run:
    `powershell -ExecutionPolicy Bypass -File .\setup.ps1`
@@ -35,7 +49,7 @@ You need: the Windows PC on your home Wi-Fi (or wired), and the Android phone (A
 
 ## Known gaps for this first test
 - The Windows build is cross-compiled and was not run on Windows before you (it builds cleanly; the same code passes all tests on Linux).
-- Finding the PC uses an encrypted hint relayed through your Worker, so the first direct sync needs internet on both. Local-only discovery (mDNS) isn't built yet.
+- Pairing uses the LAN addresses in the QR. Generate a fresh QR and pair again if the PC changes addresses and the phone cannot reconnect.
 - Photos edited after backup are kept on the phone (not offered for deletion) and backed up again; they arrive on the PC as a second file.
 
 ## Developer checks (run before merging any change)
@@ -162,10 +176,9 @@ powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File crates/cloudwind-ag
 
 ### Send to your phone (Cloudwind app)
 
-Use the Android build with outbox support and a disposable PC config. Initialize it with a test Worker and test
-tokens as in the [PC setup](../README.md#2-set-up-the-pc), using the throwaway config path and photo folder above.
-The Android pairing and LAN discovery use the existing Worker setup. In the test config, set `lan_port` to the port
-you will pass to `run` (e.g. `47715`) before generating the pairing QR. Bind the test LAN listener to `0.0.0.0` so the
+Use the Android build with outbox support and a disposable PC config. Initialize it for LAN-only use with the
+throwaway config path and photo folder above. Open the pairing QR from the running agent or pass the same LAN
+port to `cloudwind pair --port` and `cloudwind run --port`. Bind the test LAN listener to `0.0.0.0` so the
 phone can reach it, and leave LocalSend off. If the real agent owns the Shelf hotkey, use a different hotkey in the test
 config or open the test Shelf with its tray menu.
 

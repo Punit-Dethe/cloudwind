@@ -112,7 +112,10 @@ data class UiState(
     val pcName: String = "",
     val revokedByPc: Boolean = false,
     val revokedPcName: String = "",
-)
+) {
+    val backupSetupMessage: String?
+        get() = if (paired && server.isBlank()) "Backup needs cloud setup on the PC" else null
+}
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureStore(app)
@@ -447,7 +450,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(
                         loaded = true,
-                        paired = pairing != null, server = pairing?.url ?: "", counts = counts,
+                        paired = pairing != null, server = pairing?.takeIf { it.backupConfigured }?.url.orEmpty(), counts = counts,
                         inboxBytes = SyncRunner.lastInboxBytes,
                         directEnabled = settings.directEnabled,
                         wifiOnly = settings.wifiOnly, batteryGate = settings.batteryGate, batteryMin = settings.batteryMin, bigMb = settings.bigMb,
@@ -473,10 +476,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             val nowMs = System.currentTimeMillis()
-            val needDiscovery = lastDiscoveryAtMs == 0L ||
-                (nowMs - lastDiscoveryAtMs) >= 30_000L ||
-                lastDiscoveryAllFiles != allFilesAccess ||
-                lastDiscoveryAccess != access
+            val needDiscovery = pairing?.backupConfigured == true && (
+                lastDiscoveryAtMs == 0L ||
+                    (nowMs - lastDiscoveryAtMs) >= 30_000L ||
+                    lastDiscoveryAllFiles != allFilesAccess ||
+                    lastDiscoveryAccess != access
+                )
             val discovered = if (needDiscovery) MediaScanner.discoverDeviceFolders(app, settings) else cachedMediaFolders
             val discoveredByPath = discovered.associateBy { it.relPath }
 
@@ -553,7 +558,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(
                     loaded = true,
-                    paired = pairing != null, server = pairing?.url ?: "", counts = counts,
+                    paired = pairing != null, server = pairing?.takeIf { it.backupConfigured }?.url.orEmpty(), counts = counts,
                     inboxBytes = SyncRunner.lastInboxBytes,
                     directEnabled = settings.directEnabled,
                     wifiOnly = settings.wifiOnly, batteryGate = settings.batteryGate, batteryMin = settings.batteryMin, bigMb = settings.bigMb,
@@ -622,11 +627,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (p == null) { message("That doesn't look like a Cloudwind pairing code."); return }
         _state.update { it.copy(busy = true, message = null) }
         viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) { WorkerClient(p.url, p.token).checkAccess() }
-            if (!ok) {
-                _state.update { it.copy(busy = false, message = "Couldn't reach the inbox with that code. Check your connection and try again.") }
-                return@launch
-            }
             val app = getApplication<Application>()
             val enrolled = try {
                 withContext(Dispatchers.IO) {

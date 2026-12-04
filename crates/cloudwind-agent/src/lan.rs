@@ -18,7 +18,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
-use cloudwind_core::{base64, hash_reader, LibraryKey, DELIVERY_FILES};
+use cloudwind_core::{base64, LibraryKey, DELIVERY_FILES};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -46,8 +46,9 @@ pub trait CloudLink: Send + Sync {
 pub struct Identity {
     pub cert_pem: String,
     pub key_pem: String,
-    /// SHA-256 of the certificate (DER), lowercase hex. Goes in the pairing QR; the phone pins it.
+    /// SHA-256 of the certificate (DER), as lowercase hex for status and raw bytes for pairing.
     pub fingerprint: String,
+    pub fingerprint_bytes: [u8; 32],
 }
 
 pub(crate) fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
@@ -61,16 +62,26 @@ pub fn load_or_create_identity(dir: &Path) -> Result<Identity> {
     let (cp, kp) = (dir.join("lan-cert.pem"), dir.join("lan-key.pem"));
     if cp.exists() && kp.exists() {
         let cert_pem = fs::read_to_string(&cp)?;
-        let fingerprint = hash_reader(&pem_to_der(&cert_pem)?[..])?.0;
-        return Ok(Identity { cert_pem, key_pem: fs::read_to_string(&kp)?, fingerprint });
+        let digest = Sha256::digest(pem_to_der(&cert_pem)?);
+        return Ok(Identity {
+            cert_pem,
+            key_pem: fs::read_to_string(&kp)?,
+            fingerprint: format!("{digest:x}"),
+            fingerprint_bytes: digest.into(),
+        });
     }
     fs::create_dir_all(dir)?;
     let ck = rcgen::generate_simple_self_signed(vec!["cloudwind.local".to_string()])?;
     let (cert_pem, key_pem) = (ck.cert.pem(), ck.signing_key.serialize_pem());
-    let fingerprint = hash_reader(ck.cert.der().as_ref())?.0;
+    let digest = Sha256::digest(ck.cert.der().as_ref());
     fs::write(&cp, &cert_pem)?;
     write_private(&kp, key_pem.as_bytes())?;
-    Ok(Identity { cert_pem, key_pem, fingerprint })
+    Ok(Identity {
+        cert_pem,
+        key_pem,
+        fingerprint: format!("{digest:x}"),
+        fingerprint_bytes: digest.into(),
+    })
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -927,7 +938,7 @@ mod tests {
     }
 
     fn sha(data: &[u8]) -> String {
-        hash_reader(data).unwrap().0
+        cloudwind_core::hash_reader(data).unwrap().0
     }
 
     #[test]

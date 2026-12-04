@@ -362,7 +362,10 @@ impl PairedDevices {
 
     /// Mint a fresh single-use pairing token to embed in a pairing QR code.
     pub fn create_offer(&self, now: u64) -> Result<String> {
-        let token = random_hex(32);
+        use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let mut bytes = [0u8; 16];
+        cloudwind_core::fill_random(&mut bytes);
+        let token = URL_SAFE_NO_PAD.encode(bytes);
         let token_hash = sha256_hex(token.as_bytes());
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.file.pending_offers.retain(|o| o.expires_at > now);

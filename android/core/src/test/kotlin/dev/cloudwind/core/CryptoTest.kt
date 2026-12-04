@@ -9,6 +9,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class CryptoTest {
     // Same key as the Rust fixtures: bytes 0..31.
@@ -111,6 +112,31 @@ class PairingTest {
         assertEquals("abc", p.token)
         assertContentEquals(ByteArray(32) { it.toByte() }, p.key)
         assertFalse(p.toString().contains("abc"))
+    }
+
+    @Test
+    fun parses_compact_lan_offer_without_a_library_key() {
+        // The encoded fingerprint and packed addresses match the Rust QR size test.
+        val f = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 0xab.toByte() })
+        val t = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(16) { 0xcd.toByte() })
+        val lan = """"v":2,"f":"$f","t":"$t","n":"Studio PC","a":"wKgBBQoAAAI""""
+        val p = Pairing.parse(code("{$lan}"))!!
+        assertEquals("ab".repeat(32), p.lanFingerprint)
+        assertEquals(47615, p.lanPort)
+        assertEquals(t, p.pairToken)
+        assertEquals("Studio PC", p.pcName)
+        assertEquals(listOf("192.168.1.5", "10.0.0.2"), p.lanAddrs)
+        assertEquals(null, p.key)
+        assertEquals(null, p.effectiveLanToken())
+        assertFalse(p.backupConfigured)
+        assertEquals("lan-token", p.copy(pairToken = null, lanToken = "lan-token").effectiveLanToken())
+
+        val backup = Pairing.parse(code("""{$lan,"p":48415,"k":"$goodKey","u":"https://x","b":"token"}"""))!!
+        assertEquals(48415, backup.lanPort)
+        assertTrue(backup.backupConfigured)
+        assertEquals("https://x", backup.url)
+        assertEquals("token", backup.token)
+        assertEquals(null, Pairing.parse(code("""{$lan,"u":"https://x","b":"token"}""")))
     }
 
     @Test

@@ -48,6 +48,7 @@ class SyncRunner(private val context: Context) {
 
     sealed interface Outcome {
         data object NotPaired : Outcome
+        data object BackupDisabled : Outcome
         data class Done(
             val uploaded: Int,
             /** Earliest seconds until a newly-captured settling item becomes eligible, or null. */
@@ -82,7 +83,9 @@ class SyncRunner(private val context: Context) {
         isStopped: () -> Boolean = { false },
     ): Outcome {
         val pairing = store.loadPairing() ?: return Outcome.NotPaired
-        val client = WorkerClient(pairing.url, pairing.token)
+        if (!pairing.backupConfigured) return Outcome.BackupDisabled
+        val key = checkNotNull(pairing.key)
+        val client = WorkerClient(checkNotNull(pairing.url), checkNotNull(pairing.token))
         val resolver = context.contentResolver
         val deadline = SystemClock.elapsedRealtime() + budgetMs
         val shouldStop = { isStopped() || SystemClock.elapsedRealtime() > deadline }
@@ -128,7 +131,7 @@ class SyncRunner(private val context: Context) {
         var internet = Device.conditions(context, false).internet
         var lan: LanClient? = if (settings.directEnabled && Device.onLocalNetwork(context)) {
             try {
-                findPc(pairing, client, internet)
+                findPc(pairing, key, client, internet)
             } catch (_: LanRevoked) {
                 RevocationHandler.handleRevoked(context)
                 return Outcome.AuthFailed("This phone was unpaired from ${settings.revokedPcName ?: "your PC"}.")
@@ -184,7 +187,7 @@ class SyncRunner(private val context: Context) {
             }
             onProgress(i, pending.size, p.name)
             try {
-                uploadOne(client, pairing.key, p, shouldStop)
+                uploadOne(client, key, p, shouldStop)
                 val now = System.currentTimeMillis() / 1000
                 db.markUploaded(p.mediaId, now)
                 recordHistoryItem(p, route = "cloud", status = "cloud", transferredAt = now, verifiedAt = null)
@@ -236,8 +239,15 @@ class SyncRunner(private val context: Context) {
 
     // ============================== direct route ==============================
 
-    /** Find the PC: last address that worked, then the encrypted address hint the PC publishes to the cloud. */
-    private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
+    /** Find an enrolled PC for backup, using the encrypted Worker address hint when available. */
+    private fun findPc(
+        pairing: dev.cloudwind.core.Pairing,
+        key: ByteArray,
+        client: WorkerClient,
+        internet: Boolean,
+    ): LanClient? {
+        // LanSession handles pending enrollment using QR addresses.
+        if (pairing.pairToken != null && pairing.lanToken.isNullOrEmpty()) return null
         val fp = pairing.lanFingerprint ?: return null
         val candidates = mutableListOf<String>()
         settings.lastLanHost?.let { candidates += it }
@@ -245,46 +255,25 @@ class SyncRunner(private val context: Context) {
         var hintPort: Int? = null
         if (internet) {
             try {
-                client.lanHint()?.let { LanHint.decode(it, pairing.key) }?.let { h -> candidates += h.addrs; hintPort = h.port.takeIf { it > 0 } }
+                client.lanHint()?.let { LanHint.decode(it, key) }?.let { h -> candidates += h.addrs; hintPort = h.port.takeIf { it > 0 } }
             } catch (e: IOException) { /* the hint is optional */ }
         }
         val port = hintPort ?: pairing.lanPort ?: return null
         val devName = settings.effectiveDeviceName()
         val onPcName: (String) -> Unit = { name -> settings.pcName = name }
-        val pendingOffer = pairing.pairToken?.takeIf { pairing.lanToken.isNullOrEmpty() }
-        val token = pairing.effectiveLanToken()
+        val token = pairing.effectiveLanToken() ?: return null
         for (host in candidates.distinct()) {
-            if (pendingOffer != null) {
-                val probe = LanClient(host, port, fp, "", deviceName = devName, onPcName = onPcName)
-                try {
-                    val reply = probe.pair(pendingOffer, devName)
-                    probe.close()
-                    val updated = pairing.copy(
-                        pairToken = null,
-                        deviceId = reply.device_id,
-                        lanToken = reply.lan_token,
-                        pcName = reply.pc_name?.trim()?.takeIf { it.isNotEmpty() } ?: pairing.pcName,
-                    )
-                    store.savePairing(updated)
-                    updated.pcName?.let { settings.pcName = it }
+            val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName)
+            try {
+                if (c.hello()) {
                     settings.lastLanHost = host
-                    return LanClient(host, port, fp, reply.lan_token, deviceName = devName, onPcName = onPcName)
-                } catch (e: LanRevoked) {
-                    probe.close()
-                    throw e
-                } catch (_: IOException) {
-                    probe.close()
+                    return c
                 }
-            } else {
-                val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName)
-                try {
-                    if (c.hello()) { settings.lastLanHost = host; return c }
-                } catch (e: LanRevoked) {
-                    c.close()
-                    throw e
-                }
+            } catch (e: LanRevoked) {
                 c.close()
+                throw e
             }
+            c.close()
         }
         return null
     }

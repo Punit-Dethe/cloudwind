@@ -56,11 +56,13 @@ Desktop web UI
 
 - An **Android phone** running Android 11 or newer. (No iPhone app; iOS limits background work too much.)
 - A **PC** that's on sometimes: Windows (ready-made downloads in [Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest)), Linux or macOS (build from source).
-- A free **Cloudflare account** for the cloud inbox.
+- For optional phone backup, a free **Cloudflare account** for the cloud inbox.
 
 ## Setup
 
-### 1. Create your cloud inbox (once)
+### 1. Create your cloud inbox (optional)
+
+Skip this step for LAN pairing, Quick Send, shared categories, and PC-to-phone sends.
 
 This runs from any computer with [Node.js](https://nodejs.org) installed. You need two random tokens: one for the phone,
 one for the PC. `openssl rand -hex 32` makes one (Git Bash on Windows has `openssl`).
@@ -84,11 +86,14 @@ Tip: in the Cloudflare dashboard, set up a usage notification for R2 so nothing 
 Download `cloudwind-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) and extract `cloudwind.exe`, `cloudwind-app.exe`, and `cloudwind-desktop.exe` (or [build from source](#build-from-source)), then in PowerShell:
 
 ```powershell
-$env:CLOUDWIND_AGENT_TOKEN = "<PC token>"
-$env:CLOUDWIND_PHONE_TOKEN = "<phone token>"
-.\cloudwind.exe init --library D:\Photos --worker-url https://cloudwind.<you>.workers.dev
+.\cloudwind.exe init --library D:\Photos
 .\cloudwind.exe install --autostart
 ```
+
+For phone backup, set `CLOUDWIND_AGENT_TOKEN` and `CLOUDWIND_PHONE_TOKEN` to your PC and phone tokens
+and add `--worker-url https://cloudwind.<you>.workers.dev` when running `init`. To enable backup on an
+existing PC, add a `worker` object with `url`, `agent_token`, and `phone_token` to its config and restart
+the agent. In Android Settings, unpair and scan a fresh QR code to load the backup credentials.
 
 - **`init`** creates your settings and your **library key**. Write the key down somewhere safe: it's what decrypts
   photos that are still in the cloud. `--library` is the folder your photos will land in; pick any folder you like.
@@ -101,14 +106,14 @@ Settings live in `%USERPROFILE%\.config\cloudwind\config.json` (`~/.config/cloud
 ### 3. Set up the phone
 
 1. **Install the app** — download `cloudwind-v0.1.1-android.apk` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) (or build from source) and open it.
-2. **Tap Scan QR code** and scan the code from your PC.
-3. **Allow photos and videos.** Choose **Allow all**. With "Select photos", Cloudwind can only back up the ones you
+2. On the same local network as the PC, **tap Scan QR code** and scan the code from your PC. You can also paste the pairing code.
+3. For backup, open **Settings → Backup (add-on)** and **allow photos and videos.** Choose **Allow all**. With "Select photos", Cloudwind can only back up the ones you
    picked, and the app will say so.
 4. **Allow notifications.**
 5. **Tap Battery settings** and set Cloudwind to **Unrestricted**. This matters most: without it, many phones stop
    background backups after a while.
 
-That's it. Take a photo: within about a minute it should be in your photo folder, and the app shows
+If you enabled backup, take a photo. Within about a minute it should be in your photo folder, and the app shows
 **"PC found on your home network"**.
 
 ## Using Cloudwind
@@ -273,8 +278,8 @@ days, `cloudwind status` on the PC warns you too.
 - Check that the phone and PC are on the same Wi-Fi.
 - Check that Windows Firewall allows `cloudwind`. It needs to be allowed for the network type your Wi-Fi is set to,
   Private or Public.
-- Quick Send tries local addresses from pairing and the last successful connection. Pairing and shared LAN discovery can
-  also read an encrypted address hint from the Worker.
+- LAN features try the addresses from pairing and the last successful connection. If the PC changed addresses and
+  the phone cannot reconnect, generate a fresh QR code and pair again. The encrypted Worker address hint is used by backup.
 
 **A big video is "waiting for Wi-Fi".**
 That's the **Wi-Fi only** setting for big files. Connect to Wi-Fi, raise the **Big files** size, or turn the setting off.

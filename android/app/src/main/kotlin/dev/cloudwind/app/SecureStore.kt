@@ -1,6 +1,7 @@
 package dev.cloudwind.app
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -32,11 +33,11 @@ class SecureStore(context: Context) {
         return gen.generateKey()
     }
 
-    private fun put(name: String, bytes: ByteArray) {
+    private fun SharedPreferences.Editor.putEncrypted(name: String, bytes: ByteArray) {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, wrapKey())
         val blob = c.iv + c.doFinal(bytes)
-        sp.edit().putString(name, Base64.encodeToString(blob, Base64.NO_WRAP)).apply()
+        putString(name, Base64.encodeToString(blob, Base64.NO_WRAP))
     }
 
     private fun get(name: String): ByteArray? {
@@ -50,49 +51,59 @@ class SecureStore(context: Context) {
         }
     }
 
+    private fun SharedPreferences.Editor.putOptional(name: String, value: String?) {
+        if (value == null) remove(name) else putEncrypted(name, value.toByteArray())
+    }
+
     fun savePairing(p: Pairing) {
-        put("key", p.key)
-        put("url", p.url.toByteArray())
-        put("token", p.token.toByteArray())
-        p.lanFingerprint?.let { put("lan_fp", it.toByteArray()) } ?: sp.edit().remove("lan_fp").apply()
-        p.lanPort?.let { put("lan_port", it.toString().toByteArray()) } ?: sp.edit().remove("lan_port").apply()
-        p.pairToken?.let { put("pair_token", it.toByteArray()) } ?: sp.edit().remove("pair_token").apply()
-        p.deviceId?.let { put("device_id", it.toByteArray()) } ?: sp.edit().remove("device_id").apply()
-        p.lanToken?.let { put("lan_token", it.toByteArray()) } ?: sp.edit().remove("lan_token").apply()
-        p.pcName?.let { put("pc_name", it.toByteArray()) } ?: sp.edit().remove("pc_name").apply()
-        if (p.lanAddrs.isNotEmpty()) {
-            put("lan_addrs", p.lanAddrs.joinToString("\n").toByteArray())
-        } else {
-            sp.edit().remove("lan_addrs").apply()
-        }
+        sp.edit().apply {
+            p.key?.let { putEncrypted("key", it) } ?: remove("key")
+            putOptional("url", p.url.takeIf { p.backupConfigured })
+            putOptional("token", p.token.takeIf { p.backupConfigured })
+            putOptional("lan_fp", p.lanFingerprint)
+            putOptional("lan_port", p.lanPort?.toString())
+            putOptional("pair_token", p.pairToken)
+            putOptional("device_id", p.deviceId)
+            putOptional("lan_token", p.lanToken)
+            putOptional("pc_name", p.pcName)
+            putOptional("lan_addrs", p.lanAddrs.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+        }.apply()
     }
 
-    /** Fast check (no Keystore RPC) for whether pairing credentials exist on disk. */
-    fun hasPairing(): Boolean = sp.contains("key") && sp.contains("url") && sp.contains("token")
+    /** Fast checks for stored credentials without decrypting them. */
+    fun hasPairing(): Boolean = sp.contains("key") ||
+        (sp.contains("lan_fp") && sp.contains("lan_port") && (sp.contains("pair_token") || sp.contains("lan_token")))
 
-    fun loadPairing(): Pairing? {
-        val key = get("key") ?: return null
-        val url = get("url")?.toString(Charsets.UTF_8) ?: return null
-        val token = get("token")?.toString(Charsets.UTF_8) ?: return null
-        val addrs = get("lan_addrs")?.toString(Charsets.UTF_8)
-            ?.lineSequence()
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.toList()
-            .orEmpty()
-        return Pairing(
-            key, url, token,
-            lanFingerprint = get("lan_fp")?.toString(Charsets.UTF_8),
-            lanPort = get("lan_port")?.toString(Charsets.UTF_8)?.toIntOrNull(),
-            pairToken = get("pair_token")?.toString(Charsets.UTF_8),
-            deviceId = get("device_id")?.toString(Charsets.UTF_8),
-            lanToken = get("lan_token")?.toString(Charsets.UTF_8),
-            pcName = get("pc_name")?.toString(Charsets.UTF_8),
-            lanAddrs = addrs,
-        )
-    }
+    fun hasBackup(): Boolean = sp.contains("key") && sp.contains("url") && sp.contains("token")
+
+    fun loadPairing(): Pairing? = readStoredPairing(::get)
 
     fun clear() = sp.edit().clear().apply()
 
     private companion object { const val ALIAS = "cloudwind_wrap_v1" }
+}
+
+/** Reads the same encrypted preference fields used by existing installations. */
+internal fun readStoredPairing(get: (String) -> ByteArray?): Pairing? {
+    fun read(name: String) = get(name)?.toString(Charsets.UTF_8)
+
+    val key = get("key")?.takeIf { it.size == 32 }
+    val fingerprint = read("lan_fp")
+    val port = read("lan_port")?.toIntOrNull()
+    val pairToken = read("pair_token")
+    val lanToken = read("lan_token")
+    val hasLanCredentials = !fingerprint.isNullOrEmpty() && port != null && port in 1..65535 &&
+        (!pairToken.isNullOrEmpty() || !lanToken.isNullOrEmpty())
+    if (key == null && !hasLanCredentials) return null
+
+    return Pairing(
+        key, read("url"), read("token"),
+        lanFingerprint = fingerprint,
+        lanPort = port,
+        pairToken = pairToken,
+        deviceId = read("device_id"),
+        lanToken = lanToken,
+        pcName = read("pc_name"),
+        lanAddrs = read("lan_addrs")?.lineSequence()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toList().orEmpty(),
+    )
 }
