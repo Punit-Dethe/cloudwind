@@ -161,6 +161,13 @@ pub struct CategoryDto {
     pub id: String,
     pub name: String,
     pub count: u32,
+    /// `false`: private, stays on this PC.
+    #[serde(default = "yes")]
+    pub shared: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]

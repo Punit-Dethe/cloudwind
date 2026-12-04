@@ -3,6 +3,7 @@ mod drops;
 mod inbox;
 mod install;
 mod lan;
+mod lan_http;
 #[cfg(feature = "shelf")]
 mod localsend_glue;
 #[cfg(feature = "shelf")]
@@ -17,6 +18,8 @@ mod shelf_bridge;
 mod shelf_runtime;
 #[cfg(feature = "shelf")]
 mod shelf_services;
+#[cfg(feature = "shelf")]
+mod shelf_sync;
 #[cfg(all(windows, feature = "shelf"))]
 mod shelf_ui;
 mod state;
@@ -462,7 +465,9 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         .with_files_dir(files_dir.clone())
         .with_drops(drop_store.clone(), receive_dir.clone());
     #[cfg(feature = "shelf")]
-    let receiver = receiver.with_outbox(rt.outbox.get().cloned());
+    let receiver = receiver
+        .with_outbox(rt.outbox.get().cloned())
+        .with_shelf_sync(shelf.as_ref().map(|shelf| shelf.sync()));
     let receiver = Arc::new(receiver);
     let lan_srv_thread = lan_server.clone();
     std::thread::Builder::new()

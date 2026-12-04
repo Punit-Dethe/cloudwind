@@ -1,0 +1,431 @@
+//! Shared-category sync over the real pinned-TLS LAN server (`/lan/v1/shelf/*`).
+
+use std::{fs, thread};
+
+use cloudwind_core::LibraryKey;
+use serde_json::{json, Value};
+
+use super::*;
+use crate::{
+    drops::DropStore,
+    lan::{self, Lan},
+    runtime::Runtime,
+    shelf_runtime::{LogShelfUi, ShelfRuntime},
+    state::State,
+};
+
+struct Env {
+    _dir: tempfile::TempDir,
+    runtime: Arc<Runtime>,
+    shelf: ShelfRuntime,
+    server: Arc<crate::lan_http::Server>,
+    thread: Option<thread::JoinHandle<()>>,
+    client: ureq::Agent,
+    base: String,
+    auth: String,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.runtime.request_shutdown();
+        self.server.unblock();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Env {
+    fn req(&self, method: &str, path: &str) -> ureq::Request {
+        self.client
+            .request(method, &format!("{}{path}", self.base))
+            .set("Authorization", &self.auth)
+    }
+
+    fn json(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        match self.req(method, path).send_json(body) {
+            Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+            Err(ureq::Error::Status(s, r)) => (s, r.into_json().unwrap_or(Value::Null)),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn status(&self, r: Result<ureq::Response, ureq::Error>) -> u16 {
+        match r {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(s, _)) => s,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn changes(&self, query: &str) -> Value {
+        self.req("GET", &format!("/shelf/changes{query}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap()
+    }
+
+    fn store(&self) -> Arc<SqliteStore> {
+        self.runtime.shelf_bridge.get().unwrap().store().clone()
+    }
+}
+
+fn pem_der(pem: &str) -> Vec<u8> {
+    use cloudwind_core::base64::{engine::general_purpose::STANDARD, Engine};
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    STANDARD.decode(body.trim()).unwrap()
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let key = LibraryKey::generate();
+    fs::write(
+        &config,
+        json!({ "key": key.to_base64(), "library": dir.path().join("photos") }).to_string(),
+    )
+    .unwrap();
+    let (cfg, key) = crate::load(&config).unwrap();
+    let state_dir = crate::state_dir(&config).unwrap();
+    let state = Arc::new(State::load(&state_dir).unwrap());
+    let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+    let identity = lan::load_or_create_identity(&state_dir).unwrap();
+    let (server, addr) = lan::start(&identity, "127.0.0.1", 0).unwrap();
+    let runtime = Arc::new(Runtime::new(
+        Some(config),
+        cfg.library.clone(),
+        dir.path().join("files"),
+        dir.path().join("received"),
+        3600,
+        addr.port(),
+        0,
+        60,
+        true,
+        identity.fingerprint.clone(),
+        None,
+        None,
+        String::new(),
+    ));
+    let shelf = ShelfRuntime::start(
+        &state_dir,
+        runtime.clone(),
+        drops,
+        Arc::new(LogShelfUi::new(&runtime)),
+    )
+    .unwrap();
+    let lan = Arc::new(
+        Lan::new(cfg.library, state, &key, None).with_shelf_sync(Some(shelf.sync())),
+    );
+    let thread = {
+        let server = server.clone();
+        thread::spawn(move || lan::serve(lan, server))
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(pem_der(&identity.cert_pem).into()).unwrap();
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client = ureq::AgentBuilder::new()
+        .tls_config(Arc::new(tls))
+        .resolver(move |_: &str| Ok(vec![addr]))
+        .timeout(Duration::from_secs(40))
+        .build();
+    Env {
+        _dir: dir,
+        runtime,
+        shelf,
+        server,
+        thread: Some(thread),
+        client,
+        base: format!("https://cloudwind.local:{}/lan/v1", addr.port()),
+        auth: format!("Bearer {}", key.lan_auth_token()),
+    }
+}
+
+#[test]
+fn every_shelf_route_requires_the_token() {
+    let e = env();
+    for (m, p) in [
+        ("GET", "/shelf/changes"),
+        ("GET", "/shelf/items/x/file"),
+        ("GET", "/shelf/items/x/thumb"),
+        ("POST", "/shelf/items"),
+        ("POST", "/shelf/items/x/update"),
+        ("POST", "/shelf/items/x/delete"),
+        ("POST", "/shelf/categories"),
+        ("POST", "/shelf/categories/x/delete"),
+    ] {
+        let r = e
+            .client
+            .request(m, &format!("{}{p}", e.base))
+            .set("X-Cloudwind-Device-Name", "Evil")
+            .call();
+        assert_eq!(e.status(r), 401, "{m} {p}");
+    }
+    assert_eq!(e.shelf.sync().device_name(), None, "unauthenticated name ignored");
+}
+
+#[test]
+fn phone_edits_round_trip_through_the_pc_store() {
+    let e = env();
+    let store = e.store();
+    // Device name is recorded from any authenticated request.
+    let r = e
+        .req("GET", "/hello")
+        .set("X-Cloudwind-Device-Name", "Pixel%208%20%F0%9F%93%B1")
+        .call()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(e.shelf.sync().device_name().as_deref(), Some("Pixel 8 📱"));
+    assert_eq!(store.meta(DEVICE_NAME_META).as_deref(), Some("Pixel 8 📱"));
+
+    // Empty shelf: full snapshot.
+    let snap = e.changes("");
+    assert_eq!((snap["v"].clone(), snap["full"].clone(), snap["more"].clone()), (json!(1), json!(true), json!(false)));
+    let cursor = snap["cursor"].as_str().unwrap().to_owned();
+
+    // Create a category (idempotent by client_id).
+    let body = json!({"client_id": "c-1", "name": "Ideas", "color": "#a1b2c3"});
+    let (s, cat) = e.json("POST", "/shelf/categories", body.clone());
+    assert_eq!(s, 200, "{cat}");
+    assert_eq!(cat["color"], "#A1B2C3");
+    let cid = cat["id"].as_str().unwrap().to_owned();
+    assert_eq!(e.json("POST", "/shelf/categories", body).1["id"], cid);
+    assert_eq!(
+        e.json("POST", "/shelf/categories", json!({"client_id": "c-2", "name": "x", "color": "red"})).0,
+        400
+    );
+
+    // Add text (idempotent), link and color.
+    let add = json!({"client_id": "i-1", "category": cid, "kind": "text", "text": "hello"});
+    let (s, item) = e.json("POST", "/shelf/items", add.clone());
+    assert_eq!(s, 200, "{item}");
+    assert_eq!(item["source"], "Phone (Pixel 8 📱)");
+    assert_eq!((item["kind"].clone(), item["text"].clone()), (json!("text"), json!("hello")));
+    let iid = item["id"].as_str().unwrap().to_owned();
+    assert_eq!(e.json("POST", "/shelf/items", add).1["id"], iid);
+    let (_, link) = e.json("POST", "/shelf/items", json!({"client_id": "i-2", "category": cid, "kind": "link", "text": " https://example.com "}));
+    assert_eq!(link["url"], "https://example.com");
+    let (_, color) = e.json("POST", "/shelf/items", json!({"client_id": "i-3", "category": cid, "kind": "color", "text": "#0f0"}));
+    assert_eq!(color["color"], "#00FF00");
+    let (_, code) = e.json("POST", "/shelf/items", json!({"client_id": "i-4", "category": cid, "kind": "code", "text": "fn x() {}"}));
+    assert_eq!(code["kind"], "text");
+    assert_eq!(e.json("POST", "/shelf/items", json!({"client_id": "i-5", "category": "nope", "kind": "text", "text": "x"})).0, 404);
+    // Landed on the PC immediately.
+    let pc = store.get(&ItemId(iid.clone())).unwrap();
+    assert_eq!(pc.category, Some(CategoryId(cid.clone())));
+    assert_eq!(pc.origin.device, "Phone (Pixel 8 📱)");
+
+    // Raw file upload, then Range download.
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let path = format!("/shelf/items?client_id=f-1&category={cid}&kind=file&name=My%20Doc.pdf");
+    let r = e
+        .req("POST", &path)
+        .set("Content-Type", "application/pdf")
+        .send_bytes(&data)
+        .unwrap();
+    let file: Value = r.into_json().unwrap();
+    assert_eq!((file["name"].clone(), file["size"].clone(), file["has_file"].clone()), (json!("My Doc.pdf"), json!(200_000), json!(true)));
+    assert_eq!(file["mime"], "application/pdf");
+    let fid = file["id"].as_str().unwrap().to_owned();
+    // Retry with the same client_id: same item, body not stored twice.
+    let again: Value = e.req("POST", &path).send_bytes(&data).unwrap().into_json().unwrap();
+    assert_eq!(again["id"], fid);
+    let full = e.req("GET", &format!("/shelf/items/{fid}/file")).call().unwrap();
+    assert_eq!(full.status(), 200);
+    let mut got = Vec::new();
+    full.into_reader().read_to_end(&mut got).unwrap();
+    assert_eq!(got, data);
+    let part = e
+        .req("GET", &format!("/shelf/items/{fid}/file"))
+        .set("Range", "bytes=150000-")
+        .call()
+        .unwrap();
+    assert_eq!(part.status(), 206);
+    assert_eq!(part.header("Content-Range"), Some("bytes 150000-199999/200000"));
+    assert_eq!(part.header("Content-Length"), Some("50000"));
+    let mut got = Vec::new();
+    part.into_reader().read_to_end(&mut got).unwrap();
+    assert_eq!(got, &data[150_000..]);
+    let bad = e.req("GET", &format!("/shelf/items/{fid}/file")).set("Range", "bytes=200000-").call();
+    assert_eq!(e.status(bad), 416);
+    assert_eq!(e.status(e.req("GET", &format!("/shelf/items/{fid}/thumb")).call()), 404);
+    // Text items serve their text, with Range too.
+    let t = e.req("GET", &format!("/shelf/items/{iid}/file")).set("Range", "bytes=1-").call().unwrap();
+    assert_eq!(t.into_string().unwrap(), "ello");
+    // A body shorter than Content-Length (phone dropped mid-upload) is refused, nothing stored;
+    // missing Content-Length = 411; over the cap = 413 before reading anything.
+    let sync = e.shelf.sync();
+    let query = format!("client_id=f-2&category={cid}&kind=file&name=a.bin");
+    let upload = |len: Option<u64>, body: &[u8]| {
+        sync.handle(SyncRequest {
+            method: "POST",
+            path: "/items",
+            query: &query,
+            content_type: None,
+            content_length: len,
+            range: None,
+            body: &mut &body[..],
+        })
+        .status()
+    };
+    let before = fs::read_dir(store.shelf_dir()).unwrap().count();
+    assert_eq!(upload(Some(10), b"abc"), 400);
+    assert_eq!(upload(None, b"abc"), 411);
+    assert_eq!(upload(Some(DEFAULT_COPY_FILES_UP_TO_BYTES + 1), b""), 413);
+    assert_eq!(fs::read_dir(store.shelf_dir()).unwrap().count(), before);
+    assert!(store.find_external("phone:f-2").is_none());
+
+    // Delta since the first cursor: one category, five items, nothing deleted.
+    let d = e.changes(&format!("?since={cursor}"));
+    assert_eq!(d["full"], false);
+    assert_eq!(d["categories"].as_array().unwrap().len(), 1);
+    assert_eq!(d["items"].as_array().unwrap().len(), 5);
+    let cursor = d["cursor"].as_str().unwrap().to_owned();
+
+    // Update: favorite + move; private targets are refused.
+    let (s, up) = e.json("POST", &format!("/shelf/items/{iid}/update"), json!({"favorite": true}));
+    assert_eq!((s, up["favorite"].clone()), (200, json!(true)));
+    store.upsert_category(cloudwind_shelf_core::Category { id: "priv".into(), name: "Private".into(), position: 9 }).unwrap();
+    store.set_category_shared(&"priv".into(), false).unwrap();
+    assert_eq!(e.json("POST", &format!("/shelf/items/{iid}/update"), json!({"category": "priv"})).0, 403);
+    assert_eq!(e.json("POST", "/shelf/items", json!({"client_id": "p", "category": "priv", "kind": "text", "text": "x"})).0, 403);
+    assert_eq!(e.json("POST", "/shelf/categories/priv/update", json!({"name": "x"})).0, 404);
+
+    // The PC moves an item into the private category: it disappears for the phone.
+    store.set_category(&ItemId(fid.clone()), Some("priv".into())).unwrap();
+    assert_eq!(e.status(e.req("GET", &format!("/shelf/items/{fid}/file")).call()), 404);
+    let d = e.changes(&format!("?since={cursor}"));
+    assert_eq!(d["deleted"]["items"], json!([fid]));
+    assert_eq!(d["items"].as_array().unwrap().len(), 1, "the favorite change");
+    assert!(d["categories"].as_array().unwrap().is_empty(), "private category never sent");
+
+    // Deletes are idempotent; deleting a private item from the phone is a no-op.
+    assert_eq!(e.status(e.req("POST", &format!("/shelf/items/{iid}/delete")).call()), 204);
+    assert_eq!(e.status(e.req("POST", &format!("/shelf/items/{iid}/delete")).call()), 204);
+    assert!(store.get(&ItemId(iid.clone())).is_none());
+    assert_eq!(e.status(e.req("POST", &format!("/shelf/items/{fid}/delete")).call()), 204);
+    assert!(store.get(&ItemId(fid.clone())).is_some());
+
+    // Rename, then delete the category: items are kept on the PC, uncategorized.
+    let (s, renamed) = e.json("POST", &format!("/shelf/categories/{cid}/update"), json!({"name": "Notes", "color": null}));
+    assert_eq!((s, renamed["name"].clone(), renamed["color"].clone()), (200, json!("Notes"), Value::Null));
+    let link_id = ItemId(link["id"].as_str().unwrap().into());
+    assert_eq!(e.status(e.req("POST", &format!("/shelf/categories/{cid}/delete")).call()), 204);
+    assert_eq!(e.status(e.req("POST", &format!("/shelf/categories/{cid}/delete")).call()), 204);
+    assert_eq!(store.get(&link_id).unwrap().category, None);
+    let snap = e.changes("?since=bogus");
+    assert_eq!(snap["full"], true);
+    assert!(snap["items"].as_array().unwrap().is_empty());
+
+    // Dashboard helpers.
+    let list: Value = serde_json::from_str(&web_categories(&store)).unwrap();
+    assert_eq!(list["categories"][0]["shared"], false);
+    assert_eq!(web_set_shared(&store, "priv", br#"{"shared":true}"#).0, 200);
+    assert_eq!(web_set_shared(&store, "nope", br#"{"shared":true}"#).0, 404);
+    assert_eq!(web_set_shared(&store, "priv", b"{}").0, 400);
+    assert_eq!(e.changes("")["categories"][0]["id"], "priv");
+}
+
+#[test]
+fn long_text_is_truncated_inline_and_complete_via_file() {
+    let e = env();
+    let store = e.store();
+    let c = store.sync_create_category("k", "Long", None).unwrap().category;
+    let text: String = "é".repeat(40_000); // 80 000 bytes
+    let (s, item) = e.json(
+        "POST",
+        "/shelf/items",
+        json!({"client_id": "t", "category": c.id.0, "kind": "text", "text": text}),
+    );
+    assert_eq!(s, 200);
+    assert_eq!(item["has_file"], true);
+    let inline = item["text"].as_str().unwrap();
+    assert!(inline.len() <= INLINE_TEXT_LIMIT && text.starts_with(inline));
+    let full = e
+        .req("GET", &format!("/shelf/items/{}/file", item["id"].as_str().unwrap()))
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert_eq!(full, text);
+}
+
+#[test]
+fn long_poll_wakes_on_change_times_out_and_is_capped() {
+    let e = env();
+    let store = e.store();
+    let sync = e.shelf.sync();
+    let cur = e.changes("")["cursor"].as_str().unwrap().to_owned();
+
+    // Times out with an empty delta and the same cursor.
+    let t = Instant::now();
+    let d = e.changes(&format!("?since={cur}&wait=1"));
+    assert!(t.elapsed() >= Duration::from_millis(900));
+    assert!(d["items"].as_array().unwrap().is_empty() && d["full"] == false);
+    assert_eq!(d["cursor"], cur.as_str());
+
+    // Wakes as soon as the PC changes a shared category.
+    let path = format!("/shelf/changes?since={cur}&wait=25");
+    let poll = {
+        let r = e.req("GET", &path);
+        thread::spawn(move || r.call().unwrap().into_json::<Value>().unwrap())
+    };
+    let start = Instant::now();
+    while sync.waiters() != 1 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Unrelated History noise does not end the poll.
+    store
+        .insert(NewItem::from_text(Lane::Clipboard, "noise", Origin::pc(None), 1))
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(sync.waiters(), 1);
+    let t = Instant::now();
+    store.sync_create_category("w", "Woke", None).unwrap();
+    let d = poll.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3));
+    assert_eq!(d["categories"][0]["name"], "Woke");
+    let cur = d["cursor"].as_str().unwrap().to_owned();
+
+    // Only MAX_WAITERS may wait; the next one answers at once.
+    let path = format!("/shelf/changes?since={cur}&wait=25");
+    let polls: Vec<_> = (0..MAX_WAITERS)
+        .map(|_| {
+            let r = e.req("GET", &path);
+            thread::spawn(move || r.call().unwrap().into_json::<Value>().unwrap())
+        })
+        .collect();
+    let start = Instant::now();
+    while sync.waiters() != MAX_WAITERS {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+    let t = Instant::now();
+    e.changes(&format!("?since={cur}&wait=25"));
+    assert!(t.elapsed() < Duration::from_secs(2), "over the cap: immediate answer");
+    store.sync_create_category("w2", "Again", None).unwrap();
+    for p in polls {
+        assert_eq!(p.join().unwrap()["categories"][0]["name"], "Again");
+    }
+    assert_eq!(sync.waiters(), 0);
+}
+
+#[test]
+fn wire_helpers() {
+    assert_eq!(range_start(None, 10), Ok(None));
+    assert_eq!(range_start(Some("bytes=3-"), 10), Ok(Some(3)));
+    assert_eq!(range_start(Some("bytes=10-"), 10), Err(()));
+    assert_eq!(range_start(Some("bytes=1-2"), 10), Err(()));
+    assert_eq!(wait_of("wait=99"), Duration::from_secs(25));
+    assert_eq!(wait_of("since=a&wait=-1"), Duration::ZERO);
+    assert_eq!(query_get("since=ab.12&wait=3", "since").as_deref(), Some("ab.12"));
+    assert_eq!(clean_device_name("%20%0A%20"), None);
+    assert_eq!(clean_device_name(&"a".repeat(100)).unwrap().len(), MAX_NAME_CHARS);
+    assert_eq!(parse_color("#abcdef").as_deref(), Some("#ABCDEF"));
+    assert_eq!(parse_color("#abc"), None);
+    assert_eq!(truncate_utf8("aé", 2), "a");
+    assert_eq!(wire_kind(Kind::Video), "file");
+}

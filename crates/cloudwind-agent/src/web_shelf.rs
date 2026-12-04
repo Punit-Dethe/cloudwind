@@ -16,7 +16,9 @@
 //! - `POST /api/shelf/items/{id}/send` `{"device":id}`
 //! - `GET  /api/shelf/devices`
 //! - `POST /api/shelf/categories` `{"name"}`; `POST /api/shelf/categories/{id}/rename` `{"name"}`;
-//!   `POST /api/shelf/categories/{id}/delete`
+//!   `POST /api/shelf/categories/{id}/delete` (items stay, uncategorized)
+//! - `GET /api/shelf/categories` and `POST /api/shelf/categories/{id}/shared` belong to the
+//!   shared-category sync work (`shelf_sync.rs`, routed in `web.rs`); see [`owns`].
 //! - `GET  /api/shelf/events?since=REV&wait=SECS` -> `{"rev"}` once the shelf changed (long poll)
 
 use std::{
@@ -49,6 +51,16 @@ const MAX_DETAIL_TEXT: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WAIT_SECS: u64 = 30;
 const MAX_WAITERS: usize = 8;
+
+/// Whether this module answers `method path`. The shared-category dashboard routes under the
+/// same prefix are served by `web.rs` / `shelf_sync.rs`.
+pub(crate) fn owns(method: &str, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(PREFIX) else { return false };
+    !matches!(
+        (method, rest.split('/').collect::<Vec<_>>().as_slice()),
+        ("GET", ["categories"]) | ("POST", ["categories", _, "shared"])
+    )
+}
 
 /// Change counter for one store, bumped by a listener thread on every store event.
 struct Revision {
@@ -107,6 +119,9 @@ struct CategoryView {
     id: String,
     name: String,
     count: u32,
+    /// `false`: private, stays on this PC (not synced to the phone).
+    shared: bool,
+    color: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -338,19 +353,13 @@ pub(crate) fn handle(
                 send_error(&mut stream, "400 Bad Request", "Category names are 1 to 40 characters");
                 return;
             }
-            let Some(mut cat) = store.categories().into_iter().find(|c| c.id.0 == *id) else {
-                send_error(&mut stream, "404 Not Found", "not_found");
-                return;
-            };
-            cat.name = name.to_owned();
-            match store.upsert_category(cat) {
-                Ok(()) => ok(&mut stream),
+            match store.update_category(&CategoryId((*id).to_owned()), Some(name), None) {
+                Ok(_) => ok(&mut stream),
                 Err(e) => send_shelf_error(&mut stream, e),
             }
         }
         ("POST", ["categories", id, "delete"]) => {
-            let _settings = runtime.lock_settings();
-            match store.delete_category(&CategoryId((*id).to_owned())) {
+            match api.delete_category(&CategoryId((*id).to_owned())) {
                 Ok(()) => ok(&mut stream),
                 Err(e) => send_shelf_error(&mut stream, e),
             }
@@ -492,9 +501,15 @@ fn overview(stream: &mut TcpStream, store: &Arc<SqliteStore>) {
     let rev = revision(store).get();
     let counts = store.counts();
     let categories: Vec<CategoryView> = store
-        .categories()
+        .sync_categories()
         .into_iter()
-        .map(|c| CategoryView { count: counts.category(&c.id), id: c.id.0, name: c.name })
+        .map(|c| CategoryView {
+            count: counts.category(&c.id),
+            id: c.id.0,
+            name: c.name,
+            shared: c.shared,
+            color: c.color,
+        })
         .collect();
     send_json(
         stream,
@@ -662,6 +677,11 @@ mod tests {
         let ov = get("/overview");
         assert_eq!(ov["categories"][0]["name"], "Jobs");
         assert_eq!(ov["categories"][0]["count"], 1);
+        assert_eq!(ov["categories"][0]["shared"], true);
+        // The shared-category routes (shelf_sync.rs) still answer under the same prefix.
+        post(&format!("/categories/{cat_id}/shared"), json!({"shared": false})).unwrap();
+        assert_eq!(get("/overview")["categories"][0]["shared"], false);
+        assert_eq!(get("/categories")["categories"][0]["shared"], false);
         assert!(matches!(post("/categories", json!({"name": "  "})), Err(ureq::Error::Status(400, _))));
         assert!(matches!(post("/items/nope/category", json!({"category": null})), Err(ureq::Error::Status(404, _))));
         post(&format!("/categories/{cat_id}/delete"), json!({})).unwrap();

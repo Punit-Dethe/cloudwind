@@ -7,7 +7,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,7 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 use cloudwind_core::{base64, hash_reader, LibraryKey, DELIVERY_FILES};
 use serde::{Deserialize, Serialize};
 
@@ -47,7 +48,7 @@ pub struct Identity {
     pub fingerprint: String,
 }
 
-fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
+pub(crate) fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     Ok(STANDARD.decode(body.trim())?)
@@ -162,6 +163,8 @@ pub struct Lan {
     files_dir: Option<PathBuf>,
     #[cfg(feature = "shelf")]
     outbox: Option<Arc<crate::outbox::Outbox>>,
+    #[cfg(feature = "shelf")]
+    shelf_sync: Option<Arc<crate::shelf_sync::ShelfSync>>,
 }
 
 /// Releases ownership when a transfer ends, but only if it still owns the slot.
@@ -196,12 +199,21 @@ impl Lan {
             files_dir: None,
             #[cfg(feature = "shelf")]
             outbox: None,
+            #[cfg(feature = "shelf")]
+            shelf_sync: None,
         }
     }
 
     #[cfg(feature = "shelf")]
     pub(crate) fn with_outbox(mut self, outbox: Option<Arc<crate::outbox::Outbox>>) -> Self {
         self.outbox = outbox;
+        self
+    }
+
+    /// Shared-category sync (`/lan/v1/shelf/*`, docs/SHELF_SYNC.md).
+    #[cfg(feature = "shelf")]
+    pub(crate) fn with_shelf_sync(mut self, sync: Option<Arc<crate::shelf_sync::ShelfSync>>) -> Self {
+        self.shelf_sync = sync;
         self
     }
 
@@ -371,34 +383,43 @@ impl Lan {
             self.state.lan_part_path(sha256)
         };
         let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        if offset == 0 {
-            File::create(&part)?; // start (or restart) from the beginning
-        } else if offset != have || offset > size {
+        if offset != 0 && (offset != have || offset > size) {
             return Ok(Received::Conflict { have: if have <= size { have } else { 0 } });
         }
 
-        let mut out = OpenOptions::new().append(true).open(&part)?;
+        // Hash while receiving, so a finished file is verified without reading it back. A resumed
+        // transfer first hashes the prefix the PC already holds (the only re-read left).
+        let mut hasher = Sha256::new();
+        let mut out = if offset == 0 {
+            File::create(&part)? // start (or restart) from the beginning
+        } else {
+            let mut f = OpenOptions::new().read(true).append(true).open(&part)?;
+            io::copy(&mut (&mut f).take(offset), &mut hasher)?;
+            f
+        };
         let mut limited = body.take(size.saturating_sub(offset));
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; crate::lan_http::BUF];
+        let mut len = offset;
         loop {
-            match limited.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if !self.write_owned(&flight_key, gen, &mut out, &buf[..n])? {
-                        return Ok(Received::Busy); // a retry took over while we were stalled
-                    }
+            let (n, ended) = read_full(&mut limited, &mut buf);
+            if n > 0 {
+                if !self.write_owned(&flight_key, gen, &mut out, &buf[..n])? {
+                    return Ok(Received::Busy); // a retry took over while we were stalled
                 }
-                Err(_) => break, // the phone dropped: keep what arrived, it can resume
+                hasher.update(&buf[..n]);
+                len += n as u64;
+            }
+            if ended {
+                break; // done, or the phone dropped: keep what arrived, it can resume
             }
         }
         out.flush()?;
         drop(out);
 
-        let len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if len < size {
             return Ok(Received::Progress { have: len });
         }
-        let (got, _) = hash_reader(File::open(&part)?)?;
+        let got = hex_lower(&hasher.finalize());
         if got != sha256 {
             let _ = fs::remove_file(&part);
             return Ok(Received::BadHash);
@@ -418,7 +439,7 @@ impl Lan {
                 rt.record_drop(&entry.name, mode == DropMode::Quick, true);
             }
             self.cloud_done(object);
-            crate::runtime::trim_memory();
+            crate::runtime::trim_memory_when_idle();
             return Ok(Received::Stored { path: Some(entry.path) });
         }
 
@@ -451,7 +472,7 @@ impl Lan {
                 }
             }
             self.cloud_done(object);
-            crate::runtime::trim_memory();
+            crate::runtime::trim_memory_when_idle();
             return Ok(Received::Stored { path: stored });
         }
 
@@ -478,34 +499,38 @@ impl Lan {
             }
         }
         self.cloud_done(object);
-        crate::runtime::trim_memory();
+        crate::runtime::trim_memory_when_idle();
         Ok(Received::Stored { path: stored })
     }
 
     // ---- HTTP -----------------------------------------------------------------------------
 
-    fn authorized(&self, req: &tiny_http::Request) -> bool {
+    fn authorized(&self, req: &crate::lan_http::Request<'_>) -> bool {
         let want = format!("Bearer {}", self.token);
-        req.headers()
-            .iter()
-            .find(|h| h.field.equiv("Authorization"))
-            .is_some_and(|h| constant_time_eq(h.value.as_str().as_bytes(), want.as_bytes()))
+        req.header("Authorization").is_some_and(|v| constant_time_eq(v.as_bytes(), want.as_bytes()))
     }
 
-    pub fn handle(&self, mut req: tiny_http::Request) {
-        let (path, query) = match req.url().split_once('?') {
-            Some((p, q)) => (p.to_string(), q.to_string()),
-            None => (req.url().to_string(), String::new()),
-        };
-        let method = req.method().clone();
-        if !self.authorized(&req) {
-            let _ = req.respond(json_response(401, r#"{"error":"unauthorized"}"#));
+    pub fn handle(&self, req: &mut crate::lan_http::Request<'_>) {
+        let (path, query) = (req.path.clone(), req.query.clone());
+        if !self.authorized(req) {
+            req.close_after();
+            req.respond_json(401, r#"{"error":"unauthorized"}"#);
             return;
         }
+        req.trust();
         #[cfg(feature = "shelf")]
         {
             if let Some(outbox) = &self.outbox {
                 outbox.record_seen(crate::outbox::now_secs());
+            }
+            if let Some(sync) = &self.shelf_sync {
+                if let Some(name) = req.header("X-Cloudwind-Device-Name") {
+                    sync.record_device_name(name);
+                }
+                if let Some(suffix) = path.strip_prefix("/lan/v1/shelf/") {
+                    crate::shelf_sync::serve_lan(sync, req, &format!("/{suffix}"));
+                    return;
+                }
             }
             if let Some(suffix) = path
                 .strip_prefix("/lan/v1/outbox")
@@ -514,30 +539,30 @@ impl Lan {
                 if let Some(outbox) = &self.outbox {
                     handle_outbox(outbox, req, suffix, &query);
                 } else {
-                    let _ = req.respond(json_response(500, r#"{"error":"outbox_unavailable"}"#));
+                    req.respond_json(500, r#"{"error":"outbox_unavailable"}"#);
                 }
                 return;
             }
         }
-        let result = match (&method, path.as_str()) {
-            (tiny_http::Method::Get, "/lan/v1/hello") => (200, r#"{"v":1,"service":"cloudwind"}"#.to_string()),
-            (tiny_http::Method::Post, "/lan/v1/plan") => {
+        let (status, body) = match (req.method.as_str(), path.as_str()) {
+            ("GET", "/lan/v1/hello") => (200, HELLO.to_string()),
+            ("POST", "/lan/v1/plan") => {
                 let mut buf = String::new();
-                match req.as_reader().take(MAX_JSON_BODY).read_to_string(&mut buf).ok().and_then(|_| serde_json::from_str::<PlanRequest>(&buf).ok()) {
+                match req.take(MAX_JSON_BODY).read_to_string(&mut buf).ok().and_then(|_| serde_json::from_str::<PlanRequest>(&buf).ok()) {
                     Some(p) => (200, serde_json::to_string(&self.plan(&p.items)).unwrap()),
                     None => (400, r#"{"error":"bad_request"}"#.to_string()),
                 }
             }
-            (tiny_http::Method::Put, p) if p.starts_with("/lan/v1/file/") => {
+            ("PUT", p) if p.starts_with("/lan/v1/file/") => {
                 let sha = p.trim_start_matches("/lan/v1/file/").to_string();
-                self.handle_put(&mut req, &sha, &query)
+                self.handle_put(req, &sha, &query)
             }
             _ => (404, r#"{"error":"not_found"}"#.to_string()),
         };
-        let _ = req.respond(json_response(result.0, result.1));
+        req.respond_json(status, &body);
     }
 
-    fn handle_put(&self, req: &mut tiny_http::Request, sha: &str, query: &str) -> (u16, String) {
+    fn handle_put(&self, req: &mut crate::lan_http::Request<'_>, sha: &str, query: &str) -> (u16, String) {
         let q = parse_query(query);
         let get = |k: &str| q.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
         let (Some(size), Some(offset)) = (get("size").and_then(|v| v.parse().ok()), get("offset").and_then(|v| v.parse().ok())) else {
@@ -547,7 +572,7 @@ impl Lan {
         let folder = get("folder");
         let delivery = get("delivery");
         let modified = get("modified").and_then(|v| v.parse().ok());
-        match self.receive_with_delivery(sha, size, offset, name, folder, delivery, modified, get("object"), req.as_reader()) {
+        match self.receive_with_delivery(sha, size, offset, name, folder, delivery, modified, get("object"), req) {
             Ok(Received::Progress { have }) => (202, format!(r#"{{"have":{have}}}"#)),
             Ok(Received::Stored { path }) => (200, format!(r#"{{"stored":{}}}"#, path.is_some())),
             Ok(Received::Conflict { have }) => (409, format!(r#"{{"error":"offset_mismatch","have":{have}}}"#)),
@@ -558,14 +583,8 @@ impl Lan {
     }
 }
 
-fn json_response(
-    status: u16,
-    json: impl Into<String>,
-) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    tiny_http::Response::from_string(json)
-        .with_status_code(status)
-        .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap())
-}
+/// `v` 2: keep-alive server with TCP_NODELAY (docs/LAN_SPEED.md). Old phones ignore extra fields.
+const HELLO: &str = r#"{"v":2,"service":"cloudwind","keepalive":true}"#;
 
 #[cfg(feature = "shelf")]
 fn outbox_wait(query: &str) -> Duration {
@@ -582,104 +601,82 @@ fn outbox_wait(query: &str) -> Duration {
 }
 
 #[cfg(feature = "shelf")]
-fn handle_outbox(outbox: &crate::outbox::Outbox, req: tiny_http::Request, suffix: &str, query: &str) {
+fn handle_outbox(outbox: &crate::outbox::Outbox, req: &mut crate::lan_http::Request<'_>, suffix: &str, query: &str) {
     use crate::outbox::Download;
-    use tiny_http::{Header, Method, Response, StatusCode};
 
-    let header = |name: &str, value: &str| Header::from_bytes(name, value).unwrap();
-    let error = || json_response(500, r#"{"error":"outbox_unavailable"}"#);
-    let not_found = || json_response(404, r#"{"error":"not_found"}"#);
-    match (req.method(), suffix) {
-        (Method::Get, "") => {
-            // Each request is dispatched to its own lan-req thread. Only two of those may
-            // wait on the queue's condvar, so backup requests can always dispatch as usual.
+    const UNAVAILABLE: &str = r#"{"error":"outbox_unavailable"}"#;
+    const NOT_FOUND: &str = r#"{"error":"not_found"}"#;
+    match (req.method.as_str(), suffix) {
+        ("GET", "") => {
+            // Each connection has its own thread. Only two of those may wait on the queue's
+            // condvar, so backup requests on other connections are never starved.
             match outbox.list(outbox_wait(query)) {
                 Ok(list) => {
-                    if req
-                        .respond(json_response(200, serde_json::to_string(&list).unwrap()))
-                        .is_ok()
-                    {
+                    let body = serde_json::to_string(&list).unwrap();
+                    if req.respond_stream(200, &[("Content-Type", "application/json")], body.len() as u64, &mut body.as_bytes()) {
                         list.mark_inline_served();
                     }
                 }
-                Err(_) => {
-                    let _ = req.respond(error());
-                }
+                Err(_) => req.respond_json(500, UNAVAILABLE),
             }
         }
-        (Method::Get, path) if path.len() > 1 && !path[1..].contains('/') => {
-            let range = req
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("Range"))
-                .map(|h| h.value.as_str());
-            match outbox.download(&path[1..], range) {
-                Ok(Download::Body { body, size, offset, mime }) => {
-                    let Ok(len) = usize::try_from(size - offset) else {
-                        let _ = req.respond(error());
-                        return;
-                    };
-                    let mut response = Response::new(
-                        StatusCode(if range.is_some() { 206 } else { 200 }),
-                        vec![header("Content-Type", &mime), header("Accept-Ranges", "bytes")],
-                        body,
-                        Some(len),
-                        None,
-                    )
-                    .with_chunked_threshold(usize::MAX);
+        ("GET", path) if path.len() > 1 && !path[1..].contains('/') => {
+            let range = req.header("Range").map(str::to_string);
+            match outbox.download(&path[1..], range.as_deref()) {
+                Ok(Download::Body { mut body, size, offset, mime }) => {
+                    let content_range = format!("bytes {offset}-{}/{size}", size.saturating_sub(1));
+                    let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
                     if range.is_some() {
-                        response.add_header(header(
-                            "Content-Range",
-                            &format!("bytes {offset}-{}/{size}", size - 1),
-                        ));
+                        headers.push(("Content-Range", content_range.as_str()));
                     }
-                    // The download contract requires a fixed length even if a client advertises
-                    // chunked transfer encoding. tiny_http uses the slice here to negotiate TE.
-                    let version = req.http_version().clone();
-                    let mut writer = req.into_writer();
-                    let _ = response
-                        .raw_print(&mut writer, version, &[], false, None)
-                        .and_then(|_| writer.flush());
+                    let status = if range.is_some() { 206 } else { 200 };
+                    req.respond_stream(status, &headers, size - offset, &mut body);
                 }
-                Ok(Download::Missing) => {
-                    let _ = req.respond(not_found());
-                }
+                Ok(Download::Missing) => req.respond_json(404, NOT_FOUND),
                 Ok(Download::Unsatisfiable(size)) => {
-                    let _ = req.respond(Response::empty(416)
-                        .with_header(header("Content-Range", &format!("bytes */{size}")))
-                        .with_header(header("Accept-Ranges", "bytes")));
+                    let cr = format!("bytes */{size}");
+                    req.respond_empty(416, &[("Content-Range", cr.as_str()), ("Accept-Ranges", "bytes")]);
                 }
-                Err(_) => {
-                    let _ = req.respond(error());
-                }
+                Err(_) => req.respond_json(500, UNAVAILABLE),
             }
         }
-        (Method::Post, path) => {
+        ("POST", path) => {
             let id = path
                 .strip_prefix('/')
                 .and_then(|p| p.strip_suffix("/ack"))
                 .filter(|id| !id.is_empty() && !id.contains('/'));
             match id {
-                Some(id) if outbox.ack(id).is_ok() => {
-                    let _ = req.respond(Response::empty(204));
-                }
-                Some(_) => {
-                    let _ = req.respond(error());
-                }
-                None => {
-                    let _ = req.respond(not_found());
-                }
+                Some(id) if outbox.ack(id).is_ok() => req.respond_empty(204, &[]),
+                Some(_) => req.respond_json(500, UNAVAILABLE),
+                None => req.respond_json(404, NOT_FOUND),
             }
         }
-        _ => {
-            let _ = req.respond(not_found());
-        }
+        _ => req.respond_json(404, NOT_FOUND),
     }
 }
 
 #[cfg(all(test, feature = "shelf"))]
 #[path = "lan_outbox_tests.rs"]
 mod outbox_tests;
+
+/// Fill `buf` as far as the reader allows. Returns the byte count and whether the stream ended
+/// (cleanly or with an error: what arrived is still valid).
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> (usize, bool) {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => return (n, true),
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return (n, true),
+        }
+    }
+    (n, false)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -713,25 +710,15 @@ fn parse_query(q: &str) -> Vec<(String, String)> {
 }
 
 /// Start the TLS listener. `bind` like "0.0.0.0", port 0 picks a free one. Returns the server and its address.
-pub fn start(identity: &Identity, bind: &str, port: u16) -> Result<(Arc<tiny_http::Server>, std::net::SocketAddr)> {
-    let ssl = tiny_http::SslConfig {
-        certificate: identity.cert_pem.clone().into_bytes(),
-        private_key: identity.key_pem.clone().into_bytes(),
-    };
-    let server = tiny_http::Server::https(format!("{bind}:{port}"), ssl).map_err(|e| anyhow!("cannot listen on {bind}:{port}: {e}"))?;
-    let addr = server.server_addr().to_ip().context("not an IP listener")?;
-    Ok((Arc::new(server), addr))
+pub fn start(identity: &Identity, bind: &str, port: u16) -> Result<(Arc<crate::lan_http::Server>, std::net::SocketAddr)> {
+    let server = crate::lan_http::Server::bind(identity, bind, port)?;
+    let addr = server.addr();
+    Ok((server, addr))
 }
 
-/// Serve requests until the server is dropped; one lean thread per request.
-pub fn serve(lan: Arc<Lan>, server: Arc<tiny_http::Server>) {
-    for req in server.incoming_requests() {
-        let lan = lan.clone();
-        let _ = std::thread::Builder::new()
-            .name("lan-req".into())
-            .stack_size(256 * 1024)
-            .spawn(move || lan.handle(req));
-    }
+/// Serve requests until [`crate::lan_http::Server::unblock`]; one lean thread per connection.
+pub fn serve(lan: Arc<Lan>, server: Arc<crate::lan_http::Server>) {
+    server.serve(Arc::new(move |req: &mut crate::lan_http::Request<'_>| lan.handle(req)));
 }
 
 #[cfg(test)]
@@ -886,6 +873,85 @@ mod tests {
         let q = parse_query("size=10&name=My%20Photo+%C3%BC.jpg&offset=0");
         assert_eq!(q[1], ("name".to_string(), "My Photo ü.jpg".to_string()));
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    /// The LAN server keeps one TLS connection alive across requests, drains a body it did not need
+    /// (old phones write the whole body before reading a 409), honours `Expect: 100-continue`, and
+    /// closes after a 401.
+    #[test]
+    fn keep_alive_drain_continue_and_unauthorized_close() {
+        use std::io::{BufRead, BufReader};
+        let d = tempfile::tempdir().unwrap();
+        let identity = load_or_create_identity(&d.path().join("id")).unwrap();
+        let state = Arc::new(State::load(&d.path().join("state")).unwrap());
+        let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
+        let key = LibraryKey::generate();
+        let recv = d.path().join("recv");
+        let lan = Arc::new(Lan::new(d.path().join("photos"), state, &key, None).with_drops(drops, recv.clone()));
+        let (server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
+        let srv = server.clone();
+        let t = std::thread::spawn(move || serve(lan, srv));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pem_to_der(&identity.cert_pem).unwrap().into()).unwrap();
+        let cfg = Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
+        let connect = || {
+            let conn = rustls::ClientConnection::new(cfg.clone(), "cloudwind.local".try_into().unwrap()).unwrap();
+            BufReader::new(rustls::StreamOwned::new(conn, std::net::TcpStream::connect(addr).unwrap()))
+        };
+        // Read one response: (status, body, connection-close?)
+        fn response(r: &mut BufReader<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>) -> (u16, String, bool) {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let status: u16 = line.split(' ').nth(1).unwrap().parse().unwrap();
+            let (mut len, mut close) = (0usize, false);
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                let h = h.trim_end().to_ascii_lowercase();
+                if h.is_empty() {
+                    break;
+                }
+                if let Some(v) = h.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                close |= h == "connection: close";
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            (status, String::from_utf8(body).unwrap(), close)
+        }
+        let auth = format!("Authorization: Bearer {}\r\n", key.lan_auth_token());
+
+        let mut c = connect();
+        // 1. hello
+        write!(c.get_mut(), "GET /lan/v1/hello HTTP/1.1\r\nHost: x\r\n{auth}\r\n").unwrap();
+        assert_eq!(response(&mut c).0, 200);
+        // 2. a PUT at the wrong offset with a 3 MB body: answered 409, the body is drained.
+        let data = vec![7u8; 3_000_000];
+        let s = sha(&data);
+        write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=3000000&offset=5&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 2999995\r\n\r\n").unwrap();
+        c.get_mut().write_all(&data[5..]).unwrap();
+        let (status, body, close) = response(&mut c);
+        assert_eq!((status, close), (409, false), "{body}");
+        // 3. the real upload with Expect: 100-continue, still on the same connection.
+        write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=3000000&offset=0&name=a.bin&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Expect: 100-continue\r\nContent-Length: 3000000\r\n\r\n").unwrap();
+        c.get_mut().flush().unwrap();
+        let mut line = String::new();
+        c.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 100"), "{line}");
+        c.read_line(&mut line).unwrap();
+        c.get_mut().write_all(&data).unwrap();
+        let (status, body, _) = response(&mut c);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(fs::read(recv.join("a.bin")).unwrap(), data);
+        // 4. a wrong token is answered and the connection closed.
+        write!(c.get_mut(), "GET /lan/v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\n\r\n").unwrap();
+        let (status, _, close) = response(&mut c);
+        assert_eq!((status, close), (401, true));
+
+        server.unblock();
+        t.join().unwrap();
     }
 
     #[test]

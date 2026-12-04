@@ -739,6 +739,32 @@ fn push_event(recent: &mut VecDeque<ActivityEvent>, kind: &str, message: String)
     }
 }
 
+/// [`trim_memory`] once transfers have been quiet for a moment. Trimming after every received file
+/// emptied the working set between back-to-back requests, so each next file faulted everything back
+/// in (about 20 ms per small file, docs/LAN_SPEED.md). One trim after the burst keeps the RAM win.
+pub fn trim_memory_when_idle() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    const QUIET_MS: u64 = 3000;
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    LAST.store(now(), Ordering::Relaxed);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("trim-idle".into()).stack_size(64 * 1024).spawn(move || loop {
+        let quiet = now().saturating_sub(LAST.load(Ordering::Relaxed));
+        if quiet >= QUIET_MS {
+            PENDING.store(false, Ordering::Release);
+            trim_memory();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(QUIET_MS - quiet));
+    });
+    if spawned.is_err() {
+        PENDING.store(false, Ordering::Release);
+    }
+}
+
 /// Compact the heap and trim cold working-set pages back to the OS when idle.
 /// On Windows, this dramatically shrinks resident RAM (Working Set) between transfers
 /// with zero impact on correctness — hot pages fault back in sub-microseconds if needed.

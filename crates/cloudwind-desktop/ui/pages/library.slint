@@ -33,6 +33,36 @@ component TypeChip inherits Rectangle {
     }
 }
 
+component TypeChipRow inherits HorizontalLayout {
+    callback chosen();
+    spacing: 2px;
+    for t in [
+        { id: "", label: "All types" },
+        { id: "text", label: "Text" },
+        { id: "code", label: "Code" },
+        { id: "link", label: "Links" },
+        { id: "image", label: "Images" },
+        { id: "file", label: "Files" },
+        { id: "color", label: "Colors" },
+    ] : TypeChip {
+        y: 4px;
+        label: t.label;
+        active: LibraryState.type-filter == t.id;
+        clicked => { LibraryState.select-type(t.id); root.chosen(); }
+    }
+}
+
+component LockIcon inherits Path {
+    in property <color> icon-color: #ffffff;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 2px;
+    stroke-line-cap: round;
+    commands: "M 6 11 L 18 11 L 18 20 L 6 20 Z M 8.5 11 L 8.5 8 A 3.5 3.5 0 0 1 15.5 8 L 15.5 11";
+}
+
 component TabPill inherits Rectangle {
     in property <LibTab> tab;
     callback clicked();
@@ -58,6 +88,12 @@ component TabPill inherits Rectangle {
         padding-left: 13px;
         padding-right: 13px;
         spacing: 6px;
+        if tab.private : LockIcon {
+            y: 9px;
+            width: 12px;
+            height: 12px;
+            icon-color: tab.active ? Theme.chip-active-count : Theme.ink-3;
+        }
         Text {
             text: tab.label;
             color: tab.active ? Theme.chip-active-fg : Theme.chip-ink;
@@ -171,7 +207,11 @@ export component LibraryPage inherits Rectangle {
     private property <LibCard> menu-card;
     private property <string> menu-item-id;
     private property <string> menu-tab-id;
+    private property <bool> menu-tab-private;
     private property <bool> menu-from-panel;
+
+    // Too narrow for search + type chips on one row.
+    private property <bool> narrow: root.width < 760px;
 
     private property <bool> adding-category;
     private property <string> renaming-id;
@@ -243,6 +283,7 @@ export component LibraryPage inherits Rectangle {
                     background: Theme.chip-bg;
                     border-width: 1px;
                     border-color: search.has-focus ? #ffffff30 : transparent;
+                    clip: true;
                     SearchIcon { x: 12px; y: 11px; width: 14px; height: 14px; icon-color: Theme.ink-3; }
                     search := TextInput {
                         x: 34px;
@@ -282,24 +323,16 @@ export component LibraryPage inherits Rectangle {
                         CloseIcon { x: 6px; y: 6px; width: 12px; height: 12px; icon-color: Theme.ink-3; }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 2px;
+                if !root.narrow : TypeChipRow {
                     alignment: end;
-                    for t in [
-                        { id: "", label: "All types" },
-                        { id: "text", label: "Text" },
-                        { id: "code", label: "Code" },
-                        { id: "link", label: "Links" },
-                        { id: "image", label: "Images" },
-                        { id: "file", label: "Files" },
-                        { id: "color", label: "Colors" },
-                    ] : TypeChip {
-                        y: 4px;
-                        label: t.label;
-                        active: LibraryState.type-filter == t.id;
-                        clicked => { LibraryState.select-type(t.id); fs.focus(); }
-                    }
+                    chosen => { fs.focus(); }
                 }
+            }
+            // Narrow windows: type filter gets its own row.
+            if root.narrow : TypeChipRow {
+                height: 36px;
+                alignment: start;
+                chosen => { fs.focus(); }
             }
 
             // Tabs
@@ -326,6 +359,7 @@ export component LibraryPage inherits Rectangle {
                                 menu(x, y) => {
                                     if tab.is-category {
                                         root.menu-tab-id = tab.id;
+                                        root.menu-tab-private = tab.private;
                                         root.open-menu("tab", x, y);
                                     }
                                 }
@@ -602,6 +636,13 @@ export component LibraryPage inherits Rectangle {
                     text: "Rename";
                     clicked => { root.renaming-id = root.menu-tab-id; root.menu-mode = ""; }
                 }
+                MenuRow {
+                    text: "Private (don't sync to phone)";
+                    checked: root.menu-tab-private;
+                    clicked => { LibraryState.set-category-private(root.menu-tab-id, !root.menu-tab-private); root.close-menu(); }
+                    LockIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                MenuSeparator { }
                 MenuRow {
                     text: "Delete category";
                     danger: true;

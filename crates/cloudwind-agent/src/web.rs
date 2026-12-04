@@ -26,6 +26,8 @@ const MAX_POST_BODY: usize = 16 * 1024;
 const LOCALSEND_PROMPTS: &str = "/api/localsend/prompts";
 #[cfg(feature = "shelf")]
 const PHONE_OUTBOX: &str = "/api/outbox";
+#[cfg(feature = "shelf")]
+const SHELF_CATEGORIES: &str = "/api/shelf/categories";
 
 pub struct WebServer {
     listener: TcpListener,
@@ -420,7 +422,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         })
     };
     #[cfg(feature = "shelf")]
-    if path.starts_with(crate::web_shelf::PREFIX) {
+    if crate::web_shelf::owns(method, path) {
         // The Library API exposes clipboard history: local Host header and no foreign Origin.
         if !shelf_dashboard_allowed() {
             write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
@@ -432,7 +434,8 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
     }
     #[cfg(feature = "shelf")]
     if (path == LOCALSEND_PROMPTS || path.starts_with("/api/localsend/prompts/")
-        || path == PHONE_OUTBOX || path.starts_with("/api/outbox/"))
+        || path == PHONE_OUTBOX || path.starts_with("/api/outbox/")
+        || path.starts_with(SHELF_CATEGORIES))
         && !shelf_dashboard_allowed()
     {
         write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
@@ -591,6 +594,23 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         ("GET", LOCALSEND_PROMPTS) => {
             let body = serde_json::to_vec(&runtime.localsend_prompts.list()).unwrap_or_else(|_| b"[]".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
+        // Shared / private categories (docs/SHELF_SYNC.md); the desktop app surfaces the toggle.
+        #[cfg(feature = "shelf")]
+        ("GET", SHELF_CATEGORIES) if runtime.shelf_bridge.get().is_some() => {
+            let body = crate::shelf_sync::web_categories(runtime.shelf_bridge.get().unwrap().store());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", p) if p.starts_with(SHELF_CATEGORIES) && p.ends_with("/shared") && runtime.shelf_bridge.get().is_some() => {
+            let id = &p[SHELF_CATEGORIES.len()..p.len() - "/shared".len()];
+            let id = id.strip_prefix('/').filter(|id| !id.is_empty() && !id.contains('/'));
+            let (status, json) = match id {
+                Some(id) => crate::shelf_sync::web_set_shared(runtime.shelf_bridge.get().unwrap().store(), id, &body),
+                None => (404, r#"{"error":"not_found"}"#.to_owned()),
+            };
+            let status = match status { 200 => "200 OK", 400 => "400 Bad Request", 404 => "404 Not Found", _ => "500 Internal Server Error" };
+            write_response(&mut stream, status, "application/json; charset=utf-8", json.as_bytes());
         }
         #[cfg(feature = "shelf")]
         ("GET", PHONE_OUTBOX) if runtime.outbox.get().is_some() => {

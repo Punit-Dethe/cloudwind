@@ -251,6 +251,13 @@ class LogicTest {
             assertEquals("My Report (Final).pdf", loaded[1].name)
             assertEquals(SendDelivery.SAVE, loaded[1].delivery)
             assertEquals(4L, loaded[1].size)
+            // The hash computed while staging survives the manifest; older rows simply have none.
+            val textSha = dev.cloudwind.core.Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest("https://cloudwind.example".toByteArray()))
+            assertEquals(textSha, loaded[0].sha256)
+            assertEquals(null, loaded[1].sha256)
+            val oldRow = "abc\tx.bin\tabc.bin\t3\tsave\tobj\t1700000000"
+            assertEquals(null, SendNaming.decodeManifest(oldRow).single().sha256)
+            assertEquals(textSha, SendNaming.decodeManifest(SendNaming.encodeManifest(listOf(loaded[0]))).single().sha256)
 
             q.remove(j1.id)
             val remaining = SendQueue(dir).list()

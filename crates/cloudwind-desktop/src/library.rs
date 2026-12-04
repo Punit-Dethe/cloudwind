@@ -264,6 +264,7 @@ pub fn install(window: &MainWindow, backend: Arc<dyn Backend>, post: Poster) -> 
     state.on_add_category(|name| with_lib(|l| l.add_category(&name)));
     state.on_rename_category(|id, name| with_lib(|l| l.rename_category(&id, &name)));
     state.on_delete_category(|id| with_lib(|l| l.delete_category(&id)));
+    state.on_set_category_private(|id, private| with_lib(|l| l.set_category_private(&id, private)));
     state.on_close_detail(|| with_lib(|l| l.close_detail()));
     state.on_load_devices(|| with_lib(|l| l.load_devices()));
 
@@ -703,7 +704,10 @@ impl Library {
             tab("quick_send", "Quick Send", c.quick_send, &st.tab, false),
         ];
         for cat in &st.overview.categories {
-            tabs.push(tab(&format!("cat:{}", cat.id), &cat.name, cat.count, &st.tab, true));
+            tabs.push(LibTab {
+                private: !cat.shared,
+                ..tab(&format!("cat:{}", cat.id), &cat.name, cat.count, &st.tab, true)
+            });
         }
         let state = ui.global::<LibraryState>();
         state.set_tabs(ModelRc::new(VecModel::from(tabs)));
@@ -1204,6 +1208,23 @@ impl Library {
         );
     }
 
+    /// Private categories stay on this PC; shared ones sync to the phone (the default).
+    fn set_category_private(&self, tab_id: &str, private: bool) {
+        let Some(id) = tab_id.strip_prefix("cat:").map(str::to_owned) else { return };
+        let body = json!({ "shared": !private });
+        self.spawn(
+            true,
+            move |b| b.post(&format!("/api/shelf/categories/{}/shared", backend::encode(&id)), &body),
+            move |l, res| match res {
+                Ok(_) => {
+                    l.toast(if private { "Private: stays on this PC" } else { "Shared with your phone" });
+                    l.load_overview();
+                }
+                Err(e) => l.toast(error_text(&e)),
+            },
+        );
+    }
+
     fn load_devices(&self) {
         self.spawn(
             true,
@@ -1335,6 +1356,7 @@ fn tab(id: &str, label: &str, count: u32, active: &str, is_category: bool) -> Li
         count: count.min(i32::MAX as u32) as i32,
         active: id == active,
         is_category,
+        private: false,
     }
 }
 

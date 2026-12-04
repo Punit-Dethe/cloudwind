@@ -38,6 +38,8 @@ export struct LibTab {
     count: int,
     active: bool,
     is-category: bool,
+    // Private category: stays on this PC, not synced to the phone.
+    private: bool,
 }
 
 export struct LibOption {
@@ -127,6 +129,7 @@ export global LibraryState {
     callback add-category(string);
     callback rename-category(string, string);
     callback delete-category(string);
+    callback set-category-private(/* tab id */ string, bool);
     callback close-detail();
     callback load-devices();
 }

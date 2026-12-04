@@ -151,7 +151,7 @@ impl library::Backend for Fake {
                 "categories": [
                     { "id": "c1", "name": "Assets", "count": 4 },
                     { "id": "c2", "name": "Colors", "count": 6 },
-                    { "id": "c3", "name": "Email templates", "count": 3 },
+                    { "id": "c3", "name": "Email templates", "count": 3, "shared": false },
                 ],
             }),
             "/api/shelf/items" => {
@@ -278,7 +278,9 @@ fn main() -> Result<()> {
     // Text item selected: detail panel with the full text.
     state.invoke_card_clicked("it-001".into(), 0);
     pump(&rx);
+    for c in slint::Model::iter(&state.get_cards()) { if c.kind=="image" { eprintln!("DBG {} {} {:?} w={}", c.index, c.has_thumb, c.thumb.size(), c.w); } }
     save(&out.join("library-detail-text.png"))?;
+    for c in slint::Model::iter(&state.get_cards()) { if c.kind=="image" { eprintln!("DBG2 {} {} {:?} w={}", c.index, c.has_thumb, c.thumb.size(), c.w); } }
 
     // Image with preview.
     state.invoke_card_clicked("it-002".into(), 1);
@@ -301,6 +303,14 @@ fn main() -> Result<()> {
     pump(&rx);
     save(&out.join("library-menu.png"))?;
     click(1100.0, 700.0, PointerEventButton::Left); // close the menu
+    pump(&rx);
+
+    // Category tab menu: rename, private (do not sync to the phone), delete.
+    click(800.0, 77.0, PointerEventButton::Right);
+    pump(&rx);
+    save(&out.join("library-category-menu.png"))?;
+    click(1100.0, 700.0, PointerEventButton::Left);
+    pump(&rx);
 
     // Type filter + search.
     state.invoke_select_type("color".into());

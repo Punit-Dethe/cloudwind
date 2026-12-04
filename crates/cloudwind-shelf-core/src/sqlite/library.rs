@@ -1,14 +1,13 @@
-//! Library queries (WP-D1): combined tab + type + search paging, and deleting a category.
+//! Library queries (WP-D1): combined tab + type + search paging.
 //! Kept apart from the core store so other work on `mod.rs` does not collide with it.
 
 use rusqlite::{params_from_iter, types::Value};
 
 use super::{fts_phrase, row_to_item, DbResult, SqliteStore, COLS, FTS_MIN_CHARS, ORDER_NEWEST};
 use crate::{
-    error::{Result, ShelfError},
+    error::Result,
     library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter},
-    model::{CategoryId, Payload},
-    store::ShelfEvent,
+    model::Payload,
 };
 
 impl SqliteStore {
@@ -92,32 +91,6 @@ impl SqliteStore {
             .collect();
         Ok(LibraryPage { total: total.max(0) as usize, items })
     }
-
-    /// Delete a category. Its items stay and become uncategorized (they keep their lane and
-    /// favorite flag). Emits `Changed` for each item and `CountsChanged`.
-    pub fn delete_category(&self, id: &CategoryId) -> Result<()> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().db()?;
-        let moved: Vec<String> = {
-            let mut st = tx.prepare("SELECT id FROM items WHERE category = ?1").db()?;
-            let rows = st.query_map([&id.0], |r| r.get(0)).db()?;
-            rows.filter_map(|r| r.ok()).collect()
-        };
-        tx.execute("UPDATE items SET category = NULL WHERE category = ?1", [&id.0])
-            .db()?;
-        let removed = tx.execute("DELETE FROM categories WHERE id = ?1", [&id.0]).db()?;
-        if removed == 0 {
-            return Err(ShelfError::CategoryNotFound(id.0.clone()));
-        }
-        tx.commit().db()?;
-        self.emit(
-            moved
-                .into_iter()
-                .map(|i| ShelfEvent::Changed(crate::model::ItemId(i)))
-                .chain([ShelfEvent::CountsChanged]),
-        );
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -174,9 +147,5 @@ mod tests {
         assert_eq!((second.total, second.items.len()), (5, 2));
         assert_eq!(second.items[0].id, ids[2]);
 
-        store.delete_category(&"c1".into()).unwrap();
-        assert!(store.categories().is_empty());
-        assert_eq!(store.get(&ids[0]).unwrap().category, None);
-        assert!(store.delete_category(&"c1".into()).is_err());
     }
 }

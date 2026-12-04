@@ -158,7 +158,7 @@ impl AgentShelfApi {
         }
     }
 
-    fn file_path(&self, id: &ItemId, path: PathBuf) -> Option<PathBuf> {
+    pub(crate) fn file_path(&self, id: &ItemId, path: PathBuf) -> Option<PathBuf> {
         match self.bridge.drop_id_for(id) {
             Some(drop_id) => self.drops.existing_path(&drop_id).ok(),
             None => Some(path),
@@ -265,13 +265,34 @@ impl ShelfApi for AgentShelfApi {
         self.categorize(id, category)
     }
 
+    fn category_shared(&self, id: &CategoryId) -> Option<bool> {
+        self.bridge.store().category_shared(id)
+    }
+
+    fn set_category_shared(&self, id: &CategoryId, shared: bool) -> Result<()> {
+        self.bridge.store().set_category_shared(id, shared)
+    }
+
+    fn delete_category(&self, id: &CategoryId) -> Result<()> {
+        let _settings = self.runtime.lock_settings();
+        match self.bridge.store().delete_category(id)? {
+            true => Ok(()),
+            false => Err(ShelfError::CategoryNotFound(id.0.clone())),
+        }
+    }
+
     fn devices(&self) -> Vec<Device> {
         let settings = self.settings();
         let mut devices = Vec::new();
         if let Some(online) = self.phone_online() {
             devices.push(Device {
                 id: DeviceId(PHONE_ID.into()),
-                alias: "Your phone (Cloudwind)".into(),
+                // The name the phone sends in `X-Cloudwind-Device-Name` (shelf_sync.rs).
+                alias: self
+                    .bridge
+                    .store()
+                    .meta(crate::shelf_sync::DEVICE_NAME_META)
+                    .unwrap_or_else(|| "Your phone (Cloudwind)".into()),
                 device_type: DeviceType::Mobile,
                 model: None,
                 online,
