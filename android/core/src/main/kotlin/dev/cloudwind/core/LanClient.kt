@@ -38,7 +38,23 @@ fun lanAuthToken(key: ByteArray): String {
 @Serializable data class LanHelloInfo(val v: Int = 1, val pc_name: String? = null, val device_id: String? = null)
 @Serializable data class LanPairReply(val v: Int = 1, val device_id: String, val lan_token: String, val pc_name: String? = null)
 @Serializable private data class LanPairRequest(val pair_token: String, val device_name: String? = null)
-@Serializable private data class OutboxEvent(val v: Int, val generation: String)
+@Serializable data class LanEvent(
+    val v: Int = 1,
+    val generation: String,
+    val kind: String? = null,
+    val kinds: List<String> = emptyList(),
+    val outbox_generation: String? = null,
+    val shelf_cursor: String? = null,
+) {
+    /** True when the PC replied with the legacy outbox-only schema (no `outbox_generation` and no `kind`). */
+    val isLegacy: Boolean get() = outbox_generation == null && kind == null && kinds.isEmpty()
+
+    /** True when this event signals an outbox change. */
+    val hasOutbox: Boolean get() = "outbox" in kinds || kind == "outbox" || kind == "both"
+
+    /** True when this event signals a shared-category shelf change. */
+    val hasShelf: Boolean get() = "shelf" in kinds || kind == "shelf" || kind == "both"
+}
 @Serializable private data class LanErrorBody(val error: String? = null)
 @Serializable private data class LanPlanRequest(val items: List<LanPlanItem>)
 @Serializable private data class HaveBody(val have: Long = 0)
@@ -102,6 +118,9 @@ class LanClient(
     @Volatile
     var lastPcName: String? = null
         private set
+
+    @Volatile
+    private var useLegacyEventsPath: Boolean = false
 
     internal fun recordPcName(raw: String?) {
         val clean = raw?.trim()?.take(64)?.takeIf { it.isNotEmpty() } ?: return
@@ -267,26 +286,83 @@ class LanClient(
         }
     }
 
-    /** Snapshot the event cursor, or wait for it to change (60-second heartbeat). */
+    /**
+     * Combined Instant Receive long-poll (`GET /lan/v1/events`, with cached fallback to
+     * `GET /lan/v1/outbox/events` on older PCs). Omit all cursors for an immediate snapshot.
+     * [waitSecs] is clamped to `0..60`.
+     */
+    fun events(
+        afterOutbox: String? = null,
+        sinceShelf: String? = null,
+        after: String? = null,
+        waitSecs: Int = DEFAULT_EVENT_WAIT_SECS,
+    ): LanEvent {
+        val w = waitSecs.coerceIn(0, MAX_EVENT_WAIT_SECS)
+        val params = buildList {
+            if (!afterOutbox.isNullOrBlank()) {
+                add("after_outbox=${ShelfSync.urlEncode(afterOutbox)}")
+            } else if (!after.isNullOrBlank()) {
+                add("after=${ShelfSync.urlEncode(after)}")
+            }
+            if (!sinceShelf.isNullOrBlank()) {
+                add("since_shelf=${ShelfSync.urlEncode(sinceShelf)}")
+            }
+            add("wait=$w")
+        }
+        val query = "?" + params.joinToString("&")
+        val timeoutMs = maxOf(readTimeoutMs, (w + 15) * 1000)
+
+        if (!useLegacyEventsPath) {
+            val r = http.exchange("GET", "/lan/v1/events$query", auth, readTimeoutMs = timeoutMs)
+            val body = r.text()
+            if (r.code != 404) return parseEventResponse(r, body)
+            if (parseErrorCode(body) == "outbox_unavailable") throw OutboxUnsupported()
+            useLegacyEventsPath = true
+        }
+
+        // Fallback for older PCs that only expose `/lan/v1/outbox/events?after=<gen>`.
+        val legacyAfter = after?.takeIf { it.isNotBlank() } ?: afterOutbox?.takeIf { it.isNotBlank() }
+        val legacyQuery = legacyAfter?.let { "?after=${ShelfSync.urlEncode(it)}" }.orEmpty()
+        val r = http.exchange("GET", "/lan/v1/outbox/events$legacyQuery", auth, readTimeoutMs = maxOf(timeoutMs, 75_000))
+        val body = r.text()
+        return parseEventResponse(r, body)
+    }
+
+    private fun parseEventResponse(r: LanHttp.Response, body: String): LanEvent = when (val code = r.code) {
+        200 -> {
+            observePcNameHeader(r)
+            val event = try {
+                json.decodeFromString(LanEvent.serializer(), body)
+            } catch (e: kotlinx.serialization.SerializationException) {
+                throw IOException("Invalid outbox event", e)
+            }
+            if (event.v != 1 || event.generation.isBlank()) throw IOException("Invalid outbox event cursor")
+            event
+        }
+        404 -> throw OutboxUnsupported()
+        401, 403 -> throwAuthError(code, body)
+        409 -> {
+            val err = parseErrorCode(body)
+            if (err == "event_listener_busy") throw LanEventListenerBusy()
+            throw IOException("Event endpoint replied HTTP 409${err?.let { " ($it)" } ?: ""}")
+        }
+        400 -> {
+            val err = parseErrorCode(body)
+            throw IOException("Event endpoint replied HTTP 400${err?.let { " ($it)" } ?: ""}")
+        }
+        else -> {
+            val err = parseErrorCode(body)
+            throw IOException("Event endpoint replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+        }
+    }
+
+    /** Legacy snapshot/poll helper kept for compatibility with callers expecting a numeric outbox generation. */
     fun outboxEvent(after: ULong?): ULong {
         val query = after?.let { "?after=$it" }.orEmpty()
         val r = http.exchange("GET", "/lan/v1/outbox/events$query", auth, readTimeoutMs = 75_000)
         val body = r.text()
-        return when (r.code) {
-            200 -> {
-                observePcNameHeader(r)
-                val event = try {
-                    json.decodeFromString<OutboxEvent>(body)
-                } catch (e: kotlinx.serialization.SerializationException) {
-                    throw IOException("Invalid outbox event", e)
-                }
-                event.generation.toULongOrNull()?.takeIf { event.v == 1 }
-                    ?: throw IOException("Invalid outbox event cursor")
-            }
-            404 -> throw OutboxUnsupported()
-            401, 403 -> throwAuthError(r.code, body)
-            else -> throw IOException("Event endpoint replied HTTP ${r.code}")
-        }
+        val event = parseEventResponse(r, body)
+        return event.generation.toULongOrNull() ?: throw IOException("Invalid outbox event cursor")
     }
 
     /**
@@ -414,6 +490,8 @@ class LanClient(
 
     companion object {
         const val HEADER_PC_NAME = "x-cloudwind-pc-name"
+        const val DEFAULT_EVENT_WAIT_SECS = 45
+        const val MAX_EVENT_WAIT_SECS = 60
         private const val BUF = 256 * 1024
 
         /** Matches LAN_PROTOCOL.md: 1–128 printable ASCII bytes (`0x21..=0x7E`, no whitespace). */

@@ -117,32 +117,42 @@ class ShelfSyncManager(context: Context) {
 
     /**
      * One sync cycle: replay pending edits (if any), then pull `/lan/v1/shelf/changes` (following `more:true`).
-     * Safe to call from both the foreground long-poll loop (`waitSecs = 25`) and `OutboxWorker` (`waitSecs = 0`).
+     * Safe to call from the foreground long-poll loop (`waitSecs = 25`), `InstantReceiveService`
+     * (`waitSecs = 0, connection = lan` reusing its single Wi-Fi socket), and `OutboxWorker` (`waitSecs = 0`).
      */
-    fun syncOnce(waitSecs: Int, shouldStop: () -> Boolean = { false }): Outcome {
+    fun syncOnce(
+        waitSecs: Int,
+        shouldStop: () -> Boolean = { false },
+        connection: LanClient? = null,
+    ): Outcome {
         if (!syncLock.tryLock()) return Outcome.Busy
         return try {
-            syncOnceLocked(waitSecs, shouldStop)
+            syncOnceLocked(waitSecs, shouldStop, connection)
         } finally {
             syncLock.unlock()
         }
     }
 
-    private fun syncOnceLocked(waitSecs: Int, shouldStop: () -> Boolean): Outcome {
+    private fun syncOnceLocked(
+        waitSecs: Int,
+        shouldStop: () -> Boolean,
+        connection: LanClient? = null,
+    ): Outcome {
         try {
             if (!secure.hasPairing()) return Outcome.Unpaired
-            if (!Device.onLocalNetwork(ctx)) return Outcome.OffNetwork
+            if (connection == null && !Device.onLocalNetwork(ctx)) return Outcome.OffNetwork
             if (!LanSession.hasLanPairing(ctx)) {
                 db.pcUnsupported = true
                 return Outcome.Unsupported
             }
-            var lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
+            var lan = connection ?: LanSession.obtain(ctx) ?: return Outcome.PcNotFound
             val replayed = replayLocked(lan, shouldStop)
             if (replayed.revoked) {
                 RevocationHandler.handleRevoked(ctx)
                 return Outcome.Revoked
             }
             if (replayed.stoppedByNetwork && replayed.transientStatus == null) {
+                if (connection != null) return Outcome.PcNotFound
                 LanSession.invalidate(lan)
                 lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
             }
@@ -163,6 +173,13 @@ class ShelfSyncManager(context: Context) {
                     if (currentWait > 0 && longPollInterrupted.getAndSet(false)) {
                         // Interrupted intentionally by manual Sync now: yield syncLock cleanly without dropping LanSession.
                         return Outcome.Busy
+                    }
+                    if (connection != null) {
+                        return if (pages > 0) {
+                            Outcome.Synced(pages, changed, replayed.applied, db.pendingCount())
+                        } else {
+                            Outcome.PcNotFound
+                        }
                     }
                     LanSession.invalidate(lan)
                     if (pages > 0) {
@@ -227,12 +244,14 @@ class ShelfSyncManager(context: Context) {
             RevocationHandler.handleRevoked(ctx)
             return Outcome.Revoked
         } catch (e: LanUnavailable) {
-            LanSession.invalidate()
-            settings.pcOnNetwork = false
+            if (connection == null) {
+                LanSession.invalidate()
+                settings.pcOnNetwork = false
+            }
             Log.d(TAG, "shelf sync unavailable: ${e.javaClass.simpleName}")
             return Outcome.PcNotFound
         } catch (e: RuntimeException) {
-            LanSession.invalidate()
+            if (connection == null) LanSession.invalidate()
             Log.w(TAG, "shelf sync error: ${e.javaClass.simpleName}")
             return Outcome.PcNotFound
         }

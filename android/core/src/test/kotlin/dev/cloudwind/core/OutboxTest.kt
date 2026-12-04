@@ -303,4 +303,85 @@ class OutboxClientTest {
         assertEquals(OutboxFetch.Done(v2.size.toLong(), sha2), restarted)
         assertContentEquals(v2, sink.toByteArray())
     }
+
+    @Test
+    fun events_uses_unified_endpoint_with_independent_cursors_and_handles_409_and_401() {
+        var mode = "snapshot"
+        val seenUris = CopyOnWriteArrayList<String>()
+        val pc = startPc { ex ->
+            seenUris += ex.requestURI.toString()
+            when (mode) {
+                "snapshot" -> ex.reply(
+                    200,
+                    """{"v":1,"generation":"100","kind":"none","kinds":[],"outbox_generation":"100","shelf_cursor":"ep1.12"}""".toByteArray(),
+                )
+                "both" -> ex.reply(
+                    200,
+                    """{"v":1,"generation":"102","kind":"both","kinds":["outbox","shelf"],"outbox_generation":"101","shelf_cursor":"ep1.13"}""".toByteArray(),
+                )
+                "busy" -> ex.reply(409, """{"error":"event_listener_busy"}""".toByteArray())
+                "revoked" -> ex.reply(401, """{"error":"device_revoked"}""".toByteArray())
+                "unavailable" -> ex.reply(404, """{"error":"outbox_unavailable"}""".toByteArray())
+                else -> ex.reply(404, """{"error":"not_found"}""".toByteArray())
+            }
+        }
+
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val snap = lan.events(waitSecs = 45)
+            assertEquals("100", snap.outbox_generation)
+            assertEquals("ep1.12", snap.shelf_cursor)
+            assertTrue(!snap.isLegacy && !snap.hasOutbox && !snap.hasShelf)
+            assertEquals("/lan/v1/events?wait=45", seenUris.last())
+
+            mode = "both"
+            val ev = lan.events(afterOutbox = "100", sinceShelf = "ep1.12", waitSecs = 45)
+            assertTrue(ev.hasOutbox && ev.hasShelf)
+            assertEquals("101", ev.outbox_generation)
+            assertEquals("ep1.13", ev.shelf_cursor)
+            assertEquals("/lan/v1/events?after_outbox=100&since_shelf=ep1.12&wait=45", seenUris.last())
+
+            mode = "busy"
+            assertFailsWith<LanEventListenerBusy> { lan.events(afterOutbox = "101", sinceShelf = "ep1.13") }
+
+            mode = "revoked"
+            assertFailsWith<LanRevoked> { lan.events(afterOutbox = "101", sinceShelf = "ep1.13") }
+
+            // 404 outbox_unavailable on /events throws OutboxUnsupported without falling back to /outbox/events.
+            mode = "unavailable"
+            val beforeUnavailable = seenUris.size
+            assertFailsWith<OutboxUnsupported> { lan.events() }
+            assertEquals(beforeUnavailable + 1, seenUris.size)
+            assertTrue(seenUris.last().startsWith("/lan/v1/events"))
+        }
+    }
+
+    @Test
+    fun events_falls_back_to_legacy_outbox_events_on_older_pc_and_caches_fallback() {
+        val seenPaths = CopyOnWriteArrayList<String>()
+        var gen = 7
+        val pc = startPc { ex ->
+            seenPaths += ex.requestURI.toString()
+            when (ex.requestURI.path) {
+                "/lan/v1/events" -> ex.reply(404, """{"error":"not_found"}""".toByteArray())
+                "/lan/v1/outbox/events" -> ex.reply(200, """{"v":1,"generation":"$gen"}""".toByteArray())
+                else -> ex.reply(404)
+            }
+        }
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val first = lan.events()
+            assertTrue(first.isLegacy)
+            assertEquals("7", first.generation)
+            assertEquals(listOf("/lan/v1/events?wait=45", "/lan/v1/outbox/events"), seenPaths.toList())
+
+            gen = 8
+            val second = lan.events(after = "7")
+            assertTrue(second.isLegacy)
+            assertEquals("8", second.generation)
+            // Cached fallback: second call goes directly to /lan/v1/outbox/events without probing /lan/v1/events again.
+            assertEquals(
+                listOf("/lan/v1/events?wait=45", "/lan/v1/outbox/events", "/lan/v1/outbox/events?after=7"),
+                seenPaths.toList(),
+            )
+        }
+    }
 }

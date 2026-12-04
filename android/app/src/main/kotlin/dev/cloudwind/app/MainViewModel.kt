@@ -312,11 +312,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // 2. Shelf shared-categories long-poll (two-way mirror)
+        // 2. Shelf shared-categories long-poll (two-way mirror); paused when Instant Receive already watches shelf events.
         launch {
             val job = currentCoroutineContext()[Job]
             var idleMs = 0L
             while (currentCoroutineContext().isActive) {
+                if (InstantReceiveService.listeningShelf.value) {
+                    InstantReceiveService.listeningShelf.first { !it }
+                    continue
+                }
                 val started = android.os.SystemClock.elapsedRealtime()
                 val r = withContext(Dispatchers.IO + NonCancellable) {
                     shelfSync.syncOnce(ShelfSync.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
