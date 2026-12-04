@@ -12,12 +12,10 @@ import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.work.BackoffPolicy
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -513,24 +511,25 @@ object OutboxScheduler {
     private const val PERIODIC = "cloudwind-outbox-periodic"
     private const val NOW = "cloudwind-outbox-now"
 
-    // No network constraint: like backups, the LAN may have no internet. The worker checks Wi-Fi itself.
-    private fun constraints() = Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build()
+    // Requires Wi-Fi or Ethernet (no INTERNET capability required), so work queued off-Wi-Fi runs
+    // promptly when the phone arrives on home Wi-Fi instead of finishing immediately with nothing done.
+    private fun constraints() = Device.localNetworkConstraints()
 
     fun schedule(context: Context) {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            PERIODIC, ExistingPeriodicWorkPolicy.KEEP,
+            PERIODIC, ExistingPeriodicWorkPolicy.UPDATE,
             PeriodicWorkRequestBuilder<OutboxWorker>(15, TimeUnit.MINUTES).setConstraints(constraints()).build(),
         )
     }
 
-    /** Check right away (the PC was just reachable, or the app went to background mid-download). */
+    /** Check as soon as Wi-Fi/Ethernet is available (e.g. after sharing into a category or backgrounding mid-download). */
     fun checkSoon(context: Context) {
         WorkManager.getInstance(context).enqueueUniqueWork(
-            NOW, ExistingWorkPolicy.KEEP,
+            NOW, ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<OutboxWorker>()
                 .setConstraints(constraints())
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build(),
         )
     }
@@ -547,33 +546,50 @@ class OutboxWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val ctx = applicationContext
+        if (!SecureStore(ctx).hasPairing()) return@withContext Result.success()
+        if (!Device.onLocalNetwork(ctx)) return@withContext Result.retry()
+
         val budget = FgBudget(ctx)
         var fgStart = 0L
-        val outcome = try {
-            OutboxReceiver(ctx).check(
-                waitSecs = 0,
+        val receiver = OutboxReceiver(ctx)
+        val drain = try {
+            OutboxDrainLoop.drain(
+                maxItems = OutboxDrainLoop.MAX_ITEMS_PER_RUN,
+                pageLimit = Outbox.MAX_LISTED,
                 shouldStop = { isStopped },
-                onLargeDownload = {
-                    // Big files get a foreground run like backups do, while the daily allowance lasts.
-                    if (fgStart == 0L && budget.remainingMs() > 20 * 60_000L) {
-                        try {
-                            setForegroundAsync(Notifications.foreground(ctx, "Receiving from your PC…", 0, 0, id = Notifications.RECEIVE_FG_ID)).get()
-                            fgStart = System.currentTimeMillis()
-                        } catch (_: Exception) { /* not allowed right now: carry on in the background */ }
-                    }
-                },
-            )
+            ) {
+                receiver.check(
+                    waitSecs = 0,
+                    shouldStop = { isStopped },
+                    onLargeDownload = {
+                        // Big files get a foreground run like backups do, while the daily allowance lasts.
+                        if (fgStart == 0L && budget.remainingMs() > 20 * 60_000L) {
+                            try {
+                                setForegroundAsync(Notifications.foreground(ctx, "Receiving from your PC…", 0, 0, id = Notifications.RECEIVE_FG_ID)).get()
+                                fgStart = System.currentTimeMillis()
+                            } catch (_: Exception) { /* not allowed right now: carry on in the background */ }
+                        }
+                    },
+                )
+            }
         } finally {
             if (fgStart != 0L) budget.record(fgStart, System.currentTimeMillis())
         }
+        val outcome = drain.lastOutcome
         if (outcome == OutboxReceiver.Outcome.Revoked || outcome == OutboxReceiver.Outcome.Unpaired) {
             return@withContext Result.success()
         }
         // Piggyback a single cheap shelf sync + pending-op replay on Wi-Fi (no thumbnails or files).
+        var shelfOutcome: ShelfSyncManager.Outcome? = null
         if (!isStopped && Device.onLocalNetwork(ctx)) {
-            ShelfSyncManager(ctx).syncOnce(waitSecs = 0, shouldStop = { isStopped })
+            shelfOutcome = ShelfSyncManager(ctx).syncOnce(waitSecs = 0, shouldStop = { isStopped })
+            if (shelfOutcome == ShelfSyncManager.Outcome.Revoked) return@withContext Result.success()
         }
-        // Stopped mid-file: try again soon; the partial download resumes where it left off.
-        if (outcome == OutboxReceiver.Outcome.Stopped) Result.retry() else Result.success()
+        val pendingShelfRetry = (shelfOutcome == ShelfSyncManager.Outcome.PcNotFound ||
+            shelfOutcome == ShelfSyncManager.Outcome.OffNetwork ||
+            (shelfOutcome is ShelfSyncManager.Outcome.Synced && shelfOutcome.pendingRemaining > 0)) &&
+            ShelfDb(ctx).pendingCount() > 0
+        // Stopped mid-file, or pending shelf edits still waiting on PC: retry with exponential WorkManager backoff.
+        if (outcome == OutboxReceiver.Outcome.Stopped || pendingShelfRetry) Result.retry() else Result.success()
     }
 }

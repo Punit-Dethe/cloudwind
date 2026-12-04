@@ -3,16 +3,12 @@ package dev.cloudwind.app
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.work.BackoffPolicy
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
@@ -172,10 +168,14 @@ object SendNaming {
         }.toList()
 }
 
+/** Thrown when Quick Send exceeds the 100-item or 2 GiB queue cap. */
+class SendQueueLimitException(message: String) : IOException(message)
+
 /**
  * Persistent staging queue for files shared into Cloudwind.
  * Files are copied out of temporary `content://` URIs immediately while Share permissions are alive,
  * so transfers finish reliably even if the user leaves the sheet or the PC is offline.
+ * Bounded to [MAX_ITEMS] items, [MAX_TOTAL_BYTES] total staged bytes, and [TTL_SECS] lifetime.
  */
 class SendQueue(private val dir: File) {
     constructor(context: Context) : this(File(context.filesDir, "send_queue"))
@@ -193,7 +193,16 @@ class SendQueue(private val dir: File) {
         SendNaming.decodeManifest(manifest.readText()).filter { fileFor(it).exists() }
     }
 
-    fun enqueueStagedFile(name: String, stagedFile: File, delivery: SendDelivery, sha256: String? = null): SendJob = synchronized(LOCK) {
+    fun enqueueStagedFile(
+        name: String,
+        stagedFile: File,
+        delivery: SendDelivery,
+        sha256: String? = null,
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+    ): SendJob = synchronized(LOCK) {
+        val incomingSize = stagedFile.length()
+        val current = pruneExpiredLocked(nowSecs).first
+        checkCapacityLocked(current, incomingSize)
         val id = UUID.randomUUID().toString().replace("-", "").take(16)
         val destName = "$id.bin"
         val dest = File(dir, destName)
@@ -207,12 +216,52 @@ class SendQueue(private val dir: File) {
             fileNameOnDisk = destName,
             size = dest.length(),
             delivery = delivery,
-            createdAt = System.currentTimeMillis() / 1000,
+            createdAt = nowSecs,
             sha256 = sha256,
         )
-        val all = list().toMutableList().apply { add(job) }
+        val all = current.toMutableList().apply { add(job) }
         saveLocked(all)
         job
+    }
+
+    /** Removes queued Quick Send jobs older than [TTL_SECS] (7 days) and returns the expired jobs. */
+    fun pruneExpired(nowSecs: Long = System.currentTimeMillis() / 1000): List<SendJob> = synchronized(LOCK) {
+        pruneExpiredLocked(nowSecs).second
+    }
+
+    /** Verifies item count (<100) and total queued bytes (<=2 GiB) before staging a new file. */
+    fun checkCapacity(incomingBytes: Long, nowSecs: Long = System.currentTimeMillis() / 1000) = synchronized(LOCK) {
+        val current = pruneExpiredLocked(nowSecs).first
+        checkCapacityLocked(current, incomingBytes)
+    }
+
+    private fun pruneExpiredLocked(nowSecs: Long): Pair<List<SendJob>, List<SendJob>> {
+        val all = list()
+        if (all.isEmpty()) return all to emptyList()
+        val kept = mutableListOf<SendJob>()
+        val expired = mutableListOf<SendJob>()
+        for (job in all) {
+            if (job.createdAt > 0L && nowSecs - job.createdAt > TTL_SECS) {
+                expired += job
+                fileFor(job).delete()
+                File(dir, "${job.id}.enc").delete()
+            } else {
+                kept += job
+            }
+        }
+        if (expired.isNotEmpty()) saveLocked(kept)
+        return kept to expired
+    }
+
+    private fun checkCapacityLocked(current: List<SendJob>, incomingBytes: Long) {
+        if (current.size >= MAX_ITEMS) {
+            throw SendQueueLimitException("Quick Send queue is full ($MAX_ITEMS items max). Connect to your PC on Wi-Fi to clear it.")
+        }
+        val usedBytes = current.sumOf { it.size.coerceAtLeast(0L) }
+        val adding = incomingBytes.coerceAtLeast(0L)
+        if (usedBytes + adding > MAX_TOTAL_BYTES) {
+            throw SendQueueLimitException("Quick Send queue is full (2 GB max). Connect to your PC on Wi-Fi to clear it.")
+        }
     }
 
     fun ensureFreeSpace(neededBytes: Long) {
@@ -254,7 +303,12 @@ class SendQueue(private val dir: File) {
         } catch (_: Exception) {
             // Fall back to URI segment / MIME type.
         }
-        if (knownSize > 0L) ensureFreeSpace(knownSize)
+        if (knownSize > 0L) {
+            checkCapacity(knownSize)
+            ensureFreeSpace(knownSize)
+        } else {
+            checkCapacity(0L)
+        }
         val resolvedMime = resolver.getType(uri) ?: mimeHint
         val name = SendNaming.resolveName(displayName, uri.lastPathSegment, resolvedMime)
 
@@ -281,13 +335,14 @@ class SendQueue(private val dir: File) {
         }
     }
 
-    fun stageText(text: String, delivery: SendDelivery): SendJob {
+    fun stageText(text: String, delivery: SendDelivery, nowSecs: Long = System.currentTimeMillis() / 1000): SendJob {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        checkCapacity(bytes.size.toLong(), nowSecs)
         val name = SendNaming.textFileName(text)
         val tmp = File(dir, "stage-${UUID.randomUUID()}.tmp")
         try {
-            val bytes = text.toByteArray(Charsets.UTF_8)
             tmp.writeBytes(bytes)
-            return enqueueStagedFile(name, tmp, delivery, Crypto.hex(MessageDigest.getInstance("SHA-256").digest(bytes)))
+            return enqueueStagedFile(name, tmp, delivery, Crypto.hex(MessageDigest.getInstance("SHA-256").digest(bytes)), nowSecs)
         } catch (e: Exception) {
             tmp.delete()
             throw e
@@ -321,6 +376,9 @@ class SendQueue(private val dir: File) {
 
     companion object {
         private val LOCK = Any()
+        const val MAX_ITEMS = 100
+        const val MAX_TOTAL_BYTES = 2L * 1024L * 1024L * 1024L // 2 GiB
+        const val TTL_SECS = 7L * 24L * 60L * 60L // 7 days
 
         /** Deletes `filesDir/send_queue/` and all staged Quick Send files for the unpaired PC. */
         fun clearAll(context: Context) {
@@ -368,13 +426,19 @@ internal fun waitingForPc(settings: Settings): String =
 
 /** Sends staged shares over pinned LAN TLS. Unfinished jobs stay on disk for WorkManager to retry. */
 internal class SendRunner(private val queue: SendQueue, private val findLan: () -> LanClient?) {
-    data class Outcome(val sent: Int, val retry: Boolean)
+    data class Outcome(val sent: Int, val retry: Boolean, val expired: Int = 0)
 
-    fun sendJobs(shouldStop: () -> Boolean): Outcome {
+    fun sendJobs(
+        nowSecs: Long = System.currentTimeMillis() / 1000,
+        onExpired: (List<SendJob>) -> Unit = {},
+        shouldStop: () -> Boolean,
+    ): Outcome {
         queue.cleanOrphanTemps()
+        val expired = queue.pruneExpired(nowSecs)
+        if (expired.isNotEmpty()) onExpired(expired)
         val jobs = queue.list()
-        if (jobs.isEmpty()) return Outcome(0, false)
-        val lan = findLan() ?: return Outcome(0, true)
+        if (jobs.isEmpty()) return Outcome(0, false, expired.size)
+        val lan = findLan() ?: return Outcome(0, true, expired.size)
 
         val ready = jobs.mapNotNull { job ->
             if (shouldStop()) return@mapNotNull null
@@ -386,7 +450,7 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
             }
             Ready(job, file, sha, file.length())
         }
-        if (ready.isEmpty() || shouldStop()) return Outcome(0, true)
+        if (ready.isEmpty() || shouldStop()) return Outcome(0, true, expired.size)
 
         val offsets = try {
             lan.plan(ready.map { LanPlanItem(it.job.id, it.sha, it.size, delivery = it.job.delivery.wire) })
@@ -399,7 +463,7 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
             emptyMap() // Older PCs can still accept an upload starting at byte zero.
         }
         val sent = sendDirectAll(lan, ready, offsets, shouldStop)
-        return Outcome(sent, queue.list().isNotEmpty())
+        return Outcome(sent, queue.list().isNotEmpty(), expired.size)
     }
 
     private class Ready(val job: SendJob, val file: File, val sha: String, val size: Long)
@@ -518,17 +582,8 @@ object SendScheduler {
     private const val WORK_NAME = "cloudwind-send-to-pc"
 
     fun enqueueBackground(context: Context) {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkRequest(
-                NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-                    .build(),
-                NetworkType.CONNECTED,
-            )
-            .build()
         val req = OneTimeWorkRequestBuilder<SendWorker>()
-            .setConstraints(constraints)
+            .setConstraints(Device.localNetworkConstraints())
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
@@ -554,7 +609,20 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val runner = SendRunner(SendQueue(ctx)) {
                 LanSession.obtain(ctx).also { lan = it }
             }
-            val outcome = runner.sendJobs(shouldStop = { isStopped })
+            val outcome = runner.sendJobs(
+                shouldStop = { isStopped },
+                onExpired = { expired ->
+                    val count = expired.size
+                    val pc = settings.pcName ?: "your PC"
+                    val noun = if (count == 1) "item" else "items"
+                    val verb = if (count == 1) "was" else "were"
+                    Notifications.showSendResult(
+                        ctx,
+                        "Quick Send failed (expired)",
+                        "$count queued $noun couldn't reach $pc within 7 days and $verb removed.",
+                    )
+                },
+            )
             if (outcome.sent > 0) OutboxScheduler.checkSoon(ctx)
             when {
                 outcome.retry -> {

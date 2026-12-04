@@ -3,8 +3,11 @@ package dev.cloudwind.app
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.BatteryManager
 import android.os.Build
+import androidx.work.Constraints
+import androidx.work.NetworkType
 import dev.cloudwind.core.Conditions
 
 /** Reads what the route planner needs to know about the phone right now. */
@@ -21,6 +24,22 @@ object Device {
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
+
+    /**
+     * WorkManager constraints for LAN-only sync/outbox/send workers: requires Wi-Fi or Ethernet
+     * (without requiring `NET_CAPABILITY_INTERNET`, so offline local LANs still run) so work queued
+     * off-Wi-Fi runs promptly when the phone returns to Wi-Fi.
+     */
+    fun localNetworkConstraints(): Constraints = Constraints.Builder()
+        .setRequiredNetworkRequest(
+            NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build(),
+            NetworkType.UNMETERED,
+        )
+        .build()
 
     fun conditions(ctx: Context, lanReachable: Boolean): Conditions {
         val cm = ctx.getSystemService(ConnectivityManager::class.java)

@@ -159,4 +159,37 @@ class OutboxLogicTest {
             cacheDir.deleteRecursively()
         }
     }
+
+    @Test fun outbox_drain_loop_fetches_multiple_pages_up_to_500_items() {
+        // 250 items across 3 pages (100, 100, 50) all drain in a single worker run.
+        val pages250 = ArrayDeque(
+            listOf(
+                OutboxReceiver.Outcome.Checked(offered = 100, received = 100, acknowledged = 100),
+                OutboxReceiver.Outcome.Checked(offered = 100, received = 100, acknowledged = 100),
+                OutboxReceiver.Outcome.Checked(offered = 50, received = 50, acknowledged = 50),
+            ),
+        )
+        val res250 = OutboxDrainLoop.drain { pages250.removeFirst() }
+        assertEquals(3, res250.pages)
+        assertEquals(250, res250.totalReceived)
+        assertEquals(250, res250.totalAcknowledged)
+
+        // Burst > 500 caps cleanly at 500 items per run.
+        var calls = 0
+        val resCap = OutboxDrainLoop.drain {
+            calls++
+            OutboxReceiver.Outcome.Checked(offered = 100, received = 100, acknowledged = 100)
+        }
+        assertEquals(5, calls)
+        assertEquals(500, resCap.totalReceived)
+
+        // Zero-progress page (e.g. only deferred >100 MB items) stops immediately without spinning.
+        var stuckCalls = 0
+        val resStuck = OutboxDrainLoop.drain {
+            stuckCalls++
+            OutboxReceiver.Outcome.Checked(offered = 100, received = 0, acknowledged = 0, deferred = 100)
+        }
+        assertEquals(1, stuckCalls)
+        assertEquals(0, resStuck.totalReceived)
+    }
 }

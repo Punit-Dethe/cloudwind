@@ -284,3 +284,50 @@ object DownloadIntegrity {
         return file.inputStream().buffered().use { verifyStream(it, expectedSize, normSha) }
     }
 }
+
+/**
+ * Loops [OutboxReceiver.check] across 100-item pages up to [MAX_ITEMS_PER_RUN] (500) so large PC
+ * bursts drain in a single worker wakeup instead of waiting 15 minutes per 100-item batch.
+ */
+object OutboxDrainLoop {
+    const val MAX_ITEMS_PER_RUN = 500
+
+    data class DrainSummary(
+        val lastOutcome: OutboxReceiver.Outcome,
+        val totalReceived: Int,
+        val totalAcknowledged: Int,
+        val pages: Int,
+    )
+
+    fun drain(
+        maxItems: Int = MAX_ITEMS_PER_RUN,
+        pageLimit: Int = Outbox.MAX_LISTED,
+        shouldStop: () -> Boolean = { false },
+        fetchPage: () -> OutboxReceiver.Outcome,
+    ): DrainSummary {
+        var totalReceived = 0
+        var totalAcknowledged = 0
+        var totalHandled = 0
+        var pages = 0
+        var last: OutboxReceiver.Outcome = OutboxReceiver.Outcome.Stopped
+
+        while (!shouldStop() && totalHandled < maxItems) {
+            val outcome = fetchPage()
+            last = outcome
+            pages++
+            if (outcome !is OutboxReceiver.Outcome.Checked) break
+            totalReceived += outcome.received
+            totalAcknowledged += outcome.acknowledged
+            val progressed = maxOf(outcome.received, outcome.acknowledged)
+            totalHandled += progressed
+            if (outcome.offered < pageLimit || progressed == 0) break
+        }
+
+        return DrainSummary(
+            lastOutcome = last,
+            totalReceived = totalReceived,
+            totalAcknowledged = totalAcknowledged,
+            pages = pages,
+        )
+    }
+}

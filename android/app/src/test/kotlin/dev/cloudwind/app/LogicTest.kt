@@ -330,4 +330,52 @@ class LogicTest {
             cacheDir.deleteRecursively()
         }
     }
+
+    @Test fun send_queue_enforces_item_cap_byte_cap_and_7_day_ttl() {
+        val dir = java.nio.file.Files.createTempDirectory("cw-send-caps").toFile()
+        try {
+            val q = SendQueue(dir)
+            val t0 = 1_700_000_000L
+
+            // 1. 7-day TTL expires stale jobs, deletes their files, and reports them via SendRunner.onExpired.
+            val stale = q.stageText("week old", SendDelivery.QUICK, nowSecs = t0)
+            val fresh = q.stageText("recent", SendDelivery.QUICK, nowSecs = t0 + SendQueue.TTL_SECS - 60L)
+            val expiredNotified = mutableListOf<String>()
+            val runner = SendRunner(q) { null }
+            val outcome = runner.sendJobs(
+                shouldStop = { false },
+                nowSecs = t0 + SendQueue.TTL_SECS + 1L,
+                onExpired = { list -> expiredNotified += list.map { it.id } },
+            )
+            assertEquals(listOf(stale.id), expiredNotified)
+            assertEquals(1, outcome.expired)
+            assertTrue(outcome.retry)
+            assertFalse(q.fileFor(stale).exists())
+            assertEquals(listOf(fresh.id), q.list().map { it.id })
+
+            // 2. 2 GiB byte cap rejects oversized additions before staging.
+            var byteCapHit = false
+            try {
+                q.checkCapacity(SendQueue.MAX_TOTAL_BYTES, nowSecs = t0 + SendQueue.TTL_SECS + 1L)
+            } catch (_: SendQueueLimitException) {
+                byteCapHit = true
+            }
+            assertTrue("Exceeding 2 GiB total must throw SendQueueLimitException", byteCapHit)
+
+            // 3. 100-item cap rejects the 101st item.
+            for (i in 1 until SendQueue.MAX_ITEMS) {
+                q.stageText("item $i", SendDelivery.QUICK, nowSecs = t0 + SendQueue.TTL_SECS + 10L)
+            }
+            assertEquals(SendQueue.MAX_ITEMS, q.list().size)
+            var itemCapHit = false
+            try {
+                q.stageText("item 101", SendDelivery.QUICK, nowSecs = t0 + SendQueue.TTL_SECS + 10L)
+            } catch (_: SendQueueLimitException) {
+                itemCapHit = true
+            }
+            assertTrue("Exceeding 100 items must throw SendQueueLimitException", itemCapHit)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
