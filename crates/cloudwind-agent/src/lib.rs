@@ -655,6 +655,10 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         #[cfg(all(windows, feature = "shelf"))]
         drop(desktop_shelf);
         rt.request_shutdown();
+        #[cfg(feature = "shelf")]
+        if let Some(outbox) = rt.outbox.get() {
+            outbox.shutdown();
+        }
         lan_server.unblock();
         if let Some(srv) = &ui_server {
             srv.unblock();

@@ -56,6 +56,10 @@ struct OutboxSummary {
     name: Option<String>,
     size: u64,
     bytes_served: Option<u64>,
+    #[serde(default)]
+    bytes_staged: Option<u64>,
+    #[serde(default)]
+    state: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -420,6 +424,21 @@ impl cloudwind_platform::DropSink for DesktopDropSink {
                 });
                 let res: anyhow::Result<serde_json::Value> = api2.post("/api/send", &body);
                 if let Some(tmp) = temp_image_path {
+                    if res.is_ok() {
+                        // Staging runs off-thread on the agent; wait briefly until staging finishes
+                        // before removing the temporary PNG we wrote for the drag drop.
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while std::time::Instant::now() < deadline {
+                            let still_staging = api2
+                                .get::<Vec<OutboxSummary>>("/api/outbox")
+                                .map(|items| items.iter().any(|it| it.state == "staging"))
+                                .unwrap_or(false);
+                            if !still_staging {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
                     let _ = std::fs::remove_file(tmp);
                 }
                 let _ = slint::invoke_from_event_loop(move || match res {
@@ -624,17 +643,30 @@ fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<Ca
                 "link" => "Link".into(),
                 _ => "Text message".into(),
             });
-        let (status_text, sending, progress) = match item.bytes_served {
-            Some(served) if item.size > 0 => {
-                let frac = (served as f32 / item.size as f32).clamp(0.0, 1.0);
-                (
-                    format!("Downloading to phone · {}%", (frac * 100.0).round() as u32),
-                    true,
-                    frac,
-                )
+        let (status_text, sending, progress) = if item.state == "staging" {
+            let frac = item
+                .bytes_staged
+                .filter(|_| item.size > 0)
+                .map(|staged| (staged as f32 / item.size as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.05);
+            (
+                format!("Preparing… {}%", (frac * 100.0).round() as u32),
+                true,
+                frac,
+            )
+        } else {
+            match item.bytes_served {
+                Some(served) if item.size > 0 => {
+                    let frac = (served as f32 / item.size as f32).clamp(0.0, 1.0);
+                    (
+                        format!("Downloading to phone · {}%", (frac * 100.0).round() as u32),
+                        true,
+                        frac,
+                    )
+                }
+                Some(_) => ("Delivering to phone…".into(), true, 0.5),
+                None => ("Queued · waiting for phone".into(), false, 0.08),
             }
-            Some(_) => ("Delivering to phone…".into(), true, 0.5),
-            None => ("Queued · waiting for phone".into(), false, 0.08),
         };
         outgoing.push(OutgoingItemView {
             id: item.id.clone().into(),

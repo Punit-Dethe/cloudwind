@@ -545,6 +545,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         .into_json()
         .unwrap();
     assert_eq!(send_all["ok"], true);
+    outbox.wait_staging_idle();
     // Phone B only sees its own fan-out item, NOT Phone A's private file.
     let list_a_before = outbox.list(&id_a, Duration::ZERO).unwrap();
     let list_a_val = serde_json::to_value(&list_a_before).unwrap();

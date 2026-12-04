@@ -844,9 +844,13 @@ fn handle_outbox(
         ("GET", path) if path.len() > 1 && !path[1..].contains('/') => {
             let range = req.header("Range").map(str::to_string);
             match outbox.download(device_id, &path[1..], range.as_deref()) {
-                Ok(Download::Body { mut body, size, offset, mime }) => {
+                Ok(Download::Body { mut body, size, offset, mime, sha256 }) => {
                     let content_range = format!("bytes {offset}-{}/{size}", size.saturating_sub(1));
+                    let etag = sha256.as_ref().map(|h| format!("\"{h}\""));
                     let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
+                    if let Some(ref tag) = etag {
+                        headers.push(("ETag", tag.as_str()));
+                    }
                     if range.is_some() {
                         headers.push(("Content-Range", content_range.as_str()));
                     }
