@@ -259,6 +259,11 @@ pub fn install(window: &MainWindow, backend: Arc<dyn Backend>, post: Poster) -> 
     state.on_card_clicked(|id, _index| with_lib(|l| l.card_clicked(&id)));
     state.on_card_selected(|id| with_lib(|l| l.card_selected(&id)));
     state.on_card_drag(|id| with_lib(|l| l.drag_out(&id)));
+    state.on_drop_on_tab(|id, tab| with_lib(|l| {
+        if let Some((action, arg)) = resolve_tab_drop(&tab) {
+            l.action(action, &id, arg);
+        }
+    }));
     state.on_action(|name, id, arg| with_lib(|l| l.action(&name, &id, &arg)));
     state.on_key(|k| with_lib(|l| l.key(&k)));
     state.on_add_category(|name| with_lib(|l| l.add_category(&name)));
@@ -1349,6 +1354,17 @@ fn rgb((r, g, b): (u8, u8, u8)) -> Color {
     Color::from_rgb_u8(r, g, b)
 }
 
+fn resolve_tab_drop(tab_id: &str) -> Option<(&'static str, &str)> {
+    if tab_id == "favorites" {
+        return Some(("favorite", ""));
+    }
+
+    tab_id
+        .strip_prefix("cat:")
+        .filter(|id| !id.is_empty())
+        .map(|id| ("move", id))
+}
+
 fn tab(id: &str, label: &str, count: u32, active: &str, is_category: bool) -> LibTab {
     LibTab {
         id: id.into(),
@@ -1526,6 +1542,15 @@ fn detail_from(s: &Summary, d: Option<&Detail>, st: &State) -> LibDetail {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn category_drop_targets() {
+        assert_eq!(super::resolve_tab_drop("cat:work"), Some(("move", "work")));
+        assert_eq!(super::resolve_tab_drop("favorites"), Some(("favorite", "")));
+        for tab in ["all", "history", "quick-send", "cat:", ""] {
+            assert_eq!(super::resolve_tab_drop(tab), None);
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -7,6 +7,7 @@ import {
 } from "../../../cloudwind-shelf-ui/ui/icons.slint";
 import { LibraryState, LibCard, LibTab, LibOption } from "../library/types.slint";
 import { LibraryCard } from "../library/card.slint";
+import { ButtonFocus } from "../settings/controls.slint";
 import { DetailPanel } from "../library/detail.slint";
 
 export { LibraryState }
@@ -19,10 +20,11 @@ component TypeChip inherits Rectangle {
     width: t.preferred-width + 22px;
     border-radius: 14px;
     background: active ? #2a2a2e : ta.has-hover ? Theme.chip-hover : transparent;
-    border-width: active ? 1px : 0px;
-    border-color: Theme.chip-active-border;
+    border-width: active || focus.has-focus ? 1px : 0px;
+    border-color: focus.has-focus ? Theme.accent : Theme.chip-active-border;
     accessible-role: button;
     accessible-label: label;
+    focus := ButtonFocus { activate => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     t := Text {
         text: root.label;
@@ -65,16 +67,22 @@ component LockIcon inherits Path {
 
 component TabPill inherits Rectangle {
     in property <LibTab> tab;
+    in property <bool> drop-hover;
     callback clicked();
     callback menu(x: length, y: length);
+    callback focused();
     height: 30px;
-    width: row.preferred-width;
+    width: min(row.preferred-width, 190px);
     border-radius: 15px;
-    background: ta.has-hover && !tab.active ? Theme.chip-hover : Theme.chip-bg;
-    border-width: tab.active ? 1px : 0px;
-    border-color: Theme.chip-active-border;
+    background: drop-hover ? Theme.accent-tint : ta.pressed || (ta.has-hover && !tab.active) ? Theme.chip-hover : Theme.chip-bg;
+    border-width: drop-hover || tab.active || focus.has-focus ? 1px : 0px;
+    border-color: drop-hover || focus.has-focus ? Theme.accent : Theme.chip-active-border;
     accessible-role: AccessibleRole.tab;
     accessible-label: tab.label;
+    focus := ButtonFocus {
+        activate => { root.clicked(); }
+        changed has-focus => { if self.has-focus { root.focused(); } }
+    }
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
@@ -96,6 +104,8 @@ component TabPill inherits Rectangle {
         }
         Text {
             text: tab.label;
+            overflow: elide;
+            horizontal-stretch: 1;
             color: tab.active ? Theme.chip-active-fg : Theme.chip-ink;
             font-size: 12.5px;
             font-weight: tab.active ? 600 : 400;
@@ -183,6 +193,8 @@ component MenuRow inherits Rectangle {
         }
         if root.detail != "" : Text {
             text: root.detail;
+            max-width: 80px;
+            overflow: elide;
             color: Theme.ink-3;
             font-size: 10.5px;
             vertical-alignment: center;
@@ -199,6 +211,22 @@ component MenuSeparator inherits Rectangle {
 
 export component LibraryPage inherits Rectangle {
     background: #000000;
+    in property <length> window-width;
+    in property <length> window-height;
+
+    private property <string> drag-id;
+    private property <string> external-drag-id;
+    private property <length> drag-x;
+    private property <length> drag-y;
+    private property <string> dropped-id;
+    private property <length> drop-x;
+    private property <length> drop-y;
+    private property <int> drop-serial;
+
+    function in-tab-strip(x: length, y: length) -> bool {
+        return x >= tab-viewport.absolute-position.x && x < tab-viewport.absolute-position.x + tab-viewport.width
+            && y >= tab-viewport.absolute-position.y && y < tab-viewport.absolute-position.y + tab-viewport.height;
+    }
 
     // Context menu: "" (closed), card, move, send, tab
     private property <string> menu-mode: "";
@@ -217,7 +245,22 @@ export component LibraryPage inherits Rectangle {
     private property <string> renaming-id;
 
     private property <length> tab-scroll-target: 0px;
-    private property <length> tab-scroll-x: root.tab-scroll-target;
+    private property <length> max-tab-scroll: max(0px, tab-row.preferred-width - tab-viewport.width);
+    private property <length> tab-scroll-x: min(root.tab-scroll-target, root.max-tab-scroll);
+    changed max-tab-scroll => { root.tab-scroll-target = min(root.tab-scroll-target, root.max-tab-scroll); }
+
+    Timer {
+        interval: 40ms;
+        running: root.drag-id != "" && root.in-tab-strip(root.drag-x, root.drag-y) && root.max-tab-scroll > 0px;
+        triggered => {
+            let x = root.drag-x - tab-viewport.absolute-position.x;
+            if x < 20px {
+                root.tab-scroll-target = max(0px, root.tab-scroll-target - 12px);
+            } else if x > tab-viewport.width - 20px {
+                root.tab-scroll-target = min(root.max-tab-scroll, root.tab-scroll-target + 12px);
+            }
+        }
+    }
     animate tab-scroll-x { duration: Theme.anim-scroll; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
 
     private property <int> scroll-serial: LibraryState.scroll-serial;
@@ -246,6 +289,7 @@ export component LibraryPage inherits Rectangle {
                 return accept;
             }
             if e.text == Key.Escape {
+                if root.drag-id != "" { root.drag-id = ""; return accept; }
                 if root.menu-mode != "" { root.close-menu(); return accept; }
                 LibraryState.key("escape");
                 fs.focus();
@@ -353,8 +397,25 @@ export component LibraryPage inherits Rectangle {
                         spacing: 6px;
                         alignment: start;
                         for tab in LibraryState.tabs : HorizontalLayout {
-                            if root.renaming-id != tab.id : TabPill {
+                            if root.renaming-id != tab.id : pill := TabPill {
                                 tab: tab;
+                                property <bool> accepts-drop: tab.is-category || tab.id == "favorites";
+                                function contains(x: length, y: length) -> bool {
+                                    return root.in-tab-strip(x, y)
+                                        && x >= self.absolute-position.x && x < self.absolute-position.x + self.width;
+                                }
+                                focused => {
+                                    let x = self.absolute-position.x - tab-viewport.absolute-position.x;
+                                    let delta = x < 0px ? x : max(0px, x + self.width - tab-viewport.width);
+                                    root.tab-scroll-target = clamp(root.tab-scroll-x + delta, 0px, root.max-tab-scroll);
+                                }
+                                drop-hover: self.accepts-drop && root.drag-id != "" && self.contains(root.drag-x, root.drag-y);
+                                property <int> release: root.drop-serial;
+                                changed release => {
+                                    if self.accepts-drop && self.contains(root.drop-x, root.drop-y) {
+                                        LibraryState.drop-on-tab(root.dropped-id, tab.id);
+                                    }
+                                }
                                 clicked => { LibraryState.select-tab(tab.id); fs.focus(); }
                                 menu(x, y) => {
                                     if tab.is-category {
@@ -439,7 +500,33 @@ export component LibraryPage inherits Rectangle {
                             double-clicked(id) => { LibraryState.action("copy", id, ""); }
                             copy(id) => { LibraryState.action("copy", id, ""); }
                             favorite(id, on) => { LibraryState.action(on ? "favorite" : "unfavorite", id, ""); }
-                            drag(id) => { LibraryState.card-drag(id); }
+                            drag(id, x, y) => {
+                                if root.external-drag-id == "" {
+                                    if x < 0px || y < 0px || x >= root.window-width || y >= root.window-height {
+                                        root.drag-id = "";
+                                        root.external-drag-id = id;
+                                        LibraryState.card-drag(id);
+                                    } else {
+                                        root.drag-id = id;
+                                        root.drag-x = x;
+                                        root.drag-y = y;
+                                    }
+                                }
+                            }
+                            drop(id, x, y) => {
+                                if root.drag-id == id && root.in-tab-strip(x, y) {
+                                    root.dropped-id = id;
+                                    root.drop-x = x;
+                                    root.drop-y = y;
+                                    root.drop-serial += 1;
+                                }
+                                root.drag-id = "";
+                                root.external-drag-id = "";
+                            }
+                            cancel-drag => {
+                                root.drag-id = "";
+                                root.external-drag-id = "";
+                            }
                             menu(id, x, y) => {
                                 root.menu-card = card;
                                 root.menu-item-id = id;
@@ -503,7 +590,7 @@ export component LibraryPage inherits Rectangle {
                 }
 
                 if LibraryState.detail-open : DetailPanel {
-                    width: clamp(root.width * 0.34, 300px, 380px);
+                    width: clamp(root.width * 0.42, 310px, 380px);
                     d: LibraryState.detail;
                     menu-open: root.menu-mode == "move" && root.menu-from-panel;
                     close => { LibraryState.close-detail(); fs.focus(); }
@@ -536,7 +623,7 @@ export component LibraryPage inherits Rectangle {
     if root.menu-mode != "" : menu-box := Rectangle {
         property <bool> upward: root.menu-mode == "send-up";
         width: root.menu-mode == "confirm-delete-tab" ? 268px : 220px;
-        height: menu-col.preferred-height;
+        height: min(menu-col.preferred-height, root.height - 16px);
         x: clamp(root.menu-x, 8px, root.width - self.width - 8px);
         y: self.upward
             ? clamp(root.menu-y - self.height, 8px, root.height - self.height - 8px)
@@ -548,129 +635,136 @@ export component LibraryPage inherits Rectangle {
         drop-shadow-blur: 24px;
         drop-shadow-color: #00000099;
         TouchArea { }
-        menu-col := VerticalLayout {
-            padding: 5px;
-            if root.menu-mode == "card" : VerticalLayout {
-                MenuRow {
-                    text: "Copy";
-                    detail: "Enter";
-                    clicked => { root.act("copy", ""); }
-                    CopyIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+        Flickable {
+            width: 100%;
+            height: 100%;
+            content-width: self.width;
+            content-height: menu-col.preferred-height;
+            menu-col := VerticalLayout {
+                width: parent.width;
+                padding: 5px;
+                if root.menu-mode == "card" : VerticalLayout {
+                    MenuRow {
+                        text: "Copy";
+                        detail: "Enter";
+                        clicked => { root.act("copy", ""); }
+                        CopyIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                    }
+                    if root.menu-card.kind != "text" && root.menu-card.kind != "code" && root.menu-card.kind != "color" : MenuRow {
+                        text: "Open";
+                        clicked => { root.act("open", ""); }
+                        OpenIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                    }
+                    if root.menu-card.kind == "file" || root.menu-card.kind == "image" || root.menu-card.kind == "video" : MenuRow {
+                        text: "Show in folder";
+                        clicked => { root.act("reveal", ""); }
+                        FolderIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                    }
+                    MenuRow {
+                        text: "Send to device";
+                        submenu: true;
+                        clicked => { root.menu-mode = "send"; LibraryState.load-devices(); }
+                        SendIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.accent; }
+                    }
+                    if root.menu-card.can-save : MenuRow {
+                        text: "Keep (stop expiry)";
+                        clicked => { root.act("save", ""); }
+                        SaveIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                    }
+                    MenuRow {
+                        text: root.menu-card.favorite ? "Unstar" : "Star";
+                        clicked => { root.act(root.menu-card.favorite ? "unfavorite" : "favorite", ""); }
+                        StarIcon { y: 7.5px; width: 13px; height: 13px; filled: root.menu-card.favorite; icon-color: Theme.star-gold; }
+                    }
+                    MenuRow {
+                        text: "Move to category";
+                        submenu: true;
+                        clicked => { root.menu-mode = "move"; }
+                        FolderIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                    }
+                    MenuSeparator { }
+                    MenuRow {
+                        text: "Delete";
+                        detail: "Del";
+                        danger: true;
+                        clicked => { root.act("delete", ""); }
+                        TrashIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.red; }
+                    }
                 }
-                if root.menu-card.kind != "text" && root.menu-card.kind != "code" && root.menu-card.kind != "color" : MenuRow {
-                    text: "Open";
-                    clicked => { root.act("open", ""); }
-                    OpenIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                if root.menu-mode == "move" : VerticalLayout {
+                    if !root.menu-from-panel : MenuRow {
+                        text: "Move to category";
+                        clicked => { root.menu-mode = "card"; }
+                        ChevronLeftIcon { y: 9px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
+                    }
+                    if !root.menu-from-panel : MenuSeparator { }
+                    for cat in LibraryState.categories : MenuRow {
+                        text: cat.label;
+                        detail: cat.detail;
+                        checked: cat.checked;
+                        clicked => { root.act("move", cat.id); }
+                    }
                 }
-                if root.menu-card.kind == "file" || root.menu-card.kind == "image" || root.menu-card.kind == "video" : MenuRow {
-                    text: "Show in folder";
-                    clicked => { root.act("reveal", ""); }
-                    FolderIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                if root.menu-mode == "send" || root.menu-mode == "send-up" : VerticalLayout {
+                    if root.menu-mode == "send" : MenuRow {
+                        text: "Send to device";
+                        clicked => { root.menu-mode = "card"; }
+                        ChevronLeftIcon { y: 9px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
+                    }
+                    if root.menu-mode == "send" : MenuSeparator { }
+                    if LibraryState.devices.length == 0 : MenuRow {
+                        text: "No devices found";
+                        enabled: false;
+                    }
+                    for dev in LibraryState.devices : MenuRow {
+                        text: dev.label;
+                        detail: dev.detail;
+                        enabled: dev.enabled;
+                        clicked => { root.act("send", dev.id); }
+                        SendIcon { y: 7.5px; width: 13px; height: 13px; icon-color: dev.enabled ? Theme.accent : Theme.ink-3; }
+                    }
                 }
-                MenuRow {
-                    text: "Send to device";
-                    submenu: true;
-                    clicked => { root.menu-mode = "send"; LibraryState.load-devices(); }
-                    SendIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.accent; }
+                if root.menu-mode == "tab" : VerticalLayout {
+                    MenuRow {
+                        text: "Rename";
+                        clicked => { root.renaming-id = root.menu-tab-id; root.menu-mode = ""; }
+                    }
+                    MenuRow {
+                        text: "Private (don't sync to phone)";
+                        checked: root.menu-tab-private;
+                        clicked => { LibraryState.set-category-private(root.menu-tab-id, !root.menu-tab-private); root.close-menu(); }
+                        LockIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                    }
+                    MenuSeparator { }
+                    MenuRow {
+                        text: "Delete category";
+                        danger: true;
+                        clicked => { root.menu-mode = "confirm-delete-tab"; }
+                        TrashIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.red; }
+                    }
                 }
-                if root.menu-card.can-save : MenuRow {
-                    text: "Keep (stop expiry)";
-                    clicked => { root.act("save", ""); }
-                    SaveIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                }
-                MenuRow {
-                    text: root.menu-card.favorite ? "Unstar" : "Star";
-                    clicked => { root.act(root.menu-card.favorite ? "unfavorite" : "favorite", ""); }
-                    StarIcon { y: 7.5px; width: 13px; height: 13px; filled: root.menu-card.favorite; icon-color: Theme.star-gold; }
-                }
-                MenuRow {
-                    text: "Move to category";
-                    submenu: true;
-                    clicked => { root.menu-mode = "move"; }
-                    FolderIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                }
-                MenuSeparator { }
-                MenuRow {
-                    text: "Delete";
-                    detail: "Del";
-                    danger: true;
-                    clicked => { root.act("delete", ""); }
-                    TrashIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.red; }
-                }
-            }
-            if root.menu-mode == "move" : VerticalLayout {
-                if !root.menu-from-panel : MenuRow {
-                    text: "Move to category";
-                    clicked => { root.menu-mode = "card"; }
-                    ChevronLeftIcon { y: 9px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
-                }
-                if !root.menu-from-panel : MenuSeparator { }
-                for cat in LibraryState.categories : MenuRow {
-                    text: cat.label;
-                    detail: cat.detail;
-                    checked: cat.checked;
-                    clicked => { root.act("move", cat.id); }
-                }
-            }
-            if root.menu-mode == "send" || root.menu-mode == "send-up" : VerticalLayout {
-                if root.menu-mode == "send" : MenuRow {
-                    text: "Send to device";
-                    clicked => { root.menu-mode = "card"; }
-                    ChevronLeftIcon { y: 9px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
-                }
-                if root.menu-mode == "send" : MenuSeparator { }
-                if LibraryState.devices.length == 0 : MenuRow {
-                    text: "No devices found";
-                    enabled: false;
-                }
-                for dev in LibraryState.devices : MenuRow {
-                    text: dev.label;
-                    detail: dev.detail;
-                    enabled: dev.enabled;
-                    clicked => { root.act("send", dev.id); }
-                    SendIcon { y: 7.5px; width: 13px; height: 13px; icon-color: dev.enabled ? Theme.accent : Theme.ink-3; }
-                }
-            }
-            if root.menu-mode == "tab" : VerticalLayout {
-                MenuRow {
-                    text: "Rename";
-                    clicked => { root.renaming-id = root.menu-tab-id; root.menu-mode = ""; }
-                }
-                MenuRow {
-                    text: "Private (don't sync to phone)";
-                    checked: root.menu-tab-private;
-                    clicked => { LibraryState.set-category-private(root.menu-tab-id, !root.menu-tab-private); root.close-menu(); }
-                    LockIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                }
-                MenuSeparator { }
-                MenuRow {
-                    text: "Delete category";
-                    danger: true;
-                    clicked => { root.menu-mode = "confirm-delete-tab"; }
-                    TrashIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.red; }
-                }
-            }
-            if root.menu-mode == "confirm-delete-tab" : VerticalLayout {
-                Text {
-                    height: 30px;
-                    text: "Delete this category?";
-                    color: Theme.ink;
-                    vertical-alignment: center;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    height: 27px;
-                    text: "Its items will stay in the Library, uncategorized.";
-                    font-size: 11.5px;
-                    color: Theme.ink-2;
-                    horizontal-alignment: center;
-                }
-                MenuSeparator { }
-                MenuRow { text: "Cancel"; clicked => { root.close-menu(); } }
-                MenuRow {
-                    text: "Delete category";
-                    danger: true;
-                    clicked => { LibraryState.delete-category(root.menu-tab-id); root.close-menu(); }
+                if root.menu-mode == "confirm-delete-tab" : VerticalLayout {
+                    Text {
+                        height: 30px;
+                        text: "Delete this category?";
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        height: 27px;
+                        text: "Its items will stay in the Library, uncategorized.";
+                        font-size: 11.5px;
+                        color: Theme.ink-2;
+                        horizontal-alignment: center;
+                    }
+                    MenuSeparator { }
+                    MenuRow { text: "Cancel"; clicked => { root.close-menu(); } }
+                    MenuRow {
+                        text: "Delete category";
+                        danger: true;
+                        clicked => { LibraryState.delete-category(root.menu-tab-id); root.close-menu(); }
+                    }
                 }
             }
         }

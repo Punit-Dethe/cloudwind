@@ -114,6 +114,7 @@ component DeviceChip inherits Rectangle {
     callback clicked();
 
     height: 44px;
+    max-width: 200px;
     border-radius: 12px;
     background: root.selected ? Theme.accent-tint : ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
     border-width: 1px;
@@ -141,6 +142,7 @@ component DeviceChip inherits Rectangle {
             spacing: 1px;
             Text {
                 text: root.target.name;
+                overflow: elide;
                 color: root.selected ? #ffffff : Theme.ink;
                 font-family: Theme.font-sans;
                 font-size: 12.5px;
@@ -148,6 +150,7 @@ component DeviceChip inherits Rectangle {
             }
             Text {
                 text: root.target.subtitle;
+                overflow: elide;
                 color: root.selected ? #b9dcff : Theme.ink-2;
                 font-family: Theme.font-sans;
                 font-size: 10.5px;
@@ -162,6 +165,7 @@ component DeviceChip inherits Rectangle {
 }
 
 export component SendPage inherits Rectangle {
+    clip: true;
     background: transparent;
 
     Flickable {
@@ -189,6 +193,7 @@ export component SendPage inherits Rectangle {
                         font-weight: 600;
                     }
                     Text {
+                        wrap: word-wrap;
                         text: "Fast two-way transfer between this PC, your phone, and nearby LocalSend devices";
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
@@ -239,6 +244,7 @@ export component SendPage inherits Rectangle {
                                     y: (parent.height - self.height) / 2;
                                 }
                                 Text {
+                                    overflow: elide;
                                     text: prompt.alias;
                                     color: Theme.ink;
                                     font-family: Theme.font-sans;
@@ -248,6 +254,7 @@ export component SendPage inherits Rectangle {
                                 }
                             }
                             Text {
+                                wrap: word-wrap;
                                 text: prompt.summary;
                                 color: Theme.ink-2;
                                 font-family: Theme.font-sans;
@@ -309,13 +316,18 @@ export component SendPage inherits Rectangle {
                 spacing: 10px;
                 SectionHeader { title: "SEND TO"; }
 
-                if SendState.targets.length > 0: HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
-                    for target in SendState.targets: DeviceChip {
-                        target: target;
-                        selected: target.id == SendState.selected-target-id;
-                        clicked => { SendState.select-target(target.id); }
+                if SendState.targets.length > 0: Flickable {
+                    height: target-row.preferred-height;
+                    content-width: max(self.width, target-row.preferred-width);
+                    content-height: self.height;
+                    target-row := HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        for target in SendState.targets: DeviceChip {
+                            target: target;
+                            selected: target.id == SendState.selected-target-id;
+                            clicked => { SendState.select-target(target.id); }
+                        }
                     }
                 }
 
@@ -326,6 +338,7 @@ export component SendPage inherits Rectangle {
                         VerticalLayout {
                             spacing: 3px;
                             Text {
+                                wrap: word-wrap;
                                 text: SendState.phone-paired
                                     ? "Waiting for your phone to check in on Wi-Fi"
                                     : "No send target connected yet";
@@ -335,6 +348,7 @@ export component SendPage inherits Rectangle {
                                 font-weight: 500;
                             }
                             Text {
+                                wrap: word-wrap;
                                 text: SendState.phone-paired
                                     ? "Open Cloudwind on your phone once on home Wi-Fi, or turn on LocalSend in Devices."
                                     : "Pair your Android phone or enable LocalSend in Devices to start sending.";
@@ -404,6 +418,7 @@ export component SendPage inherits Rectangle {
                                 horizontal-alignment: center;
                             }
                             Text {
+                                overflow: elide;
                                 text: SendState.has-selected-target
                                     ? ("Target: " + SendState.selected-target-name + " · " + SendState.selected-target-hint)
                                     : "Select a device above, then drop files, text, or links anywhere in this window";
@@ -633,6 +648,7 @@ export component SendPage inherits Rectangle {
                             horizontal-alignment: center;
                         }
                         Text {
+                            wrap: word-wrap;
                             text: "Files shared from your phone (Quick Send or Save to PC) and LocalSend land here.";
                             color: Theme.ink-3;
                             font-family: Theme.font-sans;
@@ -676,6 +692,7 @@ export component SendPage inherits Rectangle {
                                         }
                                     }
                                     Text {
+                                        overflow: elide;
                                         text: item.size-text + " · " + item.source-label + " · " + item.age-text;
                                         color: Theme.ink-2;
                                         font-family: Theme.font-sans;

@@ -31,7 +31,9 @@ export component LibraryCard inherits Rectangle {
     callback copy(id: string);
     callback favorite(id: string, on: bool);
     callback menu(id: string, x: length, y: length);
-    callback drag(id: string);
+    callback drag(id: string, x: length, y: length);
+    callback drop(id: string, x: length, y: length);
+    callback cancel-drag();
 
     private property <bool> media: data.kind == "image" || data.kind == "video" || (data.kind == "link" && data.has-thumb);
     private property <bool> color-card: data.kind == "color";
@@ -83,7 +85,7 @@ export component LibraryCard inherits Rectangle {
         color: Theme.ink;
         font-family: Theme.font-sans;
         font-size: 13px;
-        wrap: word-wrap;
+        wrap: char-wrap;
         overflow: elide;
         vertical-alignment: top;
     }
@@ -117,7 +119,7 @@ export component LibraryCard inherits Rectangle {
             font-family: Theme.font-sans;
             font-size: 13px;
             font-weight: 600;
-            wrap: word-wrap;
+            wrap: char-wrap;
             overflow: elide;
             height: min(self.preferred-height, 36px);
         }
@@ -199,7 +201,7 @@ export component LibraryCard inherits Rectangle {
             color: Theme.ink;
             font-size: 13px;
             font-weight: 500;
-            wrap: word-wrap;
+            wrap: char-wrap;
             overflow: elide;
             vertical-stretch: 1;
             vertical-alignment: top;
@@ -327,21 +329,22 @@ export component LibraryCard inherits Rectangle {
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        double-clicked => { root.double-clicked(data.id); }
+        double-clicked => { if !root.drag-fired { root.double-clicked(data.id); } }
         pointer-event(ev) => {
-            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && data.id != "" {
                 root.pointer-down = true;
                 root.drag-fired = false;
                 root.down-x = self.mouse-x;
                 root.down-y = self.mouse-y;
-            } else if ev.kind == PointerEventKind.move && root.pointer-down && !root.drag-fired {
-                if abs(self.mouse-x - root.down-x) > 6px || abs(self.mouse-y - root.down-y) > 6px {
+            } else if ev.kind == PointerEventKind.move && root.pointer-down {
+                if root.drag-fired || abs(self.mouse-x - root.down-x) > 6px || abs(self.mouse-y - root.down-y) > 6px {
                     root.drag-fired = true;
-                    root.pointer-down = false;
-                    root.drag(data.id);
+                    root.drag(data.id, root.absolute-position.x + self.mouse-x, root.absolute-position.y + self.mouse-y);
                 }
             } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
-                if root.pointer-down && !root.drag-fired {
+                if root.drag-fired {
+                    root.drop(data.id, root.absolute-position.x + self.mouse-x, root.absolute-position.y + self.mouse-y);
+                } else if root.pointer-down {
                     root.clicked(data.id, data.index);
                 }
                 root.pointer-down = false;
@@ -350,6 +353,7 @@ export component LibraryCard inherits Rectangle {
                 root.select(data.id);
                 root.menu(data.id, root.absolute-position.x + self.mouse-x, root.absolute-position.y + self.mouse-y);
             } else if ev.kind == PointerEventKind.cancel {
+                if root.drag-fired { root.cancel-drag(); }
                 root.pointer-down = false;
                 root.drag-fired = false;
             }
