@@ -1,0 +1,306 @@
+// Shared dark-surface UI controls matching Cloudwind Shelf's pure-black aesthetic.
+import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
+
+export component SectionHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> badge: "";
+    in property <color> badge-fg: Theme.ink-2;
+    in property <color> badge-bg: #1a1a1a;
+    spacing: 8px;
+    alignment: start;
+
+    Text {
+        text: root.title;
+        color: Theme.ink-3;
+        font-family: Theme.font-sans;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.8px;
+        vertical-alignment: center;
+    }
+
+    if root.badge != "": Rectangle {
+        height: 18px;
+        border-radius: 9px;
+        background: root.badge-bg;
+        border-width: 1px;
+        border-color: #ffffff14;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Text {
+                text: root.badge;
+                color: root.badge-fg;
+                font-family: Theme.font-sans;
+                font-size: 10px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component SurfaceCard inherits Rectangle {
+    background: Theme.card-bg;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+}
+
+export component Hairline inherits Rectangle {
+    height: 1px;
+    background: #ffffff0e;
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    background: !root.enabled ? #1c1c1e : root.checked ? Theme.green : #2c2c2e;
+    opacity: root.enabled ? 1.0 : 0.45;
+    animate background { duration: 140ms; }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 2px : 2px;
+        y: 2px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: #ffffff;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component PillButton inherits Rectangle {
+    in property <string> label;
+    // "default" | "primary" | "success" | "danger" | "ghost"
+    in property <string> variant: "default";
+    in property <bool> enabled: true;
+    in property <length> btn-height: 30px;
+    in property <length> hpad: 12px;
+    callback clicked();
+
+    height: root.btn-height;
+    horizontal-stretch: 0;
+    border-radius: root.btn-height / 2;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.variant == "primary"
+        ? (ta.pressed ? #0070e0 : ta.has-hover ? #2592ff : Theme.accent)
+        : root.variant == "success"
+        ? (ta.pressed ? #30d15848 : ta.has-hover ? #30d15838 : Theme.green-tint)
+        : root.variant == "danger"
+        ? (ta.pressed ? #ff453a48 : ta.has-hover ? #ff453a38 : Theme.red-tint)
+        : root.variant == "ghost"
+        ? (ta.has-hover ? #ffffff14 : transparent)
+        : (ta.pressed ? #2c2c2e : ta.has-hover ? Theme.chip-hover : Theme.chip-bg);
+    border-width: root.variant == "primary" || root.variant == "ghost" ? 0px : 1px;
+    border-color: root.variant == "success" ? #30d15844
+        : root.variant == "danger" ? #ff453a44
+        : #ffffff18;
+
+    HorizontalLayout {
+        padding-left: root.hpad;
+        padding-right: root.hpad;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.variant == "primary" ? #ffffff
+                : root.variant == "success" ? Theme.green
+                : root.variant == "danger" ? Theme.red
+                : Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component StatusPill inherits Rectangle {
+    in property <string> text;
+    // "neutral" | "green" | "blue" | "orange" | "red"
+    in property <string> tone: "neutral";
+    in property <bool> show-dot: false;
+
+    horizontal-stretch: 0;
+    height: 22px;
+    border-radius: 11px;
+    background: root.tone == "green" ? Theme.green-tint
+        : root.tone == "blue" ? Theme.accent-tint
+        : root.tone == "orange" ? Theme.orange-tint
+        : root.tone == "red" ? Theme.red-tint
+        : Theme.chip-bg;
+    border-width: 1px;
+    border-color: root.tone == "green" ? #30d15840
+        : root.tone == "blue" ? #0a84ff40
+        : root.tone == "orange" ? #ff9f0a40
+        : root.tone == "red" ? #ff453a40
+        : #ffffff14;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.show-dot: Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.tone == "green" ? Theme.green
+                : root.tone == "blue" ? Theme.accent
+                : root.tone == "orange" ? Theme.orange
+                : root.tone == "red" ? Theme.red
+                : Theme.ink-3;
+        }
+
+        Text {
+            text: root.text;
+            color: root.tone == "green" ? Theme.green
+                : root.tone == "blue" ? Theme.accent
+                : root.tone == "orange" ? Theme.orange
+                : root.tone == "red" ? Theme.red
+                : Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: 11px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component DarkInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> mono: false;
+    in property <bool> password: false;
+    in property <bool> enabled: true;
+    callback accepted(string);
+    callback edited(string);
+
+    height: 32px;
+    border-radius: 9px;
+    background: Theme.card-surface-subtle;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent : #ffffff1a;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Rectangle {
+            clip: true;
+            if root.text == "" && root.placeholder != "": Text {
+                text: root.placeholder;
+                color: Theme.ink-3;
+                font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+            }
+            ti := TextInput {
+                text <=> root.text;
+                enabled: root.enabled;
+                color: Theme.ink;
+                selection-background-color: Theme.accent-tint;
+                selection-foreground-color: #ffffff;
+                font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+                font-size: 12.5px;
+                single-line: true;
+                input-type: root.password ? InputType.password : InputType.text;
+                vertical-alignment: center;
+                width: parent.width;
+                height: parent.height;
+                accepted => { root.accepted(self.text); }
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+}
+
+export component SegChoice inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 7px;
+    background: root.active ? Theme.chip-active-bg : ta.has-hover ? #ffffff0d : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.chip-active-border;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.chip-active-fg : Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component FeedbackBar inherits Rectangle {
+    in property <string> message;
+    in property <bool> is-error: false;
+
+    height: 34px;
+    border-radius: 10px;
+    background: root.is-error ? Theme.red-tint : #1c1c1ef5;
+    border-width: 1px;
+    border-color: root.is-error ? #ff453a48 : #ffffff1f;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3.5px;
+            background: root.is-error ? Theme.red : Theme.green;
+        }
+
+        Text {
+            text: root.message;
+            color: root.is-error ? Theme.red : Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

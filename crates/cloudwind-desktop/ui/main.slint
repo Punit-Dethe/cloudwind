@@ -1,9 +1,22 @@
 // Cloudwind desktop app shell. Pages live in ui/pages/*.slint; each page is owned by one work package.
 import { Theme } from "../../cloudwind-shelf-ui/ui/theme.slint";
 import { LibraryPage } from "pages/library.slint";
-import { SendPage } from "pages/send.slint";
-import { DevicesPage } from "pages/devices.slint";
-import { SettingsPage } from "pages/settings.slint";
+import { SendPage, SendState, SendTarget, OutgoingItemView, ReceivedItemView, IncomingPromptView } from "pages/send.slint";
+import { DevicesPage, DevicesState, NearbyPeerView, TrustedPeerView } from "pages/devices.slint";
+import { SettingsPage, SettingsState, ThroughputBarView } from "pages/settings.slint";
+
+export {
+    SendState,
+    SendTarget,
+    OutgoingItemView,
+    ReceivedItemView,
+    IncomingPromptView,
+    DevicesState,
+    NearbyPeerView,
+    TrustedPeerView,
+    SettingsState,
+    ThroughputBarView,
+}
 
 component NavItem inherits Rectangle {
     in property <string> label;
@@ -28,10 +41,11 @@ export component MainWindow inherits Window {
     preferred-height: 720px;
     min-width: 720px;
     min-height: 480px;
-    background: #000000;
+    background: SettingsState.theme == "dark" ? #0c0c0e : #000000;
 
     // "library" | "send" | "devices" | "settings"
     in-out property <string> page: "library";
+    callback page-changed(string);
 
     HorizontalLayout {
         sidebar := VerticalLayout {
@@ -39,12 +53,17 @@ export component MainWindow inherits Window {
             padding: 12px;
             spacing: 4px;
             alignment: start;
-            NavItem { label: "Library"; active: root.page == "library"; clicked => { root.page = "library"; } }
-            NavItem { label: "Send"; active: root.page == "send"; clicked => { root.page = "send"; } }
-            NavItem { label: "Devices"; active: root.page == "devices"; clicked => { root.page = "devices"; } }
-            NavItem { label: "Settings"; active: root.page == "settings"; clicked => { root.page = "settings"; } }
+            NavItem { label: "Library"; active: root.page == "library"; clicked => { root.page = "library"; root.page-changed("library"); } }
+            NavItem { label: "Send"; active: root.page == "send"; clicked => { root.page = "send"; root.page-changed("send"); } }
+            NavItem { label: "Devices"; active: root.page == "devices"; clicked => { root.page = "devices"; root.page-changed("devices"); } }
+            NavItem { label: "Settings"; active: root.page == "settings"; clicked => { root.page = "settings"; root.page-changed("settings"); } }
         }
         Rectangle {
+            width: 1px;
+            background: #ffffff10;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
             if root.page == "library": LibraryPage { }
             if root.page == "send": SendPage { }
             if root.page == "devices": DevicesPage { }

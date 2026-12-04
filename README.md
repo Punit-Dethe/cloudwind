@@ -90,7 +90,7 @@ Tip: in the Cloudflare dashboard, set up a usage notification for R2 so nothing 
 
 ### 2. Set up the PC
 
-Download `cloudwind-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) and extract `cloudwind.exe` and `cloudwind-app.exe` (or [build from source](#build-from-source)), then in PowerShell:
+Download `cloudwind-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) and extract `cloudwind.exe`, `cloudwind-app.exe`, and `cloudwind-desktop.exe` (or [build from source](#build-from-source)), then in PowerShell:
 
 ```powershell
 $env:CLOUDWIND_AGENT_TOKEN = "<PC token>"
@@ -101,7 +101,7 @@ $env:CLOUDWIND_PHONE_TOKEN = "<phone token>"
 
 - **`init`** creates your settings and your **library key**. Write the key down somewhere safe: it's what decrypts
   photos that are still in the cloud. `--library` is the folder your photos will land in; pick any folder you like.
-- **`install --autostart`** installs Cloudwind into your Windows Start Menu and starts it quietly in the system tray at login. Click the tray icon to open the local dashboard (`http://127.0.0.1:47616`) and click **Pair Phone** for the QR code (or run `.\cloudwind.exe pair --svg pair.svg` / `.\cloudwind.exe run` from the terminal).
+- **`install --autostart`** installs Cloudwind into your Windows Start Menu and starts it quietly in the system tray at login. Click the tray icon (or choose **Open Cloudwind** / **Send…**) to open the native desktop app (`cloudwind-desktop.exe`, falling back to the local browser dashboard at `http://127.0.0.1:47616` if the desktop executable is absent) and open **Devices → Pair phone / QR** for the QR code (or run `.\cloudwind.exe pair --svg pair.svg` / `.\cloudwind.exe run` from the terminal).
 - **Windows Firewall** will ask about `cloudwind` the first time. Allow it, or the phone can't reach the PC directly.
   If your home Wi-Fi is set to "Public" in Windows, allow it on Public networks, or switch the network to "Private".
 
@@ -320,7 +320,8 @@ Cloudwind is an early, working build.
 **PC agent (Rust):**
 
 ```sh
-cargo build --release -p cloudwind-agent     # → target/release/cloudwind(.exe)
+cargo build --release -p cloudwind-agent     # → target/release/cloudwind(.exe) & cloudwind-app.exe
+cargo build --release -p cloudwind-desktop   # → target/release/cloudwind-desktop(.exe)
 ```
 
 **Android app** (needs JDK 17 and the Android SDK, with `ANDROID_HOME` set):
@@ -349,6 +350,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | `crates/cloudwind-shelf-core` | Shelf item model, SQLite store, retention, clipboard capture rules, thumbnails, link previews (no OS code). |
 | `crates/cloudwind-platform` | Shelf OS bindings: window styling, drag and drop, hot zone, hotkeys, clipboard, shell thumbnails. |
 | `crates/cloudwind-shelf-ui` | The Shelf window (Slint). |
+| `crates/cloudwind-desktop` | On-demand native desktop app (Slint): Library, Send, Devices, and Settings. |
 | `crates/cloudwind-localsend` | LocalSend-compatible receiver and sender for the Shelf. |
 | `worker/` | The Cloudflare Worker: R2 inbox and D1 status database. |
 | `android/core` | Plain Kotlin: crypto, file format, cloud and LAN clients. Builds with just a JDK. |

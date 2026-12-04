@@ -41,16 +41,21 @@ pub fn install(enable_autostart: bool) -> Result<()> {
 
     let src_app = src_dir.join("cloudwind-app.exe");
     let src_cli = src_dir.join("cloudwind.exe");
+    let src_desktop = src_dir.join("cloudwind-desktop.exe");
     if !src_app.exists() {
         anyhow::bail!("{} not found; build with `cargo build --release -p cloudwind-agent` first", src_app.display());
     }
 
     let dst_app = dir.join("cloudwind-app.exe");
     let dst_cli = dir.join("cloudwind.exe");
+    let dst_desktop = dir.join("cloudwind-desktop.exe");
 
     copy_replacing(&src_app, &dst_app)?;
     if src_cli.exists() {
         copy_replacing(&src_cli, &dst_cli)?;
+    }
+    if src_desktop.exists() {
+        copy_replacing(&src_desktop, &dst_desktop)?;
     }
 
     // Create Start Menu shortcut pointing to `cloudwind-app.exe --open`
@@ -84,7 +89,8 @@ pub fn install(enable_autostart: bool) -> Result<()> {
             format!("\"{}\" --uninstall", dst_app.display())
         };
         let size_kb = ((fs::metadata(&dst_app).map(|m| m.len()).unwrap_or(0)
-            + fs::metadata(&dst_cli).map(|m| m.len()).unwrap_or(0))
+            + fs::metadata(&dst_cli).map(|m| m.len()).unwrap_or(0)
+            + fs::metadata(&dst_desktop).map(|m| m.len()).unwrap_or(0))
             / 1024) as u32;
 
         set_reg_sz(hkey, "DisplayName", "Cloudwind");
@@ -128,6 +134,7 @@ pub fn uninstall() -> Result<()> {
         if dir.exists() {
             let _ = fs::remove_file(dir.join("cloudwind-app.exe"));
             let _ = fs::remove_file(dir.join("cloudwind.exe"));
+            let _ = fs::remove_file(dir.join("cloudwind-desktop.exe"));
             let _ = fs::remove_dir(&dir);
         }
     }

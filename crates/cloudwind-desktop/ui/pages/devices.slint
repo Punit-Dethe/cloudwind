@@ -1,6 +1,659 @@
-// Devices page: paired phone, LocalSend devices, pairing (WP-D2).
+// Devices page: This PC identity, paired Cloudwind phone, pairing QR, LocalSend peers & trust (WP-D2).
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
+import {
+    SectionHeader,
+    SurfaceCard,
+    Hairline,
+    ToggleSwitch,
+    PillButton,
+    StatusPill,
+    DarkInput,
+    FeedbackBar,
+} from "../settings/controls.slint";
+
+export struct NearbyPeerView {
+    id: string,
+    alias: string,
+    detail: string,
+    online: bool,
+    trusted: bool,
+}
+
+export struct TrustedPeerView {
+    id: string,
+    alias: string,
+    short-id: string,
+}
+
+export global DevicesState {
+    // This PC
+    in-out property <string> pc-name: "";
+    in-out property <string> pc-default-name: "";
+    in-out property <string> pc-lan-info: "";
+    in-out property <string> pc-fingerprint-short: "";
+
+    // Paired Cloudwind phone
+    in-out property <string> phone-name: "Your phone";
+    in-out property <bool> phone-paired: false;
+    in-out property <bool> phone-known: false;
+    in-out property <bool> phone-online: false;
+    in-out property <string> phone-last-seen: "Never connected";
+    in-out property <string> phone-channel-note: "";
+    in-out property <bool> unpair-supported: false;
+
+    // Pairing QR flow
+    in-out property <bool> pair-panel-open: false;
+    in-out property <bool> pair-available: false;
+    in-out property <string> pair-code: "";
+    in-out property <image> pair-qr;
+    in-out property <string> pair-error: "";
+
+    // LocalSend
+    in-out property <bool> shelf-available: true;
+    in-out property <bool> localsend-enabled: false;
+    in-out property <bool> localsend-pin-set: false;
+    in-out property <string> localsend-pin-input: "";
+    in-out property <[NearbyPeerView]> nearby-peers: [];
+    in-out property <[TrustedPeerView]> trusted-devices: [];
+
+    in-out property <string> feedback: "";
+    in-out property <bool> feedback-error: false;
+
+    callback refresh();
+    callback save-pc-name(string);
+    callback toggle-pair-panel();
+    callback copy-pair-code();
+    callback set-localsend-enabled(bool);
+    callback save-localsend-pin(string);
+    callback clear-localsend-pin();
+    callback scan-nearby();
+    callback remove-trusted(string);
+}
 
 export component DevicesPage inherits Rectangle {
-    Text { text: "Devices"; color: Theme.ink; font-size: 20px; }
+    background: transparent;
+
+    Flickable {
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        content-height: content.preferred-height;
+
+        content := VerticalLayout {
+            width: parent.width;
+            padding: 28px;
+            spacing: 22px;
+            alignment: start;
+
+            // Page header
+            HorizontalLayout {
+                alignment: space-between;
+                VerticalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: "Devices";
+                        color: Theme.ink;
+                        font-family: Theme.font-sans;
+                        font-size: 24px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Manage this PC's name, your paired Cloudwind phone, and LocalSend peers";
+                        color: Theme.ink-2;
+                        font-family: Theme.font-sans;
+                        font-size: 12.5px;
+                    }
+                }
+                PillButton {
+                    label: "Refresh";
+                    clicked => { DevicesState.refresh(); }
+                }
+            }
+
+            if DevicesState.feedback != "": FeedbackBar {
+                message: DevicesState.feedback;
+                is-error: DevicesState.feedback-error;
+            }
+
+            // 1. This PC
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader { title: "THIS PC"; }
+
+                SurfaceCard {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Device name";
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 13.5px;
+                                    font-weight: 500;
+                                }
+                                Text {
+                                    text: "Used as your LocalSend alias on Wi-Fi and shown to your paired phone.";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 220px;
+                                    text <=> DevicesState.pc-name;
+                                    placeholder: DevicesState.pc-default-name;
+                                    accepted(name) => { DevicesState.save-pc-name(name); }
+                                }
+                                PillButton {
+                                    label: "Save";
+                                    variant: "primary";
+                                    btn-height: 32px;
+                                    clicked => { DevicesState.save-pc-name(DevicesState.pc-name); }
+                                }
+                            }
+                        }
+
+                        Hairline { }
+
+                        HorizontalLayout {
+                            spacing: 24px;
+                            alignment: start;
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: "Home network";
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11px;
+                                }
+                                Text {
+                                    text: DevicesState.pc-lan-info != "" ? DevicesState.pc-lan-info : "—";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-mono;
+                                    font-size: 12px;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: "TLS certificate";
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11px;
+                                }
+                                Text {
+                                    text: DevicesState.pc-fingerprint-short != "" ? DevicesState.pc-fingerprint-short : "—";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-mono;
+                                    font-size: 12px;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Paired Cloudwind phone
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader { title: "PAIRED CLOUDWIND PHONE"; }
+
+                SurfaceCard {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                Rectangle {
+                                    width: 40px;
+                                    height: 40px;
+                                    border-radius: 12px;
+                                    background: DevicesState.phone-online ? Theme.green-tint : Theme.chip-bg;
+                                    border-width: 1px;
+                                    border-color: DevicesState.phone-online ? #30d15844 : #ffffff18;
+                                    // Crisp vector phone silhouette
+                                    Rectangle {
+                                        width: 14px;
+                                        height: 22px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 3.5px;
+                                        border-width: 1.5px;
+                                        border-color: DevicesState.phone-online ? Theme.green : Theme.ink-2;
+                                        background: transparent;
+                                        Rectangle {
+                                            width: 5px;
+                                            height: 1.5px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: parent.height - 4.5px;
+                                            border-radius: 1px;
+                                            background: DevicesState.phone-online ? Theme.green : Theme.ink-2;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: DevicesState.phone-name;
+                                            color: Theme.ink;
+                                            font-family: Theme.font-sans;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        StatusPill {
+                                            text: DevicesState.phone-online ? "Online"
+                                                : DevicesState.phone-known ? "Offline · queues ready"
+                                                : DevicesState.phone-paired ? "Paired · waiting"
+                                                : "Not paired";
+                                            tone: DevicesState.phone-online ? "green"
+                                                : DevicesState.phone-known ? "orange"
+                                                : "neutral";
+                                            show-dot: true;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+                                    Text {
+                                        text: "Last seen: " + DevicesState.phone-last-seen
+                                            + (DevicesState.phone-channel-note != "" ? (" · " + DevicesState.phone-channel-note) : "");
+                                        color: Theme.ink-2;
+                                        font-family: Theme.font-sans;
+                                        font-size: 12px;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    PillButton {
+                                        label: DevicesState.pair-panel-open ? "Hide QR" : "Pair phone / QR";
+                                        variant: DevicesState.pair-panel-open ? "default" : "primary";
+                                        clicked => { DevicesState.toggle-pair-panel(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Expandable Pairing QR + code flow
+                        if DevicesState.pair-panel-open: VerticalLayout {
+                            spacing: 12px;
+                            Hairline { }
+
+                            if DevicesState.pair-error != "": Text {
+                                text: DevicesState.pair-error;
+                                color: Theme.orange;
+                                font-family: Theme.font-sans;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+
+                            if DevicesState.pair-available: HorizontalLayout {
+                                spacing: 20px;
+                                alignment: start;
+
+                                // Crisp white QR card so Android cameras scan cleanly
+                                Rectangle {
+                                    width: 176px;
+                                    height: 176px;
+                                    border-radius: 14px;
+                                    background: #ffffff;
+                                    Image {
+                                        source: DevicesState.pair-qr;
+                                        width: 156px;
+                                        height: 156px;
+                                        x: 10px;
+                                        y: 10px;
+                                        image-fit: contain;
+                                        image-rendering: pixelated;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 10px;
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+
+                                    Text {
+                                        text: "Scan with the Cloudwind Android app";
+                                        color: Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "Contains your private library encryption key and pinned certificate fingerprint. Do not share screenshots of this QR code.";
+                                        color: Theme.orange;
+                                        font-family: Theme.font-sans;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle {
+                                        height: 32px;
+                                        border-radius: 8px;
+                                        background: Theme.card-surface-subtle;
+                                        border-width: 1px;
+                                        border-color: #ffffff14;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            Text {
+                                                text: DevicesState.pair-code;
+                                                color: Theme.ink-2;
+                                                font-family: Theme.font-mono;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        PillButton {
+                                            label: "Copy pairing code";
+                                            variant: "default";
+                                            clicked => { DevicesState.copy-pair-code(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !DevicesState.unpair-supported: VerticalLayout {
+                            spacing: 0px;
+                            Hairline { }
+                            HorizontalLayout {
+                                padding-top: 10px;
+                                Text {
+                                    text: "Pairing uses your PC's library key. To switch phones or revoke access, re-initialize keys with `cloudwind init`.";
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. LocalSend
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader {
+                    title: "LOCALSEND";
+                    badge: DevicesState.localsend-enabled ? "ON" : "OFF";
+                    badge-fg: DevicesState.localsend-enabled ? Theme.green : Theme.ink-3;
+                    badge-bg: DevicesState.localsend-enabled ? Theme.green-tint : Theme.chip-bg;
+                }
+
+                if !DevicesState.shelf-available: SurfaceCard {
+                    HorizontalLayout {
+                        padding: 16px;
+                        Text {
+                            text: "LocalSend requires the agent built with `--features shelf`.";
+                            color: Theme.ink-2;
+                            font-family: Theme.font-sans;
+                            font-size: 12.5px;
+                        }
+                    }
+                }
+
+                if DevicesState.shelf-available: SurfaceCard {
+                    VerticalLayout {
+                        // Enable toggle
+                        HorizontalLayout {
+                            padding: 16px;
+                            alignment: space-between;
+                            VerticalLayout {
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Enable LocalSend";
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 13.5px;
+                                    font-weight: 500;
+                                }
+                                Text {
+                                    text: "Announces this PC on local Wi-Fi so any LocalSend app can send or receive files.";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                }
+                            }
+                            ToggleSwitch {
+                                checked: DevicesState.localsend-enabled;
+                                y: (parent.height - self.height) / 2;
+                                toggled(on) => { DevicesState.set-localsend-enabled(on); }
+                            }
+                        }
+
+                        Hairline { }
+
+                        // PIN row
+                        HorizontalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+                            alignment: space-between;
+                            VerticalLayout {
+                                spacing: 3px;
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text {
+                                        text: "Require PIN";
+                                        color: Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 13.5px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                    StatusPill {
+                                        text: DevicesState.localsend-pin-set ? "PIN set" : "No PIN";
+                                        tone: DevicesState.localsend-pin-set ? "blue" : "neutral";
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+                                Text {
+                                    text: "Ask unknown LocalSend senders for a PIN before accepting transfers.";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    DarkInput {
+                                        width: 150px;
+                                        text <=> DevicesState.localsend-pin-input;
+                                        placeholder: DevicesState.localsend-pin-set ? "New PIN…" : "Set PIN…";
+                                        password: true;
+                                        mono: true;
+                                        accepted(p) => { DevicesState.save-localsend-pin(p); }
+                                    }
+                                    PillButton {
+                                        label: "Save PIN";
+                                        variant: "default";
+                                        btn-height: 32px;
+                                        enabled: DevicesState.localsend-pin-input != "";
+                                        clicked => { DevicesState.save-localsend-pin(DevicesState.localsend-pin-input); }
+                                    }
+                                    if DevicesState.localsend-pin-set: PillButton {
+                                        label: "Clear";
+                                        variant: "danger";
+                                        btn-height: 32px;
+                                        clicked => { DevicesState.clear-localsend-pin(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Nearby LocalSend devices
+                        if DevicesState.localsend-enabled: VerticalLayout {
+                            Hairline { }
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: "Nearby devices on Wi-Fi";
+                                        color: Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                    PillButton {
+                                        label: "Scan now";
+                                        btn-height: 26px;
+                                        clicked => { DevicesState.scan-nearby(); }
+                                    }
+                                }
+                                if DevicesState.nearby-peers.length == 0: Text {
+                                    text: "No LocalSend peers detected right now. Open LocalSend on another device on the same Wi-Fi.";
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                }
+                                for peer in DevicesState.nearby-peers: Rectangle {
+                                    height: 42px;
+                                    border-radius: 10px;
+                                    background: Theme.card-surface-subtle;
+                                    border-width: 1px;
+                                    border-color: #ffffff0e;
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        alignment: space-between;
+                                        HorizontalLayout {
+                                            spacing: 9px;
+                                            Rectangle {
+                                                width: 7px;
+                                                height: 7px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 3.5px;
+                                                background: peer.online ? Theme.green : Theme.ink-3;
+                                            }
+                                            Text {
+                                                text: peer.alias;
+                                                color: Theme.ink;
+                                                font-family: Theme.font-sans;
+                                                font-size: 12.5px;
+                                                font-weight: 500;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: peer.detail;
+                                                color: Theme.ink-3;
+                                                font-family: Theme.font-sans;
+                                                font-size: 11.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        if peer.trusted: StatusPill {
+                                            text: "Trusted";
+                                            tone: "green";
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Hairline { }
+
+                        // Trusted devices list
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "Trusted devices";
+                                color: Theme.ink;
+                                font-family: Theme.font-sans;
+                                font-size: 13px;
+                                font-weight: 500;
+                            }
+
+                            if DevicesState.trusted-devices.length == 0: Text {
+                                text: "No trusted LocalSend devices yet. Tick \"Always trust this device\" when accepting a transfer.";
+                                color: Theme.ink-3;
+                                font-family: Theme.font-sans;
+                                font-size: 12px;
+                            }
+
+                            for dev in DevicesState.trusted-devices: Rectangle {
+                                height: 46px;
+                                border-radius: 10px;
+                                background: Theme.card-surface-subtle;
+                                border-width: 1px;
+                                border-color: #ffffff0e;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: dev.alias;
+                                            color: Theme.ink;
+                                            font-family: Theme.font-sans;
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                        }
+                                        Text {
+                                            text: "Fingerprint " + dev.short-id;
+                                            color: Theme.ink-3;
+                                            font-family: Theme.font-mono;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    PillButton {
+                                        label: "Remove";
+                                        variant: "danger";
+                                        btn-height: 26px;
+                                        y: (parent.height - self.height) / 2;
+                                        clicked => { DevicesState.remove-trusted(dev.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

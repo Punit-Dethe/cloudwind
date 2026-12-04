@@ -1,4 +1,5 @@
 mod autostart;
+mod desktop_launch;
 mod drops;
 mod inbox;
 mod install;
@@ -150,6 +151,12 @@ struct Config {
     /// How long Quick Send temporary files are kept before auto-deletion (seconds, default 24h).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quick_send_ttl_secs: Option<u64>,
+    /// Friendly name for this PC (used as LocalSend alias and shown to the phone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+    /// Desktop app appearance ("black", "dark", or "system").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme: Option<String>,
     #[cfg(feature = "shelf")]
     #[serde(default)]
     shelf: cloudwind_shelf_core::ShelfSettings,
@@ -207,6 +214,8 @@ pub(crate) fn update_config_file(
     sync_interval_secs: Option<u64>,
     ui_port: Option<u16>,
     organize_by_folder: Option<bool>,
+    device_name: Option<Option<&str>>,
+    theme: Option<&str>,
     #[cfg(feature = "shelf")] shelf: Option<&cloudwind_shelf_core::ShelfSettings>,
 ) -> Result<()> {
     let (mut cfg, _) = load(path)?;
@@ -230,6 +239,12 @@ pub(crate) fn update_config_file(
     }
     if let Some(org) = organize_by_folder {
         cfg.organize_by_folder = Some(org);
+    }
+    if let Some(name) = device_name {
+        cfg.device_name = name.map(str::to_string);
+    }
+    if let Some(theme) = theme {
+        cfg.theme = Some(theme.to_string());
     }
     #[cfg(feature = "shelf")]
     if let Some(shelf) = shelf {
@@ -361,7 +376,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             Some(g) => Some(g),
             None => {
                 if opts.open && !opts.no_ui {
-                    runtime::open_target(&format!("http://127.0.0.1:{ui_port}"));
+                    desktop_launch::open_desktop_or_browser(&format!("http://127.0.0.1:{ui_port}"), None);
                 }
                 return Ok(());
             }
@@ -418,6 +433,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         pairing_code(&cfg, &identity),
         ui_url.clone(),
     ));
+    rt.load_identity_prefs(cfg.device_name.clone(), cfg.theme.clone());
     rt.record_info(format!("Listening on port {}", addr.port()));
 
     #[cfg(feature = "shelf")]
@@ -480,7 +496,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     }
 
     if opts.open && !ui_url.is_empty() {
-        runtime::open_target(&ui_url);
+        desktop_launch::open_desktop_or_browser(&ui_url, None);
     }
 
     // Reuse the single RemoteInbox/ureq::Agent instead of building a second TLS root store + pool.
@@ -692,6 +708,8 @@ pub fn run_cli() -> Result<()> {
                 files_dir: None,
                 receive_dir: None,
                 quick_send_ttl_secs: None,
+                device_name: None,
+                theme: None,
                 shelf: Default::default(),
             };
             fs::create_dir_all(path.parent().unwrap())?;

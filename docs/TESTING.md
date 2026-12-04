@@ -46,6 +46,7 @@ From the repository root:
 | `cargo test --workspace` | All unit tests, including the shelf crates (`cloudwind-shelf-core`, `cloudwind-platform`, `cloudwind-shelf-ui`). |
 | `cargo build -p cloudwind-agent --no-default-features` | The agent still builds without the shelf. |
 | `cargo build -p cloudwind-agent --features shelf` | The agent builds with the Shelf backend and LocalSend receiver. |
+| `cargo build --release -p cloudwind-desktop` | The on-demand native desktop UI builds cleanly. |
 | `cargo test -p cloudwind-agent --features shelf` | Shelf wiring: bridge, API, clipboard capture policy, thumbnails, link previews (loopback server only). |
 | `cargo test -p cloudwind-shelf-core --all-features` | SQLite store, thumbnail cache and link-preview fetcher (loopback, no internet). |
 | `cargo test -p cloudwind-platform -- --ignored --test-threads=1` and `cargo test -p cloudwind-agent --features shelf live_ -- --ignored` | Windows only. Live clipboard tests (watcher formats, privacy exclusion, self-copy suppression) and live top-center hover tests (idle CPU/wakeup sampling and cursor dwell trigger). Clipboard tests overwrite and restore clipboard text; hover cursor test moves and restores the pointer. |
@@ -60,8 +61,8 @@ Notes:
 
 ### Windows release zip and third-party licenses
 - `.\packaging\package-windows.ps1` (add `-Shelf` for the Shelf preview) builds the release, regenerates
-  `THIRD_PARTY_LICENSES.md` and writes `dist\cloudwind-v<version>-windows-x86_64.zip` with both executables, `README.md`
-  and the license file. It needs `cargo install cargo-about --locked --features cli` once.
+  `THIRD_PARTY_LICENSES.md` and writes `dist\cloudwind-v<version>-windows-x86_64.zip` with `cloudwind.exe`,
+  `cloudwind-app.exe`, `cloudwind-desktop.exe`, `README.md` and the license file. It needs `cargo install cargo-about --locked --features cli` once.
 - `.\packaging\third-party-licenses.ps1` only regenerates the root `THIRD_PARTY_LICENSES.md`. Run it after any
   dependency change and commit the result. It fails if a crate has a license that `packaging\about.toml` doesn't accept
   (only permissive licenses are; Slint is used under its Royalty-free License 2.0).
@@ -281,3 +282,11 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
   Received\Temp to the Received folder. Delete a Quick Send card → its file in Received\Temp is gone.
 - [ ] Task Manager → Details → **Memory (private working set)**. With the Shelf hidden after use, it is under 30 MB.
   With 50 image cards visible, it is under 90 MB.
+
+### Native Desktop App (`cloudwind-desktop.exe`)
+- [ ] Put `cloudwind-desktop.exe` next to `cloudwind.exe` / `cloudwind-app.exe` and click **Open Cloudwind** in the tray → opens the native desktop app pointing at `http://127.0.0.1:<ui_port>`.
+- [ ] Click **Send…** in the tray while the desktop app is already open on another page → focuses the existing window and switches it to the **Send** page (no second window opens).
+- [ ] Remove/rename `cloudwind-desktop.exe` and click **Open Cloudwind** → falls back to opening the browser dashboard cleanly.
+- [ ] **Send page:** drag-and-drop files, text, or a URL onto the drop zone, use **Choose files…**, and **Paste & send**; confirm outgoing queue shows progress/cancel and **Received** lists Quick Send / Saved drops with Save / Open / Show in folder / Delete.
+- [ ] **Devices page:** rename this PC and confirm LocalSend re-announces with the new alias; toggle **Pair phone / QR** and confirm QR + copy pairing code; toggle LocalSend, set/clear PIN, and remove a trusted device.
+- [ ] **Settings page:** update Shelf hotkey, hot-zone edge, hover-open delay, clipboard capture/retention, theme, Received/Files folders, Start with Windows, and inspect the **Phone backup (Optional add-on)** status & settings.
