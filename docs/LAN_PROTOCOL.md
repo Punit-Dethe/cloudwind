@@ -1,0 +1,37 @@
+# Cloudwind LAN protocol
+
+The phone connects over HTTPS with the PC certificate fingerprint pinned from the pairing QR. The routes below are relative to `/lan/v1` and use `Authorization: Bearer <lan_token>`. Use the same paired token for planning, transfers, acknowledgements, and event cursors. Shelf and Outbox routes require a Shelf-enabled PC build.
+
+## Phone to PC
+
+For Quick Send (`delivery=quick`) and Save to PC (`delivery=save`), generate a job ID once and persist it with the job. Include `client_id` in the item's JSON object in `POST /plan`, and in the query string of `PUT /file/<lowercase-sha256>?delivery=quick&client_id=<id>&size=<bytes>&offset=<bytes>&name=<filename>`. Keep the delivery mode, ID, hash, and size stable across retries. Percent-encode query values. The ID is trimmed, must contain 1–128 printable ASCII bytes excluding whitespace, and is scoped to the paired phone across both delivery modes. An omitted or blank value retains the legacy behavior. A malformed nonblank ID on PUT returns `400 {"error":"bad_client_id"}`.
+
+- A successful first PUT with an ID returns `200 {"stored":true,"drop_id":"…"}`. A replay of the same phone and ID returns `200 {"stored":true,"duplicate":true,"drop_id":"…"}` with the original drop ID and no new drop. A receipt in `/plan` puts the request item's `id` in `have`, so the client can skip PUT entirely.
+- Receipts are retained for up to 24 hours and up to the latest 512 completed IDs across all devices. The PC attempts to save the receipt file after a successful drop so retries can survive a restart. A crash between placing a drop and saving its receipt, or an inability to write the receipt file, can permit a duplicate after restart.
+- Without a receipt, `/plan` returns the resumable byte offset in `want`. Partials are scoped by device, optional client ID, and hash. An older partial from a previous PC version may restart at zero. An incomplete PUT returns `202 {"have":N}`. A conflicting offset returns `409 {"error":"offset_mismatch","have":N}`. A concurrent live upload for the same job returns `423 {"error":"busy"}`. A completed file with the wrong SHA-256 returns `422 {"error":"hash_mismatch"}`.
+
+## Instant Receive
+
+`GET /events` and `GET /outbox/events` are aliases. A request without cursors returns an immediate snapshot. Use `wait=0` for an immediate comparison, or `wait=45` to park one listener for both queues. The default and maximum wait are 60 seconds. A response has this shape:
+
+```json
+{"v":1,"generation":"1781","kind":"both","kinds":["outbox","shelf"],"outbox_generation":"1740","shelf_cursor":"epoch:revision"}
+```
+
+- Treat cursor values as opaque strings. For independent change detection, send `after_outbox=<outbox_generation>` and, when present, `since_shelf=<last applied Shelf cursor>`. Apply Shelf changes via `GET /shelf/changes?since=<last applied Shelf cursor>&wait=0`. Advance the applied cursor using the changes response. The event's `shelf_cursor` is a tip, and may be omitted if Shelf sync is unavailable. `outbox_generation` changes across PC restarts. Fetch the outbox on initial connection and reconnect to cover pending entries and interrupted transfers.
+- `kind` is `none`, `outbox`, `shelf`, or `both`. `kinds` is `[]`, `["outbox"]`, `["shelf"]`, or `["outbox","shelf"]`. Snapshots and idle timeouts have `kind:"none"`. Treat events as wake signals and get data from the corresponding endpoints. Private categories and raw clipboard History do not wake Shelf listeners.
+- Existing clients can keep sending `after=<generation>` and compare the returned `generation`. With the combined cursor alone, the event kind is best effort if changes occurred before the listener entered. `after_outbox`, when supplied, takes precedence over `after`.
+- An event may wait for 150 ms of quiet, capped at 1 second from detecting the change, to coalesce a burst. At most one listener per phone and four in total can park. Exceeding this returns `409 {"error":"event_listener_busy"}` and closes the connection. A body on this GET returns `400 {"error":"unexpected_body"}` and closes the connection. An unavailable events endpoint returns `404 {"error":"outbox_unavailable"}` when Shelf is built but its Outbox could not open.
+
+## PC to phone
+
+- `GET /outbox?wait=N` returns up to 100 ready items for the authenticated phone, oldest first. `wait` defaults to zero and is capped at 25 seconds. Fetch again after acknowledging a full batch to reach subsequent items. Files become visible after preparation succeeds.
+- `GET /outbox/<id>` downloads a queued item. File responses may include a SHA-256 `ETag` and the manifest may include `sha256`. Clients resuming downloads should verify the assembled file against the advertised digest before acknowledging. `Range: bytes=N-` returns `206` or `416` with `Content-Range: bytes */<size>` on an invalid range. An unknown, expired, foreign, or missing item returns `404 {"error":"not_found"}`.
+- `POST /outbox/<id>/ack` returns `204` with an empty body, including for a previously acknowledged or unknown ID. All paired phones creates a separate queue entry and ID for each phone paired at send time. Acknowledging or revoking one phone leaves the other entries available. Copies of a file can share a staged blob and retain it until the final reference is removed. Existing unassigned items are assigned to the phones paired at upgrade, or discarded if no phones are paired.
+- The PC accepts up to 200 items and 2 GiB of pending and staging payload per phone, including referenced files, and expires queued items after seven days. A send exceeding any selected phone's cap rejects the whole selection. The local desktop `POST /api/send` returns `400 {"error":"<human-readable queue limit or busy message>"}` for a rejected send, `413 {"error":"payload_too_large"}` for a request body above 2 MiB, or `200 {"ok":true,"handle":"outbox:…"}` when accepted for preparation or queued. Preparation can fail afterwards, for example if the source disappears or free space is insufficient. The queue accepts up to 64 waiting preparation jobs and 64 MiB of active and waiting in-memory preparation payloads. Regular source files larger than 16 MiB are referenced in place where possible.
+
+## Rejections and revocation
+
+- Shelf item upload returns `411 {"error":"length_required"}` if the binary `Content-Length` is missing. It returns `413 {"error":"too_large"}` above 50 MiB for a file or 64 MiB for an image. Shelf JSON bodies above 1 MiB + 64 KiB and item text above 1 MiB also return `413 {"error":"too_large"}`. Treat these as permanent failures of the current upload.
+- A LAN `413` always closes the HTTP connection. Read the error if available and open a fresh connection for the next request. The PC bounds unread-body drain by bytes and time, even for authenticated requests. Requests with over 1 MiB unread are closed instead of drained for reuse.
+- When the PC revokes a phone, later requests with its retained revoked credential return `401 {"error":"device_revoked"}`. Parked polls wake, and an upload that observes revocation can return the same error before sending response headers. A download already streaming stops by closing its connection. The next request receives the revocation response. A `401` with another error indicates a different authentication failure. The server enables Windows TCP keepalives with 20 seconds idle and a 5-second probe interval.

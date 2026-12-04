@@ -3,6 +3,7 @@
 use std::{fs, thread};
 
 use cloudwind_core::LibraryKey;
+use cloudwind_shelf_core::ItemStore;
 use serde_json::{json, Value};
 
 use super::*;

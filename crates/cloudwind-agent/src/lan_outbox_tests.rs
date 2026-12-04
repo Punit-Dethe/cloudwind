@@ -1113,6 +1113,7 @@ fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() 
     assert_eq!(snap["kinds"], json!([]));
     let gen0 = snap["generation"].as_str().unwrap().to_string();
     let shelf0 = snap["shelf_cursor"].as_str().unwrap().to_string();
+    let outbox0 = snap["outbox_generation"].as_str().unwrap();
 
     // 2. Writing to History or a private category must NOT spuriously wake the listener.
     api.store()
@@ -1181,6 +1182,17 @@ fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() 
     assert_eq!(woken["kind"], "shelf");
     assert_eq!(woken["kinds"], json!(["shelf"]));
     let shelf1 = woken["shelf_cursor"].as_str().unwrap().to_string();
+    // A subsequent listener with both cursors can attribute a preexisting change.
+    let cursor_reply: Value = client
+        .get(&format!("{base}/events?after_outbox={outbox0}&since_shelf={shelf0}&wait=0"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(cursor_reply["kinds"], json!(["shelf"]));
+    assert_eq!(cursor_reply["outbox_generation"], outbox0);
+
     assert_ne!(shelf1, shelf0);
     // Coalescing must wait >= 120 ms trailing after the burst and finish well within 2 s.
     assert!(

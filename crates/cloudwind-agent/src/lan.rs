@@ -170,6 +170,16 @@ fn valid_client_id(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn drop_transfer_key(device_id: &str, client_id: Option<&str>, sha256: &str) -> String {
+    let mut key = Sha256::new();
+    key.update(device_id.as_bytes());
+    key.update([0]);
+    key.update(client_id.unwrap_or_default().as_bytes());
+    key.update([0]);
+    key.update(sha256.as_bytes());
+    hex_lower(&key.finalize())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct QuickSendReceipt {
     device_id: String,
@@ -186,11 +196,13 @@ struct QuickReceiptStore {
 impl QuickReceiptStore {
     fn load(path: PathBuf) -> Self {
         let now = crate::paired_devices::now_secs();
-        let mut entries: Vec<QuickSendReceipt> = fs::read(&path)
+        let mut entries: Vec<QuickSendReceipt> = File::open(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|file| serde_json::from_reader(file.take(512 * 1024)).ok())
             .unwrap_or_default();
         entries.retain(|r| now < r.recorded_at.saturating_add(QUICK_IDEMPOTENCY_TTL_SECS));
+        entries.drain(..entries.len().saturating_sub(MAX_QUICK_RECEIPTS));
+        entries.shrink_to_fit();
         Self {
             path,
             entries: Mutex::new(entries),
@@ -221,8 +233,7 @@ impl QuickReceiptStore {
         }
         if let Ok(data) = serde_json::to_vec(&*g) {
             let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &self.path).is_err() {
-                let _ = fs::write(&self.path, &data);
+            if fs::write(&tmp, &data).and_then(|()| fs::rename(&tmp, &self.path)).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
         }
@@ -462,14 +473,16 @@ impl Lan {
                 continue;
             }
             if DropMode::parse(it.delivery.as_deref()).is_some() {
-                if let Some(cid) = it.client_id.as_deref().map(str::trim).filter(|s| valid_client_id(s)) {
+                let client_id = it.client_id.as_deref().map(str::trim).filter(|s| valid_client_id(s));
+                if let Some(cid) = client_id {
                     if self.quick_receipts.lookup(device_id, cid, now).is_some() {
                         r.have.push(it.id.clone());
                         continue;
                     }
                 }
                 // Send-to-PC transfers never skip via photo dedup, but report their partial offset for LAN resume.
-                let part = self.state.lan_drop_part_path(&it.sha256);
+                let key = drop_transfer_key(device_id, client_id, &it.sha256);
+                let part = self.state.lan_drop_part_path(&key);
                 let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
                 r.want.push(Want { id: it.id.clone(), offset: if offset <= it.size { offset } else { 0 } });
                 continue;
@@ -594,11 +607,12 @@ impl Lan {
                 return Ok(Received::Stored { path: None });
             }
         }
-        let flight_key = if drop_mode.is_some() {
+        let drop_key = drop_mode.map(|_| drop_transfer_key(device_id, clean_client_id, sha256));
+        let flight_key = if let Some(key) = &drop_key {
             if let Some(cid) = clean_client_id {
                 format!("drop:{device_id}:{cid}")
             } else {
-                format!("drop:{sha256}")
+                format!("drop:{key}")
             }
         } else if is_files {
             format!("file:{sha256}")
@@ -619,8 +633,8 @@ impl Lan {
             }
         }
 
-        let part = if drop_mode.is_some() {
-            self.state.lan_drop_part_path(sha256)
+        let part = if let Some(key) = &drop_key {
+            self.state.lan_drop_part_path(key)
         } else if is_files {
             self.state.lan_file_part_path(sha256)
         } else {
@@ -943,16 +957,20 @@ impl Lan {
                     .iter()
                     .find(|(k, _)| k == "after")
                     .and_then(|(_, value)| value.parse::<u64>().ok());
+                let after_outbox = q
+                    .iter()
+                    .find(|(k, _)| k == "after_outbox")
+                    .and_then(|(_, value)| value.parse::<u64>().ok());
                 let since_shelf = q
                     .iter()
                     .find(|(k, _)| k == "since_shelf")
                     .map(|(_, value)| value.as_str())
                     .filter(|s| !s.is_empty());
-                match self
-                    .outbox
-                    .as_ref()
-                    .map(|outbox| outbox.event(&device_id, after, since_shelf, event_wait(&query)))
-                {
+                match self.outbox.as_ref().map(|outbox| {
+                    outbox.event(&device_id, after, after_outbox, since_shelf, event_wait(&query), || {
+                        self.is_device_active(&device_id)
+                    })
+                }) {
                     Some(Some(reply)) => match self.authenticate(req) {
                         AuthOutcome::Authorized { .. } => {
                             let body = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into());
@@ -1144,7 +1162,9 @@ impl Lan {
             ("GET", "") => {
                 // Each connection has its own thread. Only two of those may wait on the queue's
                 // condvar, so backup requests on other connections are never starved.
-                match outbox.list(device_id, outbox_wait(query)) {
+                match outbox.list_while_active(device_id, outbox_wait(query), || {
+                    self.is_device_active(device_id)
+                }) {
                     Ok(list) => {
                         if !self.is_device_active(device_id) {
                             req.close_after();
@@ -1607,6 +1627,26 @@ mod tests {
         let data = b"quick send retry payload".to_vec();
         let s = sha(&data);
         let t0 = crate::paired_devices::now_secs();
+
+        // Identical SHA and job IDs on two phones still get independent resume offsets.
+        let part = &data[..5];
+        assert!(matches!(
+            lan.receive_for_device(
+                "dev-a", &s, data.len() as u64, 0, "clip.txt", None, Some("quick"),
+                Some("job-uuid-1"), None, None, t0, &mut Cursor::new(part),
+            ).unwrap(),
+            Received::Progress { have: 5 }
+        ));
+        let job = PlanItem {
+            id: "job".into(),
+            sha256: s.clone(),
+            size: data.len() as u64,
+            object_id: None,
+            delivery: Some("quick".into()),
+            client_id: Some("job-uuid-1".into()),
+        };
+        assert_eq!(lan.plan_for_device("dev-a", std::slice::from_ref(&job)).want[0].offset, 5);
+        assert_eq!(lan.plan_for_device("dev-b", &[job]).want[0].offset, 0);
 
         // 1. First Quick Send with client_id stores the file and records the receipt.
         let r1 = lan

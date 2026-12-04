@@ -225,6 +225,7 @@ Then pass `--worker-url https://cloudwind.<you>.workers.dev` (with `CLOUDWIND_AG
 **The phone can't reach the PC on Wi-Fi.**
 - Confirm Cloudwind is running in the tray (or `cloudwind run` in a terminal) and both devices are on the same Wi-Fi.
 - Confirm Windows Firewall allows `cloudwind` for your Wi-Fi's network profile (Private vs Public).
+- If a phone cannot reach the PC, use the same Wi-Fi or Ethernet LAN and check that Windows marks the network **Private**. Run `cloudwind.exe install` from an administrator terminal to register an inbound TCP rule for the installed Cloudwind app on Private networks. For portable copies, allow the executable you run in Windows Security. Guest Wi-Fi and access-point isolation can block device-to-device traffic.
 - LAN features try both the QR-advertised and last-seen PC addresses. If your PC's IP changed and it can't reconnect, show a fresh QR code in **Devices** and re-pair (or assign a DHCP reservation on your router).
 
 **PC → phone sends take a while when the Android app is closed.**

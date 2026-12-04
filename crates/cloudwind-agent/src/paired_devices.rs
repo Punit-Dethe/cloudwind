@@ -602,6 +602,7 @@ impl PairedDevices {
             let Some(idx) = g.file.devices.iter().position(|d| d.id == device_id) else {
                 return Ok(false);
             };
+            let previous = g.file.clone();
             let removed = g.file.devices.remove(idx);
             g.last_persisted_seen.remove(&removed.id);
             if removed.legacy {
@@ -616,7 +617,10 @@ impl PairedDevices {
                     }
                 }
             }
-            self.persist_locked(&mut g)?;
+            if let Err(err) = self.persist_locked(&mut g) {
+                g.file = previous;
+                return Err(err);
+            }
         }
         let hooks = self.revoke_hooks.lock().unwrap_or_else(|e| e.into_inner());
         for hook in hooks.iter() {

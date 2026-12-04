@@ -19,7 +19,7 @@ use std::{
 use cloudwind_shelf_core::{
     normalize_hex,
     sqlite::{SqliteStore, SyncCategory, SyncItem},
-    CategoryId, Item, ItemId, ItemStore, Kind, Lane, NewItem, Origin, Payload, ShelfApi,
+    CategoryId, Item, ItemId, Kind, Lane, NewItem, Origin, Payload, ShelfApi,
     ShelfError, DEFAULT_COPY_FILES_UP_TO_BYTES, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TEXT_BYTES,
 };
 use serde::Serialize;
@@ -246,12 +246,14 @@ struct WireChanges {
 
 /// Wakes long-polls on any store change (one pump thread per process, not one subscriber per
 /// poll, so idle polls leave nothing behind in the store's subscriber list).
+type SharedChangeHook = Box<dyn Fn(String) + Send + Sync>;
+
 struct Wake {
     generation: Mutex<u64>,
     cv: Condvar,
     /// Optional listener notified only when `store.sync_cursor()` advances (a shared category
     /// or item in a shared category changed — never for private categories or clipboard History).
-    shared_change_hook: Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>,
+    shared_change_hook: Mutex<Option<SharedChangeHook>>,
 }
 
 pub(crate) struct ShelfSync {
@@ -399,7 +401,7 @@ impl ShelfSync {
             cv: Condvar::new(),
             shared_change_hook: Mutex::new(None),
         });
-        let events = store.subscribe();
+        let (events, _overflow) = store.subscribe_bounded_with_wake(|| {});
         let pump = Arc::downgrade(&wake);
         let pump_store = Arc::downgrade(&store);
         let initial_cursor = store.sync_cursor();

@@ -192,7 +192,12 @@ fn read_head(conn: &mut Conn) -> io::Result<Option<Vec<u8>>> {
 
 fn drain(conn: &mut Conn, mut left: u64) -> bool {
     let mut buf = [0u8; 8192];
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while left > 0 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() || conn.get_ref().sock.set_read_timeout(Some(remaining)).is_err() {
+            return false;
+        }
         let want = left.min(buf.len() as u64) as usize;
         match conn.read(&mut buf[..want]) {
             Ok(0) | Err(_) => return false,
@@ -209,11 +214,16 @@ fn lingering_close(conn: &mut Conn) {
     tls.conn.send_close_notify();
     let _ = tls.flush();
     let _ = tls.sock.shutdown(Shutdown::Write);
-    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(250)));
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
     let mut sink = [0u8; 16 * 1024];
     let mut budget = 4u64 << 20;
     while budget > 0 {
-        match tls.sock.read(&mut sink) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() || tls.sock.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        let len = budget.min(sink.len() as u64) as usize;
+        match tls.sock.read(&mut sink[..len]) {
             Ok(0) | Err(_) => break,
             Ok(n) => budget = budget.saturating_sub(n as u64),
         }
@@ -524,8 +534,8 @@ mod tests {
             let rc = unsafe {
                 getsockopt(
                     server_sock.as_raw_socket() as SOCKET,
-                    SOL_SOCKET as i32,
-                    SO_KEEPALIVE as i32,
+                    SOL_SOCKET,
+                    SO_KEEPALIVE,
                     (&mut val as *mut i32).cast(),
                     &mut len,
                 )

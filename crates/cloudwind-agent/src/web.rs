@@ -927,10 +927,13 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("POST", "/api/install") => {
-            match crate::install::install(false) {
-                Ok(()) => {
-                    let snap = runtime.settings_snapshot();
-                    let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            match crate::install::install(false, runtime.lan_port) {
+                Ok(warning) => {
+                    let mut snap = serde_json::to_value(runtime.settings_snapshot()).unwrap_or_default();
+                    if let Some(warning) = warning {
+                        snap["firewall_warning"] = serde_json::Value::String(warning);
+                    }
+                    let out = snap.to_string().into_bytes();
                     write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
                 }
                 Err(e) => {

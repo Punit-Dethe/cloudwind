@@ -48,6 +48,7 @@ const DEFAULT_REFERENCE_THRESHOLD: u64 = 16 * 1024 * 1024;
 const STAGE_BUF_SIZE: usize = 64 * 1024;
 /// Maximum queued background staging batches.
 const MAX_STAGING_JOBS: usize = 64;
+const MAX_STAGING_MEMORY: u64 = 64 * 1024 * 1024;
 /// Trailing debounce for Instant Receive event wakes so bursts (e.g., 50 quick adds) collapse into one wake.
 const COALESCE_TRAILING: Duration = Duration::from_millis(150);
 /// Hard upper bound on burst coalescing so continuous streams still wake promptly.
@@ -338,6 +339,7 @@ enum StagedPayload {
 }
 
 struct StagingJob {
+    memory: u64,
     created: u64,
     specs: Vec<StagedSourceSpec>,
 }
@@ -362,6 +364,7 @@ struct State {
     staging: Vec<StagingEntry>,
     jobs: VecDeque<StagingJob>,
     active_jobs: usize,
+    staging_memory: u64,
     batches: VecDeque<Batch>,
     garbage: Vec<PathBuf>,
     known_phone: bool,
@@ -494,6 +497,22 @@ fn mtime_secs(meta: &fs::Metadata) -> Option<u64> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
+}
+
+#[cfg(windows)]
+fn available_disk_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    let result = unsafe {
+        GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
 }
 
 fn is_temp_path(path: &Path) -> bool {
@@ -635,9 +654,12 @@ impl Inner {
                     ticket.staged(total);
                 }
             }
-            if expected_size > 0 && total > expected_size.saturating_add(STAGE_BUF_SIZE as u64) {
+            if total > expected_size {
                 bail!("Source file grew while preparing to send");
             }
+        }
+        if total != expected_size {
+            bail!("Source file shrank while preparing to send");
         }
         if let Some(out) = dst {
             out.sync_all()?;
@@ -656,6 +678,15 @@ impl Inner {
         }
 
         let outcome: Result<()> = (|| {
+            #[cfg(windows)]
+            {
+                let bytes_to_copy = job.specs.iter().filter(|spec| matches!(
+                    spec.payload, StagedPayload::FileCopy { .. } | StagedPayload::Bytes(_)
+                )).map(|spec| spec.size).sum();
+                if bytes_to_copy > 0 && available_disk_bytes(&self.dir)? < bytes_to_copy {
+                    bail!("Not enough free disk space to prepare this send");
+                }
+            }
             for spec in &job.specs {
                 if self.stop.load(Ordering::Acquire)
                     || spec
@@ -960,6 +991,7 @@ impl Outbox {
             staging: Vec::new(),
             jobs: VecDeque::new(),
             active_jobs: 0,
+            staging_memory: 0,
             batches: VecDeque::new(),
             garbage,
             known_phone: dir.join("phone-seen").is_file(),
@@ -1009,8 +1041,10 @@ impl Outbox {
                         job
                     };
                     if let Some(job) = job {
+                        let memory = job.memory;
                         worker_inner.run_staging_job(job, &mut buf);
                         let mut state = worker_inner.lock();
+                        state.staging_memory -= memory;
                         state.active_jobs = state.active_jobs.saturating_sub(1);
                         worker_inner.worker_cv.notify_all();
                     }
@@ -1038,6 +1072,8 @@ impl Outbox {
                     .unwrap_or_else(|e| e.into_inner());
                 p.0 = Delivery::Cancelled;
             }
+            let queued_memory = state.jobs.iter().map(|job| job.memory).sum::<u64>();
+            state.staging_memory -= queued_memory;
             state.jobs.clear();
             state.revoked_epoch = state.revoked_epoch.wrapping_add(1);
         }
@@ -1219,14 +1255,17 @@ impl Outbox {
             .iter()
             .filter(|entry| entry.item.device_id == device_id)
             .count();
-        self.inner.remove(&mut state, Delivery::Cancelled, |item| {
+        for entry in state.pending.iter().filter(|entry| entry.item.device_id == device_id) {
+            entry.ticket.progress.lock().unwrap_or_else(|e| e.into_inner()).0 = Delivery::Cancelled;
+        }
+        let result = self.inner.remove(&mut state, Delivery::Cancelled, |item| {
             item.device_id == device_id
-        })?;
+        });
         state.device_generations.remove(device_id);
         state.last_outbox_change.remove(device_id);
         state.revoked_epoch = state.revoked_epoch.wrapping_add(1);
         self.inner.ready.notify_all();
-        Ok(count)
+        result.map(|_| count)
     }
 
     /// Seed the initial shared-category cursor when ShelfSync is attached (does not wake listeners).
@@ -1260,8 +1299,10 @@ impl Outbox {
         &self,
         device: &str,
         after: Option<u64>,
+        after_outbox: Option<u64>,
         since_shelf: Option<&str>,
         wait: Duration,
+        is_active: impl Fn() -> bool,
     ) -> Option<EventReply> {
         let mut state = self.lock();
         if state.event_devices.len() >= EVENT_LIMIT || state.event_devices.contains(device) {
@@ -1271,11 +1312,14 @@ impl Outbox {
         let start_revoked = state.revoked_epoch;
         let start_outbox_gen = state.outbox_generation_for(device);
         let start_shelf_gen = state.shelf_generation;
-        let is_snapshot = after.is_none() && since_shelf.is_none();
+        let is_snapshot = after.is_none() && after_outbox.is_none() && since_shelf.is_none();
 
         let has_changed = |s: &State| -> bool {
-            after.is_some_and(|a| s.generation_for(device) != a)
-                || since_shelf.is_some_and(|c| s.shelf_cursor.as_deref() != Some(c))
+            let outbox_changed = after_outbox.map_or_else(
+                || after.is_some_and(|a| s.generation_for(device) != a),
+                |a| s.generation_seed.wrapping_add(s.outbox_generation_for(device)) != a,
+            );
+            outbox_changed || since_shelf.is_some_and(|c| s.shelf_cursor.as_deref() != Some(c))
         };
 
         let already_changed = !is_snapshot && has_changed(&state);
@@ -1285,6 +1329,7 @@ impl Outbox {
                 .ready
                 .wait_timeout_while(state, wait, |s| {
                     !has_changed(s)
+                        && is_active()
                         && s.revoked_epoch == start_revoked
                         && !self.inner.stop.load(Ordering::Acquire)
                 })
@@ -1326,14 +1371,18 @@ impl Outbox {
 
         let generation = state.generation_for(device);
         let outbox_generation = state.outbox_generation_for(device);
+        let outbox_token = state.generation_seed.wrapping_add(outbox_generation);
         let shelf_cursor = state.shelf_cursor.clone();
 
         let (kind, kinds) = if !changed_now {
             ("none", Vec::new())
         } else {
-            let mut outbox_changed = outbox_generation != start_outbox_gen;
-            let mut shelf_changed = state.shelf_generation != start_shelf_gen
-                || since_shelf.is_some_and(|c| shelf_cursor.as_deref() != Some(c));
+            let mut outbox_changed = after_outbox
+                .map_or(outbox_generation != start_outbox_gen, |a| a != outbox_token);
+            let mut shelf_changed = since_shelf.map_or(
+                state.shelf_generation != start_shelf_gen,
+                |c| shelf_cursor.as_deref() != Some(c),
+            );
             // If the change already occurred before we entered `event()` and `since_shelf` wasn't
             // supplied, attribute using the most recent plane timestamps / pending queue state.
             if !outbox_changed && !shelf_changed {
@@ -1375,7 +1424,7 @@ impl Outbox {
             generation: generation.to_string(),
             kind,
             kinds,
-            outbox_generation: outbox_generation.to_string(),
+            outbox_generation: outbox_token.to_string(),
             shelf_cursor,
         })
     }
@@ -1583,6 +1632,13 @@ impl Outbox {
             return Ok(batch_id);
         }
 
+        let memory = validated.iter()
+            .filter(|v| matches!(v.payload, StagedPayload::Bytes(_) | StagedPayload::InlineText { .. }))
+            .map(|v| v.size)
+            .sum::<u64>();
+        if state.staging_memory.saturating_add(memory) > MAX_STAGING_MEMORY {
+            bail!("Outbox is busy preparing in-memory content. Wait a moment and try again.");
+        }
         if state.jobs.len() >= MAX_STAGING_JOBS {
             bail!(
                 "Outbox is busy preparing too many files ({MAX_STAGING_JOBS} queued). \
@@ -1625,7 +1681,8 @@ impl Outbox {
             id: batch_id.clone(),
             tickets: all_tickets,
         });
-        state.jobs.push_back(StagingJob { created, specs });
+        state.staging_memory += memory;
+        state.jobs.push_back(StagingJob { memory, created, specs });
         self.inner.worker_cv.notify_one();
         Ok(batch_id)
     }
@@ -1711,7 +1768,17 @@ impl Outbox {
         Ok(cancelled_any || removed_pending)
     }
 
+    #[cfg(test)]
     pub(crate) fn list(&self, device_id: &str, wait: Duration) -> Result<Listing> {
+        self.list_while_active(device_id, wait, || true)
+    }
+
+    pub(crate) fn list_while_active(
+        &self,
+        device_id: &str,
+        wait: Duration,
+        is_active: impl Fn() -> bool,
+    ) -> Result<Listing> {
         self.sweep(now_secs())?;
         let mut state = self.lock();
         let start_revoked = state.revoked_epoch;
@@ -1721,7 +1788,10 @@ impl Outbox {
                 .inner
                 .ready
                 .wait_timeout_while(state, wait, |s| {
-                    !s.has_pending_for(device_id) && s.revoked_epoch == start_revoked
+                    !s.has_pending_for(device_id)
+                        && is_active()
+                        && s.revoked_epoch == start_revoked
+                        && !self.inner.stop.load(Ordering::Acquire)
                 })
                 .unwrap_or_else(|e| e.into_inner());
             state.waiters -= 1;
