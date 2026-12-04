@@ -143,6 +143,9 @@ struct ThroughputBucketPayload {
 
 pub fn attach(window: &MainWindow, api: Api) {
     let weak = window.as_weak();
+    window.global::<crate::PathDisplay>().on_middle_elide(|path, max_chars| {
+        middle_elide_path(&path, max_chars.max(0) as usize).into()
+    });
     let s = window.global::<SettingsState>();
 
     // Refresh
@@ -426,6 +429,43 @@ fn post_open(weak: Weak<MainWindow>, api: Api, endpoint: &'static str, body: Opt
             });
         }
     });
+}
+
+fn middle_elide_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<_> = path.chars().collect();
+    if chars.len() <= max_chars {
+        return path.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let prefix_len = (max_chars - 1) / 3;
+    let suffix_len = max_chars - 1 - prefix_len;
+    chars[..prefix_len]
+        .iter()
+        .copied()
+        .chain(std::iter::once('…'))
+        .chain(chars[chars.len() - suffix_len..].iter().copied())
+        .collect()
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::middle_elide_path;
+
+    #[test]
+    fn paths_keep_the_root_and_more_of_the_tail() {
+        let path = r"C:\Users\someone\backups\Cloudwind\inbox";
+        assert_eq!(middle_elide_path(path, 25), r"C:\Users…\Cloudwind\inbox");
+    }
+
+    #[test]
+    fn path_elision_handles_unicode_and_tiny_budgets() {
+        assert_eq!(middle_elide_path("📁/受信", 4), "📁/受信");
+        assert_eq!(middle_elide_path("📁/長い/受信", 5), "📁…/受信");
+        assert_eq!(middle_elide_path("abc", 1), "…");
+        assert_eq!(middle_elide_path("abc", 0), "");
+    }
 }
 
 fn apply_settings(w: &MainWindow, snap: SettingsPayload) {

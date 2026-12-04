@@ -72,6 +72,7 @@ export global DevicesState {
 }
 
 export component DevicesPage inherits Rectangle {
+    clip: true;
     background: transparent;
 
     Flickable {
@@ -99,6 +100,7 @@ export component DevicesPage inherits Rectangle {
                         font-weight: 600;
                     }
                     Text {
+                        wrap: word-wrap;
                         text: "Manage this PC's name, your paired Cloudwind phone, and LocalSend peers";
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
@@ -141,6 +143,7 @@ export component DevicesPage inherits Rectangle {
                                     font-weight: 500;
                                 }
                                 Text {
+                                    wrap: word-wrap;
                                     text: "Used as your LocalSend alias on Wi-Fi and shown to your paired phone.";
                                     color: Theme.ink-2;
                                     font-family: Theme.font-sans;
@@ -151,7 +154,7 @@ export component DevicesPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 DarkInput {
-                                    width: 220px;
+                                    width: root.width < 740px ? 170px : 220px;
                                     text <=> DevicesState.pc-name;
                                     placeholder: DevicesState.pc-default-name;
                                     accepted(name) => { DevicesState.save-pc-name(name); }
@@ -180,6 +183,7 @@ export component DevicesPage inherits Rectangle {
                                     font-size: 11px;
                                 }
                                 Text {
+                                    overflow: elide;
                                     text: DevicesState.pc-lan-info != "" ? DevicesState.pc-lan-info : "—";
                                     color: Theme.ink-2;
                                     font-family: Theme.font-mono;
@@ -196,6 +200,7 @@ export component DevicesPage inherits Rectangle {
                                     font-size: 11px;
                                 }
                                 Text {
+                                    overflow: elide;
                                     text: DevicesState.pc-fingerprint-short != "" ? DevicesState.pc-fingerprint-short : "—";
                                     color: Theme.ink-2;
                                     font-family: Theme.font-mono;
@@ -576,6 +581,7 @@ export component DevicesPage inherits Rectangle {
                                                 vertical-alignment: center;
                                             }
                                             Text {
+                                                wrap: char-wrap;
                                                 text: peer.detail;
                                                 color: Theme.ink-3;
                                                 font-family: Theme.font-sans;
@@ -636,6 +642,7 @@ export component DevicesPage inherits Rectangle {
                                             font-weight: 500;
                                         }
                                         Text {
+                                            overflow: elide;
                                             text: "Fingerprint " + dev.short-id;
                                             color: Theme.ink-3;
                                             font-family: Theme.font-mono;

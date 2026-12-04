@@ -1,6 +1,18 @@
 // Shared dark-surface UI controls matching Cloudwind Shelf's pure-black aesthetic.
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
 
+export component ButtonFocus inherits FocusScope {
+    callback activate();
+    key-pressed(e) => {
+        if e.text == Key.Space || e.text == Key.Return { return accept; }
+        reject
+    }
+    key-released(e) => {
+        if e.text == Key.Space || e.text == Key.Return { root.activate(); return accept; }
+        reject
+    }
+}
+
 export component SectionHeader inherits HorizontalLayout {
     in property <string> title;
     in property <string> badge: "";
@@ -63,6 +75,15 @@ export component ToggleSwitch inherits Rectangle {
     background: !root.enabled ? #1c1c1e : root.checked ? Theme.green : #2c2c2e;
     opacity: root.enabled ? 1.0 : 0.45;
     animate background { duration: 140ms; }
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    function toggle() {
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+    focus := ButtonFocus { enabled: root.enabled; activate => { root.toggle(); } }
 
     Rectangle {
         x: root.checked ? parent.width - self.width - 2px : 2px;
@@ -78,8 +99,8 @@ export component ToggleSwitch inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            focus.focus();
+            root.toggle();
         }
     }
 }
@@ -106,8 +127,8 @@ export component PillButton inherits Rectangle {
         : root.variant == "ghost"
         ? (ta.has-hover ? #ffffff14 : transparent)
         : (ta.pressed ? #2c2c2e : ta.has-hover ? Theme.chip-hover : Theme.chip-bg);
-    border-width: root.variant == "primary" || root.variant == "ghost" ? 0px : 1px;
-    border-color: root.variant == "success" ? #30d15844
+    border-width: focus.has-focus ? 2px : root.variant == "primary" || root.variant == "ghost" ? 0px : 1px;
+    border-color: focus.has-focus ? #ffffffc0 : root.variant == "success" ? #30d15844
         : root.variant == "danger" ? #ff453a44
         : #ffffff18;
 
@@ -128,10 +149,14 @@ export component PillButton inherits Rectangle {
         }
     }
 
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    focus := ButtonFocus { enabled: root.enabled; activate => { root.clicked(); } }
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
+        clicked => { focus.focus(); root.clicked(); }
     }
 }
 
@@ -142,6 +167,7 @@ export component StatusPill inherits Rectangle {
     in property <bool> show-dot: false;
 
     horizontal-stretch: 0;
+    max-width: 160px;
     height: 22px;
     border-radius: 11px;
     background: root.tone == "green" ? Theme.green-tint
@@ -176,6 +202,7 @@ export component StatusPill inherits Rectangle {
 
         Text {
             text: root.text;
+            overflow: elide;
             color: root.tone == "green" ? Theme.green
                 : root.tone == "blue" ? Theme.accent
                 : root.tone == "orange" ? Theme.orange
@@ -189,52 +216,74 @@ export component StatusPill inherits Rectangle {
     }
 }
 
+export global PathDisplay {
+    pure callback middle-elide(string, int) -> string;
+}
+
 export component DarkInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder: "";
     in property <bool> mono: false;
     in property <bool> password: false;
+    in property <bool> path: false;
     in property <bool> enabled: true;
     callback accepted(string);
     callback edited(string);
 
     height: 32px;
+    opacity: root.enabled ? 1 : 0.45;
     border-radius: 9px;
     background: Theme.card-surface-subtle;
     border-width: 1px;
     border-color: ti.has-focus ? Theme.accent : #ffffff1a;
 
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        Rectangle {
-            clip: true;
-            if root.text == "" && root.placeholder != "": Text {
-                text: root.placeholder;
-                color: Theme.ink-3;
-                font-family: root.mono ? Theme.font-mono : Theme.font-sans;
-                font-size: 12.5px;
-                vertical-alignment: center;
-                x: 0px;
-                width: parent.width;
-                height: parent.height;
-            }
-            ti := TextInput {
-                text <=> root.text;
-                enabled: root.enabled;
-                color: Theme.ink;
-                selection-background-color: Theme.accent-tint;
-                selection-foreground-color: #ffffff;
-                font-family: root.mono ? Theme.font-mono : Theme.font-sans;
-                font-size: 12.5px;
-                single-line: true;
-                input-type: root.password ? InputType.password : InputType.text;
-                vertical-alignment: center;
-                width: parent.width;
-                height: parent.height;
-                accepted => { root.accepted(self.text); }
-                edited => { root.edited(self.text); }
-            }
+    Rectangle {
+        x: 10px;
+        y: 0px;
+        width: root.width - 20px;
+        height: root.height;
+        clip: true;
+        if root.text == "" && root.placeholder != "": Text {
+            text: root.placeholder;
+            overflow: elide;
+            color: Theme.ink-3;
+            font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            x: 0px;
+            width: parent.width;
+            height: parent.height;
+        }
+        ti := TextInput {
+            x: 0px;
+            y: 0px;
+            text <=> root.text;
+            enabled: root.enabled;
+            opacity: root.path && !self.has-focus ? 0 : 1;
+            color: Theme.ink;
+            selection-background-color: Theme.accent-tint;
+            selection-foreground-color: #ffffff;
+            font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+            font-size: 12.5px;
+            single-line: true;
+            input-type: root.password ? InputType.password : InputType.text;
+            vertical-alignment: center;
+            width: parent.width;
+            height: parent.height;
+            accepted => { root.accepted(self.text); }
+            edited => { root.edited(self.text); }
+        }
+        if root.path && !ti.has-focus && root.text != "" : Text {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            text: PathDisplay.middle-elide(root.text, floor(self.width / 7.75px));
+            color: Theme.ink;
+            font-family: Theme.font-mono;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            overflow: elide;
         }
     }
 }
@@ -247,8 +296,11 @@ export component SegChoice inherits Rectangle {
     height: 26px;
     border-radius: 7px;
     background: root.active ? Theme.chip-active-bg : ta.has-hover ? #ffffff0d : transparent;
-    border-width: root.active ? 1px : 0px;
-    border-color: Theme.chip-active-border;
+    border-width: focus.has-focus || root.active ? 1px : 0px;
+    border-color: focus.has-focus ? Theme.accent : Theme.chip-active-border;
+    accessible-role: button;
+    accessible-label: root.label;
+    focus := ButtonFocus { activate => { root.clicked(); } }
 
     HorizontalLayout {
         padding-left: 10px;
@@ -266,7 +318,7 @@ export component SegChoice inherits Rectangle {
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => { focus.focus(); root.clicked(); }
     }
 }
 

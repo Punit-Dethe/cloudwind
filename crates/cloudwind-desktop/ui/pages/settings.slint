@@ -10,6 +10,7 @@ import {
     DarkInput,
     SegChoice,
     FeedbackBar,
+    PathDisplay,
 } from "../settings/controls.slint";
 
 export struct ThroughputBarView {
@@ -117,6 +118,7 @@ component SettingRow inherits HorizontalLayout {
         alignment: center;
         Text {
             text: root.title;
+            overflow: elide;
             color: Theme.ink;
             font-family: Theme.font-sans;
             font-size: 13.5px;
@@ -127,11 +129,38 @@ component SettingRow inherits HorizontalLayout {
             color: Theme.ink-2;
             font-family: Theme.font-sans;
             font-size: 11.5px;
-            wrap: word-wrap;
+            wrap: char-wrap;
         }
     }
 
     @children
+}
+
+component PathValue inherits Rectangle {
+    in property <string> full-path;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    height: 16px;
+    Text {
+        x: 0px;
+        width: 100%;
+        height: 100%;
+        text: PathDisplay.middle-elide(root.full-path, floor(self.width / 7px));
+        horizontal-alignment: right;
+        color: Theme.ink-2;
+        font-family: Theme.font-mono;
+        font-size: 11.5px;
+        overflow: elide;
+    }
+    Tooltip {
+        Text {
+            width: 400px;
+            text: root.full-path;
+            wrap: char-wrap;
+            color: Theme.ink;
+            font-size: 12px;
+        }
+    }
 }
 
 component StatTile inherits Rectangle {
@@ -151,6 +180,7 @@ component StatTile inherits Rectangle {
         alignment: center;
         Text {
             text: root.label;
+            overflow: elide;
             color: Theme.ink-3;
             font-family: Theme.font-sans;
             font-size: 11px;
@@ -167,6 +197,7 @@ component StatTile inherits Rectangle {
 }
 
 export component SettingsPage inherits Rectangle {
+    clip: true;
     background: transparent;
 
     Flickable {
@@ -195,6 +226,7 @@ export component SettingsPage inherits Rectangle {
                     }
                     Text {
                         text: "Shelf, clipboard history, folders, startup, and optional phone backup";
+                        wrap: word-wrap;
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
                         font-size: 12.5px;
@@ -445,7 +477,8 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 DarkInput {
-                                    width: 260px;
+                                    width: root.width < 740px ? 210px : 260px;
+                                    path: true;
                                     mono: true;
                                     text <=> SettingsState.receive-dir;
                                     placeholder: "C:\\Users\\You\\Downloads\\Cloudwind";
@@ -486,7 +519,8 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 DarkInput {
-                                    width: 260px;
+                                    width: root.width < 740px ? 210px : 260px;
+                                    path: true;
                                     mono: true;
                                     text <=> SettingsState.files-dir;
                                     placeholder: "C:\\Users\\You\\Documents\\Cloudwind";
@@ -561,14 +595,14 @@ export component SettingsPage inherits Rectangle {
                                 Text { text: SettingsState.lan-port; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; }
                             }
                             HorizontalLayout {
-                                alignment: space-between;
+                                spacing: 12px;
                                 Text { text: "Config file"; color: Theme.ink-3; font-size: 11.5px; }
-                                Text { text: SettingsState.config-path; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; overflow: elide; }
+                                PathValue { full-path: SettingsState.config-path; }
                             }
                             HorizontalLayout {
-                                alignment: space-between;
+                                spacing: 12px;
                                 Text { text: "Agent executable"; color: Theme.ink-3; font-size: 11.5px; }
-                                Text { text: SettingsState.exe-path; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; overflow: elide; }
+                                PathValue { full-path: SettingsState.exe-path; }
                             }
                         }
                     }
@@ -655,7 +689,7 @@ export component SettingsPage inherits Rectangle {
                                         HorizontalLayout {
                                             alignment: space-between;
                                             Text { text: "Cloud inbox"; color: Theme.ink-2; font-size: 12px; font-weight: 500; }
-                                            Text { text: SettingsState.backup-inbox-usage; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; }
+                                            Text { text: SettingsState.backup-inbox-usage; overflow: elide; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; }
                                         }
                                         Rectangle {
                                             height: 5px;
@@ -673,7 +707,7 @@ export component SettingsPage inherits Rectangle {
                                             text: SettingsState.backup-phone-note;
                                             color: SettingsState.backup-phone-stalled ? Theme.orange : Theme.ink-3;
                                             font-size: 11.5px;
-                                            wrap: word-wrap;
+                                            wrap: char-wrap;
                                         }
                                     }
                                 }
@@ -692,7 +726,7 @@ export component SettingsPage inherits Rectangle {
                                         HorizontalLayout {
                                             alignment: space-between;
                                             Text { text: "Throughput"; color: Theme.ink-2; font-size: 12px; font-weight: 500; }
-                                            Text { text: SettingsState.backup-throughput-summary; color: Theme.ink-3; font-size: 11.5px; }
+                                            Text { text: SettingsState.backup-throughput-summary; overflow: elide; color: Theme.ink-3; font-size: 11.5px; }
                                         }
                                         HorizontalLayout {
                                             height: 36px;
@@ -724,7 +758,8 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 DarkInput {
-                                    width: 260px;
+                                    width: root.width < 740px ? 210px : 260px;
+                                    path: true;
                                     mono: true;
                                     text <=> SettingsState.library-dir;
                                     placeholder: "D:\\Photos";

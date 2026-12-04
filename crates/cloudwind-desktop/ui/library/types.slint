@@ -121,6 +121,7 @@ export global LibraryState {
     // Right-click / More: select without opening the panel.
     callback card-selected(string);
     callback card-drag(string);
+    callback drop-on-tab(string, string);
     // name: copy, open, reveal, delete, favorite, unfavorite, save, move (arg: category id or ""),
     // send (arg: device id).
     callback action(/* name */ string, /* item id */ string, /* arg */ string);
