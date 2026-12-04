@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 
 class ShelfMirrorLogicTest {
@@ -231,6 +232,58 @@ class ShelfMirrorLogicTest {
         assertFalse(ShelfMirrorEngine.matchesQuery(it, "revone firefox"))
         assertEquals("revone* docs*", ShelfMirrorEngine.ftsQuery("  revone, \"docs\"! "))
         assertNull(ShelfMirrorEngine.ftsQuery("   !!!   "))
+    }
+
+    /**
+     * Regression (audit P0): when the PC rejects a queued upload with HTTP 413 (`too_large`),
+     * `ShelfSync.addShelfFileItem` throws a generic `IOException("PC replied HTTP 413")`, which
+     * `ShelfOpReplayer.replayAll` treats as a transient network error (`stoppedByNetwork = true`)
+     * without quarantining/dropping the unrecoverable op—permanently jamming the FIFO queue for
+     * every subsequent valid edit.
+     */
+    @Ignore("AUDIT P0: HTTP 413/400/500 mapped to IOException permanently wedges ShelfOpReplayer FIFO queue")
+    @Test
+    fun audit_http_413_too_large_does_not_permanently_jam_subsequent_pending_ops() {
+        val store = FakeOpStore()
+        val staged = File.createTempFile("cw-oversize-", ".bin")
+        staged.writeBytes(ByteArray(16))
+        try {
+            store.enqueue(
+                PendingShelfOp.AddFileItem(
+                    opId = 1L,
+                    clientId = "cid-big",
+                    categoryId = "shared-cat",
+                    kind = ShelfSync.KIND_FILE,
+                    name = "huge.zip",
+                    mime = "application/zip",
+                    size = 100L * 1024L * 1024L,
+                    stagedPath = staged.absolutePath,
+                    createdAt = 10L,
+                ),
+            )
+            store.enqueue(
+                PendingShelfOp.AddTextItem(2L, "cid-ok", "shared-cat", ShelfSync.KIND_TEXT, "must still sync", 11L),
+            )
+
+            val transport = object : ShelfOpTransport {
+                override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem =
+                    item("srv-ok", categoryId, kind, text)
+                override fun addFileItem(clientId: String, categoryId: String, kind: String, name: String, mime: String, size: Long, file: File): ShelfItem =
+                    throw IOException("PC replied HTTP 413")
+                override fun updateItem(id: String, favorite: Boolean?, categoryId: String?) = error("unused")
+                override fun deleteItem(id: String) = true
+                override fun createCategory(clientId: String, name: String, color: String?) = error("unused")
+                override fun updateCategory(id: String, name: String?, color: String?) = error("unused")
+                override fun deleteCategory(id: String) = true
+            }
+
+            val summary = ShelfOpReplayer.replayAll(store, transport)
+            assertEquals("Valid ops queued after a 413 must still replay", 1, summary.applied)
+            assertEquals("Oversized 413 op must not remain stuck at head of queue", 0, summary.remaining)
+            assertTrue("srv-ok" in store.items)
+        } finally {
+            staged.delete()
+        }
     }
 
     private class FakeOpStore : ShelfOpStore {
