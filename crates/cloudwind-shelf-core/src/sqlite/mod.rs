@@ -320,6 +320,7 @@ impl SqliteStore {
         let _ = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
         conn.pragma_update(None, "synchronous", "NORMAL").db()?;
         let fts = schema::migrate(&mut conn)?;
+        sync::ensure_triggers(&mut conn).db()?;
         remove_partials(shelf_dir);
         Ok(Self {
             conn: Mutex::new(conn),
