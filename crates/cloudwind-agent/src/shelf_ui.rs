@@ -18,10 +18,7 @@ use cloudwind_platform::{
 };
 use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle};
 use cloudwind_shelf_ui::{
-    slint::{
-        self, platform::WindowEvent, winit_030::WinitWindowAccessor, ComponentHandle,
-        LogicalPosition, Timer, TimerMode,
-    },
+    slint::{self, platform::WindowEvent, ComponentHandle, LogicalPosition, Timer, TimerMode},
     windows::{select_notch_backend, NotchSurface},
     NotchMotion, ShelfController, ShelfMode, ShelfWindow, UiShelfMode,
 };
@@ -296,9 +293,8 @@ impl DesktopWindow {
         ui.window()
             .set_size(slint::LogicalSize::new(ui.get_shelf_canvas_width(), height));
         ui.set_native_host(true);
-        let winit = ui.window().winit_window().await?;
-        let native = ShelfWindowHandle::from_window(winit.as_ref())?;
-        let surface = NotchSurface::attach(winit.as_ref(), &native, |error| {
+        let native = ShelfWindowHandle::from_window(&ui.window().window_handle())?;
+        let surface = NotchSurface::attach(&native, |error| {
             with_host(|host| {
                 host.runtime
                     .record_error(format!("Shelf rendering failed: {error:#}"))

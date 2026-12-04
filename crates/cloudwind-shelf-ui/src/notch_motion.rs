@@ -5,8 +5,6 @@ use std::{
 };
 
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
-#[cfg(windows)]
-use slint::winit_030::WinitWindowAccessor;
 
 use crate::ShelfWindow;
 
@@ -115,10 +113,7 @@ impl NotchMotion {
         let closed = settled && !state.open;
         state.apply(&ui);
         drop(state);
-        // The animation timer already throttles these frames. Submit directly to
-        // winit so the renderer's own idle redraw throttle cannot defer a tick.
-        #[cfg(windows)]
-        ui.window().with_winit_window(|window| window.request_redraw());
+        ui.window().request_redraw();
         if settled {
             self.timer.stop();
         }

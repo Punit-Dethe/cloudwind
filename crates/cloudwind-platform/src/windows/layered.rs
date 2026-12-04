@@ -46,6 +46,41 @@ impl LayeredSurface {
             .checked_mul(size.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .filter(|len| *len == rgba.len() && *len > 0 && *len <= isize::MAX as usize);
+        if len.is_none() {
+            return Err(PlatformError::InvalidArgument(
+                "invalid layered window frame".into(),
+            ));
+        }
+        self.present_premultiplied_bgra_with(size, |pixels| {
+            for (src, dst) in rgba.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+                let [red, green, blue, alpha] = [src[0], src[1], src[2], src[3]];
+                if alpha == 255 {
+                    dst.copy_from_slice(&[blue, green, red, alpha]);
+                } else {
+                    let premultiply =
+                        |c: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
+                    dst.copy_from_slice(&[
+                        premultiply(blue),
+                        premultiply(green),
+                        premultiply(red),
+                        alpha,
+                    ]);
+                }
+            }
+        })
+    }
+
+    /// Render premultiplied BGRA8 pixels directly into the layered DIB and present via
+    /// `UpdateLayeredWindow`, avoiding an intermediate frame buffer copy.
+    pub fn present_premultiplied_bgra_with(
+        &mut self,
+        size: Size,
+        draw: impl FnOnce(&mut [u8]),
+    ) -> Result<()> {
+        let len = (size.width as usize)
+            .checked_mul(size.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|len| *len > 0 && *len <= isize::MAX as usize);
         let (Some(len), Ok(width), Ok(height)) =
             (len, i32::try_from(size.width), i32::try_from(size.height))
         else {
@@ -58,20 +93,7 @@ impl LayeredSurface {
         }
         let dib = self.dib.as_mut().expect("frame size allocated");
         let pixels = unsafe { slice::from_raw_parts_mut(dib.pixels, len) };
-        for (src, dst) in rgba.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
-            let [red, green, blue, alpha] = [src[0], src[1], src[2], src[3]];
-            if alpha == 255 {
-                dst.copy_from_slice(&[blue, green, red, alpha]);
-            } else {
-                let premultiply = |c: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
-                dst.copy_from_slice(&[
-                    premultiply(blue),
-                    premultiply(green),
-                    premultiply(red),
-                    alpha,
-                ]);
-            }
-        }
+        draw(pixels);
         let physical = SIZE {
             cx: width,
             cy: height,

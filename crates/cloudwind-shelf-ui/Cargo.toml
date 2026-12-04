@@ -9,27 +9,42 @@ license.workspace = true
 # badge on the download page). Our own source stays MIT OR Apache-2.0. See docs/SHELF_PLAN.md 3.
 
 [dependencies]
-cloudwind-shelf-core = { path = "../cloudwind-shelf-core" }
+cloudwind-shelf-core = { path = "../cloudwind-shelf-core", features = ["thumbnails"] }
 cloudwind-platform = { path = "../cloudwind-platform" }
 anyhow = "1"
 png = "0.18"
-# The agent uses the winit software renderer. The spike can opt into other renderers.
+# Windows uses a native Win32 layered-window Slint platform with the software renderer (no winit).
+# Non-Windows targets keep the winit software backend, and Windows spike examples can opt in via
+# `--features backend-winit`.
 slint = { version = "1.19.1", default-features = false, features = [
     "std",
-    "compat-1-2",
-    "backend-winit",
+    "compat-1-18",
     "renderer-software",
     "raw-window-handle-06",
 ] }
 
 [build-dependencies]
-slint-build = "1.19.1"
+slint-build = { version = "1.19.1", default-features = false, features = ["compat-1-18"] }
 
 [dev-dependencies]
 cloudwind-shelf-core = { path = "../cloudwind-shelf-core", features = ["fake"] }
 
+[target.'cfg(not(windows))'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["backend-winit"] }
+
 [target.'cfg(windows)'.dependencies]
-slint = { version = "1.19.1", default-features = false, features = ["unstable-winit-030"] }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tray-icon = "0.27"
@@ -44,7 +59,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[[example]]
+name = "spike"
+required-features = ["backend-winit"]
+
+[[example]]
+name = "drag_spike"
+required-features = ["backend-winit"]
+
 [features]
-default = ["renderer-femtovg"]
-renderer-femtovg = ["slint/renderer-femtovg"]
-renderer-skia = ["slint/renderer-skia"]
+default = []
+backend-winit = ["slint/backend-winit", "slint/unstable-winit-030"]
+renderer-femtovg = ["backend-winit", "slint/renderer-femtovg"]
+renderer-skia = ["backend-winit", "slint/renderer-skia"]

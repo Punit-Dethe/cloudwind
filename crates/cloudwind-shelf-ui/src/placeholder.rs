@@ -122,7 +122,27 @@ fn load_real_thumb(item: &Item) -> Option<Image> {
     if !path.is_file() {
         return None;
     }
-    Image::load_from_path(path).ok()
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Some(img) = decode_png_image(&bytes) {
+                return Some(img);
+            }
+        }
+    }
+    let thumb = cloudwind_shelf_core::thumbs::decode_thumbnail(
+        path,
+        cloudwind_shelf_core::thumbs::MAX_THUMBNAIL_DIMENSION,
+    )
+    .ok()?;
+    let pixel_buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+        thumb.as_raw(),
+        thumb.width(),
+        thumb.height(),
+    );
+    Some(Image::from_rgba8(pixel_buf))
 }
 
 /// Decode in-memory PNG bytes into a `slint::Image`.
