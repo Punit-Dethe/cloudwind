@@ -175,6 +175,11 @@ while text, links and colors arrive as plain text. The Shelf is a preview. It is
 are in the PC dashboard under **Settings → Shelf**.
 
 **Opening it**
+- Rest the pointer at the **top center** of any monitor for a brief moment (default 220 ms) to drop the Shelf down on that
+  monitor without pressing a shortcut. Move the pointer away and it tucks itself back after ~400 ms unless you are
+  typing in search, have a menu/popup open, are dragging an item, or have an active send. Fast passes, clicks on
+  maximized browser tabs, Aero Snap drags, fullscreen games/videos, and the lock screen are ignored. Toggle this or
+  tune the delay in **Settings → Shelf**.
 - Press **Ctrl+Shift+V** (you can change the hotkey in the Shelf settings).
 - While dragging a file, image, text or link from any app, move the pointer to the top center of the screen. The Shelf
   opens in drag mode: drop on a category to keep the item there, or on the **Quick Send** box to send it to your phone.

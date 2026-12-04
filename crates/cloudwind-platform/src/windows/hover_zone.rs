@@ -542,9 +542,50 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "moves the live Windows cursor and samples real process CPU"]
-    fn live_hover_zone_triggers_and_measures_idle_cost() {
-        let original = physical_cursor_pos().expect("cursor available");
+    #[ignore = "samples real Windows process CPU and hover-zone wakeups over 5 seconds"]
+    fn live_hover_zone_idle_cost() {
+        let (open_tx, _open_rx) = mpsc::channel();
+        let (close_tx, _close_rx) = mpsc::channel();
+        let host = Arc::new(TestHost {
+            polls: AtomicUsize::new(0),
+            visible: AtomicBool::new(false),
+            opened_by_hover: AtomicBool::new(false),
+            engaged: AtomicBool::new(false),
+            open_tx: Mutex::new(open_tx),
+            close_tx: Mutex::new(close_tx),
+        });
+        let cursor_ok = physical_cursor_pos().is_some();
+        let zone = create_hover_zone(HoverZoneConfig::default(), host.clone())
+            .expect("hover zone started");
+
+        // Wait past idle backoff (2s), then sample 3s of steady-state polling and CPU time.
+        thread::sleep(Duration::from_millis(2300));
+        let polls_before = host.polls.load(Ordering::Relaxed);
+        let cpu_before = process_cpu_100ns();
+        let wall_before = Instant::now();
+        thread::sleep(Duration::from_secs(3));
+        let wall_elapsed = wall_before.elapsed();
+        let polls_idle = host.polls.load(Ordering::Relaxed) - polls_before;
+        let cpu_delta_100ns = process_cpu_100ns().saturating_sub(cpu_before);
+        let wakeups_per_sec = polls_idle as f64 / wall_elapsed.as_secs_f64();
+        let cpu_pct = (cpu_delta_100ns as f64 / 10_000_000.0) / wall_elapsed.as_secs_f64() * 100.0;
+        eprintln!(
+            "HOVER_IDLE_METRIC cursor_accessible={cursor_ok} wakeups_per_sec={wakeups_per_sec:.2} polls={polls_idle} cpu_pct={cpu_pct:.4}%"
+        );
+        assert!(
+            wakeups_per_sec < 12.0,
+            "expected idle backoff < 12 wakes/s, got {wakeups_per_sec:.2}"
+        );
+        zone.set_open_delay(Duration::from_millis(250));
+        drop(zone);
+    }
+
+    #[test]
+    #[ignore = "moves the live Windows cursor on an unlocked desktop to verify fast-pass and dwell"]
+    fn live_hover_zone_cursor_dwell_and_fast_pass() {
+        let original = physical_cursor_pos().expect(
+            "interactive desktop cursor unavailable (workstation appears locked or on secure desktop)",
+        );
         let monitor = resolve_monitor(original, Duration::ZERO, &mut None).expect("monitor");
         let center_x = monitor.bounds.x + (monitor.bounds.width as i32) / 2;
         let mid_y = monitor.bounds.y + (monitor.bounds.height as i32) / 2;
@@ -572,25 +613,6 @@ mod tests {
         )
         .expect("hover zone started");
 
-        // Wait past idle backoff (2s), then measure 3 seconds of idle polling & CPU.
-        thread::sleep(Duration::from_millis(2300));
-        let polls_before = host.polls.load(Ordering::Relaxed);
-        let cpu_before = process_cpu_100ns();
-        let wall_before = Instant::now();
-        thread::sleep(Duration::from_secs(3));
-        let wall_elapsed = wall_before.elapsed();
-        let polls_idle = host.polls.load(Ordering::Relaxed) - polls_before;
-        let cpu_delta_100ns = process_cpu_100ns().saturating_sub(cpu_before);
-        let wakeups_per_sec = polls_idle as f64 / wall_elapsed.as_secs_f64();
-        let cpu_pct = (cpu_delta_100ns as f64 / 10_000_000.0) / wall_elapsed.as_secs_f64() * 100.0;
-        eprintln!(
-            "HOVER_IDLE_METRIC wakeups_per_sec={wakeups_per_sec:.2} polls={polls_idle} cpu_pct={cpu_pct:.4}%"
-        );
-        assert!(
-            wakeups_per_sec < 12.0,
-            "expected idle backoff < 12 wakes/s, got {wakeups_per_sec:.2}"
-        );
-
         // Fast pass at top center (< 180ms) must NOT trigger.
         unsafe { SetCursorPos(center_x, monitor.bounds.y) };
         thread::sleep(Duration::from_millis(70));
@@ -610,8 +632,6 @@ mod tests {
         eprintln!("HOVER_TRIGGER_METRIC point={triggered:?} total_ms={latency_ms}");
         assert_eq!(triggered.y, monitor.bounds.y);
 
-        // Live delay update works cleanly; clean drop joins thread promptly.
-        zone.set_open_delay(Duration::from_millis(250));
         drop(zone);
         unsafe { SetCursorPos(original.x, original.y) };
     }

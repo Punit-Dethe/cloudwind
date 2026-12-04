@@ -48,7 +48,7 @@ From the repository root:
 | `cargo build -p cloudwind-agent --features shelf` | The agent builds with the Shelf backend and LocalSend receiver. |
 | `cargo test -p cloudwind-agent --features shelf` | Shelf wiring: bridge, API, clipboard capture policy, thumbnails, link previews (loopback server only). |
 | `cargo test -p cloudwind-shelf-core --all-features` | SQLite store, thumbnail cache and link-preview fetcher (loopback, no internet). |
-| `cargo test -p cloudwind-platform -- --ignored --test-threads=1` and `cargo test -p cloudwind-agent --features shelf live_ -- --ignored` | Windows only. Live clipboard tests: watcher formats, privacy exclusion, and that **Copy** from the Shelf is not captured again. They overwrite the clipboard and restore its text afterwards, so don't copy anything while they run. |
+| `cargo test -p cloudwind-platform -- --ignored --test-threads=1` and `cargo test -p cloudwind-agent --features shelf live_ -- --ignored` | Windows only. Live clipboard tests (watcher formats, privacy exclusion, self-copy suppression) and live top-center hover tests (idle CPU/wakeup sampling and cursor dwell trigger). Clipboard tests overwrite and restore clipboard text; hover cursor test moves and restores the pointer. |
 | `cargo clippy --workspace --all-targets` | No new lints (the older agent code has some known warnings). |
 | `cargo check --target x86_64-unknown-linux-gnu -p cloudwind-shelf-core -p cloudwind-platform` | The OS-free core and the non-Windows platform stubs compile for Linux (needs `rustup target add x86_64-unknown-linux-gnu`). |
 
@@ -179,6 +179,36 @@ Turn on **Clipboard capture** first. The History lane is the clipboard lane.
 - [ ] Copy `http://localhost:8080/` or a `192.168.x.x` link → never fetched; only the URL shows.
 - [ ] Copy a few links and immediately turn **Link previews** off → pending previews stop; nothing new appears.
 - [ ] Delete a link card with a preview → its `link-*.png`/`.jpg` image in `<state>\shelf\thumbs\` is gone.
+
+### Top-center hover open and auto-close
+See `docs/HOVER_TRIGGER.md` for the adaptive polling design, idle measurements, and state machines.
+- [ ] Move the pointer to the top center of the monitor and rest for ~220 ms with no mouse button held → the Shelf opens
+  in normal mode on that monitor without stealing keyboard focus from Notepad/browser.
+- [ ] Maximized browser with tabs at `y = 0`: sweep quickly across the top center, and click several tabs near the top
+  center (leaving the pointer resting on the clicked tab) → clicks reach the tabs normally and the Shelf does **not**
+  open. Move down into the page and back to the top center without clicking → opens cleanly.
+- [ ] Fullscreen video (YouTube F11 / VLC), PowerPoint slideshow, or fullscreen game → hovering the top center stays
+  inactive until you exit fullscreen.
+- [ ] Lock the workstation (**Win+L**) and unlock → no phantom opens while locked; hovering works again after unlock.
+- [ ] Drag a window by its title bar to the top center (Aero Snap) and release at the top edge → the Shelf does **not**
+  open (neither drag mode nor hover mode).
+- [ ] Drag an Explorer file to the top center with left button held → opens in **drag mode** (not normal hover mode),
+  and dropping works as before.
+- [ ] Multi-monitor and DPI scaling (125% / 150% / 200%, including monitors to the left or above): rest at the top center
+  of each monitor → the Shelf opens on that monitor with properly scaled activation width and bounds.
+- [ ] Hover-open the Shelf, move the pointer outside the Shelf + ~24 px margin → stays open if you move back inside
+  within ~400 ms; stays outside >400 ms → closes automatically.
+- [ ] Hover-open the Shelf, then engage it and move the pointer far outside for >2 s:
+  - Click the search field (or press **Ctrl+F**) → stays open while focused; **Esc** closes and restores focus.
+  - Open a card's **Move to category** menu, **+** add-category prompt, or **About** overlay → stays open while open;
+    once dismissed, auto-closes ~400 ms after pointer is outside.
+  - Drag a card out of the Shelf into Explorer → stays open during the OLE drag; auto-closes ~400 ms after drop.
+  - Start a LocalSend transfer (or PIN prompt) → stays open while active/needing attention.
+- [ ] Open the Shelf via **Ctrl+Shift+V** or tray **Open shelf**, then move the pointer away for >2 s → stays open until
+  Esc, hotkey, tray toggle, or clicking outside (does **not** hover auto-close).
+- [ ] Dashboard **Settings → Shelf**: turn **Open when the pointer rests at the top center** off → hovering immediately
+  stops working without restart. Turn it back on, change the delay (e.g. `120` ms and `600` ms) and click **Save** →
+  takes effect live and persists across agent restarts.
 
 ### Shelf window integration (WP-M2a)
 The integrated shelf opens at the top center of the monitor **under the pointer** for every reveal: hotkey, tray,
