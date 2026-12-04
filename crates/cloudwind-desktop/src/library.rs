@@ -458,6 +458,9 @@ impl Library {
                                 if !post(Box::new(|| with_lib(|l| l.reload(false)))) {
                                     return;
                                 }
+                                // The next long poll returns the latest revision, folding
+                                // intervening changes into one refresh.
+                                std::thread::sleep(Duration::from_millis(350));
                             }
                         }
                         Err(e) => {

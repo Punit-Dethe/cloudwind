@@ -9,11 +9,11 @@ use std::{
         Arc, Weak,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, Lane, ShelfApi, ShelfEvent};
+use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, Lane, ItemStore, ShelfApi, ShelfEvent};
 
 use crate::{
     drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge,
@@ -21,6 +21,10 @@ use crate::{
 };
 
 /// Poll phone availability. Store events, settings changes and shutdown wake the worker at once.
+const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
+const RETENTION_DEBOUNCE: Duration = Duration::from_millis(500);
+const RETENTION_MAX_DELAY: Duration = Duration::from_secs(5);
+
 const STATE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +173,7 @@ impl ShelfRuntime {
             bridge.clone(),
         ));
         let sync = crate::shelf_sync::ShelfSync::new(api.clone(), bridge.store().clone());
-        let store = api.store();
+        let store = bridge.store().clone();
         let wake = Wake::new();
         let events = bridge.store().subscribe_with_wake({
             let hook = wake.hook();
@@ -193,6 +197,10 @@ impl ShelfRuntime {
             .spawn(move || {
                 let _services = services;
                 let mut phone_online = None;
+                let mut idle_sweep = Instant::now();
+                let mut burst_start = None;
+                let mut quiet_until = Instant::now();
+                let mut retention = worker_api.settings().retention;
                 let mut was_enabled = worker_rt.with_shelf_settings(|s| s.enabled);
                 while !worker_stop.load(Ordering::Relaxed) && !worker_rt.is_shutdown() {
                     let enabled = worker_rt.with_shelf_settings(|s| s.enabled);
@@ -208,6 +216,10 @@ impl ShelfRuntime {
                     }
 
                     for event in events.try_iter() {
+                        if matches!(event, ShelfEvent::Added(_) | ShelfEvent::Changed(_)) {
+                            burst_start.get_or_insert_with(Instant::now);
+                            quiet_until = Instant::now() + RETENTION_DEBOUNCE;
+                        }
                         let ShelfEvent::Added(id) = event else {
                             continue;
                         };
@@ -219,6 +231,16 @@ impl ShelfRuntime {
                         {
                             worker_ui.show(ShowReason::Arrival(id));
                         }
+                    }
+                    let now = Instant::now();
+                    let policy = worker_api.settings().retention;
+                    if now >= idle_sweep || policy != retention || burst_start.is_some_and(|start| {
+                        now >= quiet_until || now.duration_since(start) >= RETENTION_MAX_DELAY
+                    }) {
+                        store.sweep(cloudwind_shelf_core::now_secs(), &policy);
+                        idle_sweep = Instant::now() + RETENTION_INTERVAL;
+                        retention = policy;
+                        burst_start = None;
                     }
                     if !worker_stop.load(Ordering::Relaxed) {
                         worker_wake.wait(STATE_POLL);

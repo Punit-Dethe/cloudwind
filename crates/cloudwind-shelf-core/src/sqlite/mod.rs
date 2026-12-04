@@ -58,7 +58,7 @@ use crate::{
         Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload,
         SourceApp,
     },
-    retention::{items_to_expire, RetentionPolicy},
+    retention::RetentionPolicy,
     store::{Counts, ItemStore, Query, ShelfEvent},
 };
 
@@ -74,6 +74,7 @@ pub const PART_SUFFIX: &str = ".part";
 const BLOB_PREFIX: &str = ".cloudwind-blob-";
 const GC_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 const GC_BATCH: usize = 64;
+const RETENTION_BATCH: usize = 64;
 
 const SEARCH_SEP: char = '\u{1f}';
 const FTS_MIN_CHARS: usize = 3;
@@ -433,7 +434,7 @@ impl SqliteStore {
         staging.as_file().sync_all()?;
         let path = dir.path().join(clean_file_name(file_name));
         staging.persist_noclobber(&path).map_err(|err| err.error)?;
-        dir.keep();
+        let _ = dir.keep();
         Ok((path, value))
     }
 
@@ -586,7 +587,7 @@ impl SqliteStore {
                     file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
                     created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
                     link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
-                    dedupe_key=?23, search_body=?24
+                    dedupe_key=?23, search_body=?24, is_code=?25
                  WHERE id=?1",
                 params![
                     item.id.0,
@@ -613,6 +614,7 @@ impl SqliteStore {
                     link.map(|m| to_db(m.fetched_at)),
                     dedupe_key(&item.payload),
                     search_body(item),
+                    library::payload_is_code(&item.payload),
                 ],
             )
             .db()?;
@@ -660,7 +662,7 @@ impl SqliteStore {
         tx.execute(
             "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
                 file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
-                created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17
+                created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18
              WHERE id=?1",
             params![
                 updated.id.0,
@@ -680,6 +682,7 @@ impl SqliteStore {
                 updated.expires_at.map(to_db),
                 dedupe_key(&updated.payload),
                 search_body(&updated),
+                library::payload_is_code(&updated.payload),
             ],
         )
         .db()?;
@@ -814,20 +817,23 @@ impl SqliteStore {
             if let Some(img) = it.link_meta.as_ref().and_then(|m| m.image.as_ref()) {
                 paths.push(img);
             }
-            for p in paths {
-                let Some(s) = p.to_str() else { continue };
-                let still_used = conn
-                    .query_row(
-                        "SELECT 1 FROM items WHERE file_path = ?1 OR thumb = ?1 OR link_image = ?1 LIMIT 1",
-                        [s],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map(|o| o.is_some())
-                    .unwrap_or(true);
-                if still_used {
-                    continue;
-                }
+            self.remove_owned_paths(conn, paths);
+        }
+    }
+
+    fn remove_owned_paths<'a>(&self, conn: &Connection, paths: impl IntoIterator<Item = &'a Path>) {
+        for p in paths {
+            let Some(s) = p.to_str() else { continue };
+            let still_used = conn
+                .query_row(
+                    "SELECT 1 FROM items WHERE file_path = ?1 OR thumb = ?1 OR link_image = ?1 LIMIT 1",
+                    [s],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map(|o| o.is_some())
+                .unwrap_or(true);
+            if !still_used {
                 if let Some(canon) = self.owned_file(p) {
                     remove_blob(&canon);
                 }
@@ -901,33 +907,80 @@ impl SqliteStore {
     }
 
     fn try_sweep(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
+        let mut total = 0;
+        loop {
+            let n = self.sweep_batch(now, policy)?;
+            total += n;
+            if n < RETENTION_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+
+    fn sweep_batch(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
         let mut conn = self.lock();
-        // Exempt items can never expire, so only non-exempt rows are candidates.
-        let candidates = query_many(&conn, "WHERE favorite = 0 AND category IS NULL", &[])?;
-        let gone = items_to_expire(&candidates, now, policy);
+        let tx = conn.transaction().db()?;
+        let age_cutoff = if policy.clipboard_max_age_secs == 0 {
+            Some(i64::MAX)
+        } else {
+            now.checked_sub(policy.clipboard_max_age_secs).map(|t| t.min(i64::MAX as u64) as i64)
+        };
+        let now = to_db(now);
+        let gone = {
+            let mut stmt = tx.prepare(
+                "WITH cutoff AS (
+                    SELECT created_at, id FROM items
+                    WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL
+                        AND (expires_at IS NULL OR NOT ((expires_at BETWEEN 0 AND ?5)
+                            OR (?1 < 0 AND expires_at BETWEEN ?6 AND ?1)))
+                    ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?2
+                 ), evictions AS (
+                    SELECT seq FROM items
+                    WHERE favorite = 0 AND category IS NULL AND expires_at IS NOT NULL
+                        AND ((expires_at BETWEEN 0 AND ?5) OR (?1 < 0 AND expires_at BETWEEN ?6 AND ?1))
+                        AND (external_id IS NULL OR external_id NOT LIKE 'drop:%')
+                    ORDER BY seq LIMIT ?4
+                 ), history AS (
+                    SELECT seq FROM items
+                    WHERE lane = 'clipboard' AND favorite = 0 AND category IS NULL
+                        AND (created_at <= ?3 OR (created_at, id) <= (SELECT created_at, id FROM cutoff))
+                    ORDER BY created_at, id LIMIT ?4
+                 )
+                 SELECT id, file_path, thumb, link_image FROM (
+                    SELECT id, file_path, thumb, link_image, seq AS sort_time, 0 AS phase
+                    FROM items WHERE seq IN (SELECT seq FROM evictions)
+                    UNION ALL
+                    SELECT id, file_path, thumb, link_image, created_at, 1
+                    FROM items WHERE seq IN (SELECT seq FROM history)
+                        AND seq NOT IN (SELECT seq FROM evictions)
+                 ) ORDER BY phase, sort_time, id LIMIT ?4"
+            ).db()?;
+            let rows = stmt.query_map(params![now, to_db_limit(policy.clipboard_max_items), age_cutoff, RETENTION_BATCH, if now < 0 { i64::MAX } else { now }, i64::MIN], |r| {
+                Ok((ItemId(r.get(0)?), [
+                    r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    r.get::<_, Option<String>>(2)?.map(PathBuf::from),
+                    r.get::<_, Option<String>>(3)?.map(PathBuf::from),
+                ]))
+            }).db()?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().db()?
+        };
         if gone.is_empty() {
             return Ok(0);
         }
-        let tx = conn.transaction().db()?;
         {
-            let mut st = tx.prepare("DELETE FROM items WHERE id = ?1").db()?;
-            for id in &gone {
-                st.execute([&id.0]).db()?;
+            let mut stmt = tx.prepare("DELETE FROM items WHERE id = ?1").db()?;
+            for (id, _) in &gone {
+                stmt.execute([&id.0]).db()?;
             }
         }
         tx.commit().db()?;
-        let removed: Vec<Item> = candidates
-            .into_iter()
-            .filter(|it| gone.contains(&it.id))
-            .collect();
-        self.remove_owned_files(&conn, &removed);
-        self.emit(
-            gone.iter()
-                .cloned()
-                .map(ShelfEvent::Removed)
-                .chain([ShelfEvent::CountsChanged]),
-        );
-        Ok(gone.len())
+        for (_, paths) in &gone {
+            self.remove_owned_paths(&conn, paths.iter().flatten().map(PathBuf::as_path));
+        }
+        let count = gone.len();
+        self.emit(gone.into_iter().map(|(id, _)| ShelfEvent::Removed(id))
+            .chain([ShelfEvent::CountsChanged]));
+        Ok(count)
     }
 }
 
@@ -987,9 +1040,9 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
         "INSERT INTO items (seq, id, kind, lane, ptype, text, file_path, file_name, file_size, mime,
             sha256, origin_device, app_name, app_icon, created_at, expires_at, favorite, category,
             thumb, link_present, link_title, link_image, link_fetched_at, dedupe_key, search_body,
-            external_id)
+            external_id, is_code)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22)",
+            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22, ?23)",
         params![
             seq,
             item.id.0,
@@ -1013,6 +1066,7 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
             dedupe_key(&item.payload),
             search_body(&item),
             external_id,
+            library::payload_is_code(&item.payload),
         ],
     )
     .db()?;

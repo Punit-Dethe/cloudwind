@@ -586,8 +586,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let rt_sync = rt.clone();
     let st_sync = state.clone();
     let dr_sync = drop_store.clone();
-    #[cfg(feature = "shelf")]
-    let shelf_api = shelf.as_ref().map(|shelf| shelf.api());
     let lan_port = addr.port();
     let sync_handle = std::thread::Builder::new()
         .name("sync-loop".into())
@@ -602,13 +600,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                 let swept = {
                     #[cfg(feature = "shelf")]
                     let _settings = rt_sync.lock_settings();
-                    let swept = dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s);
-                    #[cfg(feature = "shelf")]
-                    if let Some(api) = &shelf_api {
-                        use cloudwind_shelf_core::ShelfApi;
-                        api.store().sweep(now_s, &api.settings().retention);
-                    }
-                    swept
+                    dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s)
                 };
                 if swept > 0 {
                     rt_sync.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));

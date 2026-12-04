@@ -404,7 +404,7 @@ fn migrates_a_v2_database_with_categories_and_items() {
         .unwrap();
     }
     let s = SqliteStore::open(&db, &d.path().join(SHELF_DIR_NAME)).unwrap();
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), 3);
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), schema::SCHEMA_VERSION);
     assert!(s.sync_categories().iter().all(|c| c.shared && c.color.is_none()));
     let p = s.sync_changes(None, 500).unwrap();
     // Categories by position, old ids preserved, updated = created time.
@@ -731,7 +731,7 @@ fn existing_v3_database_with_old_triggers_is_upgraded_on_open() {
     }
     // Reopening upgrades the triggers in place without bumping schema version.
     let s = SqliteStore::open(&db, &shelf).unwrap();
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), 3);
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), schema::SCHEMA_VERSION);
     s.upsert_category(cat("c", "C", 0)).unwrap();
     let it = s.insert(text_in("x", Some("c"))).unwrap();
     let mut m = Mirror::default();

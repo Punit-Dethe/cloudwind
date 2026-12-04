@@ -374,6 +374,42 @@ fn exactly_500_kept_501_evicts_oldest() {
 }
 
 #[test]
+fn ten_thousand_history_rows_prune_in_bounded_batches() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = mem(dir.path());
+    let text = "x".repeat(1024);
+    for n in 0..10_000 {
+        store.insert(clip(&format!("{n} {text}"), NOW - n)).unwrap();
+    }
+    let policy = RetentionPolicy::default();
+    let baseline = {
+        let conn = store.lock();
+        let start = Instant::now();
+        let full = query_many(&conn, "WHERE favorite = 0 AND category IS NULL", &[]).unwrap();
+        let ids = crate::retention::items_to_expire(&full, NOW, &policy);
+        let removed = full.into_iter().filter(|item| ids.contains(&item.id)).count();
+        assert_eq!(removed, 9_500);
+        start.elapsed()
+    };
+    let mut slowest = Duration::ZERO;
+    let mut batches = 0;
+    loop {
+        let start = Instant::now();
+        let removed = store.sweep_batch(NOW, &policy).unwrap();
+        slowest = slowest.max(start.elapsed());
+        batches += 1;
+        if removed < RETENTION_BATCH {
+            break;
+        }
+    }
+    assert_eq!(store.len(), 500);
+    assert_eq!(batches, 9_500_usize.div_ceil(RETENTION_BATCH));
+    eprintln!("10k history: old lock-held selection and matching {baseline:?}; slowest new batch {slowest:?}");
+}
+
+#[test]
 fn fifteen_day_boundary() {
     let d = tempfile::tempdir().unwrap();
     let s = mem(d.path());
