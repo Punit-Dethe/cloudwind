@@ -78,6 +78,9 @@ class OutboxStore(context: Context) {
     fun partialUri(id: String): String? = sp.getString("partial_$id", null)
     fun setPartialUri(id: String, uri: String) = sp.edit().putString("partial_$id", uri).apply()
 
+    /** Ids with an in-flight download row. */
+    fun partialIds(): List<String> = sp.all.keys.filter { it.startsWith("partial_") }.map { it.removePrefix("partial_") }
+
     fun noteFailure(id: String): Int {
         val n = sp.getInt("fail_$id", 0) + 1
         sp.edit().putInt("fail_$id", n).apply()
@@ -226,6 +229,7 @@ class OutboxReceiver(context: Context) {
                 cached = lan
                 items = lan.outbox(waitSecs)
             }
+            dropOrphanPartials(items)
             return process(lan!!, items, shouldStop, onLargeDownload)
         } catch (e: OutboxUnsupported) {
             return Outcome.Unsupported
@@ -272,6 +276,20 @@ class OutboxReceiver(context: Context) {
             }
         }
         return null
+    }
+
+    /**
+     * A half-downloaded file whose item the PC no longer lists (cancelled or expired there) would otherwise stay
+     * hidden in Downloads until MediaStore's 7-day cleanup. Only trusted when the listing isn't truncated.
+     */
+    private fun dropOrphanPartials(items: List<OutboxItem>) {
+        if (items.size >= Outbox.MAX_LISTED) return
+        val listed = items.mapTo(HashSet()) { it.id }
+        for (id in store.partialIds()) {
+            if (id in listed) continue
+            store.partialUri(id)?.let { downloads.delete(Uri.parse(it)) }
+            store.clearWork(id)
+        }
     }
 
     private fun process(lan: LanClient, items: List<OutboxItem>, shouldStop: () -> Boolean, onLargeDownload: () -> Unit): Outcome {

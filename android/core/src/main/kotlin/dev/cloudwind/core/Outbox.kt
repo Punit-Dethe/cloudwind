@@ -44,6 +44,8 @@ object Outbox {
     const val LINK = "link"
     val KINDS = setOf(FILE, TEXT, LINK)
     const val MAX_WAIT_SECS = 25
+    /** The PC lists at most this many items per response (oldest first). */
+    const val MAX_LISTED = 100
 
     private val ID = Regex("^[0-9a-fA-F]{32}$")
     private val json = Json { ignoreUnknownKeys = true }
