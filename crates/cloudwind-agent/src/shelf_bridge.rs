@@ -23,7 +23,6 @@
 
 use std::{
     collections::HashSet,
-    fs,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -34,7 +33,7 @@ use cloudwind_shelf_core::{
     NewItem, Origin, Payload, RetentionPolicy,
 };
 
-use crate::drops::{DropItem, DropMode, DropObserver, DropStore};
+use crate::drops::{read_json, DropItem, DropMode, DropObserver, DropStore};
 
 /// External-id namespace for bridged drops.
 pub const DROP_PREFIX: &str = "drop:";
@@ -188,11 +187,7 @@ impl ShelfBridge {
             return Ok(0);
         }
         let path = state_dir.join("drops.json");
-        // Same leniency as `DropStore::load`: a missing or unreadable manifest is empty.
-        let drops: Vec<DropItem> = fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let drops: Vec<DropItem> = read_json(&path)?.unwrap_or_default();
         let mut added = 0;
         for d in drops.iter().filter(|d| d.path.exists()) {
             if self.item_for_drop(&d.id).is_none() {
@@ -246,7 +241,7 @@ impl DropObserver for ShelfBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
     use cloudwind_shelf_core::{ItemStore, Kind, Query, ShelfEvent};
 
