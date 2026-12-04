@@ -41,6 +41,11 @@ const MAX_JSON_BODY: u64 = DEFAULT_MAX_TEXT_BYTES as u64 + 64 * 1024;
 pub(crate) const DEVICE_NAME_META: &str = "phone.device_name";
 /// Prefix of the store's `external_id` for phone-added items (idempotency by `client_id`).
 const CLIENT_PREFIX: &str = "phone:";
+/// Lane for items the phone adds straight into a category ("Add to category" share). Never
+/// [`Lane::QuickSend`]: that lane is the phone's Quick Send stream (Quick Send tab and badge,
+/// arrival auto-reveal, TTL). It is the lane the PC shelf uses when something is dropped onto a
+/// category, so a later category delete leaves these items under History's normal retention.
+pub(crate) const PHONE_CATEGORY_LANE: Lane = Lane::Clipboard;
 const MAX_NAME_CHARS: usize = 64;
 
 /// One request, independent of the HTTP server.
@@ -678,7 +683,7 @@ impl ShelfSync {
         };
         let n = NewItem {
             kind,
-            lane: Lane::QuickSend,
+            lane: PHONE_CATEGORY_LANE,
             payload,
             origin: self.origin(device_name),
             created_at: cloudwind_shelf_core::now_secs(),
@@ -729,7 +734,7 @@ impl ShelfSync {
             Err(_) => return SyncReply::error(500, "internal"),
         };
         let mut n = NewItem::from_file(
-            Lane::QuickSend,
+            PHONE_CATEGORY_LANE,
             path.clone(),
             len,
             mime,

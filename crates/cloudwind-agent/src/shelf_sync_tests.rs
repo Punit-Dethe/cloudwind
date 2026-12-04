@@ -66,6 +66,10 @@ impl Env {
             .unwrap()
     }
 
+    fn dir(&self) -> &std::path::Path {
+        self._dir.path()
+    }
+
     fn store(&self) -> Arc<SqliteStore> {
         self.runtime.shelf_bridge.get().unwrap().store().clone()
     }
@@ -110,12 +114,14 @@ fn env() -> Env {
     let shelf = ShelfRuntime::start(
         &state_dir,
         runtime.clone(),
-        drops,
+        drops.clone(),
         Arc::new(LogShelfUi::new(&runtime)),
     )
     .unwrap();
     let lan = Arc::new(
-        Lan::new(cfg.library, state, &key, None).with_shelf_sync(Some(shelf.sync())),
+        Lan::new(cfg.library, state, &key, None)
+            .with_shelf_sync(Some(shelf.sync()))
+            .with_drops(drops, dir.path().join("received")),
     );
     let thread = {
         let server = server.clone();
@@ -412,6 +418,66 @@ fn long_poll_wakes_on_change_times_out_and_is_capped() {
         assert_eq!(p.join().unwrap()["categories"][0]["name"], "Again");
     }
     assert_eq!(sync.waiters(), 0);
+}
+
+/// Regression: "Add to category" from the phone must not land in the Quick Send lane (tab, badge,
+/// auto-reveal, Temp folder, TTL); a phone Quick Send (`PUT /lan/v1/file?delivery=quick`) still must.
+#[test]
+fn category_add_is_not_quick_send_and_quick_send_still_is() {
+    use cloudwind_shelf_core::Query;
+    use sha2::{Digest, Sha256};
+
+    let e = env();
+    let store = e.store();
+    let temp_dir = e.dir().join("received").join("Temp");
+    let (_, cat) = e.json("POST", "/shelf/categories", json!({"client_id": "c-q", "name": "Inbox"}));
+    let cid = cat["id"].as_str().unwrap().to_owned();
+
+    // Text and file shared with "Add to category".
+    let (s, text) = e.json("POST", "/shelf/items", json!({"client_id": "t-q", "category": cid, "kind": "text", "text": "note"}));
+    assert_eq!(s, 200, "{text}");
+    let data = b"%PDF-1.4 category share".to_vec();
+    let file: Value = e
+        .req("POST", &format!("/shelf/items?client_id=f-q&category={cid}&kind=file&name=Plan.pdf"))
+        .set("Content-Type", "application/pdf")
+        .send_bytes(&data)
+        .unwrap()
+        .into_json()
+        .unwrap();
+    for id in [&text["id"], &file["id"]] {
+        let it = store.get(&ItemId(id.as_str().unwrap().to_owned())).unwrap();
+        assert_ne!(it.lane, Lane::QuickSend, "category add must not be a Quick Send item");
+        assert_eq!(it.category, Some(CategoryId(cid.clone())));
+        assert_eq!(it.expires_at, None, "category items never expire");
+    }
+    let fpath = store.get(&ItemId(file["id"].as_str().unwrap().to_owned())).unwrap();
+    let Payload::File { path, .. } = &fpath.payload else { panic!("file payload") };
+    assert!(!path.starts_with(&temp_dir), "category file stored in the Quick Send temp dir: {path:?}");
+    assert_eq!(fs::read(path).unwrap(), data);
+    assert!(store.list(&Query::Lane(Lane::QuickSend), 50, 0).is_empty());
+    assert_eq!(store.counts().quick_send, 0, "Quick Send badge must not count category adds");
+
+    // A phone Quick Send still lands in Quick Send (Temp folder, with a TTL).
+    let qs = b"quick send bytes".to_vec();
+    let sha: String = Sha256::digest(&qs).iter().map(|b| format!("{b:02x}")).collect();
+    let r = e
+        .req("PUT", &format!("/file/{sha}?size={}&offset=0&name=quick.txt&delivery=quick", qs.len()))
+        .send_bytes(&qs)
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let quick = loop {
+        let q = store.list(&Query::Lane(Lane::QuickSend), 50, 0);
+        if !q.is_empty() || std::time::Instant::now() > deadline {
+            break q;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(quick.len(), 1, "Quick Send must land in the Quick Send lane");
+    assert_eq!(quick[0].category, None);
+    assert!(quick[0].expires_at.is_some());
+    let Payload::File { path, .. } = &quick[0].payload else { panic!("file payload") };
+    assert!(path.starts_with(&temp_dir), "{path:?}");
 }
 
 #[test]
