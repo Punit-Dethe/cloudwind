@@ -136,7 +136,7 @@ fn handle_prompt_decision(
     write_response(stream, status, JSON, response);
 }
 
-fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+pub(crate) fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
@@ -298,8 +298,7 @@ fn build_devices_response(runtime: &Runtime) -> DevicesResponse {
             })
             .collect();
         let localsend_devices = runtime
-            .shelf_api
-            .get()
+            .shelf_api()
             .map(|api| {
                 api.devices()
                     .into_iter()
@@ -637,6 +636,17 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         })
     };
     #[cfg(feature = "shelf")]
+    if crate::web_shelf::owns(method, path) {
+        // The Library API exposes clipboard history: local Host header and no foreign Origin.
+        if !shelf_dashboard_allowed() {
+            write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+            return;
+        }
+        let query = raw_target.split_once('?').map_or("", |(_, q)| q);
+        crate::web_shelf::handle(stream, runtime, method, path, query, &body);
+        return;
+    }
+    #[cfg(feature = "shelf")]
     if (path == LOCALSEND_PROMPTS
         || path.starts_with("/api/localsend/prompts/")
         || path == PHONE_OUTBOX
@@ -860,7 +870,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         }
         #[cfg(feature = "shelf")]
         ("POST", "/api/devices/scan") => {
-            if let Some(api) = runtime.shelf_api.get() {
+            if let Some(api) = runtime.shelf_api() {
                 api.scan_now();
             }
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
@@ -906,7 +916,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"Nothing to send"}"#);
                 return;
             }
-            let send_result = if let Some(api) = runtime.shelf_api.get() {
+            let send_result = if let Some(api) = runtime.shelf_api() {
                 api.send_items(&DeviceId(req.device_id.clone()), outgoing)
                     .map(|h| h.0)
                     .map_err(|e| e.to_string())
@@ -935,8 +945,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         #[cfg(feature = "shelf")]
         ("GET", "/api/send/transfers") => {
             let list = runtime
-                .shelf_api
-                .get()
+                .shelf_api()
                 .map(|api| api.send_transfers())
                 .unwrap_or_default();
             let out = serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec());
@@ -949,7 +958,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
             };
-            let res = if let Some(api) = runtime.shelf_api.get() {
+            let res = if let Some(api) = runtime.shelf_api() {
                 api.cancel_send(&SendHandle(req.handle)).map_err(|e| e.to_string())
             } else {
                 Err("Sending is unavailable".into())
@@ -969,7 +978,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
             };
-            let res = if let Some(api) = runtime.shelf_api.get() {
+            let res = if let Some(api) = runtime.shelf_api() {
                 api.provide_pin(&SendHandle(req.handle), req.pin).map_err(|e| e.to_string())
             } else {
                 Err("Sending is unavailable".into())
@@ -988,7 +997,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
             };
-            if let Some(api) = runtime.shelf_api.get() {
+            if let Some(api) = runtime.shelf_api() {
                 api.dismiss_transfer(&req.handle);
             }
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);

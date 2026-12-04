@@ -27,6 +27,8 @@ mod state;
 mod sync;
 mod tray;
 mod web;
+#[cfg(feature = "shelf")]
+mod web_shelf;
 
 use std::{
     fs,

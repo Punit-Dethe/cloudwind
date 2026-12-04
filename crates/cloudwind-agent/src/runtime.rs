@@ -246,8 +246,9 @@ pub struct Runtime {
     settings_lock: Mutex<()>,
     #[cfg(feature = "shelf")]
     pub(crate) shelf_bridge: OnceLock<Arc<ShelfBridge>>,
+    /// The shelf runtime owns the API, which itself holds an Arc to this runtime.
     #[cfg(feature = "shelf")]
-    pub(crate) shelf_api: OnceLock<Arc<crate::shelf_api::AgentShelfApi>>,
+    pub(crate) shelf_api: OnceLock<std::sync::Weak<crate::shelf_api::AgentShelfApi>>,
     #[cfg(feature = "shelf")]
     pub(crate) outbox: OnceLock<Arc<crate::outbox::Outbox>>,
     #[cfg(all(feature = "shelf", windows))]
@@ -376,6 +377,11 @@ impl Runtime {
 
     pub fn take_tray_autostart_dirty(&self) -> bool {
         self.tray_autostart_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn shelf_api(&self) -> Option<Arc<crate::shelf_api::AgentShelfApi>> {
+        self.shelf_api.get().and_then(std::sync::Weak::upgrade)
     }
 
     pub fn library_path(&self) -> PathBuf {

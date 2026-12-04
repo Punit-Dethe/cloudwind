@@ -322,9 +322,13 @@ fn fetch_devices(weak: Weak<MainWindow>, api: Api) {
         let res: anyhow::Result<DevicesPayload> = api.get("/api/devices");
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = weak.upgrade() else { return };
+            let state = w.global::<DevicesState>();
             match res {
-                Ok(data) => apply_devices(&w, data),
-                Err(err) => set_feedback(&weak, &format!("Could not reach agent: {err}"), true),
+                Ok(data) => {
+                    state.set_load_error("".into());
+                    apply_devices(&w, data);
+                }
+                Err(err) => state.set_load_error(format!("Could not reach agent: {err}").into()),
             }
         });
     });

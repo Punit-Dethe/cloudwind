@@ -58,6 +58,7 @@ export global DevicesState {
 
     in-out property <string> feedback: "";
     in-out property <bool> feedback-error: false;
+    in property <string> load-error;
 
     callback refresh();
     callback save-pc-name(string);
@@ -110,9 +111,9 @@ export component DevicesPage inherits Rectangle {
                 }
             }
 
-            if DevicesState.feedback != "": FeedbackBar {
-                message: DevicesState.feedback;
-                is-error: DevicesState.feedback-error;
+            if DevicesState.feedback != "" || DevicesState.load-error != "" : FeedbackBar {
+                message: DevicesState.load-error != "" ? DevicesState.load-error : DevicesState.feedback;
+                is-error: DevicesState.load-error != "" || DevicesState.feedback-error;
             }
 
             // 1. This PC

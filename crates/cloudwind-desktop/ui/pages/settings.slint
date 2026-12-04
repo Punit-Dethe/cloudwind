@@ -71,6 +71,7 @@ export global SettingsState {
 
     in-out property <string> feedback: "";
     in-out property <bool> feedback-error: false;
+    in property <string> load-error;
 
     callback refresh();
     callback set-shelf-enabled(bool);
@@ -216,9 +217,9 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            if SettingsState.feedback != "": FeedbackBar {
-                message: SettingsState.feedback;
-                is-error: SettingsState.feedback-error;
+            if SettingsState.feedback != "" || SettingsState.load-error != "" : FeedbackBar {
+                message: SettingsState.load-error != "" ? SettingsState.load-error : SettingsState.feedback;
+                is-error: SettingsState.load-error != "" || SettingsState.feedback-error;
             }
 
             // 1. SHELF & CLIPBOARD

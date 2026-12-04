@@ -165,7 +165,6 @@ impl ShelfRuntime {
             drops.clone(),
             bridge.clone(),
         ));
-        let _ = runtime.shelf_api.set(api.clone());
         let sync = crate::shelf_sync::ShelfSync::new(api.clone(), bridge.store().clone());
         let store = api.store();
         let events = store.subscribe();
@@ -271,6 +270,7 @@ impl ShelfRuntime {
             })
             .inspect_err(|_| drops.clear_observer())?;
         let _ = runtime.shelf_bridge.set(bridge);
+        let _ = runtime.shelf_api.set(Arc::downgrade(&api));
         Ok(Self {
             api,
             sync,

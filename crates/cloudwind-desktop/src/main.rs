@@ -5,6 +5,7 @@
 
 mod api;
 mod devices;
+mod library;
 mod send;
 mod settings;
 mod single_instance;
@@ -44,9 +45,12 @@ fn main() -> anyhow::Result<()> {
             .select()?;
     }
 
+    let library_backend = std::sync::Arc::new(library::HttpBackend::new(&api_base));
     let api = api::Api::new(api_base);
     let window = MainWindow::new()?;
     window.set_page(page.into());
+
+    let _library = library::install(&window, library_backend, library::event_loop_poster());
 
     send::attach(&window, api.clone());
     devices::attach(&window, api.clone());
