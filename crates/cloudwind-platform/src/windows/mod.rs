@@ -21,7 +21,7 @@ mod window;
 pub(crate) use clipboard::{watch_clipboard, ClipGuardInner};
 pub(crate) use clipboard_write::{set_clipboard_files, set_clipboard_text};
 pub(crate) use hotkey::{register_global_hotkey, HotkeyGuardInner};
-pub use layered::{client_area_animations, LayeredSurface};
+pub use layered::{client_area_animations, wait_for_compositor_frame, LayeredSurface};
 pub use monitor::place_notch_top_center;
 pub(crate) use monitor::place_top_center;
 pub(crate) use window::{apply_shelf_window_style, foreground_app};

@@ -114,6 +114,14 @@ show / toggle / enter drag mode** entries in the dashboard's Overview activity i
 - [ ] Quit from the tray and restart → the hotkey is released on quit and works again after restart.
 
 ### Drag out, drag in and hot zone (from SPIKE_RESULTS_DRAG.md)
+
+From an interactive Windows desktop, run the cross-process OLE fixture after building
+the release agent. It uses Windows PowerShell and Python 3, starts its own agent with
+a disposable config and an alternate hotkey, and moves the pointer while it runs.
+
+```powershell
+powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File crates/cloudwind-agent/tests/shelf_drag_live.ps1
+```
 - [ ] Drag an image, a video and a file card into an Explorer folder → real files are copied with their names.
 - [ ] Drag a text, a link and a color card into a browser text box and into Notepad → plain text is inserted (URL and
   `#RRGGBB` as text, never a `.txt` file).

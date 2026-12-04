@@ -112,10 +112,19 @@ impl AgentShelfApi {
             .into_iter()
             .find(|peer| peer.online && peer.fingerprint == dev.0)
             .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
-        let items = items.into_iter().map(|item| match item {
-            Outgoing::File { path, name, mime } => OutgoingItem::File { path, name, mime },
-            Outgoing::Link(text) | Outgoing::Text(text) => OutgoingItem::Text(text),
-        }).collect();
+        let items = items
+            .into_iter()
+            .map(|item| match item {
+                Outgoing::File { path, name, mime } => OutgoingItem::File { path, name, mime },
+                #[cfg(windows)]
+                Outgoing::Png(bytes) => OutgoingItem::Bytes {
+                    bytes: bytes.into(),
+                    name: "image.png".into(),
+                    mime: "image/png".into(),
+                },
+                Outgoing::Link(text) | Outgoing::Text(text) => OutgoingItem::Text(text),
+            })
+            .collect();
         let id = sender.send(&peer, items);
         sending
             .active
@@ -210,7 +219,9 @@ impl AgentShelfApi {
             cloudwind_shelf_core::now_secs(),
         )?
         else {
-            return Err(ShelfError::InvalidInput("Drop a file, link or text".into()));
+            return Err(ShelfError::InvalidInput(
+                "Drop a file, image, link or text".into(),
+            ));
         };
         if let Some(category) = category {
             for entry in items {

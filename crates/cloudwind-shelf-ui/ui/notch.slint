@@ -1,6 +1,7 @@
 export component Notch inherits Rectangle {
     in property <length> body-width;
     in property <length> body-height;
+    in property <length> layout-width: body-width;
     in property <float> reveal: 1;
     in property <float> surface-opacity: 1;
 
@@ -8,7 +9,8 @@ export component Notch inherits Rectangle {
     out property <length> notch-width: min(root.width, 88px + (body-width + 32px - 88px) * reveal);
     out property <length> notch-height: min(root.height, 10px + (body-height - 10px) * reveal);
     private property <length> corner: min(24px, notch-height * 0.6);
-    private property <float> content-opacity: clamp((reveal - 0.72) / 0.26, 0, 1);
+    private property <float> content-progress: clamp((reveal - 0.68) / 0.31, 0, 1);
+    private property <float> content-opacity: content-progress * content-progress * (3 - 2 * content-progress);
     opacity: surface-opacity;
 
     // The top curves are the reverse of the bottom curves. Their tangents meet
@@ -65,7 +67,7 @@ export component Notch inherits Rectangle {
     }
 
     // Delay content until the body is large enough to contain it.
-    content := Rectangle {
+    Rectangle {
         x: (root.width - self.width) / 2;
         y: 0;
         width: min(root.notch-width - 2 * root.flare, root.body-width);
@@ -75,6 +77,15 @@ export component Notch inherits Rectangle {
         opacity: root.content-opacity;
         visible: root.content-opacity > 0;
         clip: true;
-        @children
+
+        // Keep the controls laid out at their destination size as the shape
+        // grows or shrinks. The parent clips them to the moving outline.
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (root.content-progress - 1) * 4px;
+            width: root.layout-width;
+            height: root.body-height;
+            @children
+        }
     }
 }

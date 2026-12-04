@@ -881,6 +881,7 @@ dependencies = [
  "anyhow",
  "cloudwind-platform",
  "cloudwind-shelf-core",
+ "i-slint-core",
  "png",
  "raw-window-handle",
  "slint",

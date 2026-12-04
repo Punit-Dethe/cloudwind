@@ -17,6 +17,7 @@ use windows::{
                 SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             },
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
             Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GetDesktopWindow,
@@ -32,7 +33,7 @@ use windows::{
 
 use crate::{
     drag::{drag_strip, foreground_is_fullscreen},
-    Edge, PlatformError, Rect, Result,
+    Edge, PlatformError, Point, Rect, Result, ShelfWindowHandle,
 };
 
 use super::{
@@ -47,7 +48,29 @@ const REFRESH_MS: u32 = 32;
 pub(crate) struct HotZoneInner {
     // Drop order matters: revoke the OLE registration before destroying the native window.
     _target: DropGuardInner,
-    _window: StripWindow,
+    window: StripWindow,
+}
+
+impl HotZoneInner {
+    pub(crate) fn set_below(&self, window: Option<&ShelfWindowHandle>) -> Result<()> {
+        let position = &self.window.position;
+        let below = match window {
+            Some(window) => HWND(super::hwnd(window)?),
+            None => HWND_TOPMOST,
+        };
+        if position.below.replace(below) != below {
+            position.refresh(self.window.hwnd)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn contains(&self, point: Point) -> bool {
+        self.window
+            .position
+            .shown
+            .get()
+            .is_some_and(|rect| rect.contains(point))
+    }
 }
 
 struct StripWindow {
@@ -69,24 +92,37 @@ struct Position {
     edge: Edge,
     thickness: u32,
     shown: Cell<Option<Rect>>,
+    below: Cell<HWND>,
+    placed_below: Cell<HWND>,
 }
 
 impl Position {
     fn refresh(&self, hwnd: HWND) -> Result<()> {
-        let mut cursor = POINT::default();
-        unsafe { GetPhysicalCursorPos(&mut cursor) }.map_err(os_error("GetPhysicalCursorPos"))?;
-        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL) };
-        let desired = monitor_bounds(monitor)
-            .filter(|&bounds| !fullscreen_on(monitor, bounds))
-            .and_then(|bounds| drag_strip(bounds, self.edge, self.thickness));
-        if desired == self.shown.get() {
+        // Arm the window during a potential drag so an ordinary click at the
+        // screen edge still reaches the app underneath. Only OLE can open the shelf.
+        let desired = if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .into_iter()
+            .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+        {
+            let mut cursor = POINT::default();
+            unsafe { GetPhysicalCursorPos(&mut cursor) }
+                .map_err(os_error("GetPhysicalCursorPos"))?;
+            let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL) };
+            monitor_bounds(monitor)
+                .filter(|&bounds| !fullscreen_on(monitor, bounds))
+                .and_then(|bounds| drag_strip(bounds, self.edge, self.thickness))
+        } else {
+            None
+        };
+        let below = self.below.get();
+        if desired == self.shown.get() && (desired.is_none() || below == self.placed_below.get()) {
             return Ok(());
         }
         if let Some(rect) = desired {
             unsafe {
                 SetWindowPos(
                     hwnd,
-                    Some(HWND_TOPMOST),
+                    Some(below),
                     rect.x,
                     rect.y,
                     rect.width as i32,
@@ -95,6 +131,7 @@ impl Position {
                 )
             }
             .map_err(os_error("SetWindowPos(hot zone)"))?;
+            self.placed_below.set(below);
         } else {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
         }
@@ -138,6 +175,8 @@ pub(crate) fn create_hot_zone(
             edge,
             thickness: thickness_px,
             shown: Cell::new(None),
+            below: Cell::new(HWND_TOPMOST),
+            placed_below: Cell::new(HWND_TOPMOST),
         }),
     };
     unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA) }
@@ -171,7 +210,7 @@ pub(crate) fn create_hot_zone(
     window.position.refresh(hwnd)?;
     Ok(HotZoneInner {
         _target: target,
-        _window: window,
+        window,
     })
 }
 

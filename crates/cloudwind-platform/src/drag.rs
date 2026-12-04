@@ -21,7 +21,7 @@ impl DragFormats {
         };
         Self {
             files: has("CF_HDROP"),
-            text: has("CF_UNICODETEXT"),
+            text: has("CF_UNICODETEXT") || has("CF_TEXT"),
             url: has("UniformResourceLocatorW"),
             image: has("CF_DIB") || has("CF_DIBV5") || has("PNG"),
         }
@@ -58,30 +58,18 @@ pub(super) fn foreground_is_fullscreen(
             && foreground.bottom() >= monitor.bottom())
 }
 
-/// Preserve the outermost pixel for clicks. The strip starts one physical pixel in from the edge.
+/// Center the OLE strip on the requested edge, including its outermost pixel.
+/// The native strip is only visible while a mouse button is held.
 pub(super) fn drag_strip(monitor: Rect, edge: Edge, thickness_px: u32) -> Option<Rect> {
-    let mut inner = monitor;
     let length = match edge {
-        Edge::Top | Edge::Bottom => {
-            inner.height = inner.height.checked_sub(1)?;
-            if edge == Edge::Top {
-                inner.y = inner.y.checked_add(1)?;
-            }
-            inner.width
-        }
-        Edge::Left | Edge::Right => {
-            inner.width = inner.width.checked_sub(1)?;
-            if edge == Edge::Left {
-                inner.x = inner.x.checked_add(1)?;
-            }
-            inner.height
-        }
+        Edge::Top | Edge::Bottom => monitor.width,
+        Edge::Left | Edge::Right => monitor.height,
     };
-    if inner.width == 0 || inner.height == 0 {
+    if monitor.width == 0 || monitor.height == 0 {
         return None;
     }
     let center_length = (u64::from(length) * 3 / 10).max(1) as u32;
-    Some(hot_zone_rect(inner, edge, thickness_px, center_length))
+    Some(hot_zone_rect(monitor, edge, thickness_px, center_length))
 }
 
 #[cfg(test)]
@@ -99,7 +87,8 @@ mod tests {
         }
         let internet_link = classify(&["UniformResourceLocatorW", "CF_UNICODETEXT"]);
         assert!(internet_link.url && internet_link.text);
-        assert!(!classify(&["DragImageBits", "FileGroupDescriptorW", "CF_TEXT"]).supports_drop());
+        assert!(classify(&["CF_TEXT"]).supports_drop());
+        assert!(!classify(&["DragImageBits", "FileGroupDescriptorW"]).supports_drop());
     }
 
     #[test]
@@ -134,25 +123,25 @@ mod tests {
     }
 
     #[test]
-    fn reserves_outer_pixel_and_centers_on_physical_monitor() {
+    fn covers_outer_pixel_and_centers_on_physical_monitor() {
         let monitor = Rect::new(-1920, -200, 1920, 1080);
         let top = drag_strip(monitor, Edge::Top, 3).unwrap();
-        assert_eq!(top, Rect::new(-1248, -199, 576, 3));
-        assert!(!top.contains(Point { x: -960, y: -200 }));
+        assert_eq!(top, Rect::new(-1248, -200, 576, 3));
+        assert!(top.contains(Point { x: -960, y: -200 }));
         assert!(top.contains(Point { x: -960, y: -199 }));
         assert!(!top.contains(Point { x: -960, y: -196 }));
         assert_eq!(
             drag_strip(monitor, Edge::Bottom, 3),
-            Some(Rect::new(-1248, 876, 576, 3))
+            Some(Rect::new(-1248, 877, 576, 3))
         );
         assert_eq!(
             drag_strip(monitor, Edge::Left, 3),
-            Some(Rect::new(-1919, 178, 3, 324))
+            Some(Rect::new(-1920, 178, 3, 324))
         );
         assert_eq!(
             drag_strip(monitor, Edge::Right, 3),
-            Some(Rect::new(-4, 178, 3, 324))
+            Some(Rect::new(-3, 178, 3, 324))
         );
-        assert_eq!(drag_strip(Rect::new(0, 0, 5, 1), Edge::Top, 3), None);
+        assert_eq!(drag_strip(Rect::new(0, 0, 5, 0), Edge::Top, 3), None);
     }
 }

@@ -27,6 +27,8 @@ pub(crate) enum Outgoing {
         name: String,
         mime: String,
     },
+    #[cfg(windows)]
+    Png(Vec<u8>),
     Text(String),
     Link(String),
 }
@@ -328,6 +330,17 @@ impl Outbox {
                     "application/octet-stream".into()
                 };
                 (Kind::File, Some(name), Some(mime), None, size)
+            }
+            #[cfg(windows)]
+            Outgoing::Png(bytes) => {
+                let size = self.copy_payload(&id, bytes.as_slice())?;
+                (
+                    Kind::File,
+                    Some("image.png".into()),
+                    Some("image/png".into()),
+                    None,
+                    size,
+                )
             }
             Outgoing::Text(text) | Outgoing::Link(text) if text.len() > INLINE_LIMIT => {
                 let size = self.copy_payload(&id, text.as_bytes())?;

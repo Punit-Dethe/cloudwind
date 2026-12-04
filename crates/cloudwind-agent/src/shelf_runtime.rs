@@ -296,7 +296,7 @@ mod windows {
 
     use cloudwind_platform::{
         create_hot_zone, create_hover_zone, register_global_hotkey, Edge, HotZone, HotkeyGuard,
-        HoverWindowState, HoverZone, HoverZoneConfig, HoverZoneHost, Point,
+        HoverWindowState, HoverZone, HoverZoneConfig, HoverZoneHost, Point, ShelfWindowHandle,
     };
     use cloudwind_shelf_core::{clamp_hover_open_delay_ms, ShelfEdge};
     use windows_sys::Win32::{
@@ -336,7 +336,8 @@ mod windows {
         }
 
         fn on_hover_close(&self) {
-            if self.ui.hover_window_state().opened_by_hover {
+            let state = self.ui.hover_window_state();
+            if state.opened_by_hover && !state.engaged {
                 self.ui.hide();
             }
         }
@@ -358,18 +359,14 @@ mod windows {
             &mut self,
             runtime: &Arc<Runtime>,
             ui: &Arc<dyn ShelfUiHandle>,
-            notch_mapped: bool,
+            notch: Option<&ShelfWindowHandle>,
         ) {
             let (hotkey_change, edge, hover_enabled, hover_delay_ms) =
                 runtime.with_shelf_settings(|s| {
                     let hotkey = s.enabled.then_some(s.hotkey.as_str());
                     let hotkey_change =
                         (hotkey != self.hotkey_spec.as_deref()).then(|| hotkey.map(str::to_owned));
-                    // The top OLE strip has its own native hit area. While the
-                    // notch is mapped, only its alpha mask should hit-test there.
-                    let edge = (s.enabled && s.hot_zone_enabled
-                        && !(notch_mapped && s.hot_zone_edge == ShelfEdge::Top))
-                        .then_some(s.hot_zone_edge);
+                    let edge = (s.enabled && s.hot_zone_enabled).then_some(s.hot_zone_edge);
                     let hover_enabled = s.enabled && s.hover_open_enabled;
                     let hover_delay_ms = clamp_hover_open_delay_ms(s.hover_open_delay_ms);
                     (hotkey_change, edge, hover_enabled, hover_delay_ms)
@@ -409,7 +406,7 @@ mod windows {
                     let rt = runtime.clone();
                     match create_hot_zone(
                         edge,
-                        3,
+                        16,
                         Box::new(move || {
                             if rt.with_shelf_settings(|s| s.enabled && s.hot_zone_enabled) {
                                 ui.enter_drag_mode();
@@ -421,6 +418,11 @@ mod windows {
                             runtime.record_error(format!("Shelf hot zone unavailable: {err}"))
                         }
                     }
+                }
+            }
+            if let Some(zone) = &self.hot_zone {
+                if let Err(err) = zone.set_below(notch) {
+                    runtime.record_error(format!("Shelf hot zone placement failed: {err}"));
                 }
             }
             if hover_enabled != self.hover_open_enabled {
@@ -449,6 +451,12 @@ mod windows {
                     zone.set_open_delay(Duration::from_millis(u64::from(hover_delay_ms)));
                 }
             }
+        }
+
+        pub(crate) fn drag_zone_contains(&self, point: Point) -> bool {
+            self.hot_zone
+                .as_ref()
+                .is_some_and(|zone| zone.contains(point))
         }
     }
 

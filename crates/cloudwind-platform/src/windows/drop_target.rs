@@ -11,7 +11,7 @@ use windows::{
             DataExchange::{GetClipboardFormatNameW, RegisterClipboardFormatW},
             Ole::{
                 IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop, CF_DIB, CF_DIBV5,
-                CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
+                CF_HDROP, CF_TEXT, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
             },
             SystemServices::MODIFIERKEYS_FLAGS,
         },
@@ -27,7 +27,10 @@ use crate::{
     DropSink, IncomingDrag, Point, Result, ShelfWindowHandle,
 };
 
-use super::ole::{ffi, global_format, os_error, owned_hwnd, read_bytes, Apartment};
+use super::{
+    clipboard::{decode_dib, decode_png, MAX_IMAGE_RAW_BYTES},
+    ole::{ffi, global_format, os_error, owned_hwnd, read_bytes, Apartment},
+};
 
 pub(crate) struct DropGuardInner {
     hwnd: HWND,
@@ -182,8 +185,10 @@ impl IDropTarget_Impl for Target_Impl {
                     };
                     let offer = Offer::new(data);
                     sink.on_enter(offer.metadata);
+                    let position = self.position(point);
+                    sink.on_over(position);
                     self.accepting.set(offer.formats.supports_drop());
-                    allows_copy && self.accepting.get()
+                    allows_copy && self.accepting.get() && sink.accepts_drop_at(position)
                 }
                 Some(Recipient::HotZone(on_enter)) => {
                     on_enter(Point {
@@ -205,9 +210,11 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> windows::core::Result<()> {
         self.effect(effect, |allows_copy| {
             if let Some(Recipient::Shelf(sink)) = self.recipient.as_ref() {
-                sink.on_over(self.position(point));
+                let position = self.position(point);
+                sink.on_over(position);
+                return allows_copy && self.accepting.get() && sink.accepts_drop_at(position);
             }
-            allows_copy && self.accepting.get()
+            false
         })
     }
 
@@ -236,10 +243,14 @@ impl IDropTarget_Impl for Target_Impl {
             let Some(Recipient::Shelf(sink)) = self.recipient.as_ref() else {
                 return false;
             };
-            if let Some(data) = data.as_ref().filter(|_| allows_copy) {
+            let position = self.position(point);
+            if let Some(data) = data
+                .as_ref()
+                .filter(|_| allows_copy && sink.accepts_drop_at(position))
+            {
                 let payload = Offer::new(data).read(data);
                 if !payload.is_empty() {
-                    sink.on_drop(payload, self.position(point));
+                    sink.on_drop(payload, position);
                     return true;
                 }
             }
@@ -253,6 +264,7 @@ struct Offer {
     metadata: IncomingDrag,
     formats: DragFormats,
     url_id: u16,
+    png_id: u16,
 }
 
 impl Offer {
@@ -264,6 +276,7 @@ impl Offer {
         for (id, name) in [
             (CF_HDROP.0, "CF_HDROP"),
             (CF_UNICODETEXT.0, "CF_UNICODETEXT"),
+            (CF_TEXT.0, "CF_TEXT"),
             (url_id, "UniformResourceLocatorW"),
             (CF_DIB.0, "CF_DIB"),
             (CF_DIBV5.0, "CF_DIBV5"),
@@ -286,11 +299,11 @@ impl Offer {
             },
             formats: readable,
             url_id,
+            png_id,
         }
     }
 
     fn read(mut self, data: &IDataObject) -> IncomingDrag {
-        // Paths and text are bounded separately from image metadata. Never request bitmap bytes.
         const MAX_PATHS_BYTES: usize = 16 * 1024 * 1024;
         const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
         if self.formats.files {
@@ -298,7 +311,13 @@ impl Offer {
                 read_bytes(data, CF_HDROP.0, MAX_PATHS_BYTES, read_file_list).unwrap_or_default();
         }
         if self.formats.text {
-            self.metadata.text = read_bytes(data, CF_UNICODETEXT.0, MAX_TEXT_BYTES, read_text);
+            self.metadata.text = read_bytes(data, CF_UNICODETEXT.0, MAX_TEXT_BYTES, read_text)
+                .or_else(|| {
+                    read_bytes(data, CF_TEXT.0, MAX_TEXT_BYTES, |bytes| {
+                        let end = bytes.iter().position(|&byte| byte == 0)?;
+                        decode_ansi(&bytes[..end]).map(|units| String::from_utf16_lossy(&units))
+                    })
+                });
         }
         let url = if self.formats.url {
             read_bytes(data, self.url_id, MAX_TEXT_BYTES, read_text)
@@ -306,6 +325,22 @@ impl Offer {
             None
         };
         self.metadata.url = dropped_url(url, self.metadata.text.as_deref());
+        if self.formats.image
+            && self.metadata.files.is_empty()
+            && self.metadata.url.is_none()
+            && self
+                .metadata
+                .text
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
+        {
+            self.metadata.image = read_bytes(data, self.png_id, MAX_IMAGE_RAW_BYTES, decode_png)
+                .or_else(|| read_bytes(data, CF_DIBV5.0, MAX_IMAGE_RAW_BYTES, decode_dib))
+                .or_else(|| read_bytes(data, CF_DIB.0, MAX_IMAGE_RAW_BYTES, decode_dib))
+                .filter(|image| {
+                    image.rgba.len() <= cloudwind_shelf_core::capture::DEFAULT_MAX_IMAGE_BYTES
+                });
+        }
         self.metadata
     }
 }
@@ -351,7 +386,6 @@ mod tests {
     use super::*;
     use crate::{DragPayload, Image};
     use windows::Win32::{
-        System::Ole::CF_TEXT,
         UI::Shell::{DragQueryFileW, HDROP},
         UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
     };
@@ -421,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_explicit_url_and_reports_image_without_decoding() {
+    fn prefers_explicit_url_over_text_and_preview_image() {
         let _sta = Apartment::enter().unwrap();
         let data = data_object(DragPayload::Text("https://fallback.example".into())).unwrap();
         let url = "https://explicit.example";
@@ -441,6 +475,28 @@ mod tests {
         assert_eq!(drop.url.as_deref(), Some(url));
         assert_eq!(drop.text.as_deref(), Some("https://fallback.example"));
         assert!(drop.has_image);
+        assert!(drop.image.is_none());
+    }
+
+    #[test]
+    fn reads_bitmap_pixels_only_on_drop() {
+        let _sta = Apartment::enter().unwrap();
+        let data = data_object(DragPayload::Text(String::new())).unwrap();
+        let mut dib = vec![0u8; 44];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[40..44].copy_from_slice(&[30, 20, 10, 255]);
+        store_bytes(&data, CF_DIB.0, &dib).unwrap();
+        let offer = Offer::new(&data);
+        assert!(offer.metadata.has_image && offer.metadata.image.is_none());
+        let image = offer.read(&data).image.unwrap();
+        assert_eq!(
+            (image.width, image.height, image.rgba),
+            (1, 1, vec![10, 20, 30, 255])
+        );
     }
 
     #[test]
