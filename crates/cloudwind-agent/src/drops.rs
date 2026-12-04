@@ -205,14 +205,12 @@ impl DropStore {
         let data = serde_json::to_vec_pretty(items)?;
         let tmp = manifest_path.with_extension("json.tmp");
         fs::write(&tmp, &data)?;
-        #[cfg(windows)]
-        {
+        // Replace in one step. On Windows a rename onto a file someone holds open can fail; then
+        // overwrite in place as before. (Overwriting every time and deleting the temp file cost about
+        // 20 ms per received file when files arrived back to back, docs/LAN_SPEED.md.)
+        if fs::rename(&tmp, manifest_path).is_err() {
             fs::write(manifest_path, &data)?;
             let _ = fs::remove_file(&tmp);
-        }
-        #[cfg(not(windows))]
-        {
-            fs::rename(&tmp, manifest_path)?;
         }
         Ok(())
     }

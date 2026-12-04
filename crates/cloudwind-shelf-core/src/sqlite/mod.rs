@@ -309,6 +309,11 @@ impl SqliteStore {
         let shelf_dir_canon = fs::canonicalize(shelf_dir)?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).db()?;
         conn.pragma_update(None, "foreign_keys", true).db()?;
+        // WAL with synchronous=NORMAL: a commit no longer fsyncs a rollback journal and the database
+        // several times (about 4 ms per received file on Windows, docs/LAN_SPEED.md). Still crash-safe;
+        // a power cut can lose only the last commits. In-memory databases answer "memory" and stay so.
+        let _ = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
+        conn.pragma_update(None, "synchronous", "NORMAL").db()?;
         let fts = schema::migrate(&mut conn)?;
         remove_partials(shelf_dir);
         Ok(Self {
