@@ -308,6 +308,173 @@ class LanEndToEndTest {
         assertEquals(LanSend.BadHash, lan.send(item("x", good).sha256, good.size.toLong(), 0, "bad.jpg", null, null, { ByteArrayInputStream(bad) }))
         assertFalse(File(pc.library, "bad.jpg").exists())
     }
+
+    @Test
+    fun protocol_hardening_against_live_agent() {
+        if (bin.isNullOrEmpty()) return
+        dir = File.createTempFile("cwproto", "").also { it.delete(); it.mkdirs() }
+        val cfg = File(dir, "config.json")
+        val recvDir = File(dir, "received").apply { mkdirs() }
+        val libDir = File(dir, "photos").apply { mkdirs() }
+        val inboxDir = File(dir, "inbox").apply { mkdirs() }
+
+        fun runAgent(vararg args: String): ProcessBuilder = ProcessBuilder(bin, *args).apply {
+            environment()["USERPROFILE"] = dir.absolutePath
+            environment()["HOME"] = dir.absolutePath
+            redirectErrorStream(true)
+        }
+
+        check(runAgent("--config", cfg.path, "init", "--library", libDir.path, "--inbox", inboxDir.path).start().waitFor() == 0)
+        // Point receive_dir into the isolated temp folder so Quick Send drops never touch real Downloads.
+        val rawCfg = cfg.readText().trimEnd()
+        val escapedRecv = recvDir.absolutePath.replace("\\", "\\\\")
+        cfg.writeText(rawCfg.removeSuffix("}") + """, "receive_dir": "$escapedRecv"}""")
+
+        val lanPort = 49715
+        val uiPort = 49716
+        proc = runAgent(
+            "--config", cfg.path, "run",
+            "--bind", "127.0.0.1",
+            "--port", lanPort.toString(),
+            "--ui-port", uiPort.toString(),
+            "--no-tray",
+            "--interval", "3600",
+        ).start()
+
+        val reader = proc!!.inputStream.bufferedReader()
+        var fp: String? = null
+        val deadline = System.currentTimeMillis() + 15_000L
+        while (System.currentTimeMillis() < deadline && fp == null) {
+            val line = reader.readLine() ?: break
+            val m = Regex("listening on 127\\.0\\.0\\.1:$lanPort \\(certificate ([0-9a-f]{64})\\)").find(line)
+            if (m != null) fp = m.groupValues[1]
+        }
+        val pin = checkNotNull(fp) { "agent did not report listening certificate on port $lanPort" }
+        // Drain remaining stdout on a daemon thread so the agent never blocks on pipe writes.
+        Thread { while (reader.readLine() != null) {} }.apply { isDaemon = true; start() }
+
+        fun apiCall(method: String, path: String, jsonBody: String? = null): Pair<Int, String> {
+            val conn = java.net.URL("http://127.0.0.1:$uiPort$path").openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = method
+            conn.connectTimeout = 5000
+            conn.readTimeout = 10_000
+            if (jsonBody != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: ByteArrayInputStream(ByteArray(0)))
+            val text = stream.bufferedReader().use { it.readText() }
+            return code to text
+        }
+
+        // Wait until local API is up and request a pairing code.
+        var pairCode: String? = null
+        for (i in 0 until 20) {
+            try {
+                val (code, body) = apiCall("GET", "/api/pair")
+                if (code == 200) {
+                    pairCode = Regex("\"code\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+                    if (pairCode != null) break
+                }
+            } catch (_: Exception) {}
+            Thread.sleep(150)
+        }
+        val pairing = checkNotNull(Pairing.parse(checkNotNull(pairCode) { "failed to fetch /api/pair" }))
+        val pairToken = checkNotNull(pairing.pairToken)
+
+        // 1. Pair with single-use offer + verify invalid_pair_token is distinct from device_revoked.
+        val pairReply = LanClient("127.0.0.1", lanPort, pin, "", deviceName = "Smoke Phone").use { probe ->
+            probe.pair(pairToken, "Smoke Phone")
+        }
+        assertTrue(pairReply.device_id.isNotBlank() && pairReply.lan_token.isNotBlank())
+        LanClient("127.0.0.1", lanPort, pin, "").use { probe ->
+            assertFailsWith<LanInvalidPairToken> { probe.pair(pairToken, "Smoke Phone") }
+        }
+        LanClient("127.0.0.1", lanPort, pin, "wrong-bearer-token").use { bad ->
+            assertFailsWith<LanUnauthorized> { bad.outbox(0) }
+        }
+
+        LanClient("127.0.0.1", lanPort, pin, pairReply.lan_token, deviceName = "Smoke Phone").use { lan ->
+            // 2. Quick Send idempotency: PUT with client_id -> replay returns duplicate=true -> /plan returns have.
+            val qsBytes = "Quick Send payload from live smoke test".toByteArray()
+            val qsSha = Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(qsBytes))
+            val cid = "smoke-client-id-001"
+            val plan1 = lan.plan(listOf(LanPlanItem("j1", qsSha, qsBytes.size.toLong(), delivery = "quick", client_id = cid)))
+            assertEquals(emptyList(), plan1.have)
+            assertEquals(listOf(LanWant("j1", 0)), plan1.want)
+            assertEquals(
+                LanSend.Stored(duplicate = false),
+                lan.send(qsSha, qsBytes.size.toLong(), 0, "smoke.txt", 1_700_000_000, null, { ByteArrayInputStream(qsBytes) }, delivery = "quick", clientId = cid),
+            )
+            assertEquals(
+                LanSend.Stored(duplicate = true),
+                lan.send(qsSha, qsBytes.size.toLong(), 0, "smoke.txt", 1_700_000_000, null, { ByteArrayInputStream(qsBytes) }, delivery = "quick", clientId = cid),
+            )
+            val plan2 = lan.plan(listOf(LanPlanItem("j1", qsSha, qsBytes.size.toLong(), delivery = "quick", client_id = cid)))
+            assertEquals(listOf("j1"), plan2.have)
+            assertEquals(emptyList(), plan2.want)
+
+            // 3. Unified /lan/v1/events: snapshot + shelf wake + outbox wake + ETag/Range/SHA-256 download + ack.
+            val snap = lan.events(waitSecs = 0)
+            assertFalse(snap.isLegacy)
+            val outboxGen = checkNotNull(snap.outbox_generation)
+            val shelfCursor = checkNotNull(snap.shelf_cursor)
+
+            // Trigger a shared-category shelf change -> /lan/v1/events wakes with hasShelf.
+            val createdCat = lan.createShelfCategory("smoke-cat-1", "Smoke Shared", "#0A84FF")
+            val shelfEv = lan.events(afterOutbox = outboxGen, sinceShelf = shelfCursor, waitSecs = 5)
+            assertTrue(shelfEv.hasShelf, "expected shelf wake, got $shelfEv")
+            val changes = lan.shelfChanges(since = shelfCursor, waitSecs = 0)
+            assertTrue(changes.categories.any { it.id == createdCat.id })
+            val appliedShelf = changes.cursor
+
+            // Send a file to this phone via PC local API -> /lan/v1/events wakes with hasOutbox.
+            val outFile = File(dir, "from-pc.bin").apply { writeBytes(ByteArray(200_000) { (it * 17 % 251).toByte() }) }
+            val expectedOutSha = Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(outFile.readBytes()))
+            val sendJson = """{"device_id":"${pairReply.device_id}","files":["${outFile.absolutePath.replace("\\", "\\\\")}"]}"""
+            val (sendCode, sendReply) = apiCall("POST", "/api/send", sendJson)
+            assertEquals(200, sendCode, "POST /api/send failed: $sendReply")
+
+            val outboxEv = lan.events(afterOutbox = outboxGen, sinceShelf = appliedShelf, waitSecs = 5)
+            assertTrue(outboxEv.hasOutbox, "expected outbox wake, got $outboxEv")
+            val items = lan.outbox(0)
+            val fileItem = items.single { it.kind == Outbox.FILE }
+            assertEquals(expectedOutSha, fileItem.sha256)
+
+            // Download first half, interrupt, resume with Range + If-Range, verify ETag & full SHA-256, then ack.
+            val sink = ByteArrayOutputStream()
+            var etag: String? = null
+            var reads = 0
+            assertFailsWith<UploadInterrupted> {
+                lan.fetchOutbox(
+                    id = fileItem.id,
+                    offset = 0,
+                    sink = { append -> if (!append) sink.reset(); sink },
+                    shouldStop = { ++reads > 1 },
+                    onEtag = { etag = it },
+                )
+            }
+            assertEquals("\"$expectedOutSha\"", etag)
+            val resumed = lan.fetchOutbox(
+                id = fileItem.id,
+                offset = sink.size().toLong(),
+                sink = { append -> if (!append) sink.reset(); sink },
+                ifRange = etag,
+            )
+            assertEquals(OutboxFetch.Done(outFile.length(), expectedOutSha), resumed)
+            assertContentEquals(outFile.readBytes(), sink.toByteArray())
+            assertTrue(lan.ackOutbox(fileItem.id))
+
+            // 4. Revoke this phone -> parked/subsequent calls immediately receive 401 device_revoked (LanRevoked).
+            val (unpairCode, unpairReply) = apiCall("POST", "/api/devices/phones/${pairReply.device_id}/unpair", "{}")
+            assertEquals(200, unpairCode, "unpair failed: $unpairReply")
+            assertFailsWith<LanRevoked> { lan.events(afterOutbox = outboxEv.outbox_generation, sinceShelf = appliedShelf, waitSecs = 5) }
+            assertFailsWith<LanRevoked> { lan.outbox(0) }
+            assertFailsWith<LanRevoked> { lan.hello() }
+        }
+    }
 }
 
 /**
