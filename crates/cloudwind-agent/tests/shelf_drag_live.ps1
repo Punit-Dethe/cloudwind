@@ -246,7 +246,6 @@ $settings | Add-Member -Force NoteProperty shelf @{
     hotkey = 'Ctrl+Alt+Shift+J'
     hot_zone_enabled = $true
     hover_open_enabled = $false
-    localsend_enabled = $false
     auto_reveal = $false
 }
 $settings | ConvertTo-Json -Depth 10 | Set-Content $config -Encoding Ascii
@@ -315,8 +314,7 @@ else:
     Assert-Live ($LASTEXITCODE -eq 0) 'Text dropped on open browse shelf did not land in Work'
     Close-Browse
 
-    # Quick Send transfers to a device instead of saving. With LocalSend off the drop is accepted,
-    # shows the "Turn on LocalSend" toast and stores nothing.
+    # With no paired phone, the Quick Send drop shows a pairing message and stores nothing.
     foreach ($target in @(@('history', 'clipboard'), @('quick-send', 'none'))) {
         $text = 'Cloudwind OLE text fixture (' + $target[0] + ')'
         Assert-Live ($window.Drag($agent.Id, '', $text, $target[0]) -eq $copied) "$($target[0]) drop did not report Copy"

@@ -59,7 +59,7 @@ From the repository root:
 | --- | --- |
 | `cargo test --workspace` | All unit tests, including the shelf crates (`cloudwind-shelf-core`, `cloudwind-platform`, `cloudwind-shelf-ui`). |
 | `cargo build -p cloudwind-agent --no-default-features` | The agent still builds without the shelf. |
-| `cargo build -p cloudwind-agent --features shelf` | The agent builds with the Shelf backend and LocalSend receiver. |
+| `cargo build -p cloudwind-agent --features shelf` | The agent builds with the Shelf backend. |
 | `cargo build --release -p cloudwind-desktop` | The on-demand native desktop UI builds cleanly. |
 | `cargo test -p cloudwind-agent --features shelf` | Shelf wiring: bridge, API, clipboard capture policy, thumbnails, link previews (loopback server only). |
 | `cargo test -p cloudwind-shelf-core --all-features` | SQLite store, thumbnail cache and link-preview fetcher (loopback, no internet). |
@@ -86,7 +86,7 @@ Notes:
 ## Shelf (Windows preview) manual checklist
 
 Each item is *action → expected*. Tick it only after running it on Windows. Sources: `docs/SPIKE_RESULTS.md`,
-`docs/SPIKE_RESULTS_DRAG.md` and `docs/LOCALSEND_NOTES.md` have the background and the standalone spike examples.
+`docs/SPIKE_RESULTS_DRAG.md` has the background and the standalone spike examples.
 
 ### Setup (disposable config)
 
@@ -109,12 +109,10 @@ cargo run -p cloudwind-agent --features shelf --bin cloudwind -- --config "$shel
 If your build still uses the logging stand-in for the Shelf window, the window items below show up as **Shelf preview:
 show / toggle / enter drag mode** entries in the dashboard's Overview activity instead.
 
-### Dashboard settings and LocalSend banner
-- [ ] Open **Settings → Shelf** → **Receive with LocalSend**, **Clipboard capture** and **Link previews** are off.
+### Shelf settings
+- [ ] Open **Settings → Shelf** → **Clipboard capture** and **Link previews** are off.
 - [ ] Enter an invalid hotkey → the dashboard shows an error. Save a valid one, change the hot-zone edge and the clipboard
   retention, restart with the same config → all settings persisted.
-- [ ] With LocalSend on, send from an unknown device → the banner shows the sender and file names with **Accept**,
-  **Reject** and (for certificate-authenticated senders) **Always trust this device**.
 
 ### Window, hotkey and tray (from SPIKE_RESULTS.md)
 - [ ] Caret in Notepad, press **Ctrl+Shift+V**, keep typing, hover and click a card → the Shelf slides in at the top
@@ -153,33 +151,12 @@ powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File crates/cloudwind-ag
 - [ ] Repeat the hot zone at 125/150/200% and across monitors (one to the left or above) → the strip follows the
   pointer's monitor. In fullscreen video or a game → inactive until you exit.
 
-### LocalSend receive (from LOCALSEND_NOTES.md)
-- [ ] Turn on **Receive with LocalSend** → the phone's LocalSend lists **Cloudwind Shelf** (allow Private networks if
-  Windows Firewall asks).
-- [ ] Send a photo from an unknown device and **Reject** → nothing arrives. Resend and **Accept** → the photo appears in
-  Quick Send and in the Received\Temp folder.
-- [ ] Send a short multiline message with non-ASCII text → a text card appears; **Copy** puts the exact text on the
-  clipboard; the activity feed says a message arrived without showing it.
-- [ ] Set a PIN → the sender has to enter it. **Always trust this device** → the next offer skips the banner. Remove it
-  from **Trusted devices** → it prompts again.
-- [ ] Turn receiving off → new transfers fail (a phone may show a cached entry for a short while).
-- [ ] Run the official LocalSend app on the PC too → both appear on the phone on different ports and each gets its own
-  transfers.
-
-### LocalSend send (from LOCALSEND_NOTES.md)
-- [ ] Phone with LocalSend open on the same Wi-Fi → it appears as a device chip on the Quick Send box.
-- [ ] Drop a photo on the Quick Send box → the phone asks, then the photo arrives with its original name; progress shows.
-- [ ] Send a text card → it arrives as a message, not a file. Text plus a file → the file and `message.txt`.
-- [ ] Decline on the phone → **Rejected**. PIN required on the phone → the Shelf asks for it; a wrong PIN asks again.
-- [ ] Cancel a large video while sending → the phone shows it cancelled, with no partial file.
-- [ ] Guest Wi-Fi or AP isolation → no devices; the Quick Send box is disabled and says why.
-
 ### Send to your phone (Cloudwind app)
 
 Use the Android build with outbox support and a disposable PC config. Initialize it for LAN-only use with the
 throwaway config path and photo folder above. Open the pairing QR from the running agent or pass the same LAN
 port to `cloudwind pair --port` and `cloudwind run --port`. Bind the test LAN listener to `0.0.0.0` so the
-phone can reach it, and leave LocalSend off. If the real agent owns the Shelf hotkey, use a different hotkey in the test
+phone can reach it. If the real agent owns the Shelf hotkey, use a different hotkey in the test
 config or open the test Shelf with its tray menu.
 
 - [ ] Before pairing and the first LAN check-in, confirm **Your phone (Cloudwind)** is absent. Open the paired Android
@@ -334,7 +311,7 @@ See `docs/HOVER_TRIGGER.md` for the adaptive polling design, idle measurements, 
   - Open a card's **Move to category** menu, **+** add-category prompt, or **About** overlay → stays open while open;
     once dismissed, auto-closes ~400 ms after pointer is outside.
   - Drag a card out of the Shelf into Explorer → stays open during the OLE drag; auto-closes ~400 ms after drop.
-  - Start a LocalSend transfer (or PIN prompt) → stays open while active/needing attention.
+  - Start a Quick Send transfer → stays open while active/needing attention.
 - [ ] Open the Shelf via **Ctrl+Shift+V** or tray **Open shelf**, then move the pointer away for >2 s → stays open until
   Esc, hotkey, tray toggle, or clicking outside (does **not** hover auto-close).
 - [ ] Dashboard **Settings → Shelf**: turn **Open when the pointer rests at the top center** off → hovering immediately
@@ -353,11 +330,8 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
   menu closes. Press **Esc** again → the Shelf closes. Do the same with the **+** add-category prompt.
 - [ ] Search, select a card with the arrow keys and press **Enter** → the card is copied, the Shelf hides, and
   **Ctrl+V** in Notepad pastes it.
-- [ ] With **Receive with LocalSend** off and no Cloudwind phone discovered, drag a file to the top edge → the Quick Send
-  box says "Turn on LocalSend in Shelf settings", and dropping on it shows that message.
-- [ ] With LocalSend on and a phone online, drop a file on Quick Send → progress shows in the Shelf, with **Cancel**
-  while it sends and **Dismiss** when it is done. If the phone requires a PIN → a PIN field appears in the Shelf; a
-  wrong PIN asks again.
+- [ ] With no paired phone available, drag a file to the top edge → the Quick Send box says "Pair your phone to send".
+- [ ] With a paired phone, drop a file on Quick Send → Shelf shows progress and offers **Cancel** while it sends.
 - [ ] Receive a Quick Send item while the Shelf is closed → it slides in with the new card animating in. Leave the
   pointer outside → it hides after about 5 s. Hover it → it stays open.
 - [ ] Drop a file over 50 MB on a category → the card points to the original file (nothing is copied into
@@ -372,5 +346,5 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
 - [ ] Click **Send…** in the tray while the desktop app is already open on another page → focuses the existing window and switches it to the **Send** page (no second window opens).
 - [ ] Remove/rename `cloudwind-desktop.exe` and click **Open Cloudwind** → falls back to opening the browser dashboard cleanly.
 - [ ] **Send page:** drag-and-drop files, text, or a URL onto the drop zone, use **Choose files…**, and **Paste & send**; confirm outgoing queue shows progress/cancel and **Received** lists Quick Send / Saved drops with Save / Open / Show in folder / Delete.
-- [ ] **Devices page:** rename this PC and confirm LocalSend re-announces with the new alias and the paired Android app displays the new PC name (Home pill, Settings, From `<PC>`, Sync tab, notifications); toggle **Pair phone / QR** and confirm QR + copy pairing code + **New QR**; pair a phone and confirm it appears in **Paired Cloudwind phones** with name and last-seen; change **Device Name** in Android Settings and confirm the PC updates immediately; use **Rename** on the PC to set a label override (and clear it to revert to the phone's name); pair a second phone, click **Unpair → Confirm Unpair** on the first phone, and confirm the revoked phone stops background sync, keeps its local clips/downloads/settings, and shows the unpaired re-pair banner while the second phone continues syncing normally; toggle LocalSend, set/clear PIN, and remove a trusted device.
+- [ ] **Devices page:** rename this PC and confirm the paired Android app displays the new PC name (Home pill, Settings, From `<PC>`, Sync tab, notifications); toggle **Pair phone / QR** and confirm QR + copy pairing code + **New QR**; pair a phone and confirm it appears in **Paired Cloudwind phones** with name and last-seen; change **Device Name** in Android Settings and confirm the PC updates immediately; use **Rename** on the PC to set a label override (and clear it to revert to the phone's name); pair a second phone, click **Unpair → Confirm Unpair** on the first phone, and confirm the revoked phone stops background sync, keeps its local clips/downloads/settings, and shows the unpaired re-pair banner while the second phone continues syncing normally.
 - [ ] **Settings page:** update Shelf hotkey, hot-zone edge, hover-open delay, clipboard capture/retention, theme, Received/Files folders, Start with Windows, and inspect the **Phone backup (Optional add-on)** status & settings.

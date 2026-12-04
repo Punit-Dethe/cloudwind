@@ -1,30 +1,22 @@
-//! Send page controller: two-way transfer (phone outbox, LocalSend sends/prompts, received drops,
+//! Send page controller: two-way transfer (phone outbox, received drops,
 //! OLE drag-and-drop, native file picker, and Paste & send).
 
 use std::{
-    collections::HashSet,
-    time::Duration,
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 use serde::Deserialize;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
-use crate::{
-    api::Api, IncomingPromptView, MainWindow, OutgoingItemView, ReceivedItemView, SendState,
-    SendTarget,
-};
+use crate::{api::Api, MainWindow, OutgoingItemView, ReceivedItemView, SendState, SendTarget};
 
 #[derive(Deserialize, Default)]
 struct DevicesPayload {
     #[serde(default)]
     phone: PhonePayload,
-    #[serde(default)]
-    localsend_enabled: bool,
-    #[serde(default)]
-    localsend_devices: Vec<LocalSendDevicePayload>,
 }
 
 #[derive(Deserialize, Default)]
@@ -42,56 +34,12 @@ struct PhonePayload {
 }
 
 #[derive(Deserialize)]
-struct LocalSendDevicePayload {
-    id: String,
-    alias: String,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    online: bool,
-    #[serde(default)]
-    trusted: bool,
-}
-
-#[derive(Deserialize)]
 struct OutboxSummary {
     id: String,
     kind: String,
     name: Option<String>,
     size: u64,
     bytes_served: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct TransferSnapshot {
-    handle: String,
-    device_alias: String,
-    label: String,
-    progress: TransferProgress,
-}
-
-#[derive(Deserialize)]
-struct TransferProgress {
-    state: TransferState,
-    bytes_sent: u64,
-    bytes_total: u64,
-    items_done: u32,
-    items_total: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
-enum TransferState {
-    Pending,
-    Queued,
-    AwaitingAccept,
-    NeedsPin,
-    Sending,
-    Done,
-    Rejected,
-    Cancelled,
-    Expired,
-    Failed(String),
 }
 
 #[derive(Deserialize, Default)]
@@ -114,30 +62,10 @@ struct DropEntry {
     remaining_secs: Option<u64>,
 }
 
-#[derive(Deserialize)]
-struct PromptEntry {
-    id: u64,
-    alias: String,
-    #[serde(default)]
-    files: Vec<PromptFileEntry>,
-    #[serde(default)]
-    is_inline_text: bool,
-    #[serde(default)]
-    can_always_trust: bool,
-}
-
-#[derive(Deserialize)]
-struct PromptFileEntry {
-    name: String,
-    size: u64,
-}
-
 struct SendSnapshot {
     devices: DevicesPayload,
     outbox: Vec<OutboxSummary>,
-    transfers: Vec<TransferSnapshot>,
     drops: DropsPayload,
-    prompts: Vec<PromptEntry>,
 }
 
 #[derive(Default)]
@@ -180,27 +108,6 @@ pub fn attach(window: &MainWindow, api: Api) {
                 w.set_page("devices".into());
                 w.invoke_page_changed("devices".into());
             }
-        });
-    }
-
-    // Scan nearby LocalSend peers
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        let drops_cache = cached_drops.clone();
-        state.on_scan_nearby(move || {
-            set_feedback(&weak, "Scanning Wi-Fi for LocalSend devices…", false);
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            thread::spawn(move || {
-                let res = api2.post_empty("/api/devices/scan");
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Err(err) = res {
-                        set_feedback(&weak2, &format!("Scan failed: {err}"), true);
-                    }
-                });
-            });
-            refresh_with_cache(weak.clone(), api.clone(), drops_cache.clone());
         });
     }
 
@@ -308,140 +215,24 @@ pub fn attach(window: &MainWindow, api: Api) {
         });
     }
 
-    // Cancel outgoing (outbox or LocalSend)
+    // Cancel an outbox item
     {
         let weak = weak.clone();
         let api = api.clone();
         let drops_cache = cached_drops.clone();
-        state.on_cancel_outgoing(move |channel, id| {
+        state.on_cancel_outgoing(move |id| {
             let api2 = api.clone();
             let weak2 = weak.clone();
             let drops_cache2 = drops_cache.clone();
-            let channel = channel.to_string();
             let id = id.to_string();
             thread::spawn(move || {
-                let res = if channel == "outbox" {
-                    api2.post_empty(&format!("/api/outbox/{id}/cancel"))
-                } else {
-                    api2.post::<_, serde_json::Value>(
-                        "/api/send/cancel",
-                        &serde_json::json!({ "handle": id }),
-                    )
-                    .map(|_| ())
-                };
+                let res = api2.post_empty(&format!("/api/outbox/{id}/cancel"));
                 let _ = slint::invoke_from_event_loop(move || match res {
                     Ok(()) => {
                         set_feedback(&weak2, "Transfer cancelled", false);
                         refresh_with_cache(weak2.clone(), api2.clone(), drops_cache2);
                     }
                     Err(err) => set_feedback(&weak2, &format!("Cancel failed: {err}"), true),
-                });
-            });
-        });
-    }
-
-    // Dismiss finished LocalSend transfer
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        let drops_cache = cached_drops.clone();
-        state.on_dismiss_outgoing(move |handle| {
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            let drops_cache2 = drops_cache.clone();
-            let handle = handle.to_string();
-            thread::spawn(move || {
-                let _ = api2.post::<_, serde_json::Value>(
-                    "/api/send/dismiss",
-                    &serde_json::json!({ "handle": handle }),
-                );
-                let _ = slint::invoke_from_event_loop(move || {
-                    refresh_with_cache(weak2.clone(), api2.clone(), drops_cache2);
-                });
-            });
-        });
-    }
-
-    // Submit PIN for LocalSend send
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        let drops_cache = cached_drops.clone();
-        state.on_submit_pin(move |handle, pin| {
-            let pin_str = pin.to_string();
-            if pin_str.is_empty() {
-                set_feedback(&weak, "Enter the receiver's PIN", true);
-                return;
-            }
-            if let Some(w) = weak.upgrade() {
-                w.global::<SendState>().set_pin_input(SharedString::new());
-            }
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            let drops_cache2 = drops_cache.clone();
-            let handle = handle.to_string();
-            thread::spawn(move || {
-                let res: anyhow::Result<serde_json::Value> = api2.post(
-                    "/api/send/pin",
-                    &serde_json::json!({ "handle": handle, "pin": pin_str }),
-                );
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(_) => {
-                        set_feedback(&weak2, "PIN submitted", false);
-                        refresh_with_cache(weak2.clone(), api2.clone(), drops_cache2);
-                    }
-                    Err(err) => set_feedback(&weak2, &format!("PIN error: {err}"), true),
-                });
-            });
-        });
-    }
-
-    // Accept / Reject incoming LocalSend prompt
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        let drops_cache = cached_drops.clone();
-        state.on_accept_prompt(move |id, always_trust| {
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            let drops_cache2 = drops_cache.clone();
-            thread::spawn(move || {
-                let res: anyhow::Result<serde_json::Value> = api2.post(
-                    &format!("/api/localsend/prompts/{id}/accept"),
-                    &serde_json::json!({ "always_trust": always_trust }),
-                );
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(_) => {
-                        if let Some(w) = weak2.upgrade() {
-                            w.global::<SendState>().set_prompt_always_trust(false);
-                        }
-                        set_feedback(&weak2, "Accepted incoming transfer", false);
-                        refresh_with_cache(weak2.clone(), api2.clone(), drops_cache2);
-                    }
-                    Err(err) => set_feedback(&weak2, &format!("{err}"), true),
-                });
-            });
-        });
-    }
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        let drops_cache = cached_drops.clone();
-        state.on_reject_prompt(move |id| {
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            let drops_cache2 = drops_cache.clone();
-            thread::spawn(move || {
-                let res = api2.post_empty(&format!("/api/localsend/prompts/{id}/reject"));
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(()) => {
-                        if let Some(w) = weak2.upgrade() {
-                            w.global::<SendState>().set_prompt_always_trust(false);
-                        }
-                        set_feedback(&weak2, "Rejected incoming transfer", false);
-                        refresh_with_cache(weak2.clone(), api2.clone(), drops_cache2);
-                    }
-                    Err(err) => set_feedback(&weak2, &format!("{err}"), true),
                 });
             });
         });
@@ -714,76 +505,22 @@ fn refresh_with_cache(weak: Weak<MainWindow>, api: Api, drops_cache: Arc<Mutex<C
     thread::spawn(move || {
         let devices: DevicesPayload = api.get("/api/devices").unwrap_or_default();
         let outbox: Vec<OutboxSummary> = api.get("/api/outbox").unwrap_or_default();
-        let transfers: Vec<TransferSnapshot> = api.get("/api/send/transfers").unwrap_or_default();
         let drops: DropsPayload = api.get("/api/drops").unwrap_or_default();
-        let prompts: Vec<PromptEntry> = api.get("/api/localsend/prompts").unwrap_or_default();
-        let auto_dismiss: Vec<String> = transfers
-            .iter()
-            .filter(|t| clears_itself(&t.progress.state))
-            .map(|t| t.handle.clone())
-            .collect();
         let snap = SendSnapshot {
             devices,
             outbox,
-            transfers,
             drops,
-            prompts,
         };
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = weak.upgrade() {
                 apply_snapshot(&w, snap, &drops_cache);
             }
-            schedule_auto_dismiss(&weak, &api, &drops_cache, auto_dismiss);
         });
     });
 }
 
-/// Successful (and cancelled) transfers leave the queue on their own shortly after they
-/// finish; only errors keep a Dismiss button.
-fn clears_itself(state: &TransferState) -> bool {
-    matches!(state, TransferState::Done | TransferState::Cancelled)
-}
-
-/// How long a finished-successfully row stays visible.
-const SUCCESS_LINGER: Duration = Duration::from_millis(1600);
-
-thread_local! {
-    static AUTO_DISMISSED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::default();
-}
-
-fn schedule_auto_dismiss(
-    weak: &Weak<MainWindow>,
-    api: &Api,
-    drops_cache: &Arc<Mutex<CachedDrops>>,
-    handles: Vec<String>,
-) {
-    for handle in handles {
-        let fresh = AUTO_DISMISSED.with(|set| set.borrow_mut().insert(handle.clone()));
-        if !fresh {
-            continue;
-        }
-        let (weak, api, drops_cache) = (weak.clone(), api.clone(), drops_cache.clone());
-        slint::Timer::single_shot(SUCCESS_LINGER, move || {
-            thread::spawn(move || {
-                let _ = api.post::<_, serde_json::Value>(
-                    "/api/send/dismiss",
-                    &serde_json::json!({ "handle": handle }),
-                );
-                let _ = slint::invoke_from_event_loop(move || {
-                    refresh_with_cache(weak, api, drops_cache);
-                });
-            });
-        });
-    }
-}
-
-fn apply_snapshot(
-    w: &MainWindow,
-    snap: SendSnapshot,
-    drops_cache: &Arc<Mutex<CachedDrops>>,
-) {
+fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<CachedDrops>>) {
     let s = w.global::<SendState>();
-    s.set_localsend_enabled(snap.devices.localsend_enabled);
     s.set_phone_paired(snap.devices.phone.paired);
 
     // Build target chips
@@ -800,28 +537,9 @@ fn apply_snapshot(
             name: phone.name.clone().into(),
             subtitle: subtitle.into(),
             online: phone.online,
-            is_phone: true,
-            trusted: true,
             can_send: true,
         });
     }
-    for peer in &snap.devices.localsend_devices {
-        let subtitle = match (&peer.model, peer.online) {
-            (Some(m), true) if !m.is_empty() => format!("LocalSend · {m}"),
-            (_, true) => "LocalSend · Online".to_string(),
-            (_, false) => "LocalSend · Offline".to_string(),
-        };
-        targets.push(SendTarget {
-            id: peer.id.clone().into(),
-            name: peer.alias.clone().into(),
-            subtitle: subtitle.into(),
-            online: peer.online,
-            is_phone: false,
-            trusted: peer.trusted,
-            can_send: peer.online,
-        });
-    }
-
     let current_id = s.get_selected_target_id().to_string();
     let chosen_id = if targets.iter().any(|t| t.id.as_str() == current_id && t.can_send) {
         current_id
@@ -836,7 +554,7 @@ fn apply_snapshot(
     s.set_targets(ModelRc::new(VecModel::from(targets)));
     select_target_ui(w, &chosen_id);
 
-    // Build outgoing queue (phone outbox + LocalSend sends)
+    // Build the outgoing queue
     let mut outgoing = Vec::new();
     let phone_display = if phone.name.is_empty() {
         "Your phone".to_string()
@@ -856,125 +574,30 @@ fn apply_snapshot(
                 "link" => "Link".into(),
                 _ => "Text message".into(),
             });
-        let (status_text, status_tone, progress) = match item.bytes_served {
+        let (status_text, sending, progress) = match item.bytes_served {
             Some(served) if item.size > 0 => {
                 let frac = (served as f32 / item.size as f32).clamp(0.0, 1.0);
                 (
                     format!("Downloading to phone · {}%", (frac * 100.0).round() as u32),
-                    "sending",
+                    true,
                     frac,
                 )
             }
-            Some(_) => ("Delivering to phone…".into(), "sending", 0.5),
-            None => ("Queued · waiting for phone".into(), "queued", 0.08),
+            Some(_) => ("Delivering to phone…".into(), true, 0.5),
+            None => ("Queued · waiting for phone".into(), false, 0.08),
         };
         outgoing.push(OutgoingItemView {
             id: item.id.clone().into(),
-            channel: "outbox".into(),
             kind_label: kind_label.into(),
             title: title.into(),
             target_name: phone_display.clone().into(),
             size_text: fmt_bytes(item.size).into(),
             status_text: status_text.into(),
-            status_tone: status_tone.into(),
+            sending,
             progress,
-            can_cancel: true,
-            needs_pin: false,
-            finished: false,
-        });
-    }
-    for tr in &snap.transfers {
-        let frac = if tr.progress.bytes_total == 0 {
-            1.0
-        } else {
-            (tr.progress.bytes_sent as f32 / tr.progress.bytes_total as f32).clamp(0.0, 1.0)
-        };
-        let (status_text, status_tone, can_cancel, needs_pin, finished) = match &tr.progress.state {
-            TransferState::Pending => ("Connecting…".into(), "queued", true, false, false),
-            TransferState::Queued => ("Queued".into(), "queued", true, false, false),
-            TransferState::AwaitingAccept => {
-                ("Waiting for device to accept…".into(), "awaiting", true, false, false)
-            }
-            TransferState::NeedsPin => ("Receiver requires a PIN".into(), "needs_pin", true, true, false),
-            TransferState::Sending => (
-                format!(
-                    "Sending · {}% ({}/{})",
-                    (frac * 100.0).round() as u32,
-                    tr.progress.items_done,
-                    tr.progress.items_total
-                ),
-                "sending",
-                true,
-                false,
-                false,
-            ),
-            TransferState::Done => (
-                if tr.device_alias.trim().is_empty() {
-                    "Sent".to_string()
-                } else {
-                    format!("Sent to {}", tr.device_alias.trim())
-                },
-                "done",
-                false,
-                false,
-                true,
-            ),
-            TransferState::Rejected => ("Rejected by receiver".into(), "error", false, false, true),
-            TransferState::Cancelled => ("Cancelled".into(), "cancelled", false, false, true),
-            TransferState::Expired => ("Expired".into(), "error", false, false, true),
-            TransferState::Failed(msg) => (format!("Failed: {msg}"), "error", false, false, true),
-        };
-        outgoing.push(OutgoingItemView {
-            id: tr.handle.clone().into(),
-            channel: "localsend".into(),
-            kind_label: "LOCALSEND".into(),
-            title: tr.label.clone().into(),
-            target_name: tr.device_alias.clone().into(),
-            size_text: fmt_bytes(tr.progress.bytes_total).into(),
-            status_text: status_text.into(),
-            status_tone: status_tone.into(),
-            progress: frac,
-            can_cancel,
-            needs_pin,
-            finished,
         });
     }
     s.set_outgoing(ModelRc::new(VecModel::from(outgoing)));
-
-    // Incoming LocalSend prompts
-    let prompts: Vec<IncomingPromptView> = snap
-        .prompts
-        .into_iter()
-        .map(|p| {
-            let (summary, files_detail) = if p.is_inline_text {
-                ("Wants to send a text message".to_string(), String::new())
-            } else {
-                let total_bytes: u64 = p.files.iter().map(|f| f.size).sum();
-                let count = p.files.len();
-                let summary = format!(
-                    "Wants to send {count} file{} ({})",
-                    if count == 1 { "" } else { "s" },
-                    fmt_bytes(total_bytes)
-                );
-                let detail = p
-                    .files
-                    .iter()
-                    .take(4)
-                    .map(|f| f.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                (summary, detail)
-            };
-            IncomingPromptView {
-                id: p.id as i32,
-                alias: p.alias.into(),
-                summary: summary.into(),
-                files_detail: files_detail.into(),
-                can_always_trust: p.can_always_trust,
-            }
-        })
-        .collect();
-    s.set_incoming_prompts(ModelRc::new(VecModel::from(prompts)));
 
     // Cache & render received drops
     {
@@ -996,10 +619,8 @@ fn select_target_ui(w: &MainWindow, id: &str) {
                 s.set_selected_target_name(t.name.clone());
                 let hint = if t.online {
                     "Online on Wi-Fi".to_string()
-                } else if t.is_phone {
-                    "Delivers when your phone checks in".to_string()
                 } else {
-                    "Device offline".to_string()
+                    "Delivers when your phone checks in".to_string()
                 };
                 s.set_selected_target_hint(hint.into());
                 s.set_has_selected_target(t.can_send);
@@ -1036,7 +657,7 @@ fn drop_to_row(item: &DropEntry, is_quick: bool, now: u64) -> ReceivedItemView {
     let source_label = match item.source.as_str() {
         "direct" => "Direct Wi-Fi",
         "cloud" => "Cloud inbox",
-        "localsend" => "LocalSend",
+        "localsend" => "LAN",
         other => other,
     };
     let expiry_text = item

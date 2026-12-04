@@ -1,4 +1,4 @@
-//! Devices page controller: This PC name, paired phone & pairing QR, LocalSend peers & trust.
+//! Devices page controller: This PC name, paired phone & pairing QR.
 
 use std::{
     thread,
@@ -9,10 +9,7 @@ use qrcode::{Color, QrCode};
 use serde::Deserialize;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
 
-use crate::{
-    api::Api, send::fmt_ago, DevicesState, MainWindow, NearbyPeerView, PairedPhoneView,
-    TrustedPeerView,
-};
+use crate::{api::Api, send::fmt_ago, DevicesState, MainWindow, PairedPhoneView};
 
 #[derive(Deserialize, Default)]
 struct DevicesPayload {
@@ -22,16 +19,6 @@ struct DevicesPayload {
     phone: PhonePayload,
     #[serde(default)]
     paired_phones: Vec<PairedPhonePayload>,
-    #[serde(default)]
-    shelf_available: bool,
-    #[serde(default)]
-    localsend_enabled: bool,
-    #[serde(default)]
-    localsend_pin_set: bool,
-    #[serde(default)]
-    localsend_devices: Vec<LocalSendPeerPayload>,
-    #[serde(default)]
-    trusted_devices: Vec<TrustedPayload>,
 }
 
 #[derive(Deserialize, Default)]
@@ -82,26 +69,6 @@ struct PhonePayload {
     can_send: bool,
     #[serde(default)]
     unpair_supported: bool,
-}
-
-#[derive(Deserialize)]
-struct LocalSendPeerPayload {
-    id: String,
-    alias: String,
-    #[serde(default)]
-    device_type: String,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    online: bool,
-    #[serde(default)]
-    trusted: bool,
-}
-
-#[derive(Deserialize)]
-struct TrustedPayload {
-    id: String,
-    alias: String,
 }
 
 #[derive(Deserialize)]
@@ -280,135 +247,6 @@ pub fn attach(window: &MainWindow, api: Api) {
             }
         });
     }
-
-    // LocalSend on/off
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        state.on_set_localsend_enabled(move |enabled| {
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            thread::spawn(move || {
-                let res: anyhow::Result<serde_json::Value> = api2.post(
-                    "/api/settings",
-                    &serde_json::json!({ "shelf": { "localsend_enabled": enabled } }),
-                );
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(_) => {
-                        set_feedback(
-                            &weak2,
-                            if enabled { "LocalSend enabled" } else { "LocalSend disabled" },
-                            false,
-                        );
-                        fetch_devices(weak2.clone(), api2.clone());
-                    }
-                    Err(err) => {
-                        set_feedback(&weak2, &format!("{err}"), true);
-                        fetch_devices(weak2.clone(), api2.clone());
-                    }
-                });
-            });
-        });
-    }
-
-    // Save LocalSend PIN
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        state.on_save_localsend_pin(move |pin| {
-            let pin_str = pin.to_string();
-            if pin_str.is_empty() {
-                return;
-            }
-            if let Some(w) = weak.upgrade() {
-                w.global::<DevicesState>().set_localsend_pin_input(SharedString::new());
-            }
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            thread::spawn(move || {
-                let res: anyhow::Result<serde_json::Value> = api2.post(
-                    "/api/settings",
-                    &serde_json::json!({ "shelf": { "localsend_pin": pin_str } }),
-                );
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(_) => {
-                        set_feedback(&weak2, "LocalSend PIN saved", false);
-                        fetch_devices(weak2.clone(), api2.clone());
-                    }
-                    Err(err) => set_feedback(&weak2, &format!("{err}"), true),
-                });
-            });
-        });
-    }
-
-    // Clear LocalSend PIN
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        state.on_clear_localsend_pin(move || {
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            thread::spawn(move || {
-                let res: anyhow::Result<serde_json::Value> = api2.post(
-                    "/api/settings",
-                    &serde_json::json!({ "shelf": { "localsend_pin": "" } }),
-                );
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(_) => {
-                        set_feedback(&weak2, "LocalSend PIN cleared", false);
-                        fetch_devices(weak2.clone(), api2.clone());
-                    }
-                    Err(err) => set_feedback(&weak2, &format!("{err}"), true),
-                });
-            });
-        });
-    }
-
-    // Scan nearby peers
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        state.on_scan_nearby(move || {
-            set_feedback(&weak, "Scanning local Wi-Fi for LocalSend peers…", false);
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            thread::spawn(move || {
-                let res = api2.post_empty("/api/devices/scan");
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Err(err) = res {
-                        set_feedback(&weak2, &format!("{err}"), true);
-                    }
-                    fetch_devices(weak2.clone(), api2.clone());
-                });
-            });
-        });
-    }
-
-    // Remove trusted device
-    {
-        let weak = weak.clone();
-        let api = api.clone();
-        state.on_remove_trusted(move |id| {
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            let id = id.to_string();
-            thread::spawn(move || {
-                let res: anyhow::Result<serde_json::Value> = api2.post(
-                    "/api/settings",
-                    &serde_json::json!({ "shelf": { "remove_trusted_device": id } }),
-                );
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(_) => {
-                        set_feedback(&weak2, "Removed trusted device", false);
-                        fetch_devices(weak2.clone(), api2.clone());
-                    }
-                    Err(err) => set_feedback(&weak2, &format!("{err}"), true),
-                });
-            });
-        });
-    }
-
-    fetch_devices(weak, api);
 }
 
 pub fn refresh(window: &MainWindow) {
@@ -496,47 +334,6 @@ fn apply_devices(w: &MainWindow, data: DevicesPayload) {
         })
         .collect();
     s.set_paired_phones(ModelRc::new(VecModel::from(paired_phones)));
-
-    s.set_shelf_available(data.shelf_available);
-    s.set_localsend_enabled(data.localsend_enabled);
-    s.set_localsend_pin_set(data.localsend_pin_set);
-
-    let peers: Vec<NearbyPeerView> = data
-        .localsend_devices
-        .into_iter()
-        .map(|p| {
-            let detail = match p.model {
-                Some(m) if !m.is_empty() => format!("{} · {m}", p.device_type),
-                _ => p.device_type,
-            };
-            NearbyPeerView {
-                id: p.id.into(),
-                alias: p.alias.into(),
-                detail: detail.into(),
-                online: p.online,
-                trusted: p.trusted,
-            }
-        })
-        .collect();
-    s.set_nearby_peers(ModelRc::new(VecModel::from(peers)));
-
-    let trusted: Vec<TrustedPeerView> = data
-        .trusted_devices
-        .into_iter()
-        .map(|d| {
-            let short = if d.id.len() > 12 {
-                format!("{}…{}", &d.id[..6], &d.id[d.id.len() - 6..])
-            } else {
-                d.id.clone()
-            };
-            TrustedPeerView {
-                id: d.id.into(),
-                alias: d.alias.into(),
-                short_id: short.into(),
-            }
-        })
-        .collect();
-    s.set_trusted_devices(ModelRc::new(VecModel::from(trusted)));
 }
 
 /// Render a QR code string into a crisp high-contrast RGBA `slint::Image`.

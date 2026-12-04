@@ -784,7 +784,6 @@ dependencies = [
  "anyhow",
  "clap",
  "cloudwind-core",
- "cloudwind-localsend",
  "cloudwind-platform",
  "cloudwind-shelf-core",
  "cloudwind-shelf-ui",
@@ -834,25 +833,6 @@ dependencies = [
  "slint-build",
  "ureq",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "cloudwind-localsend"
-version = "0.1.1"
-dependencies = [
- "form_urlencoded",
- "getrandom 0.4.3",
- "httparse",
- "if-addrs",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "socket2",
- "subtle",
- "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -4827,16 +4807,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "socket2"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

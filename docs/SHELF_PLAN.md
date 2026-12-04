@@ -120,7 +120,7 @@ cursor to the top-center hot zone opens the shelf in a different layout: instead
 - the **categories** as a horizontally scrollable row of drop targets (first slot: **History**, which means "just save
   to the clipboard lane with no category"), and
 - on the right a **fixed Quick Send box**: dropping there sends the item to the connected device (the phone, or
-  another paired/discovered device). If several devices are connected, the box shows device chips to choose from.
+  another paired phone). If several devices are connected, the box shows device chips to choose from.
 Dropping on a category saves the item into it. Dropping on Quick Send sends it. Dropping elsewhere or pressing Esc
 cancels.
 
@@ -128,9 +128,7 @@ cancels.
 with "Open file" and "Show folder" actions (Android has no Dynamic Island).
 
 ### 2.3 Non-goals for this plan
-macOS and Linux shelf (a later milestone), iOS, semantic search, cloud-relayed PC-to-phone delivery, an Android-native
-LocalSend receiver (WP-L covers only the notification), phone clipboard sync, text/link sending to the phone beyond what
-LocalSend's protocol allows.
+macOS and Linux shelf (a later milestone), iOS, semantic search, cloud-relayed PC-to-phone delivery, and phone clipboard sync.
 
 ---
 
@@ -143,7 +141,7 @@ LocalSend's protocol allows.
 | Process model | The shelf runs **inside the agent process** (no localhost HTTP between them). |
 | Dashboard | Stays **web** (`ui.html`), opened on demand (browser or short-lived window), so it costs no resident memory. It gets a redesign (WP-K). |
 | First platform | **Windows only** for the first milestones. macOS later. |
-| LAN protocol | Implement the **LocalSend protocol natively in Rust** in a new crate. No fork of the LocalSend app. LocalSend is used for Quick Send and the shelf only. Backup keeps its existing pinned-cert protocol and must not be routed through LocalSend. |
+| LAN protocol | Quick Send uses the Cloudwind LAN connection between the PC and its paired phones. |
 | Item kinds | image, video, file, text, link, color. Build order: image, file, video, text, color, link. |
 | Videos | The first frame (or whatever the OS thumbnail returns) is enough. |
 | Retention | Quick Send: existing TTL. Clipboard: 500 items or 15 days. Categorized: permanent. |
@@ -167,11 +165,10 @@ Slint facts relevant to the design (checked against the Slint changelog/FAQ, lat
 crates/cloudwind-shelf-core/   no UI, no OS code. Item model, ItemStore trait, categories, retention rules,
                                kind detection, events, the ShelfApi trait. SQLite impl lives here behind a feature.
 crates/cloudwind-platform/     OS bindings. Windows implementation; compiling stubs on Linux/macOS.
-crates/cloudwind-localsend/    LocalSend protocol: receiver, sender, discovery. Pure Rust, blocking I/O, tested on Linux.
 crates/cloudwind-shelf-ui/     Slint UI (.slint files + Rust glue). Depends on shelf-core and platform.
 ```
 `cloudwind-agent` gains an optional cargo feature `shelf` (on for Windows release builds) that depends on `shelf-ui`,
-`localsend`, `shelf-core`, and wires them in `daemon()`. The agent must still build and pass tests with `--no-default-features`.
+and `shelf-core` and wires them in `daemon()`. The agent must still build and pass tests with `--no-default-features`.
 Dependency direction is strictly: `shelf-ui` -> {`shelf-core`, `platform`}; `agent` -> everything; nothing depends on `agent`.
 
 ### 4.2 Contracts (WP-A defines these; every other WP codes against them)
@@ -316,29 +313,6 @@ Goal: prove or kill the Slint plan on Windows. Split into three sub-agents that 
   `docs/SPIKE_RESULTS.md` and a Windows manual test checklist.
 - Verification: unit tests for geometry/DPI and hot-zone decision logic on Linux; everything else on the user's Windows PC.
 
-### WP-S2: LocalSend receiver (Wave 1, GATE G2)
-- Goal: `cloudwind-localsend` receiver that the real LocalSend app (phone or PC) can send to. See appendix A for the protocol
-  as read from the spec (verify against https://github.com/localsend/protocol; the spec repo showed no license, so implement
-  from the spec, do not copy its text or any unlicensed code. Evaluate the MIT crate `localsend-rs` for ideas or reuse, but
-  do not add `tokio` to the agent without telling the orchestrator).
-- Scope: HTTPS server on port 53317 (configurable; pick another port and advertise it if busy, since the LocalSend app also
-  uses 53317), its own self-signed certificate (**separate from** the existing backup identity), `GET /info`, `POST /register`,
-  `POST /prepare-upload`, `POST /upload`, `POST /cancel`; UDP multicast announce on start and a listener that answers
-  announcements (use `socket2` with address reuse so it coexists with the LocalSend app); the legacy HTTP `register` fallback.
-- Receiving policy: a pluggable `AcceptPolicy` (trusted device auto-accepts; unknown device raises a prompt event; optional
-  PIN). One active session at a time (409 otherwise), rate limiting (429), file-name sanitization via the existing
-  `sync::safe_name`, size caps, temp-file-then-rename, **always compute SHA-256 locally** and compare when the sender provides
-  one (422 on mismatch). Deliver completed files to the shelf by calling `DropStore::place` (lane Quick Send, source
-  `"localsend"`). Text messages: the spec does not document them, so observe how the real LocalSend app sends a message
-  (believed to be a text/plain "file" whose content is in `preview`), document the finding, and map it to a `Text` item.
-- Owns: `crates/cloudwind-localsend/**`; a small hook in `crates/cloudwind-agent/src/lib.rs` (`daemon()`) guarded by
-  the `shelf` feature.
-- Acceptance: an integration test (Rust, loopback, self-signed cert accepted) that runs register, prepare-upload, upload for
-  two files and a cancel, checks the SHA-256 path, the 409/403/422 paths, and path-traversal names; a manual checklist for
-  testing with the real LocalSend app on the user's phone and PC (discovery, send, rejection, port clash).
-- **Gate G2:** the real LocalSend app on a phone sends a photo and a text snippet to the agent and both appear in the
-  Quick Send lane (needs the user's hardware).
-
 ### WP-E: Slint shelf UI on fake data (Wave 1, depends on WP-A only)
 - Goal: the whole visual design, driven by `FakeShelfApi`, so UI work does not wait for the OS or the network.
 - Scope: pill/panel window; search field; tab chips with counts and the `+` add-category flow; horizontal card list
@@ -380,7 +354,7 @@ Goal: prove or kill the Slint plan on Windows. Split into three sub-agents that 
   until ready. No ffmpeg.
 - Owns: `crates/cloudwind-platform/src/windows/thumbs.rs`, `crates/cloudwind-shelf-core/src/thumbs.rs`.
 
-### WP-M: M1 integration (Wave 2, depends on WP-S1 passing G1, WP-E, WP-F, WP-G, WP-S2)
+### WP-M: M1 integration (Wave 2, depends on WP-S1 passing G1, WP-E, WP-F, WP-G)
 - Goal: wire it all: `daemon()` starts the shelf behind the `shelf` feature; real `ShelfApi` implementation; hotkey, hot zone,
   auto-reveal on arrival; drag-out of every kind per the section 2.2 table; drop-in to categories and History; delete/save/
   promote; Quick Send TTL countdown; settings plumbing; tray menu entry "Open shelf"; Windows release packaging (zip) and the
@@ -389,19 +363,12 @@ Goal: prove or kill the Slint plan on Windows. Split into three sub-agents that 
   item only), `README.md`, `docs/**`.
 - Acceptance: the full manual checklist passes on Windows; the existing receiver, backup, and tests are unaffected.
 
-### WP-H: Sending from the PC (Wave 3, depends on WP-S2, WP-M)
-- Goal: `cloudwind-localsend` sender and discovery (multicast + subnet scan), a device list in `ShelfApi::devices()`,
-  `send_to_device` with progress and cancel, trusted-device pairing prompts, and the shelf's fixed **Quick Send box**
-  (drop an item or a multi-selection onto it). Files go as files; text, links and colors go as text messages in whatever
-  form WP-S2 documented. If no device is reachable, the box is visibly disabled with the reason.
-- Owns: `crates/cloudwind-localsend/src/sender/**`, `shelf_api.rs` device methods, UI device chips (coordinate with WP-E owner).
-- Acceptance: loopback integration tests with a fake receiver; manual test sending to the real LocalSend app on the phone.
+### WP-H: Sending from the PC (Wave 3, depends on WP-M)
+- Queue Quick Send items in the agent outbox for delivery over Cloudwind LAN to a paired phone.
+- Show progress and allow cancellation. Keep offline transfers queued until the phone checks in.
 
-### WP-L: Android notification for received items (Wave 3, optional, touches `android/`)
-- Goal: when the **Cloudwind** Android app receives a Quick Send-related item, post a high-priority notification with "Open file"
-  and "Show folder" actions. Does not include a native LocalSend receiver (the real LocalSend app is the phone-side receiver
-  for now). Follow `android/` conventions and the existing snapshot tests.
-- Owns: files under `android/**` named by the WP only.
+### WP-L: Android notification for received items (Wave 3, touches `android/`)
+- Show a notification after a transfer arrives, with actions appropriate to its type.
 
 ### WP-I: Clipboard lane (Wave 3, depends on WP-M)
 - Goal: Windows clipboard listener (`AddClipboardFormatListener`), capture text/html-as-text/images (`CF_DIB`/PNG)/file lists
@@ -432,33 +399,30 @@ Goal: prove or kill the Slint plan on Windows. Split into three sub-agents that 
 
 ```
 Wave 0:  WP-A                                   (contracts; everything else waits for this)
-Wave 1:  WP-S1 (a,b,c)   WP-S2   WP-E   WP-F   WP-K        all parallel
-         GATE G1 (Slint feasibility)   GATE G2 (real LocalSend app interop)
-Wave 2:  WP-G   WP-M (needs G1, G2, E, F, G)
+Wave 1:  WP-S1 (a,b,c)   WP-E   WP-F   WP-K        all parallel
+Wave 2:  WP-G   WP-M (needs G1, E, F, G)
 Wave 3:  WP-H   WP-I   WP-J   WP-L
 Wave 4:  WP-N (macOS)
 ```
-Run Wave 1's five packages concurrently. WP-E, WP-F and WP-K never need Windows. WP-S1 and WP-S2's final proof needs the user's
+Run Wave 1's four packages concurrently. WP-E, WP-F and WP-K never need Windows. WP-S1's final proof needs the user's
 hardware; the orchestrator should prepare the checklists early so the user can test while other work continues.
 
 ---
 
 ## 8. Definition of done (milestones)
 
-- **M0 (Wave 1):** G1 and G2 pass or a documented fallback is chosen; `docs/SPIKE_RESULTS.md` written.
-- **M1 (Wave 2):** on Windows, items sent from the phone via LocalSend or the Cloudwind app appear on the shelf; every kind
+- **M0 (Wave 1):** G1 passes or a documented fallback is chosen; `docs/SPIKE_RESULTS.md` written.
+- **M1 (Wave 2):** on Windows, items sent from the phone via the Cloudwind app appear on the shelf; every kind
   renders; file/text/link/color drag-out behaves per the table; drag mode shows categories and the Quick Send box;
   items persist in categories; Quick Send TTL works; dashboard redesigned; memory goals met.
-- **M2 (Wave 3 H):** dropping on the Quick Send box delivers to the phone (via the LocalSend app) with progress.
+- **M2 (Wave 3 H):** dropping on the Quick Send box delivers to the phone (via the Cloudwind app) with progress.
 - **M3 (Wave 3 I, J):** clipboard capture with privacy exclusions; retention 500/15 days; opt-in link previews.
 
 ---
 
 ## 9. Security, privacy and licensing checklist (applies to every WP)
 
-- LocalSend port exposes **only** LocalSend endpoints. Never mount backup endpoints, the dashboard, or the library key there.
-- Separate TLS identity for LocalSend; the existing pinned identity (`lan-cert.pem`) is not reused.
-- Unknown senders require an explicit accept. Trusted devices are stored by fingerprint. Optional PIN supported.
+- Authorize Cloudwind LAN requests using per-phone pairing credentials.
 - Sanitize every incoming file name, reject path traversal, enforce size and count caps, clean up partial files, always verify
   SHA-256 locally.
 - Clipboard capture is local only, honors Windows' exclusion formats, has a blocklist and a pause control, and is **never**
@@ -466,8 +430,7 @@ hardware; the orchestrator should prepare the checklists early so the user can t
 - Link previews and any other outbound request from the PC are opt-in and documented in the README.
 - Slint: Royalty-Free option, attribution via `AboutSlint` or the download-page badge, no change to our MIT/Apache-2.0 source
   license; record third-party licenses (`cargo about` or a hand-written NOTICE) in the Windows release zip.
-- The LocalSend protocol repo states no license: implement from the spec, copy no text or code from it, and keep any reuse of
-  third-party crates to those with explicit permissive licenses.
+
 
 ---
 
@@ -478,7 +441,6 @@ hardware; the orchestrator should prepare the checklists early so the user can t
 | Slint cannot do a no-focus window, OS blur, or native drag cleanly | GPUI + gpui-component with the same `cloudwind-platform` crate (Windows is first-class there; pre-1.0 API) |
 | Hot-zone detection conflicts with Aero Snap or maximized windows | Mouse-hook heuristic, or hotkey/edge-hover only with no drag mode |
 | Tray message loop and Slint event loop fight | One loop on the main thread, or run the shelf on its own thread |
-| LocalSend port 53317 busy (LocalSend app on the same PC) | Advertise another port; SO_REUSEADDR for the multicast socket |
 | Router AP isolation blocks device-to-device traffic | Detect and show a clear message; existing cloud path remains for backup |
 | Memory budget missed | Hide releases textures; smaller renderer; lazy-create the window on first use |
 | WinUI/SwiftUI would be nicer later | The core stays UI-agnostic; a native shell can replace `shelf-ui` |
@@ -496,31 +458,7 @@ hardware; the orchestrator should prepare the checklists early so the user can t
 
 ---
 
-## Appendix A: LocalSend protocol notes (from the public spec, "v2.2" README; verify against the source)
-
-- Defaults: multicast UDP `224.0.0.167:53317`; HTTP(S) TCP `53317`. Base path `/api/localsend/v2`. Port/address configurable.
-- Fingerprint: for HTTPS, the SHA-256 of the certificate; for HTTP, a random string. (The spec does not say DER vs PEM or the
-  encoding; check what the real app produces and match it. Peers ignore it in HTTPS mode.)
-- Announcement (UDP multicast JSON): `alias`, `version` ("2.0"), `deviceModel`, `deviceType`
-  (`mobile|desktop|web|headless|server`), `fingerprint`, `port`, `protocol` (`http|https`), `download` (bool), `announce` (bool).
-  On receiving an announcement with `announce: true`, reply with `POST /api/localsend/v2/register` to the sender's origin
-  (primary) or a multicast message with `announce: false` (fallback). Ignore your own fingerprint. The spec examples use
-  trailing commas and comments (JSON5-ish); send strict JSON and parse leniently.
-- `GET /info`: `alias, version, deviceModel, deviceType, fingerprint, download` (kept for debugging).
-- `POST /register`: request = the announcement fields minus `announce`; response = `alias, version, deviceModel, deviceType,
-  fingerprint, download`.
-- `POST /prepare-upload[?pin=...]`: request `{ "info": DeviceInfo, "files": { "<fileId>": FileMetadata } }`;
-  `FileMetadata = { id, fileName, size, fileType (MIME), sha256 (nullable), preview (nullable), metadata { modified, accessed } (nullable) }`.
-  Response `{ "sessionId": "...", "files": { "<fileId>": "<token>" } }` (tokens only for accepted files; partial acceptance is
-  inferred, verify). Status codes: `204` nothing to transfer, `400` invalid body, `401` PIN required/invalid, `403` rejected,
-  `409` blocked by another session, `429` too many requests, `500` receiver error.
-- `POST /upload?sessionId=...&fileId=...&token=...`: raw body. `400` missing params, `403` bad token or IP, `409` blocked,
-  `422` SHA-256 mismatch, `500` error. Uploads may run in parallel.
-- `POST /cancel?sessionId=...`: sender cancels; no body.
-- Download API (`/prepare-download`, `/download`, browser entry point) exists in the spec; **not in scope** here.
-- Text messages are not documented; observe the real app and record the behavior in `docs/SPIKE_RESULTS.md`.
-
-## Appendix B: existing behaviors to preserve
+## Appendix: existing behaviors to preserve
 - Quick Send TTL: default 24h, min 5 min, max 30 days; sweeping runs in the daemon; "Save" promotes a Quick Send file to the
   permanent receive folder. `DropStore` is idempotent for cloud IDs (`find_cloud_id`).
 - Direct receiver semantics (`lan.rs`): the PC is the arbiter, resumable by byte offset, SHA-256 verified before placement.

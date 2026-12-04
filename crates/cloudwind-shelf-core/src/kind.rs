@@ -2,7 +2,7 @@
 
 use crate::model::Kind;
 
-/// Classify a piece of text (clipboard text, a LocalSend text message, a dropped string).
+/// Classify a piece of text (clipboard text, a received text message, a dropped string).
 ///
 /// - `#RGB`, `#RRGGBB`, `#RRGGBBAA` (case-insensitive, surrounding whitespace ignored) => [`Kind::Color`]
 /// - a single `http://` or `https://` token (scheme case-insensitive, surrounding whitespace ignored,

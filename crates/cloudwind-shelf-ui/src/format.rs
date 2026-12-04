@@ -356,7 +356,7 @@ mod elide_tests {
 
     #[test]
     fn long_text_is_cut_with_ellipsis_within_the_cap() {
-        let out = elide_one_line("A really very long device name from LocalSend", 20);
+        let out = elide_one_line("A really very long device name from a phone", 20);
         assert_eq!(out, "A really very long…");
         assert!(out.chars().count() <= 20);
     }

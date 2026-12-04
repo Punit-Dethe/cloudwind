@@ -29,7 +29,7 @@ pub fn clamp_hover_open_delay_ms(ms: u32) -> u32 {
     ms.clamp(MIN_HOVER_OPEN_DELAY_MS, MAX_HOVER_OPEN_DELAY_MS)
 }
 
-/// Identifies a send target. For LocalSend peers this is the certificate fingerprint.
+/// Identifies a send target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DeviceId(pub String);
@@ -40,34 +40,27 @@ impl fmt::Display for DeviceId {
     }
 }
 
-/// Device type, mirroring LocalSend's `deviceType`.
+/// Device type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceType {
     Mobile,
     #[default]
     Desktop,
-    Web,
-    Headless,
-    Server,
 }
 
-/// A paired or discovered send target.
+/// A paired send target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub id: DeviceId,
-    /// Display name (LocalSend alias), e.g. "Pixel 8".
+    /// Display name, e.g. "Pixel 8".
     pub alias: String,
     pub device_type: DeviceType,
-    /// Model string if known, e.g. "Google Pixel 8".
-    pub model: Option<String>,
     /// Currently reachable on the network.
     pub online: bool,
     /// A paired target that accepts sends for later pickup.
     #[serde(default)]
     pub queues_offline: bool,
-    /// In the user's trusted list (auto-accepts in both directions).
-    pub trusted: bool,
 }
 
 impl Device {
@@ -84,18 +77,10 @@ pub struct SendHandle(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "detail", rename_all = "snake_case")]
 pub enum SendState {
-    /// About to contact the peer.
-    Pending,
     /// Stored locally, waiting for the phone to check in.
     Queued,
-    /// Waiting for the receiver to accept.
-    AwaitingAccept,
-    /// The receiver requires a PIN or rejected the previous PIN.
-    NeedsPin,
     Sending,
     Done,
-    /// The receiver declined.
-    Rejected,
     Cancelled,
     Expired,
     Failed(String),
@@ -105,7 +90,7 @@ impl SendState {
     pub fn is_finished(&self) -> bool {
         matches!(
             self,
-            SendState::Done | SendState::Rejected | SendState::Cancelled | SendState::Expired | SendState::Failed(_)
+            SendState::Done | SendState::Cancelled | SendState::Expired | SendState::Failed(_)
         )
     }
 }
@@ -129,13 +114,6 @@ impl SendProgress {
             (self.bytes_sent as f64 / self.bytes_total as f64).clamp(0.0, 1.0) as f32
         }
     }
-}
-
-/// A device the user trusts (stored by fingerprint).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustedDevice {
-    pub id: DeviceId,
-    pub alias: String,
 }
 
 /// Screen edge used by the Shelf hot zone.
@@ -171,10 +149,6 @@ pub struct ShelfSettings {
     pub retention: RetentionPolicy,
     /// Fetch link titles / preview images (outbound requests; opt-in only).
     pub link_preview_opt_in: bool,
-    /// Listen for LocalSend transfers and announce on the local network.
-    pub localsend_enabled: bool,
-    pub localsend_pin: Option<String>,
-    pub trusted_devices: Vec<TrustedDevice>,
 }
 
 impl Default for ShelfSettings {
@@ -190,9 +164,6 @@ impl Default for ShelfSettings {
             clipboard_capture: false,
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
-            localsend_enabled: false,
-            localsend_pin: None,
-            trusted_devices: Vec::new(),
         }
     }
 }
@@ -201,14 +172,13 @@ impl Default for ShelfSettings {
 /// except through this trait and the platform crate.
 pub trait ShelfApi: Send + Sync {
     fn store(&self) -> Arc<dyn ItemStore>;
-    /// Paired / discovered send targets.
+    /// Paired send targets.
     fn devices(&self) -> Vec<Device>;
     /// Notification that the device list or availability should be read again.
     fn subscribe_devices(&self) -> Receiver<()>;
     fn send_to_device(&self, dev: &DeviceId, items: &[ItemId]) -> Result<SendHandle>;
     fn send_progress(&self, h: &SendHandle) -> SendProgress;
     fn cancel_send(&self, h: &SendHandle) -> Result<()>;
-    fn provide_pin(&self, h: &SendHandle, pin: String) -> Result<()>;
     /// Save a Quick Send item permanently.
     fn promote(&self, id: &ItemId) -> Result<()>;
     /// Remove an item through the backend that owns its payload.
@@ -264,8 +234,6 @@ mod tests {
         assert!(p.hover_open_enabled);
         assert_eq!(p.hover_open_delay_ms, DEFAULT_HOVER_OPEN_DELAY_MS);
         assert_eq!(p.hot_zone_edge, ShelfEdge::Top);
-        assert!(!p.localsend_enabled);
-        assert_eq!(p.localsend_pin, None);
     }
 
     #[test]

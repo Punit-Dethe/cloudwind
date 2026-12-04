@@ -21,7 +21,7 @@ Previous milestones are taken from [SPIKE_RESULTS.md](SPIKE_RESULTS.md) (WP-M2a,
 ### Notes on Windows binary changes since WP-M2a / S1
 - Replacing `tiny_http` + `rustls 0.20` with the workspace's `rustls 0.23` keep-alive server (WP-T1) cut ~806 KB from `--no-default-features` and ~470 KB from `--features shelf`, even after adding shared-category sync (WP-S2/S2b), the `/api/shelf/*` Library API (WP-D1), and the desktop launcher (WP-D2).
 - `cargo bloat --release --crates` breakdown at baseline:
-  - `cloudwind.exe` (13.8 MiB file, 7.6 MiB `.text`, 6.2 MiB `.rdata`/`.data`): `cloudwind_shelf_ui` (1007 KiB), `cloudwind_agent` (821 KiB), `std` (593 KiB), `i_slint_core` (588 KiB), `rustls` (488 KiB), `skrifa` (350 KiB), `cloudwind_shelf_core` (349 KiB), `i_slint_renderer_software` (322 KiB), `harfrust` (315 KiB), `cloudwind_localsend` (313 KiB), `swash` (229 KiB), `clap_builder` (181 KiB), `image` (153 KiB). Remaining `.rdata` is mainly Slint's ICU4X/Parley data tables, bundled SQLite (with FTS5), `webpki-roots`, and embedded `ui.html` (146 KB).
+  - `cloudwind.exe` (13.8 MiB file, 7.6 MiB `.text`, 6.2 MiB `.rdata`/`.data`): `cloudwind_shelf_ui` (1007 KiB), `cloudwind_agent` (821 KiB), `std` (593 KiB), `i_slint_core` (588 KiB), `rustls` (488 KiB), `skrifa` (350 KiB), `cloudwind_shelf_core` (349 KiB), `i_slint_renderer_software` (322 KiB), `harfrust` (315 KiB), `swash` (229 KiB), `clap_builder` (181 KiB), `image` (153 KiB). Remaining `.rdata` is mainly Slint's ICU4X/Parley data tables, bundled SQLite (with FTS5), `webpki-roots`, and embedded `ui.html` (146 KB).
   - `cloudwind-desktop.exe` (13.6 MiB file, 7.6 MiB `.text`, 6.0 MiB `.rdata`/`.data`): `i_slint_core` (1.8 MiB — 3× larger than the Shelf because `backend-winit` enables `i-slint-core/default` + `std-widgets.slint`), `cloudwind_desktop` (1.4 MiB), `std` (908 KiB), `i_slint_renderer_software` (405 KiB), `tiny_skia` (359 KiB), `skrifa` (351 KiB), `harfrust` (316 KiB), `i_slint_backend_winit` (292 KiB), `image` (238 KiB), `swash` (231 KiB), `resvg` (192 KiB), `ureq` (117 KiB), `winit` (111 KiB).
 
 ---
@@ -31,7 +31,7 @@ Previous milestones are taken from [SPIKE_RESULTS.md](SPIKE_RESULTS.md) (WP-M2a,
 Goals from [SHELF_PLAN.md](SHELF_PLAN.md): **< 30 MB** private working set hidden; **< 90 MB** visible.
 Previous baseline from [SPIKE_RESULTS.md](SPIKE_RESULTS.md) (WP-V5b native platform, 50 items): Cold Private WS **1.27 MiB**, Visible Private WS **2.80–5.97 MiB**, Hidden trimmed Private WS **0.35–0.50 MiB**; idle wakeups in [HOVER_TRIGGER.md](HOVER_TRIGGER.md): **47.4–57.3 ctx/s**, `0.00 ms` CPU over 7–9 s.
 
-Measurements below use `GetProcessMemoryInfo` (`PrivateUsage` = Private Bytes, `WorkingSetSize` = Total WS), `Win32_PerfRawData_PerfProc_Process.WorkingSetPrivate` (Private WS, matching Task Manager), and 5 s windows of `GetProcessTimes` + `Win32_PerfRawData_PerfProc_Thread.ContextSwitchesPersec`. Scratch config on loopback ports `48115`/`48116`, LocalSend/clipboard/link-previews off.
+Measurements below use `GetProcessMemoryInfo` (`PrivateUsage` = Private Bytes, `WorkingSetSize` = Total WS), `Win32_PerfRawData_PerfProc_Process.WorkingSetPrivate` (Private WS, matching Task Manager), and 5 s windows of `GetProcessTimes` + `Win32_PerfRawData_PerfProc_Thread.ContextSwitchesPersec`. Scratch config on loopback ports `48115`/`48116`, clipboard and link previews off.
 
 | Scenario | Private Bytes (MiB) | Private WS (MiB) | Total WS (MiB) | Threads | Idle CPU (5 s) | Context switches/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -77,7 +77,7 @@ shelf runtime 2/s, services and tray ~0. While the user works, the main thread r
 | Source | Before | After | How |
 | --- | --- | --- | --- |
 | `hot_zone.rs` strip timer | 32 ms always (~31 timer msgs/s, ~165–220 ctx/s) | 500 ms idle, 32 ms only while a mouse button is held | `EVENT_SYSTEM_CAPTURESTART` out-of-context WinEvent hook refreshes the strip the moment any window captures the mouse (drag sources and `DoDragDrop` do), so the strip still arms within a few ms of a drag starting. The hook is removed while a button is held (some apps re-capture on every move) and re-added when idle. |
-| `shelf_runtime.rs` worker | `recv_timeout(32 ms)` | wakes on store events, settings changes, shutdown; 500 ms poll for LocalSend peers / phone-online | `SqliteStore::subscribe_with_wake` + `Runtime::watch_settings` feed a `wake::Wake` (condvar). |
+| `shelf_runtime.rs` worker | `recv_timeout(32 ms)` | wakes on store events, settings changes, shutdown; 500 ms poll for phone availability | `SqliteStore::subscribe_with_wake` + `Runtime::watch_settings` feed a `wake::Wake` (condvar). |
 | `shelf_services.rs` worker | `TICK = 50 ms` | wakes on store events, settings changes, the pause hotkey's messages, shutdown; 50 ms only while thumbnail jobs wait for queue room; 5 s safety net | Same `Wake`; on Windows it waits in `MsgWaitForMultipleObjectsEx` and wakes by `PostThreadMessageW`. |
 | `shelf_ui.rs` settings timer | 200 ms | none | Settings watcher posts `refresh_inputs` to the UI loop; one refresh on start and one when the shelf window is created. |
 | `tray.rs` shutdown timer | 250 ms | none | Settings watcher (also run on `request_shutdown`) quits the Slint loop. |
@@ -87,7 +87,7 @@ shelf runtime 2/s, services and tray ~0. While the user works, the main thread r
 ### Instant receive listener (2026-12-04)
 
 Release Shelf agent on Windows 11 x64 (Core i5-14600KF), with a scratch config on loopback ports
-`48615` (LAN) and `48616` (dashboard). Tray, hot zone, hover, LocalSend, clipboard capture and link previews
+`48615` (LAN) and `48616` (dashboard). Tray, hot zone, hover, clipboard capture and link previews
 were off. A Java 17 client pinned the agent certificate and authenticated with the scratch library's legacy
 LAN token. Each of three agent runs first fetched a cursor and closed that warm-up connection. Five samples
 per state used Windows `PrivateMemorySize64` and process thread count, with the active samples taken during
@@ -219,7 +219,7 @@ Get-Item target\release\cloudwind.exe, target\release\cloudwind-app.exe | Select
    New-Item -ItemType Directory -Path "$temp\inbox" | Out-Null
    .\target\release\cloudwind.exe --config "$temp\config.json" init --library "$temp\photos" --inbox "$temp\inbox"
    ```
-2. Set `files_dir`, `receive_dir`, and `shelf` (`hotkey: "Ctrl+Alt+Shift+M"`, `localsend_enabled: false`, `clipboard_capture: false`, `link_previews: false`, `auto_reveal: false`) in `$temp\config.json`.
+2. Set `files_dir`, `receive_dir`, and `shelf` (`hotkey: "Ctrl+Alt+Shift+M"`, `clipboard_capture: false`, `link_previews: false`, `auto_reveal: false`) in `$temp\config.json`.
 3. Start the agent with `--bind 127.0.0.1 --port 48115 --ui-port 48116` (or any free pair; WP-W1 used
    `48315`/`48316`) and sample. For wakeups, diff `ContextSwitchesPersec` per thread (order threads by
    `StartTime` to tell the main thread from the hover thread) and record whether `GetLastInputInfo` saw input

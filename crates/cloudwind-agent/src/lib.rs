@@ -6,8 +6,6 @@ mod install;
 mod lan;
 mod lan_http;
 #[cfg(feature = "shelf")]
-mod localsend_glue;
-#[cfg(feature = "shelf")]
 mod outbox;
 mod paired_devices;
 mod remote;
@@ -162,7 +160,7 @@ struct Config {
     /// How long Quick Send temporary files are kept before auto-deletion (seconds, default 24h).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quick_send_ttl_secs: Option<u64>,
-    /// Friendly name for this PC (used as LocalSend alias and shown to the phone).
+    /// Friendly name for this PC (shown to paired phones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_name: Option<String>,
     /// Desktop app appearance ("black", "dark", or "system").
@@ -210,8 +208,48 @@ fn load(path: &Path) -> Result<(Config, LibraryKey)> {
     // Notepad and Windows PowerShell often save UTF-8 with a byte-order mark, which serde_json rejects.
     let cfg: Config = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .with_context(|| format!("could not read {path:?}"))?;
+    #[cfg(not(feature = "shelf"))]
+    let cfg = {
+        // Preserve other shelf settings so a full build can still use them.
+        let mut cfg = cfg;
+        if let Some(serde_json::Value::Object(shelf)) = &mut cfg.shelf {
+            for key in ["localsend_enabled", "localsend_pin", "trusted_devices"] {
+                shelf.remove(key);
+            }
+        }
+        cfg
+    };
     let key = LibraryKey::from_base64(&cfg.key)?;
     Ok((cfg, key))
+}
+
+#[cfg(test)]
+#[test]
+fn old_config_drops_retired_interop_keys_on_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.json");
+    let old = serde_json::json!({
+        "key": LibraryKey::generate().to_base64(),
+        "library": temp.path().join("photos"),
+        "shelf": {
+            "localsend_enabled": true,
+            "localsend_pin": "1234",
+            "trusted_devices": [{"id": "A".repeat(64), "alias": "Old phone"}],
+            "hotkey": "Alt+Space",
+        },
+    });
+    fs::write(&path, old.to_string()).unwrap();
+
+    let (cfg, _) = load(&path).unwrap();
+    persist_config(&path, &cfg).unwrap();
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let shelf = saved["shelf"].as_object().unwrap();
+    assert_eq!(shelf["hotkey"], "Alt+Space");
+    for retired in ["localsend_enabled", "localsend_pin", "trusted_devices"] {
+        assert!(!shelf.contains_key(retired));
+    }
 }
 
 /// Atomically persist mutable settings back into `config.json`.

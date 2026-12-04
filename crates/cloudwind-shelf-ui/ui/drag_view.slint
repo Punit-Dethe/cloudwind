@@ -188,7 +188,6 @@ export component DragModeView inherits VerticalLayout {
     in property <[CategoryOption]> categories;
     in property <[DeviceChipData]> devices;
     in property <bool> has-sendable-device: false;
-    in property <bool> localsend-enabled: true;
     in property <string> selected-device-alias: "";
     in property <bool> selected-device-awaits-checkin: false;
     in property <string> hovered-drop-target: "";
@@ -519,7 +518,7 @@ export component DragModeView inherits VerticalLayout {
                             root.send-status.target-alias == "" ? "" :
                             "to " + root.send-status.target-alias
                         ) :
-                        !root.has-sendable-device ? (root.localsend-enabled ? "No device online" : "LocalSend is off") :
+                        !root.has-sendable-device ? "Pair your phone to send" :
                         root.qs-hot ? "Drop to send" :
                         root.selected-device-awaits-checkin ? "when phone checks in" :
                         "to " + root.selected-device-alias;

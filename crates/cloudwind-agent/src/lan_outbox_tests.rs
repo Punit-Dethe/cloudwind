@@ -24,7 +24,7 @@ fn outbox_wait_defaults_and_clamps() {
 }
 
 /// Real pinned HTTPS and the production LAN, dashboard and Shelf runtimes, isolated from the
-/// desktop hotkey, LocalSend discovery, and the user's config.
+/// desktop hotkey and the user's config.
 #[test]
 fn phone_outbox_over_pinned_tls() {
     let dir = tempfile::tempdir().unwrap();
@@ -134,7 +134,7 @@ fn phone_outbox_over_pinned_tls() {
     ));
     assert!(matches!(
         api.send_to_device(&DeviceId("other".into()), std::slice::from_ref(&text.id)),
-        Err(ShelfError::Unsupported(_))
+        Err(ShelfError::DeviceNotFound(id)) if id == "other"
     ));
 
     assert_eq!(request("GET", "/hello").call().unwrap().status(), 200);
@@ -143,7 +143,6 @@ fn phone_outbox_over_pinned_tls() {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].id, phone);
     assert!(devices[0].online);
-    assert!(!api.settings().localsend_enabled);
     // Age out the phone without a 90-second wall clock delay. The Shelf still queues to it.
     outbox.record_seen(outbox::now_secs() - 90);
     device_events.recv_timeout(Duration::from_secs(2)).unwrap();

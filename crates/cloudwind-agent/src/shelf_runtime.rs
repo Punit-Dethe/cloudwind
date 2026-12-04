@@ -13,16 +13,14 @@ use std::{
 };
 
 use anyhow::Result;
-use cloudwind_localsend::ReceiverConfig;
 use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, Lane, ShelfApi, ShelfEvent};
 
 use crate::{
-    drops::DropStore, localsend_glue, runtime::Runtime, shelf_api::AgentShelfApi,
-    shelf_bridge::ShelfBridge, wake::Wake,
+    drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge,
+    wake::Wake,
 };
 
-/// How often the worker rechecks state that has no change notification: LocalSend peers and
-/// whether the phone is online. Store events, settings changes and shutdown wake it at once.
+/// Poll phone availability. Store events, settings changes and shutdown wake the worker at once.
 const STATE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,13 +182,8 @@ impl ShelfRuntime {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_rt = runtime.clone();
-        let worker_drops = drops.clone();
         let worker_ui = ui.clone();
         let worker_api = api.clone();
-        let config = ReceiverConfig::new(
-            state_dir.join("localsend-identity.pem"),
-            state_dir.join("localsend-staging"),
-        );
         drops.set_observer(bridge.clone());
         // WP-M2b: clipboard capture, thumbnails, link previews; stopped with this worker.
         let services =
@@ -199,11 +192,6 @@ impl ShelfRuntime {
             .name("shelf-runtime".into())
             .spawn(move || {
                 let _services = services;
-                let mut receiving = false;
-                let mut active_alias = String::new();
-                let mut receiver = None;
-                let mut peers = None;
-                let mut trusted_devices = Vec::new();
                 let mut phone_online = None;
                 let mut was_enabled = worker_rt.with_shelf_settings(|s| s.enabled);
                 while !worker_stop.load(Ordering::Relaxed) && !worker_rt.is_shutdown() {
@@ -212,55 +200,10 @@ impl ShelfRuntime {
                         worker_ui.hide();
                     }
                     was_enabled = enabled;
-                    let receive = worker_rt.localsend_enabled();
-                    let want_alias = worker_rt.device_name();
-                    let alias_changed = receive && receiving && active_alias != want_alias;
-                    if receiving != receive || alias_changed {
-                        if receiving {
-                            peers = None;
-                            worker_api.set_sender(None);
-                            drop(receiver.take());
-                        }
-                        receiving = receive;
-                        if receive {
-                            let mut cfg = config.clone();
-                            cfg.alias = want_alias.clone();
-                            active_alias = want_alias;
-                            receiver = match localsend_glue::start(
-                                cfg,
-                                worker_rt.clone(),
-                                worker_drops.clone(),
-                                store.clone(),
-                            ) {
-                                Ok(receiver) => Some(receiver),
-                                Err(err) => {
-                                    worker_rt.record_error(format!(
-                                        "LocalSend could not start: {err:#}"
-                                    ));
-                                    None
-                                }
-                            };
-                            let sender =
-                                receiver.as_ref().map(cloudwind_localsend::Receiver::sender);
-                            peers = sender.as_ref().map(cloudwind_localsend::Sender::subscribe);
-                            worker_api.set_sender(sender);
-                        } else {
-                            active_alias.clear();
-                        }
-                    }
-
-                    let trust_changed = worker_rt.with_shelf_settings(|s| {
-                        if trusted_devices == s.trusted_devices {
-                            return false;
-                        }
-                        trusted_devices.clone_from(&s.trusted_devices);
-                        true
-                    });
-                    let peers_changed = peers.as_ref().is_some_and(|rx| rx.try_iter().count() > 0);
                     let current_phone = worker_api.phone_online();
                     let phone_changed = current_phone != phone_online;
                     phone_online = current_phone;
-                    if trust_changed || peers_changed || phone_changed {
+                    if phone_changed {
                         worker_api.notify_devices();
                     }
 
@@ -281,9 +224,6 @@ impl ShelfRuntime {
                         worker_wake.wait(STATE_POLL);
                     }
                 }
-                worker_api.set_sender(None);
-                drop(receiver);
-                worker_rt.localsend_prompts.clear();
             })
             .inspect_err(|_| drops.clear_observer())?;
         let _ = runtime.shelf_bridge.set(bridge);

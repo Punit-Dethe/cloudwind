@@ -66,11 +66,9 @@ export struct CategoryOption {
 export struct DeviceChipData {
     id: string,
     alias: string,
-    model: string,
     device-type: string,
     online: bool,
     sendable: bool,
-    trusted: bool,
     selected: bool,
 }
 
@@ -87,6 +85,5 @@ export struct SendStatusData {
     is-error: bool,
     is-done: bool,
     finished: bool,
-    needs-pin: bool,
     queued: bool,
 }

@@ -18,7 +18,6 @@ use std::{
 use crate::{
     api::{
         Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
-        TrustedDevice,
     },
     dedupe::find_duplicate,
     error::{Result, ShelfError},
@@ -265,15 +264,6 @@ impl FakeShelfApi {
     /// Wrap an existing store (e.g. an empty one for empty-state screenshots).
     pub fn with_store(store: Arc<FakeStore>, devices: Vec<Device>) -> Self {
         let settings = ShelfSettings {
-            localsend_enabled: true,
-            trusted_devices: devices
-                .iter()
-                .filter(|d| d.trusted)
-                .map(|d| TrustedDevice {
-                    id: d.id.clone(),
-                    alias: d.alias.clone(),
-                })
-                .collect(),
             ..ShelfSettings::default()
         };
         Self {
@@ -326,9 +316,6 @@ impl ShelfApi for FakeShelfApi {
     }
 
     fn devices(&self) -> Vec<Device> {
-        if !lock(&self.settings).localsend_enabled {
-            return Vec::new();
-        }
         lock(&self.devices).clone()
     }
 
@@ -385,7 +372,7 @@ impl ShelfApi for FakeShelfApi {
         } else {
             s.step += 1;
             match step {
-                0 => SendState::AwaitingAccept,
+                0 => SendState::Queued,
                 1..=3 => SendState::Sending,
                 _ => SendState::Done,
             }
@@ -408,12 +395,6 @@ impl ShelfApi for FakeShelfApi {
             .ok_or_else(|| ShelfError::InvalidInput("No active transfer".into()))?;
         send.cancelled = true;
         Ok(())
-    }
-
-    fn provide_pin(&self, _h: &SendHandle, _pin: String) -> Result<()> {
-        Err(ShelfError::InvalidInput(
-            "The transfer is not waiting for a PIN".into(),
-        ))
     }
 
     fn promote(&self, id: &ItemId) -> Result<()> {
@@ -457,19 +438,15 @@ pub fn sample_devices() -> Vec<Device> {
             id: DeviceId("fp-pixel-8".into()),
             alias: "Pixel 8".into(),
             device_type: DeviceType::Mobile,
-            model: Some("Google Pixel 8".into()),
             online: true,
             queues_offline: false,
-            trusted: true,
         },
         Device {
             id: DeviceId("fp-work-laptop".into()),
             alias: "Work Laptop".into(),
             device_type: DeviceType::Desktop,
-            model: Some("ThinkPad X1".into()),
             online: false,
             queues_offline: false,
-            trusted: false,
         },
     ]
 }
@@ -686,9 +663,9 @@ pub fn seed(store: &FakeStore, now: u64) {
     text(
         6 * hour,
         Lane::Clipboard,
-        "https://github.com/localsend/protocol",
+        "https://github.com/rust-lang/cargo",
         Origin::pc(app("Firefox")),
-        Some("localsend/protocol"),
+        Some("rust-lang/cargo"),
     );
     text(
         2 * day,
@@ -873,7 +850,6 @@ mod tests {
         assert!(counts.favorites >= 3);
         assert!(counts.by_category.values().all(|n| *n >= 2));
         assert_eq!(api.devices().len(), 2);
-        assert_eq!(api.settings().trusted_devices.len(), 1);
         // Nothing in the sample set is already expired.
         assert_eq!(store.sweep(NOW, &RetentionPolicy::default()), 0);
         // Link titles were attached.
@@ -1157,7 +1133,7 @@ mod tests {
         ));
         let h = api.send_to_device(&phone, &items).unwrap();
         let states: Vec<SendState> = (0..6).map(|_| api.send_progress(&h).state).collect();
-        assert_eq!(states[0], SendState::AwaitingAccept);
+        assert_eq!(states[0], SendState::Queued);
         assert_eq!(states[2], SendState::Sending);
         assert_eq!(states[5], SendState::Done);
         let p = api.send_progress(&h);
