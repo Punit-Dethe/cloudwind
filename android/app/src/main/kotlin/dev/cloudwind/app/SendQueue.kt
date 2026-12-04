@@ -3,6 +3,8 @@ package dev.cloudwind.app
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -16,16 +18,13 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import dev.cloudwind.core.Crypto
-import dev.cloudwind.core.HttpError
 import dev.cloudwind.core.LanClient
-import dev.cloudwind.core.LanHint
 import dev.cloudwind.core.LanPlanItem
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.LanSend
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.Meta
 import dev.cloudwind.core.UploadInterrupted
-import dev.cloudwind.core.WorkerClient
 import java.io.File
 import java.io.IOException
 import java.net.URLDecoder
@@ -33,20 +32,16 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-enum class SendDelivery(val wire: String, val label: String) {
-    SAVE(Meta.DELIVERY_SAVE, "Save to PC"),
-    QUICK(Meta.DELIVERY_QUICK, "Quick Send");
+enum class SendDelivery(val wire: String) {
+    SAVE(Meta.DELIVERY_SAVE), // Existing queued jobs retain their original delivery mode.
+    QUICK(Meta.DELIVERY_QUICK);
 
     companion object {
-        fun fromComponentName(className: String?): SendDelivery =
-            if (className?.endsWith("QuickSendAlias") == true) QUICK else SAVE
-
         fun fromWire(value: String?): SendDelivery =
             if (value == Meta.DELIVERY_QUICK) QUICK else SAVE
     }
@@ -58,7 +53,6 @@ data class SendJob(
     val fileNameOnDisk: String,
     val size: Long,
     val delivery: SendDelivery,
-    val objectId: String,
     val createdAt: Long,
     /** SHA-256 of the staged copy, computed while staging (null for jobs queued by older versions). */
     val sha256: String? = null,
@@ -150,7 +144,7 @@ object SendNaming {
             j.fileNameOnDisk,
             j.size.toString(),
             j.delivery.wire,
-            j.objectId,
+            "", // Former cloud object ID column, kept for manifest compatibility.
             j.createdAt.toString(),
             j.sha256 ?: "", // older versions ignore extra columns
         ).joinToString("\t")
@@ -169,7 +163,6 @@ object SendNaming {
                     fileNameOnDisk = p[2],
                     size = p[3].toLong(),
                     delivery = SendDelivery.fromWire(p[4]),
-                    objectId = p[5],
                     createdAt = p[6].toLong(),
                     sha256 = p.getOrNull(7)?.takeIf { it.length == 64 },
                 )
@@ -194,7 +187,6 @@ class SendQueue(private val dir: File) {
     }
 
     fun fileFor(job: SendJob): File = File(dir, job.fileNameOnDisk)
-    fun encFileFor(job: SendJob): File = File(dir, "${job.id}.enc")
 
     fun list(): List<SendJob> = synchronized(LOCK) {
         if (!manifest.exists()) return emptyList()
@@ -215,7 +207,6 @@ class SendQueue(private val dir: File) {
             fileNameOnDisk = destName,
             size = dest.length(),
             delivery = delivery,
-            objectId = WorkerClient.newObjectId(),
             createdAt = System.currentTimeMillis() / 1000,
             sha256 = sha256,
         )
@@ -241,7 +232,7 @@ class SendQueue(private val dir: File) {
             if (!f.isFile) continue
             val stale = nowMs - f.lastModified() >= maxAgeMs
             val isOrphanStage = f.name.startsWith("stage-") && f.name.endsWith(".tmp") && stale
-            val isOrphanEnc = f.name.endsWith(".enc") && stale && f.name.removeSuffix(".enc") !in inFlight
+            val isOrphanEnc = f.name.endsWith(".enc") && stale
             if ((isOrphanStage || isOrphanEnc) && f.delete()) deleted++
         }
         deleted
@@ -308,7 +299,7 @@ class SendQueue(private val dir: File) {
         val target = all.firstOrNull { it.id == jobId }
         if (target != null) {
             fileFor(target).delete()
-            encFileFor(target).delete()
+            File(dir, "${jobId}.enc").delete() // Legacy cloud staging file.
         }
         saveLocked(all.filterNot { it.id == jobId })
     }
@@ -324,12 +315,6 @@ class SendQueue(private val dir: File) {
 
     companion object {
         private val LOCK = Any()
-        private val inFlight = HashSet<String>()
-
-        /** Claims exclusive ownership of a queued job so SendToPcActivity and SendWorker cannot duplicate-send it. */
-        fun tryClaim(jobId: String): Boolean = synchronized(LOCK) { inFlight.add(jobId) }
-
-        fun release(jobId: String) = synchronized(LOCK) { inFlight.remove(jobId) }
 
         fun extractUris(intent: Intent): List<Uri> {
             val out = LinkedHashSet<Uri>()
@@ -364,181 +349,46 @@ class SendQueue(private val dir: File) {
     }
 }
 
-/** Sends queued Share-to-PC jobs over Direct LAN first, falling back seamlessly to the Cloud inbox. */
-class SendRunner(private val context: Context) {
-    private val queue = SendQueue(context)
-    private val store = SecureStore(context)
-    private val settings = Settings(context)
+internal fun waitingForPc(settings: Settings): String =
+    "Waiting for ${settings.pcName ?: "your PC"} on your Wi-Fi"
 
-    sealed interface Result {
-        data object NotPaired : Result
-        data class Sent(val directCount: Int, val cloudCount: Int, val remaining: Int) : Result
-        data class QueuedOffline(val remaining: Int, val reason: String) : Result
-        data class Failed(val message: String) : Result
-    }
+/** Sends staged shares over pinned LAN TLS. Unfinished jobs stay on disk for WorkManager to retry. */
+internal class SendRunner(private val queue: SendQueue, private val findLan: () -> LanClient?) {
+    data class Outcome(val sent: Int, val retry: Boolean)
 
-    fun sendJobs(
-        onlyIds: Set<String>? = null,
-        onProgress: (index: Int, total: Int, name: String, via: String) -> Unit = { _, _, _, _ -> },
-        shouldStop: () -> Boolean = { false },
-    ): Result {
-        val pairing = store.loadPairing() ?: return Result.NotPaired
+    fun sendJobs(shouldStop: () -> Boolean): Outcome {
         queue.cleanOrphanTemps()
-        val jobs = queue.list().let { all -> if (onlyIds == null) all else all.filter { it.id in onlyIds } }
-        if (jobs.isEmpty()) return Result.Sent(0, 0, 0)
+        val jobs = queue.list()
+        if (jobs.isEmpty()) return Outcome(0, false)
+        val lan = findLan() ?: return Outcome(0, true)
 
-        val client = WorkerClient(pairing.url, pairing.token)
-        val internet = Device.conditions(context, false).internet
-        var lan: LanClient? = if (settings.directEnabled && Device.onLocalNetwork(context)) {
-            try {
-                findPc(pairing, client, internet)
-            } catch (_: LanRevoked) {
-                RevocationHandler.handleRevoked(context)
-                val pc = settings.revokedPcName ?: "your PC"
-                return Result.Failed("This phone was unpaired from $pc. Open Cloudwind to pair again.")
+        val ready = jobs.mapNotNull { job ->
+            if (shouldStop()) return@mapNotNull null
+            val file = queue.fileFor(job)
+            val sha = job.sha256 ?: try {
+                file.inputStream().buffered().use { Crypto.hash(it) }.first
+            } catch (_: IOException) {
+                return@mapNotNull null
             }
-        } else {
-            null
+            Ready(job, file, sha, file.length())
         }
-        settings.pcOnNetwork = lan != null
+        if (ready.isEmpty() || shouldStop()) return Outcome(0, true)
 
-        var directCount = 0
-        var cloudCount = 0
-        var lastRetryMsg: String? = null
-        val progressLock = Any()
-        val report = { i: Int, name: String, via: String -> synchronized(progressLock) { onProgress(i, jobs.size, name, via) } }
-
-        val claimed = ArrayList<SendJob>()
-        try {
-            // 1. Claim and check every job. The SHA-256 was computed while staging; only jobs queued by an
-            //    older version need a hashing pass here.
-            val ready = ArrayList<Ready>()
-            for ((idx, job) in jobs.withIndex()) {
-                if (shouldStop()) break
-                var got = SendQueue.tryClaim(job.id)
-                var tries = 0
-                // Brief wait in case SendToPcActivity just handed off this job to SendWorker.
-                while (!got && tries < 6 && !shouldStop()) {
-                    try { Thread.sleep(250) } catch (_: InterruptedException) { break }
-                    got = SendQueue.tryClaim(job.id)
-                    tries++
-                }
-                if (!got) continue
-                claimed += job
-                val file = queue.fileFor(job)
-                if (!file.exists()) {
-                    queue.remove(job.id)
-                    continue
-                }
-                val sha = job.sha256 ?: try {
-                    file.inputStream().buffered().use { Crypto.hash(it) }.first
-                } catch (e: IOException) {
-                    lastRetryMsg = e.message ?: "Could not read file"
-                    continue
-                }
-                ready += Ready(idx, job, file, sha, file.length())
-            }
-
-            // 2. Direct Wi-Fi to the PC first (instant, any size, resumable): one plan for the whole batch,
-            //    then up to DIRECT_STREAMS uploads at once over kept-alive connections.
-            var interrupted = false
-            val delivered = HashSet<String>()
-            val direct = lan
-            if (direct != null && ready.isNotEmpty() && !shouldStop()) {
-                val offsets: Map<String, Long>? = try {
-                    direct.plan(ready.map { LanPlanItem(it.job.id, it.sha, it.size, delivery = it.job.delivery.wire) })
-                        .want.associate { it.id to it.offset }
-                } catch (_: LanRevoked) {
-                    RevocationHandler.handleRevoked(context)
-                    val pc = settings.revokedPcName ?: "your PC"
-                    return Result.Failed("This phone was unpaired from $pc. Open Cloudwind to pair again.")
-                } catch (_: LanUnavailable) {
-                    null
-                } catch (_: IOException) {
-                    emptyMap() // the uploads ask again if they need to
-                }
-                if (offsets == null) {
-                    lan = null
-                } else {
-                    val out = sendDirectAll(direct, ready, offsets, report, shouldStop)
-                    if (out.revoked) {
-                        RevocationHandler.handleRevoked(context)
-                        val pc = settings.revokedPcName ?: "your PC"
-                        return Result.Failed("This phone was unpaired from $pc. Open Cloudwind to pair again.")
-                    }
-                    delivered += out.delivered
-                    directCount = out.delivered.size
-                    interrupted = out.interrupted
-                    if (out.lanLost) lan = null
-                }
-                if (lan == null) settings.pcOnNetwork = false
-            }
-
-            // 3. Fallback to the encrypted Cloud inbox (PC picks it up whenever it turns on).
-            if (!interrupted) for (r in ready) {
-                if (r.job.id in delivered) continue
-                if (shouldStop()) break
-                val job = r.job
-                if (!Device.conditions(context, false).internet) {
-                    lastRetryMsg = "No internet or home Wi-Fi right now"
-                    continue
-                }
-                report(r.index, job.name, "Cloud inbox")
-                val enc = queue.encFileFor(job)
-                var stopBatch = false
-                try {
-                    queue.ensureFreeSpace(r.size + (r.size / 64) + 65_536)
-                    enc.outputStream().buffered().use { out ->
-                        Crypto.encrypt(
-                            key = pairing.key,
-                            name = job.name,
-                            modified = job.createdAt,
-                            open = { r.file.inputStream().buffered() },
-                            out = out,
-                            delivery = job.delivery.wire,
-                        )
-                    }
-                    client.upload(job.objectId, enc, shouldStop = shouldStop)
-                    enc.delete()
-                    queue.remove(job.id)
-                    cloudCount++
-                } catch (_: UploadInterrupted) {
-                    enc.delete()
-                    stopBatch = true
-                } catch (e: HttpError) {
-                    enc.delete()
-                    if (e.code == 401 || e.code == 403) {
-                        return Result.Failed("Cloudwind rejected this phone's pairing token. Pair again.")
-                    }
-                    if (e.isTooLarge) {
-                        queue.remove(job.id)
-                        return Result.Failed("“${job.name}” is too large for the cloud inbox. Send it on your home Wi-Fi.")
-                    }
-                    lastRetryMsg = if (e.isInboxFull) "Cloud inbox is full; waiting for your PC" else (e.message ?: "Upload failed")
-                } catch (e: IOException) {
-                    enc.delete()
-                    lastRetryMsg = e.message ?: "Network error"
-                }
-                if (stopBatch) break
-            }
-        } finally {
-            claimed.forEach { SendQueue.release(it.id) }
-            lan?.close()
+        val offsets = try {
+            lan.plan(ready.map { LanPlanItem(it.job.id, it.sha, it.size, delivery = it.job.delivery.wire) })
+                .want.associate { it.id to it.offset }
+        } catch (e: LanRevoked) {
+            throw e
+        } catch (e: LanUnavailable) {
+            throw e
+        } catch (_: IOException) {
+            emptyMap() // Older PCs can still accept an upload starting at byte zero.
         }
-
-        val left = queue.list().let { all -> if (onlyIds == null) all.size else all.count { it.id in onlyIds } }
-        return if (directCount + cloudCount > 0) {
-            Result.Sent(directCount, cloudCount, left)
-        } else if (left > 0) {
-            Result.QueuedOffline(left, lastRetryMsg ?: "Waiting for a connection")
-        } else {
-            Result.Sent(0, 0, 0)
-        }
+        val sent = sendDirectAll(lan, ready, offsets, shouldStop)
+        return Outcome(sent, queue.list().isNotEmpty())
     }
 
-    private class Ready(val index: Int, val job: SendJob, val file: File, val sha: String, val size: Long)
-
-    private class DirectOutcome(val delivered: Set<String>, val interrupted: Boolean, val lanLost: Boolean, val revoked: Boolean = false)
+    private class Ready(val job: SendJob, val file: File, val sha: String, val size: Long)
 
     /**
      * Upload [ready] over [DIRECT_STREAMS] parallel connections. Many small files are bound by per-file round
@@ -549,11 +399,10 @@ class SendRunner(private val context: Context) {
         lan: LanClient,
         ready: List<Ready>,
         offsets: Map<String, Long>,
-        report: (Int, String, String) -> Unit,
         shouldStop: () -> Boolean,
-    ): DirectOutcome {
+    ): Int {
         val next = AtomicInteger(0)
-        val delivered = ConcurrentHashMap.newKeySet<String>()
+        val delivered = AtomicInteger(0)
         val interrupted = AtomicBoolean(false)
         val lost = AtomicBoolean(false)
         val revoked = AtomicBoolean(false)
@@ -564,19 +413,18 @@ class SendRunner(private val context: Context) {
                 if (i >= ready.size) return@Runnable
                 val r = ready[i]
                 if (shouldStop()) { interrupted.set(true); return@Runnable }
-                report(r.index, r.job.name, "Direct Wi-Fi")
                 try {
                     val offset = offsets[r.job.id]?.coerceIn(0L, r.size) ?: 0L
                     if (sendDirect(lan, r.file, r.job, r.sha, r.size, offset, stop)) {
                         queue.remove(r.job.id)
-                        delivered += r.job.id
+                        delivered.incrementAndGet()
                     }
                 } catch (_: UploadInterrupted) {
                     interrupted.set(true)
                 } catch (_: LanRevoked) {
                     revoked.set(true)
                 } catch (_: IOException) {
-                    lost.set(true) // the PC went away; what is left goes through the cloud
+                    lost.set(true)
                 } catch (_: InterruptedException) {
                     interrupted.set(true)
                 }
@@ -585,65 +433,9 @@ class SendRunner(private val context: Context) {
         val extra = (1 until minOf(DIRECT_STREAMS, ready.size)).map { Thread(worker, "cloudwind-send-$it").apply { start() } }
         worker.run()
         extra.forEach { it.join() }
-        return DirectOutcome(delivered, interrupted.get(), lost.get(), revoked.get())
-    }
-
-    private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
-        val fp = pairing.lanFingerprint ?: return null
-        val candidates = mutableListOf<String>()
-        settings.lastLanHost?.let { candidates += it }
-        candidates += pairing.lanAddrs
-        var hintPort: Int? = null
-        if (internet) {
-            try {
-                client.lanHint()?.let { LanHint.decode(it, pairing.key) }?.let { h ->
-                    candidates += h.addrs
-                    hintPort = h.port.takeIf { it > 0 }
-                }
-            } catch (_: IOException) {}
-        }
-        val port = hintPort ?: pairing.lanPort ?: return null
-        val devName = settings.effectiveDeviceName()
-        val onPcName: (String) -> Unit = { name -> settings.pcName = name }
-        val pendingOffer = pairing.pairToken?.takeIf { pairing.lanToken.isNullOrEmpty() }
-        val token = pairing.effectiveLanToken()
-        for (host in candidates.distinct()) {
-            if (pendingOffer != null) {
-                val probe = LanClient(host, port, fp, "", deviceName = devName, onPcName = onPcName)
-                try {
-                    val reply = probe.pair(pendingOffer, devName)
-                    probe.close()
-                    val updated = pairing.copy(
-                        pairToken = null,
-                        deviceId = reply.device_id,
-                        lanToken = reply.lan_token,
-                        pcName = reply.pc_name?.trim()?.takeIf { it.isNotEmpty() } ?: pairing.pcName,
-                    )
-                    store.savePairing(updated)
-                    updated.pcName?.let { settings.pcName = it }
-                    settings.lastLanHost = host
-                    return LanClient(host, port, fp, reply.lan_token, deviceName = devName, onPcName = onPcName)
-                } catch (e: LanRevoked) {
-                    probe.close()
-                    throw e
-                } catch (_: IOException) {
-                    probe.close()
-                }
-            } else {
-                val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName)
-                try {
-                    if (c.hello()) {
-                        settings.lastLanHost = host
-                        return c
-                    }
-                } catch (e: LanRevoked) {
-                    c.close()
-                    throw e
-                }
-                c.close()
-            }
-        }
-        return null
+        if (revoked.get()) throw LanRevoked()
+        if (lost.get()) throw LanUnavailable("PC connection lost")
+        return delivered.get()
     }
 
     private fun queryDropResumeOffset(lan: LanClient, job: SendJob, sha: String, size: Long): Long {
@@ -695,7 +487,7 @@ class SendRunner(private val context: Context) {
                 } catch (_: InterruptedException) {
                     throw UploadInterrupted()
                 }
-                // Re-query the PC's partial offset so large Wi-Fi drops resume instead of falling back to Cloud.
+                // Re-query the PC's partial offset so large Wi-Fi drops resume from the last confirmed byte.
                 offset = queryDropResumeOffset(lan, job, sha, size)
             }
         }
@@ -713,14 +505,20 @@ object SendScheduler {
 
     fun enqueueBackground(context: Context) {
         val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiredNetworkRequest(
+                NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build(),
+                NetworkType.CONNECTED,
+            )
             .build()
         val req = OneTimeWorkRequestBuilder<SendWorker>()
             .setConstraints(constraints)
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.REPLACE, req)
+        WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
     }
 
     fun cancel(context: Context) {
@@ -729,42 +527,47 @@ object SendScheduler {
 }
 
 class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun getForegroundInfo() =
+        Notifications.foreground(applicationContext, "Sending to your PC", 0, 0, id = Notifications.SEND_FG_ID)
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        if (!running.compareAndSet(false, true)) return@withContext Result.retry()
+        val ctx = applicationContext
+        val settings = Settings(ctx)
+        if (!SecureStore(ctx).hasPairing()) return@withContext Result.failure()
+
+        var lan: LanClient? = null
         try {
-            val ctx = applicationContext
-            val runner = SendRunner(ctx)
-            when (val res = runner.sendJobs(shouldStop = { isStopped })) {
-                is SendRunner.Result.Sent -> {
-                    val total = res.directCount + res.cloudCount
-                    if (res.directCount > 0) OutboxScheduler.checkSoon(ctx) // the PC is reachable right now
-                    if (total > 0) {
-                        val route = when {
-                            res.directCount > 0 && res.cloudCount == 0 -> "Sent directly over Wi-Fi"
-                            res.cloudCount > 0 && res.directCount == 0 -> "Sent via Cloud inbox"
-                            else -> "${res.directCount} direct · ${res.cloudCount} via Cloud"
-                        }
+            val runner = SendRunner(SendQueue(ctx)) {
+                LanSession.obtain(ctx, allowHint = false).also { lan = it }
+            }
+            val outcome = runner.sendJobs(shouldStop = { isStopped })
+            if (outcome.sent > 0) OutboxScheduler.checkSoon(ctx)
+            when {
+                outcome.retry -> {
+                    if (!isStopped && runAttemptCount == 0) {
+                        Notifications.showSendResult(ctx, "Quick Send queued", waitingForPc(settings))
+                    }
+                    Result.retry()
+                }
+                else -> {
+                    if (outcome.sent > 0) {
+                        val total = outcome.sent
                         Notifications.showSendResult(
-                            ctx,
-                            "Sent $total file${if (total == 1) "" else "s"} to PC",
-                            route,
+                            ctx, "Sent $total item${if (total == 1) "" else "s"} to PC", "Sent directly over Wi-Fi",
                         )
                     }
-                    if (res.remaining > 0) Result.retry() else Result.success()
+                    Result.success()
                 }
-                is SendRunner.Result.QueuedOffline -> Result.retry()
-                is SendRunner.Result.Failed -> {
-                    Notifications.showSendResult(ctx, "Send to PC failed", res.message)
-                    Result.failure()
-                }
-                SendRunner.Result.NotPaired -> Result.failure()
             }
-        } finally {
-            running.set(false)
+        } catch (_: LanRevoked) {
+            RevocationHandler.handleRevoked(ctx)
+            Result.failure()
+        } catch (_: IOException) {
+            lan?.let { LanSession.invalidate(it) }
+            if (!isStopped && runAttemptCount == 0) {
+                Notifications.showSendResult(ctx, "Quick Send queued", waitingForPc(settings))
+            }
+            Result.retry()
         }
-    }
-
-    companion object {
-        val running = AtomicBoolean(false)
     }
 }

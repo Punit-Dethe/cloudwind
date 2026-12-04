@@ -4,7 +4,7 @@ PC-to-phone Quick Send uses the existing LAN server in the PC's Shelf build. The
 home Wi-Fi, using its paired TLS certificate pin and `Authorization: Bearer <per-device LAN token>` (or legacy
 library-key token before re-pairing), as for `/lan/v1/hello`. Requests without valid authorization receive `401`
 (`{"error":"device_revoked"}` after unpair). The app can long-poll while open and check the queue during its periodic
-background work. This protocol uses no cloud relay.
+background work. Payloads, listings, and acknowledgements all transfer over LAN. Pending deliveries stay in the PC queue.
 
 ## List or wait
 

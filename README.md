@@ -1,12 +1,12 @@
 # Cloudwind
 
-**Back up your phone's photos and files — and share anything straight to your own PC — even when the PC is off.**
+**Back up your phone's photos and files, and share straight to your PC.**
 
-Cloudwind backs up photos, videos, and non-media files (documents, downloads, audio, and custom folders) from an Android
-phone to folders on your home PC, and adds native **Save to PC** and **Quick Send** targets to Android's Share menu. When
-you're home, everything goes straight across your Wi-Fi. When you're away, or the PC is off, transfers wait in a small
-encrypted cloud inbox that you own, and the PC collects them the next time it's on. Once your PC has a verified copy, the
-phone tells you which photos are safe to delete.
+Cloudwind backs up photos, videos, and non-media files from Android to your home PC. Backups can use your encrypted
+cloud inbox when the PC is offline. Once your PC has a verified copy, the phone tells you which photos are safe to delete.
+
+Android's Share menu offers **Quick Send to PC** and **Add to category**. Quick Send waits on the phone until the PC is
+reachable over the local network. Shared categories and PC-to-phone sends also transfer over the local network.
 
 Your photo app (Immich, LibrePhotos, PhotoPrism, Nextcloud, or plain File Explorer) just reads your photo folder, while
 backed-up documents and shared files stay cleanly organized in their own folders.
@@ -41,25 +41,16 @@ Desktop web UI
 - **Safe "Free up space".** The phone only offers to delete photos your PC has checked byte for byte, and deleted photos
   go to the phone's trash, where you can restore them for 30 days.
 
-## How it works
+## How backup works
 
-```
-                 at home, same Wi-Fi                ┌──► Photo Library (photos & videos)
-   Phone  ───────────────────────────────►  PC  ────┼──► Files Backup  (docs, audio, nested folders)
-     │            (direct, encrypted)        ▲      └──► Received      (Save to PC & Quick Send Temp)
-     │                                       │
-     └──►  your cloud inbox (encrypted)  ────┘
-            when you're away or the PC is off;
-            emptied once the PC has the files
-```
-
-1. **The phone notices a new photo or file** (or you share something via **Save to PC** / **Quick Send**) and encrypts it.
-2. **If your PC is reachable on the home network**, it goes straight to the PC over pinned HTTPS.
-3. **Otherwise it goes to your cloud inbox.** By default, big backup files wait for Wi-Fi and enough battery.
-4. **The PC agent** receives direct transfers and pulls from the inbox. It decrypts each file, verifies its SHA-256 hash,
-   and places it into your Photo Library, Files Backup folder, or Received folder.
-5. **The phone hears back** that the PC has a verified copy. Backed-up photos are marked "safe to delete", and the cloud
-   copy is cleaned up.
+1. The phone notices a new photo or file.
+2. If the PC is reachable on the home network, the backup goes directly over pinned HTTPS.
+3. Away from home, cloud-enabled backups go to your encrypted cloud inbox. By default, big backups wait for Wi-Fi
+   and enough battery.
+4. The PC agent decrypts cloud backups, verifies each file's SHA-256 hash, and places it in the Photo Library or Files
+   Backup folder.
+5. The phone learns which backups the PC verified. It marks backed-up photos "safe to delete" and the cloud copy is
+   cleaned up.
 
 ## What you need
 
@@ -130,7 +121,7 @@ That's it. Take a photo: within about a minute it should be in your photo folder
 | **Back up older photos** | By default only photos taken after pairing are backed up. This adds your existing library, newest first. |
 | **Free up space** | Moves verified photos from your phone's media library to the phone's trash (restorable for about 30 days). Android asks you once. Photos you edited after backup and non-media Files Backup items are never deleted. |
 | **Folders — Media &amp; Files** | Two clean tabs: **Media** auto-discovers Camera, WhatsApp, Telegram, Canva, Screenshots, and more (mapped to clean 1-level PC subfolders); **Files** discovers Documents, Downloads, Music, Recordings, WhatsApp Documents, and custom folders (via All Files Access or **+ Add Folder**), backing up non-media files into a separate **Files Backup** PC folder (default `Documents\Cloudwind`) while preserving nested subfolders. Any folder can be mapped to a custom **PC Folder** and optionally marked **Home Wi-Fi Only**. |
-| **Send to PC (Share menu)** | Share any file, photo, video, link, or text from any Android app to **Save to PC** (saved permanently in `Downloads\Cloudwind` by default) or **Quick Send** (stored in `Downloads\Cloudwind\Temp` and auto-deleted after your chosen timer, default 24h). Transfers go directly over Wi-Fi when home, fall back to the encrypted cloud inbox when away, and can continue in the background. |
+| **Android Share menu** | **Quick Send to PC** queues a LAN transfer to the PC's temporary Received folder. **Add to category** opens a picker with a **New category** option. Shared categories sync over LAN. |
 | **From your PC** | Recent items from the PC's Shelf appear on the **Sync** tab with **Copy**, **Open**, or **View**, depending on the item. [Send to your phone](#send-to-your-phone-cloudwind-app). |
 | **History** | 4-column photo grid of backed-up items with compact cached WebP previews (capped at 500 items) that stay viewable even after freeing local phone storage, plus single-item **Remove from Phone**. |
 | **Start Delay** | Optional grace period (Off to 10 min, default 1 min) before uploading brand-new shots so quick deletes or edits aren't uploaded twice. |
@@ -282,8 +273,8 @@ days, `cloudwind status` on the PC warns you too.
 - Check that the phone and PC are on the same Wi-Fi.
 - Check that Windows Firewall allows `cloudwind`. It needs to be allowed for the network type your Wi-Fi is set to,
   Private or Public.
-- The phone finds the PC through an encrypted address hint in your cloud inbox, so the very first direct transfer needs
-  internet on both devices.
+- Quick Send tries local addresses from pairing and the last successful connection. Pairing and shared LAN discovery can
+  also read an encrypted address hint from the Worker.
 
 **A big video is "waiting for Wi-Fi".**
 That's the **Wi-Fi only** setting for big files. Connect to Wi-Fi, raise the **Big files** size, or turn the setting off.
@@ -307,7 +298,7 @@ Cloudwind is an early, working build.
   - Resumable uploads for big videos and large files over both Direct Wi-Fi and Cloud.
   - Native Windows PC desktop app (`cloudwind-app.exe`), system tray, local web dashboard, and Start with Windows (`cloudwind install --autostart`).
   - **Media &amp; Files Backup:** auto-discovered photo/video folders + dedicated **Files** tab (Documents, Downloads, Audio, Recordings, WhatsApp Documents, and custom SAF folders) with nested subfolder preservation into a separate PC **Files Backup** folder.
-  - **Send to PC:** Android Share sheet targets for **Save to PC** (permanent) and **Quick Send** (temporary with PC-configured auto-delete timer and one-click promote to Saved in the PC **Received** tab).
+  - **Android sharing:** **Quick Send to PC** and **Add to category**. Both queue on the phone and transfer over LAN.
   - Persistent History grid with compact 320px WebP preview cache (survives phone storage cleanup).
   - New-photo grace period (Start Delay), proactive in-place edit detection, and batch / single-item **Free up space**.
   - Battery, Wi-Fi, and Home Wi-Fi Only folder rules + stall warnings.

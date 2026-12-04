@@ -57,25 +57,7 @@
             android:name=".AddToCloudwindAlias"
             android:enabled="true"
             android:exported="true"
-            android:label="Add to Cloudwind"
-            android:targetActivity=".SendToPcActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="*/*" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.SEND_MULTIPLE" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="*/*" />
-            </intent-filter>
-        </activity-alias>
-
-        <activity-alias
-            android:name=".SaveToPcAlias"
-            android:enabled="true"
-            android:exported="true"
-            android:label="Save to PC"
+            android:label="Add to category"
             android:targetActivity=".SendToPcActivity">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -93,7 +75,7 @@
             android:name=".QuickSendAlias"
             android:enabled="true"
             android:exported="true"
-            android:label="Quick Send"
+            android:label="Quick Send to PC"
             android:targetActivity=".SendToPcActivity">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

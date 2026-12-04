@@ -46,7 +46,7 @@ sealed interface ClipsFilter {
 
 /**
  * Clipboard-first Home screen:
- *  - "Cloudwind" title, quick Paste pill, Settings gear
+ *  - "Cloudwind" title, Settings gear
  *  - Compact PC connection status row
  *  - All Clips / Favorites / From your PC
  *  - Collections (shared categories with color + count, New Collection)
@@ -58,7 +58,6 @@ sealed interface ClipsFilter {
 fun ShelfHomeScreen(
     ui: UiState,
     onOpenClips: (ClipsFilter) -> Unit,
-    onPasteFromClipboard: () -> Unit,
     onNewCollection: () -> Unit,
     onEditCollection: (ShelfCategory) -> Unit,
     onOpenSettings: () -> Unit,
@@ -92,7 +91,7 @@ fun ShelfHomeScreen(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // ---- Top Header: "Cloudwind" + Paste + Settings ----
+        // ---- Top Header: "Cloudwind" + Settings ----
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -111,27 +110,6 @@ fun ShelfHomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (!ui.shelfUnsupported) {
-                    Row(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .clip(CircleShape)
-                            .background(col.pillBg)
-                            .border(0.5.dp, col.cardBorder, CircleShape)
-                            .springClickable(onClick = onPasteFromClipboard)
-                            .padding(horizontal = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        ClipboardPasteIcon(col.blue, Modifier.size(15.dp))
-                        Text(
-                            text = "Paste",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = col.ink1,
-                        )
-                    }
-                }
                 Box(
                     modifier = Modifier
                         .size(36.dp)
@@ -195,7 +173,7 @@ fun ShelfHomeScreen(
                         color = col.ink1,
                     )
                     Text(
-                        text = "Shared collections and two-way clipboard sync need a newer Cloudwind agent on your PC. From your PC and Backup still work.",
+                        text = "Shared categories need a newer Cloudwind agent on your PC. From your PC and Backup still work.",
                         fontSize = 13.5.sp,
                         lineHeight = 19.sp,
                         color = col.ink2,

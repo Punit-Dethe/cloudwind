@@ -320,18 +320,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(darkTheme = dark) }
     }
 
-    fun addTextClip(categoryId: String, text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val kind = ShelfSync.classifyTextKind(trimmed)
-            shelfDb.enqueueAddTextItem(categoryId, kind, text)
-            refreshShelf()
-            replayNudge.trySend(Unit)
-            OutboxScheduler.checkSoon(getApplication())
-        }
-    }
-
     fun toggleFavorite(item: ShelfItem) {
         viewModelScope.launch(Dispatchers.IO) {
             shelfDb.enqueueUpdateItem(item.id, favorite = !item.favorite)

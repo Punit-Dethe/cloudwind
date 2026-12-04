@@ -228,19 +228,6 @@ fun SearchIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
 }
 
 @Composable
-fun ClipboardPasteIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val sw = 1.9f * s
-        val stroke = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        drawRoundRect(tint, Offset(5f * s, 5.5f * s), Size(14f * s, 15.5f * s), CornerRadius(2.6f * s, 2.6f * s), style = stroke)
-        drawRoundRect(tint, Offset(8.5f * s, 3f * s), Size(7f * s, 4f * s), CornerRadius(1.5f * s, 1.5f * s), style = stroke)
-        drawLine(tint, Offset(9f * s, 12f * s), Offset(15f * s, 12f * s), sw, StrokeCap.Round)
-        drawLine(tint, Offset(9f * s, 15.8f * s), Offset(13.5f * s, 15.8f * s), sw, StrokeCap.Round)
-    }
-}
-
-@Composable
 fun CopyIcon(tint: Color, modifier: Modifier = Modifier.size(17.dp)) {
     Canvas(modifier) {
         val s = size.minDimension / 24f

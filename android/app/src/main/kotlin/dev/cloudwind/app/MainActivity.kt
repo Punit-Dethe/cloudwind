@@ -1,7 +1,6 @@
 package dev.cloudwind.app
 
 import android.app.Activity
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -260,7 +259,7 @@ fun PairingScreen(
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Your clipboard & files,\nstraight with your PC.",
+                text = "Share and back up files\nwith your PC.",
                 fontSize = 30.sp,
                 lineHeight = 35.sp,
                 fontWeight = FontWeight.Bold,
@@ -398,13 +397,6 @@ private sealed interface MainRoute {
     data object Backup : MainRoute
 }
 
-private fun readForegroundClipboardText(ctx: Context): String? {
-    val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return null
-    val clip = cm.primaryClip ?: return null
-    if (clip.itemCount <= 0) return null
-    return clip.getItemAt(0).coerceToText(ctx)?.toString()?.takeIf { it.isNotBlank() }
-}
-
 private fun shareTextIntent(text: String): Intent = Intent.createChooser(
     Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
@@ -426,7 +418,6 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     var editingCategory by remember { mutableStateOf<ShelfCategory?>(null) }
     var showNewCategory by remember { mutableStateOf(false) }
-    var pendingPasteText by remember { mutableStateOf<String?>(null) }
     var homePcSheetOpen by remember { mutableStateOf(false) }
     var toastText by remember { mutableStateOf<String?>(null) }
 
@@ -435,21 +426,6 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
         scope.launch {
             delay(2300)
             if (toastText == msg) toastText = null
-        }
-    }
-
-    fun handlePaste(preferredCategoryId: String?) {
-        val text = readForegroundClipboardText(ctx)
-        if (text == null) {
-            showToast("Clipboard has no text right now")
-            return
-        }
-        if (preferredCategoryId != null) {
-            vm.addTextClip(preferredCategoryId, text)
-            val catName = ui.shelfCategories.firstOrNull { it.id == preferredCategoryId }?.name ?: "collection"
-            showToast("Added to $catName")
-        } else {
-            pendingPasteText = text
         }
     }
 
@@ -464,7 +440,6 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
             MainRoute.Home -> ShelfHomeScreen(
                 ui = ui,
                 onOpenClips = { filter -> route = MainRoute.Clips(filter) },
-                onPasteFromClipboard = { handlePaste(null) },
                 onNewCollection = { showNewCategory = true },
                 onEditCollection = { cat -> editingCategory = cat },
                 onOpenSettings = { route = MainRoute.Settings },
@@ -481,7 +456,6 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                 homeActions = homeActions,
                 onBack = { route = MainRoute.Home },
                 onSelectClip = { item -> selectedClipId = item.id },
-                onPaste = { prefCat -> handlePaste(prefCat) },
                 onRequestThumb = vm::requestThumb,
                 onSearchIds = vm::searchShelfIds,
             )
@@ -622,26 +596,6 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                     }
                 },
                 onLoadFullText = vm::loadFullText,
-            )
-        }
-
-        // ---- Paste Category Picker Sheet ----
-        val pasteDraft = pendingPasteText
-        if (pasteDraft != null) {
-            CategoryPickerSheet(
-                title = "Paste to Collection",
-                previewText = pasteDraft,
-                categories = ui.shelfCategories,
-                recentOrder = ui.recentCategoryIds,
-                onDismiss = { pendingPasteText = null },
-                onPick = { cat ->
-                    vm.addTextClip(cat.id, pasteDraft)
-                    pendingPasteText = null
-                    showToast("Added to ${cat.name}")
-                },
-                onCreateNew = {
-                    showNewCategory = true
-                },
             )
         }
 

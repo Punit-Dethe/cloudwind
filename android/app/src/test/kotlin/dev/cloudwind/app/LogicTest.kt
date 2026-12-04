@@ -222,11 +222,29 @@ class LogicTest {
         assertEquals(listOf("WhatsApp", "WhatsApp Video", "Camera", "Canva"), suggestions)
     }
 
-    // ---- Send to PC ("Save to PC" + "Quick Send") naming, alias mapping, and staging queue ----
-    @Test fun send_to_pc_naming_and_queue_roundtrip() {
-        assertEquals(SendDelivery.SAVE, SendDelivery.fromComponentName("dev.cloudwind.app.SaveToPcAlias"))
-        assertEquals(SendDelivery.QUICK, SendDelivery.fromComponentName("dev.cloudwind.app.QuickSendAlias"))
+    // ---- Android share targets and persistent Quick Send queue ----
+    @Test fun share_targets_route_to_quick_send_or_category() {
+        assertEquals(ShareDestination.QUICK_SEND, ShareDestination.forComponent("dev.cloudwind.app.QuickSendAlias"))
+        assertEquals(ShareDestination.CATEGORY, ShareDestination.forComponent("dev.cloudwind.app.AddToCloudwindAlias"))
+        assertEquals(null, ShareDestination.forComponent("dev.cloudwind.app.SaveToPcAlias"))
+    }
 
+    @Test fun quick_send_keeps_staged_share_when_lan_is_unreachable() {
+        val dir = java.nio.file.Files.createTempDirectory("send-offline").toFile()
+        try {
+            val queue = SendQueue(dir)
+            val job = queue.stageText("Keep this share", SendDelivery.QUICK)
+            val runner = SendRunner(queue) { null }
+
+            assertEquals(SendRunner.Outcome(sent = 0, retry = true), runner.sendJobs { false })
+            assertEquals(listOf(job), SendQueue(dir).list())
+            assertEquals("Keep this share", queue.fileFor(job).readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun send_to_pc_naming_and_queue_roundtrip() {
         assertEquals("Invoice 2026.pdf", SendNaming.resolveName("Invoice 2026.pdf", null, "application/pdf"))
         assertEquals("Shared document.pdf", SendNaming.resolveName(null, "12345", "application/pdf"))
         assertEquals("Shared photo.jpg", SendNaming.resolveName(null, null, "image/jpeg"))
@@ -263,13 +281,6 @@ class LogicTest {
             val remaining = SendQueue(dir).list()
             assertEquals(listOf(j2.id), remaining.map { it.id })
             assertFalse(q.fileFor(j1).exists())
-
-            // In-flight claim prevents duplicate sends between activity and worker.
-            assertTrue(SendQueue.tryClaim(j2.id))
-            assertFalse(SendQueue.tryClaim(j2.id))
-            SendQueue.release(j2.id)
-            assertTrue(SendQueue.tryClaim(j2.id))
-            SendQueue.release(j2.id)
 
             // Orphaned staging/enc temps older than threshold are cleaned; fresh ones are kept.
             val oldStage = java.io.File(dir, "stage-old.tmp").apply {

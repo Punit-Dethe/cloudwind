@@ -369,7 +369,6 @@ class ScreenshotTest {
                 dev.cloudwind.app.ui.ShelfHomeScreen(
                     ui = sampleShelfState(),
                     onOpenClips = {},
-                    onPasteFromClipboard = {},
                     onNewCollection = {},
                     onEditCollection = {},
                     onOpenSettings = {},
@@ -390,7 +389,6 @@ class ScreenshotTest {
                     homeActions = HomeActions(),
                     onBack = {},
                     onSelectClip = {},
-                    onPaste = {},
                     onRequestThumb = {},
                 )
             }
