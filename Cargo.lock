@@ -820,6 +820,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudwind-desktop"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "ureq",
+]
+
+[[package]]
 name = "cloudwind-localsend"
 version = "0.1.1"
 dependencies = [
