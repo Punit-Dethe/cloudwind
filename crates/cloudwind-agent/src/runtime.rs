@@ -31,6 +31,9 @@ use {
 
 const MAX_RECENT: usize = 50;
 
+#[cfg(feature = "shelf")]
+type SettingsWatcher = Box<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Serialize, Clone, Debug)]
 pub struct ActivityEvent {
     pub at: u64,
@@ -255,6 +258,9 @@ pub struct Runtime {
     pairing_source: OnceLock<PairingSource>,
     #[cfg(feature = "shelf")]
     settings_lock: Mutex<()>,
+    /// Run after a settings change or a shutdown request; a hook returning `false` is dropped.
+    #[cfg(feature = "shelf")]
+    settings_watchers: Mutex<Vec<SettingsWatcher>>,
     #[cfg(feature = "shelf")]
     pub(crate) shelf_bridge: OnceLock<Arc<ShelfBridge>>,
     /// The shelf runtime owns the API, which itself holds an Arc to this runtime.
@@ -353,6 +359,8 @@ impl Runtime {
             pairing_source: OnceLock::new(),
             #[cfg(feature = "shelf")]
             settings_lock: Mutex::new(()),
+            #[cfg(feature = "shelf")]
+            settings_watchers: Mutex::new(Vec::new()),
             #[cfg(feature = "shelf")]
             shelf_bridge: OnceLock::new(),
             #[cfg(feature = "shelf")]
@@ -635,6 +643,25 @@ impl Runtime {
     pub(crate) fn load_shelf_settings(&self, mut settings: ShelfSettings) {
         settings.hover_open_delay_ms = clamp_hover_open_delay_ms(settings.hover_open_delay_ms);
         self.live.lock().unwrap_or_else(|e| e.into_inner()).shelf = settings;
+        self.notify_settings_changed();
+    }
+
+    /// Call `hook` after every settings change and on shutdown, until it returns `false`. The
+    /// hook must be quick and must not call back into the runtime's settings.
+    #[cfg(feature = "shelf")]
+    pub(crate) fn watch_settings(&self, hook: impl Fn() -> bool + Send + Sync + 'static) {
+        self.settings_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Box::new(hook));
+    }
+
+    #[cfg(feature = "shelf")]
+    fn notify_settings_changed(&self) {
+        self.settings_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|hook| hook());
     }
 
     #[cfg(feature = "shelf")]
@@ -664,6 +691,8 @@ impl Runtime {
             crate::update_config_file(path, None, None, None, None, None, None, None, None, None, Some(&shelf))?;
         }
         g.shelf = shelf;
+        drop(g);
+        self.notify_settings_changed();
         Ok(())
     }
 
@@ -839,6 +868,8 @@ impl Runtime {
             }
         }
 
+        #[cfg(feature = "shelf")]
+        self.notify_settings_changed();
         if new_interval.is_some() {
             self.trigger_sync();
         }
@@ -871,6 +902,8 @@ impl Runtime {
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(feature = "shelf")]
+        self.notify_settings_changed();
         let mut w = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
         *w = true;
         self.wake_cv.notify_all();

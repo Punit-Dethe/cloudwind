@@ -197,6 +197,46 @@ fn thumbnails_for_existing_and_new_file_items() {
 }
 
 #[test]
+fn idle_services_wake_at_once_for_store_events_and_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    let store = Arc::new(SqliteStore::open_in_state_dir(dir.path()).unwrap());
+    let services = ShelfServices::start_with(rt, store.clone(), options(Default::default()));
+    // Let the thread settle into its idle wait (IDLE_WAIT, far longer than this test allows).
+    thread::sleep(Duration::from_millis(100));
+
+    let path = dir.path().join("late.png");
+    std::fs::write(&path, b"not really an image").unwrap();
+    let added = Instant::now();
+    let item = store
+        .insert(NewItem::from_file(
+            Lane::Clipboard,
+            &path,
+            19,
+            "image/png",
+            None,
+            Origin::pc(None),
+            now_secs(),
+        ))
+        .unwrap();
+    let deadline = added + IDLE_WAIT / 2;
+    while store.get(&item.id).and_then(|i| i.thumb).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "store event did not wake the services thread"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let stopping = Instant::now();
+    drop(services);
+    assert!(
+        stopping.elapsed() < IDLE_WAIT / 2,
+        "shutdown waited for the idle timeout"
+    );
+}
+
+#[test]
 fn thumbnail_completion_preserves_concurrent_user_edits_and_drops_deleted_thumb() {
     use cloudwind_shelf_core::Category;
     use std::sync::mpsc;

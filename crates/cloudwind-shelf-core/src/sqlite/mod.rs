@@ -80,10 +80,13 @@ const COLS: &str = "id, kind, lane, ptype, text, file_path, file_name, file_size
 
 const ORDER_NEWEST: &str = "ORDER BY created_at DESC, id DESC";
 
+/// An event channel plus an optional hook run after events were sent on it.
+type Subscriber = (Sender<ShelfEvent>, Option<Box<dyn Fn() + Send + Sync>>);
+
 /// Persistent, thread-safe [`ItemStore`] backed by SQLite.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
-    subscribers: Mutex<Vec<Sender<ShelfEvent>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
     /// The shelf folder as given (for callers building paths).
     shelf_dir: PathBuf,
     /// Canonical shelf folder (for the "is this file ours?" check).
@@ -340,9 +343,32 @@ impl SqliteStore {
     /// events from concurrent mutations arrive in commit order.
     fn emit(&self, events: impl IntoIterator<Item = ShelfEvent>) {
         let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sent = false;
         for ev in events {
-            subs.retain(|tx| tx.send(ev.clone()).is_ok());
+            subs.retain(|(tx, _)| tx.send(ev.clone()).is_ok());
+            sent = true;
         }
+        if sent {
+            subs.iter()
+                .filter_map(|(_, wake)| wake.as_ref())
+                .for_each(|wake| wake());
+        }
+    }
+
+    /// Like [`ItemStore::subscribe`], and `wake` runs after each batch of events is sent, so a
+    /// thread that blocks on something other than the channel (a condvar, a message queue) can
+    /// sleep until there is work. `wake` runs under the store's locks: keep it short and
+    /// non-blocking, and do not call back into the store.
+    pub fn subscribe_with_wake(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Receiver<ShelfEvent> {
+        let (tx, rx) = channel();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((tx, Some(Box::new(wake))));
+        rx
     }
 
     /// The app-owned shelf folder (as passed to `open`).
@@ -1120,7 +1146,7 @@ impl ItemStore for SqliteStore {
         self.subscribers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(tx);
+            .push((tx, None));
         rx
     }
 }

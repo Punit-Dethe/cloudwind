@@ -575,6 +575,34 @@ fn subscribe_fans_out_and_forgets_dropped_receivers() {
     );
 }
 
+#[test]
+fn subscribe_with_wake_runs_the_hook_once_per_batch_after_sending() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let d = tempfile::tempdir().unwrap();
+    let s = Arc::new(mem(d.path()));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let rx = s.subscribe_with_wake({
+        let wakes = wakes.clone();
+        move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let it = s.insert(clip("x", 1)).unwrap();
+    // Added + CountsChanged arrive as one batch: one wake, and the events are already queued.
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        drain(&rx),
+        vec![ShelfEvent::Added(it.id.clone()), ShelfEvent::CountsChanged]
+    );
+    drop(rx);
+    s.set_favorite(&it.id, true).unwrap();
+    assert!(
+        s.subscribers.lock().unwrap().is_empty(),
+        "hook dropped with its receiver"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Persistence, migrations, concurrency
 // ---------------------------------------------------------------------------------------------

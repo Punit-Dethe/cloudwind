@@ -93,7 +93,8 @@ fn select_monitor(choice: MonitorChoice) -> Result<HMONITOR> {
         MonitorChoice::UnderCursor => {
             let mut cursor = POINT::default();
             if unsafe { GetCursorPos(&mut cursor) } == 0 {
-                return Err(last_error("GetCursorPos"));
+                // No cursor on a locked session or the secure desktop (ERROR_ACCESS_DENIED).
+                return select_monitor(MonitorChoice::Primary);
             }
             Point {
                 x: cursor.x,

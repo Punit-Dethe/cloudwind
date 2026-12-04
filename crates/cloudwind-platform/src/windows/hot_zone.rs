@@ -1,4 +1,8 @@
-use std::{cell::Cell, mem::size_of, sync::OnceLock};
+use std::{
+    cell::{Cell, RefCell},
+    mem::size_of,
+    sync::OnceLock,
+};
 
 use windows::{
     core::{w, PCWSTR},
@@ -13,6 +17,7 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
             HiDpi::{
                 SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -24,8 +29,9 @@ use windows::{
                 GetForegroundWindow, GetPhysicalCursorPos, GetShellWindow, GetWindowLongPtrW,
                 GetWindowRect, IsIconic, IsZoomed, KillTimer, RegisterClassW,
                 SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-                WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+                EVENT_SYSTEM_CAPTURESTART, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
+                SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -43,7 +49,26 @@ use super::{
 
 const CLASS_NAME: PCWSTR = w!("CloudwindShelfOleHotZone");
 const REFRESH_TIMER: usize = 1;
-const REFRESH_MS: u32 = 32;
+/// While a mouse button is held (a drag may be under way) the strip follows the cursor's monitor.
+const HELD_MS: u32 = 32;
+/// Fallback poll while no button is held. Drags are normally noticed at once through
+/// `EVENT_SYSTEM_CAPTURESTART` (drag sources and `DoDragDrop` capture the mouse), so this only
+/// covers a missed event.
+const IDLE_MS: u32 = 500;
+
+/// Timer interval after a refresh that saw `button_held`.
+fn refresh_interval(button_held: bool) -> u32 {
+    if button_held {
+        HELD_MS
+    } else {
+        IDLE_MS
+    }
+}
+
+thread_local! {
+    /// Capture-start hooks installed on this thread and the strip window each one refreshes.
+    static CAPTURE_HOOKS: RefCell<Vec<(HWINEVENTHOOK, HWND)>> = const { RefCell::new(Vec::new()) };
+}
 
 pub(crate) struct HotZoneInner {
     // Drop order matters: revoke the OLE registration before destroying the native window.
@@ -80,6 +105,7 @@ struct StripWindow {
 
 impl Drop for StripWindow {
     fn drop(&mut self) {
+        self.position.watch_captures(self.hwnd, false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), REFRESH_TIMER);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -94,16 +120,66 @@ struct Position {
     shown: Cell<Option<Rect>>,
     below: Cell<HWND>,
     placed_below: Cell<HWND>,
+    interval_ms: Cell<u32>,
+    capture_hook: Cell<Option<HWINEVENTHOOK>>,
 }
 
 impl Position {
-    fn refresh(&self, hwnd: HWND) -> Result<()> {
+    /// Refresh the strip and poll fast only while a mouse button is held.
+    fn tick(&self, hwnd: HWND) {
+        #[cfg(test)]
+        TICKS.with(|ticks| ticks.set(ticks.get() + 1));
+        let held = self.refresh(hwnd).unwrap_or(false);
+        let interval = refresh_interval(held);
+        if self.interval_ms.replace(interval) != interval {
+            unsafe { SetTimer(Some(hwnd), REFRESH_TIMER, interval, None) };
+        }
+    }
+
+    /// Listen for `EVENT_SYSTEM_CAPTURESTART` only while idle: it exists to notice the start of
+    /// a press or drag, and some apps re-capture on every mouse move while a button is held.
+    /// Without the hook the strip still arms, only up to [`IDLE_MS`] later.
+    fn watch_captures(&self, hwnd: HWND, on: bool) {
+        match (self.capture_hook.get(), on) {
+            (None, true) => {
+                // Out-of-context: delivered through this thread's message queue, no DLL injection.
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_CAPTURESTART,
+                        EVENT_SYSTEM_CAPTURESTART,
+                        None,
+                        Some(capture_started),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                if hook.is_invalid() {
+                    if trace_enabled() {
+                        eprintln!("Shelf hot-zone: SetWinEventHook failed; polling only");
+                    }
+                    return;
+                }
+                CAPTURE_HOOKS.with_borrow_mut(|hooks| hooks.push((hook, hwnd)));
+                self.capture_hook.set(Some(hook));
+            }
+            (Some(hook), false) => {
+                CAPTURE_HOOKS.with_borrow_mut(|hooks| hooks.retain(|(h, _)| *h != hook));
+                let _ = unsafe { UnhookWinEvent(hook) };
+                self.capture_hook.set(None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns whether a mouse button is held.
+    fn refresh(&self, hwnd: HWND) -> Result<bool> {
         // Arm the window during a potential drag so an ordinary click at the
         // screen edge still reaches the app underneath. Only OLE can open the shelf.
-        let desired = if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
             .into_iter()
-            .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
-        {
+            .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0);
+        let desired = if held {
             let mut cursor = POINT::default();
             unsafe { GetPhysicalCursorPos(&mut cursor) }
                 .map_err(os_error("GetPhysicalCursorPos"))?;
@@ -116,7 +192,7 @@ impl Position {
         };
         let below = self.below.get();
         if desired == self.shown.get() && (desired.is_none() || below == self.placed_below.get()) {
-            return Ok(());
+            return Ok(held);
         }
         if trace_enabled() && desired != self.shown.get() {
             eprintln!("Shelf hot-zone strip: {desired:?}");
@@ -139,7 +215,7 @@ impl Position {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
         }
         self.shown.set(desired);
-        Ok(())
+        Ok(held)
     }
 }
 
@@ -180,6 +256,8 @@ pub(crate) fn create_hot_zone(
             shown: Cell::new(None),
             below: Cell::new(HWND_TOPMOST),
             placed_below: Cell::new(HWND_TOPMOST),
+            interval_ms: Cell::new(0),
+            capture_hook: Cell::new(None),
         }),
     };
     unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA) }
@@ -211,10 +289,13 @@ pub(crate) fn create_hot_zone(
     if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != ptr {
         return Err(last_error("SetWindowLongPtrW(hot zone)"));
     }
-    if unsafe { SetTimer(Some(hwnd), REFRESH_TIMER, REFRESH_MS, None) } == 0 {
+    let held = window.position.refresh(hwnd)?;
+    let interval = refresh_interval(held);
+    window.position.interval_ms.set(interval);
+    if unsafe { SetTimer(Some(hwnd), REFRESH_TIMER, interval, None) } == 0 {
         return Err(last_error("SetTimer(hot zone)"));
     }
-    window.position.refresh(hwnd)?;
+    window.position.watch_captures(hwnd, !held);
     Ok(HotZoneInner {
         _target: target,
         window,
@@ -246,16 +327,44 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return ffi(
             || LRESULT(0),
             || {
-                let position = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Position;
-                // The guard owns this allocation and clears GWLP_USERDATA before destroying it.
-                if let Some(position) = unsafe { position.as_ref() } {
-                    let _ = position.refresh(hwnd);
+                if let Some(position) = position(hwnd) {
+                    position.tick(hwnd);
+                    // Switch the hook here, not inside its own callback.
+                    position.watch_captures(hwnd, position.interval_ms.get() == IDLE_MS);
                 }
                 LRESULT(0)
             },
         );
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Some window captured the mouse: a click or a drag is starting, so refresh at once.
+unsafe extern "system" fn capture_started(
+    hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    ffi(
+        || (),
+        || {
+            let strip = CAPTURE_HOOKS
+                .with_borrow(|hooks| hooks.iter().find(|(h, _)| *h == hook).map(|&(_, w)| w));
+            if let Some((hwnd, position)) = strip.and_then(|hwnd| Some((hwnd, position(hwnd)?))) {
+                position.tick(hwnd);
+            }
+        },
+    );
+}
+
+/// The strip state behind `hwnd`. The guard owns this allocation and clears GWLP_USERDATA
+/// before destroying it, on this same thread.
+fn position<'a>(hwnd: HWND) -> Option<&'a Position> {
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Position).as_ref() }
 }
 
 fn trace_enabled() -> bool {
@@ -335,5 +444,98 @@ impl DpiContext {
 impl Drop for DpiContext {
     fn drop(&mut self) {
         unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TICKS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+        WindowsAndMessaging::{DispatchMessageW, PeekMessageW, MSG, PM_REMOVE},
+    };
+
+    use super::*;
+
+    // While a button is held the strip must follow the cursor's monitor within ~50 ms; idle
+    // polling must stay cheap.
+    const _: () = assert!(HELD_MS <= 50 && IDLE_MS >= 250);
+
+    #[test]
+    fn polls_fast_only_while_a_button_is_held() {
+        assert_eq!(refresh_interval(true), HELD_MS);
+        assert_eq!(refresh_interval(false), IDLE_MS);
+    }
+
+    fn pump_until(deadline: Instant, done: impl Fn() -> bool) -> bool {
+        while Instant::now() < deadline {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        done()
+    }
+
+    fn button_held() -> bool {
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .into_iter()
+            .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+    }
+
+    #[test]
+    fn mouse_capture_refreshes_the_strip_without_waiting_for_the_idle_timer() {
+        if button_held() {
+            eprintln!("skipped: a mouse button is held on this desktop");
+            return;
+        }
+        let zone = create_hot_zone(Edge::Top, 16, Box::new(|| {})).expect("hot zone");
+        let hwnd = zone.window.hwnd;
+        let position = &zone.window.position;
+        // No button is held, so the timer is on the slow interval and the hook is installed.
+        assert_eq!(position.interval_ms.get(), IDLE_MS);
+        assert!(
+            position.capture_hook.get().is_some(),
+            "capture hook installed"
+        );
+
+        // The hook goes away while a button is held (fast polling) and comes back when idle.
+        position.watch_captures(hwnd, false);
+        assert!(position.capture_hook.get().is_none());
+        assert!(CAPTURE_HOOKS.with_borrow(Vec::is_empty));
+        position.watch_captures(hwnd, true);
+        position.watch_captures(hwnd, true);
+        assert_eq!(CAPTURE_HOOKS.with_borrow(Vec::len), 1);
+
+        let start = Instant::now();
+        let before = TICKS.with(Cell::get);
+        unsafe {
+            SetCapture(hwnd);
+            let _ = ReleaseCapture();
+        }
+        let refreshed = pump_until(start + Duration::from_millis(250), || {
+            TICKS.with(Cell::get) > before
+        });
+        assert!(
+            refreshed,
+            "EVENT_SYSTEM_CAPTURESTART did not refresh the strip"
+        );
+        assert!(start.elapsed() < Duration::from_millis(IDLE_MS.into()));
+
+        drop(zone);
+        assert!(
+            CAPTURE_HOOKS.with_borrow(Vec::is_empty),
+            "hook removed on drop"
+        );
     }
 }

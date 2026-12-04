@@ -101,20 +101,27 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
 
     #[cfg(feature = "shelf")]
     if slint_loop {
-        use cloudwind_shelf_ui::slint::{self, Timer, TimerMode};
+        use cloudwind_shelf_ui::slint;
 
-        let update = Timer::default();
-        let runtime = runtime.clone();
-        update.start(
-            TimerMode::Repeated,
-            std::time::Duration::from_millis(250),
-            move || {
-                let _ = runtime.take_tray_autostart_dirty();
-                if runtime.is_shutdown() {
-                    let _ = slint::quit_event_loop();
-                }
-            },
-        );
+        // Quit when shutdown is requested from another thread (web UI, Ctrl+C). The watcher
+        // stays registered until the process exits; quitting twice is harmless.
+        let watched = Arc::downgrade(&runtime);
+        runtime.watch_settings(move || {
+            let Some(runtime) = watched.upgrade() else {
+                return false;
+            };
+            if runtime.is_shutdown() {
+                let _ = slint::quit_event_loop();
+            }
+            true
+        });
+        // Catch a request made before the loop started (starting the loop clears a quit).
+        let early = runtime.clone();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            if early.is_shutdown() {
+                let _ = slint::quit_event_loop();
+            }
+        });
         return Ok(slint::run_event_loop_until_quit()?);
     }
 
