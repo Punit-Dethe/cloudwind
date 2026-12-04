@@ -17,7 +17,7 @@ import java.util.UUID
  * Follows the same zero-dependency [SQLiteOpenHelper] pattern as [PhotoDb].
  */
 class ShelfDb(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "shelf.db", null, 1),
+    SQLiteOpenHelper(context.applicationContext, "shelf.db", null, 3),
     ShelfOpStore {
 
     private val appCtx = context.applicationContext
@@ -55,7 +55,8 @@ class ShelfDb(context: Context) :
                 created INTEGER NOT NULL DEFAULT 0,
                 updated INTEGER NOT NULL DEFAULT 0,
                 has_file INTEGER NOT NULL DEFAULT 0,
-                has_thumb INTEGER NOT NULL DEFAULT 0
+                has_thumb INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT
             )""",
         )
         db.execSQL("CREATE INDEX items_category ON items(category)")
@@ -86,7 +87,11 @@ class ShelfDb(context: Context) :
                 color TEXT,
                 favorite INTEGER,
                 staged_path TEXT,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending',
+                quarantine_reason TEXT,
+                error_message TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0
             )""",
         )
         db.execSQL(
@@ -98,7 +103,15 @@ class ShelfDb(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Schema v1
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE pending_ops ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'")
+            db.execSQL("ALTER TABLE pending_ops ADD COLUMN quarantine_reason TEXT")
+            db.execSQL("ALTER TABLE pending_ops ADD COLUMN error_message TEXT")
+            db.execSQL("ALTER TABLE pending_ops ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE items ADD COLUMN sha256 TEXT")
+        }
     }
 
     // ==================== Sync Metadata ====================
@@ -200,7 +213,7 @@ class ShelfDb(context: Context) :
         val items = LinkedHashMap<String, ShelfItem>()
         db.rawQuery(
             """SELECT id, category, kind, text, title, url, color, name, mime, size, favorite,
-                      source, created, updated, has_file, has_thumb
+                      source, created, updated, has_file, has_thumb, sha256
                FROM items
                ORDER BY created DESC, updated DESC""",
             null,
@@ -305,6 +318,7 @@ class ShelfDb(context: Context) :
             put("updated", item.updated)
             put("has_file", if (item.has_file) 1 else 0)
             put("has_thumb", if (item.has_thumb) 1 else 0)
+            if (item.sha256 != null) put("sha256", item.sha256) else putNull("sha256")
         }
         db.insertWithOnConflict("items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -350,6 +364,7 @@ class ShelfDb(context: Context) :
         updated = c.getLong(13),
         has_file = c.getInt(14) == 1,
         has_thumb = c.getInt(15) == 1,
+        sha256 = if (c.isNull(16)) null else c.getString(16),
     )
 
     // ==================== Pending Operations Queue ====================
@@ -448,61 +463,84 @@ class ShelfDb(context: Context) :
         writableDatabase.insert("pending_ops", null, cv)
     }
 
+    private fun readPendingOp(c: Cursor): PendingShelfOp? {
+        val opId = c.getLong(0)
+        val type = c.getString(1)
+        val clientId = if (c.isNull(2)) null else c.getString(2)
+        val targetId = if (c.isNull(3)) null else c.getString(3)
+        val categoryId = if (c.isNull(4)) null else c.getString(4)
+        val kind = if (c.isNull(5)) null else c.getString(5)
+        val text = if (c.isNull(6)) null else c.getString(6)
+        val name = if (c.isNull(7)) null else c.getString(7)
+        val mime = if (c.isNull(8)) null else c.getString(8)
+        val size = c.getLong(9)
+        val color = if (c.isNull(10)) null else c.getString(10)
+        val fav = if (c.isNull(11)) null else (c.getInt(11) == 1)
+        val stagedPath = if (c.isNull(12)) null else c.getString(12)
+        val createdAt = c.getLong(13)
+
+        return when (type) {
+            OP_ADD_TEXT -> if (clientId != null && categoryId != null && kind != null && text != null) {
+                PendingShelfOp.AddTextItem(opId, clientId, categoryId, kind, text, createdAt)
+            } else null
+            OP_ADD_FILE -> if (clientId != null && categoryId != null && kind != null && name != null && stagedPath != null) {
+                PendingShelfOp.AddFileItem(opId, clientId, categoryId, kind, name, mime ?: "application/octet-stream", size, stagedPath, createdAt)
+            } else null
+            OP_UPDATE_ITEM -> if (targetId != null) {
+                PendingShelfOp.UpdateItem(opId, targetId, fav, categoryId, createdAt)
+            } else null
+            OP_DELETE_ITEM -> if (targetId != null) {
+                PendingShelfOp.DeleteItem(opId, targetId, createdAt)
+            } else null
+            OP_CREATE_CAT -> if (clientId != null && name != null) {
+                PendingShelfOp.CreateCategory(opId, clientId, name, color, createdAt)
+            } else null
+            OP_UPDATE_CAT -> if (targetId != null) {
+                PendingShelfOp.UpdateCategory(opId, targetId, name, color, createdAt)
+            } else null
+            OP_DELETE_CAT -> if (targetId != null) {
+                PendingShelfOp.DeleteCategory(opId, targetId, createdAt)
+            } else null
+            else -> null
+        }
+    }
+
     override fun listPendingOps(): List<PendingShelfOp> =
         readableDatabase.rawQuery(
             """SELECT id, op_type, client_id, target_id, category_id, kind, text, name, mime, size, color, favorite, staged_path, created_at
                FROM pending_ops
+               WHERE state=?
                ORDER BY id ASC""",
-            null,
+            arrayOf(STATE_PENDING),
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
-                    val opId = c.getLong(0)
-                    val type = c.getString(1)
-                    val clientId = if (c.isNull(2)) null else c.getString(2)
-                    val targetId = if (c.isNull(3)) null else c.getString(3)
-                    val categoryId = if (c.isNull(4)) null else c.getString(4)
-                    val kind = if (c.isNull(5)) null else c.getString(5)
-                    val text = if (c.isNull(6)) null else c.getString(6)
-                    val name = if (c.isNull(7)) null else c.getString(7)
-                    val mime = if (c.isNull(8)) null else c.getString(8)
-                    val size = c.getLong(9)
-                    val color = if (c.isNull(10)) null else c.getString(10)
-                    val fav = if (c.isNull(11)) null else (c.getInt(11) == 1)
-                    val stagedPath = if (c.isNull(12)) null else c.getString(12)
-                    val createdAt = c.getLong(13)
+                    readPendingOp(c)?.let { add(it) }
+                }
+            }
+        }
 
-                    val op: PendingShelfOp? = when (type) {
-                        OP_ADD_TEXT -> if (clientId != null && categoryId != null && kind != null && text != null) {
-                            PendingShelfOp.AddTextItem(opId, clientId, categoryId, kind, text, createdAt)
-                        } else null
-                        OP_ADD_FILE -> if (clientId != null && categoryId != null && kind != null && name != null && stagedPath != null) {
-                            PendingShelfOp.AddFileItem(opId, clientId, categoryId, kind, name, mime ?: "application/octet-stream", size, stagedPath, createdAt)
-                        } else null
-                        OP_UPDATE_ITEM -> if (targetId != null) {
-                            PendingShelfOp.UpdateItem(opId, targetId, fav, categoryId, createdAt)
-                        } else null
-                        OP_DELETE_ITEM -> if (targetId != null) {
-                            PendingShelfOp.DeleteItem(opId, targetId, createdAt)
-                        } else null
-                        OP_CREATE_CAT -> if (clientId != null && name != null) {
-                            PendingShelfOp.CreateCategory(opId, clientId, name, color, createdAt)
-                        } else null
-                        OP_UPDATE_CAT -> if (targetId != null) {
-                            PendingShelfOp.UpdateCategory(opId, targetId, name, color, createdAt)
-                        } else null
-                        OP_DELETE_CAT -> if (targetId != null) {
-                            PendingShelfOp.DeleteCategory(opId, targetId, createdAt)
-                        } else null
-                        else -> null
-                    }
-                    if (op != null) add(op)
+    override fun listQuarantinedOps(): List<QuarantinedShelfOp> =
+        readableDatabase.rawQuery(
+            """SELECT id, op_type, client_id, target_id, category_id, kind, text, name, mime, size, color, favorite, staged_path, created_at,
+                      quarantine_reason, error_message
+               FROM pending_ops
+               WHERE state=?
+               ORDER BY created_at DESC, id DESC""",
+            arrayOf(STATE_QUARANTINED),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val op = readPendingOp(c) ?: continue
+                    val reason = QuarantineReason.fromWire(if (c.isNull(14)) null else c.getString(14))
+                    val err = if (c.isNull(15)) null else c.getString(15)
+                    add(QuarantinedShelfOp(op = op, reason = reason, error = err))
                 }
             }
         }
 
     fun pendingCount(): Int =
-        readableDatabase.rawQuery("SELECT COUNT(*) FROM pending_ops", null).use { c ->
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM pending_ops WHERE state=?", arrayOf(STATE_PENDING)).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         }
 
@@ -510,14 +548,132 @@ class ShelfDb(context: Context) :
         writableDatabase.delete("pending_ops", "id=?", arrayOf(opId.toString()))
     }
 
+    override fun quarantinePendingOp(opId: Long, reason: QuarantineReason, error: String?) {
+        val cv = ContentValues().apply {
+            put("state", STATE_QUARANTINED)
+            put("quarantine_reason", reason.wire)
+            if (error != null) put("error_message", error.take(240)) else putNull("error_message")
+        }
+        writableDatabase.update("pending_ops", cv, "id=?", arrayOf(opId.toString()))
+    }
+
+    override fun incrementOpRetry(opId: Long): Int {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE pending_ops SET retry_count = retry_count + 1 WHERE id=?", arrayOf(opId.toString()))
+            val count = db.rawQuery("SELECT retry_count FROM pending_ops WHERE id=?", arrayOf(opId.toString())).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
+            db.setTransactionSuccessful()
+            return count
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun replacePendingOps(ops: List<PendingShelfOp>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("pending_ops", "state=?", arrayOf(STATE_PENDING))
+            for (op in ops) {
+                val cv = ContentValues().apply {
+                    put("created_at", op.createdAt)
+                    put("state", STATE_PENDING)
+                    when (op) {
+                        is PendingShelfOp.AddTextItem -> {
+                            put("op_type", OP_ADD_TEXT)
+                            put("client_id", op.clientId)
+                            put("category_id", op.categoryId)
+                            put("kind", op.kind)
+                            put("text", op.text)
+                        }
+                        is PendingShelfOp.AddFileItem -> {
+                            put("op_type", OP_ADD_FILE)
+                            put("client_id", op.clientId)
+                            put("category_id", op.categoryId)
+                            put("kind", op.kind)
+                            put("name", op.name)
+                            put("mime", op.mime)
+                            put("size", op.size)
+                            put("staged_path", op.stagedPath)
+                        }
+                        is PendingShelfOp.UpdateItem -> {
+                            put("op_type", OP_UPDATE_ITEM)
+                            put("target_id", op.itemId)
+                            if (op.favorite != null) put("favorite", if (op.favorite) 1 else 0)
+                            if (op.categoryId != null) put("category_id", op.categoryId)
+                        }
+                        is PendingShelfOp.DeleteItem -> {
+                            put("op_type", OP_DELETE_ITEM)
+                            put("target_id", op.itemId)
+                        }
+                        is PendingShelfOp.CreateCategory -> {
+                            put("op_type", OP_CREATE_CAT)
+                            put("client_id", op.clientId)
+                            put("name", op.name)
+                            if (op.color != null) put("color", op.color)
+                        }
+                        is PendingShelfOp.UpdateCategory -> {
+                            put("op_type", OP_UPDATE_CAT)
+                            put("target_id", op.categoryId)
+                            if (op.name != null) put("name", op.name)
+                            if (op.color != null) put("color", op.color)
+                        }
+                        is PendingShelfOp.DeleteCategory -> {
+                            put("op_type", OP_DELETE_CAT)
+                            put("target_id", op.categoryId)
+                        }
+                    }
+                }
+                db.insert("pending_ops", null, cv)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Moves a quarantined add op to another category and returns it to the pending queue. */
+    fun requeueQuarantinedOpToCategory(opId: Long, newCategoryId: String) {
+        val cv = ContentValues().apply {
+            put("category_id", newCategoryId)
+            put("state", STATE_PENDING)
+            putNull("quarantine_reason")
+            putNull("error_message")
+            put("retry_count", 0)
+        }
+        writableDatabase.update("pending_ops", cv, "id=? AND state=?", arrayOf(opId.toString(), STATE_QUARANTINED))
+        recordRecentCategory(newCategoryId)
+    }
+
+    /** Permanently deletes a quarantined op and any staged file belonging to it. */
+    fun deleteQuarantinedOp(opId: Long, deleteStagedFile: Boolean = true) {
+        if (deleteStagedFile) {
+            readableDatabase.rawQuery(
+                "SELECT staged_path FROM pending_ops WHERE id=?",
+                arrayOf(opId.toString()),
+            ).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) {
+                    try { File(c.getString(0)).delete() } catch (_: Exception) {}
+                }
+            }
+        }
+        writableDatabase.delete("pending_ops", "id=?", arrayOf(opId.toString()))
+    }
+
     override fun remapPendingCategory(oldCategoryId: String, newCategoryId: String) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.execSQL("UPDATE pending_ops SET category_id=? WHERE category_id=?", arrayOf(newCategoryId, oldCategoryId))
             db.execSQL(
-                "UPDATE pending_ops SET target_id=? WHERE target_id=? AND op_type IN (?, ?)",
-                arrayOf(newCategoryId, oldCategoryId, OP_UPDATE_CAT, OP_DELETE_CAT),
+                "UPDATE pending_ops SET category_id=? WHERE category_id=? AND state=?",
+                arrayOf(newCategoryId, oldCategoryId, STATE_PENDING),
+            )
+            db.execSQL(
+                "UPDATE pending_ops SET target_id=? WHERE target_id=? AND state=? AND op_type IN (?, ?)",
+                arrayOf(newCategoryId, oldCategoryId, STATE_PENDING, OP_UPDATE_CAT, OP_DELETE_CAT),
             )
             db.execSQL(
                 "INSERT OR REPLACE INTO recent_categories(category_id, used_at) SELECT ?, used_at FROM recent_categories WHERE category_id=?",
@@ -532,8 +688,8 @@ class ShelfDb(context: Context) :
 
     override fun remapPendingItem(oldItemId: String, newItemId: String) {
         writableDatabase.execSQL(
-            "UPDATE pending_ops SET target_id=? WHERE target_id=? AND op_type IN (?, ?)",
-            arrayOf(newItemId, oldItemId, OP_UPDATE_ITEM, OP_DELETE_ITEM),
+            "UPDATE pending_ops SET target_id=? WHERE target_id=? AND state=? AND op_type IN (?, ?)",
+            arrayOf(newItemId, oldItemId, STATE_PENDING, OP_UPDATE_ITEM, OP_DELETE_ITEM),
         )
     }
 
@@ -551,6 +707,12 @@ class ShelfDb(context: Context) :
         readableDatabase.rawQuery("SELECT category_id, used_at FROM recent_categories", null).use { c ->
             buildMap { while (c.moveToNext()) put(c.getString(0), c.getLong(1)) }
         }
+
+    /** Drops all unsent pending/quarantined edits and staged upload files while keeping synced mirror data. */
+    fun clearPendingOps() {
+        writableDatabase.delete("pending_ops", null, null)
+        File(appCtx.filesDir, "shelf_queue").deleteRecursively()
+    }
 
     fun clearAll() {
         val db = writableDatabase
@@ -581,5 +743,8 @@ class ShelfDb(context: Context) :
         private const val OP_CREATE_CAT = "create_cat"
         private const val OP_UPDATE_CAT = "update_cat"
         private const val OP_DELETE_CAT = "delete_cat"
+
+        private const val STATE_PENDING = "pending"
+        private const val STATE_QUARANTINED = "quarantined"
     }
 }

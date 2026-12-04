@@ -1,9 +1,13 @@
 package dev.cloudwind.app
 
+import dev.cloudwind.core.Crypto
 import dev.cloudwind.core.Outbox
+import java.io.File
+import java.io.InputStream
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 
 /**
  * Pure helpers for things arriving from the PC's shelf (no Android types, so they're JVM-tested).
@@ -208,5 +212,122 @@ object OutboxPolling {
         OutboxReceiver.Outcome.Unpaired -> 10 * SEC
         OutboxReceiver.Outcome.Revoked -> 0L
         OutboxReceiver.Outcome.Stopped -> 0L
+    }
+}
+
+/**
+ * Pure download integrity & policy helpers shared by [OutboxReceiver] and [ShelfCache].
+ * Streaming SHA-256 uses a fixed 64 KiB buffer so RAM stays flat even on multi-GB files.
+ */
+object DownloadIntegrity {
+    /** Minimum free storage left untouched when downloading files from the PC. */
+    const val FREE_SPACE_RESERVE_BYTES: Long = 128L * 1024L * 1024L
+
+    /** PC -> phone outbox files up to 100 MB auto-download on Wi-Fi; larger files prompt first. */
+    const val OUTBOX_AUTO_DOWNLOAD_MAX_BYTES: Long = 100L * 1024L * 1024L
+
+    private const val BUF = 64 * 1024
+
+    sealed interface VerifyResult {
+        data object Ok : VerifyResult
+        data class SizeMismatch(val expected: Long, val actual: Long) : VerifyResult
+        data class HashMismatch(val expected: String, val actual: String) : VerifyResult
+    }
+
+    fun shouldAutoDownloadOutbox(sizeBytes: Long): Boolean =
+        sizeBytes <= OUTBOX_AUTO_DOWNLOAD_MAX_BYTES
+
+    fun hasEnoughSpace(
+        availableBytes: Long,
+        neededBytes: Long,
+        reserveBytes: Long = FREE_SPACE_RESERVE_BYTES,
+    ): Boolean {
+        if (neededBytes <= 0L) return true
+        return availableBytes >= neededBytes + reserveBytes
+    }
+
+    /** Computes `(totalBytes, lowercaseHexSha256)` in a single streaming pass. */
+    fun hashStream(input: InputStream): Pair<Long, String> {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(BUF)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            md.update(buf, 0, n)
+            total += n
+        }
+        return total to Crypto.hex(md.digest())
+    }
+
+    /** Verifies exact expected size (when > 0) and SHA-256 digest (when provided) over [input]. */
+    fun verifyStream(input: InputStream, expectedSize: Long, expectedSha256: String?): VerifyResult {
+        val normSha = Outbox.normalizeSha256(expectedSha256)
+        val (actualSize, actualSha) = hashStream(input)
+        if (expectedSize > 0L && actualSize != expectedSize) {
+            return VerifyResult.SizeMismatch(expectedSize, actualSize)
+        }
+        if (normSha != null && !MessageDigest.isEqual(actualSha.toByteArray(), normSha.toByteArray())) {
+            return VerifyResult.HashMismatch(normSha, actualSha)
+        }
+        return VerifyResult.Ok
+    }
+
+    /** Verifies a completed (including Range-resumed) file on disk before publishing/exposing it. */
+    fun verifyFile(file: File, expectedSize: Long, expectedSha256: String?): VerifyResult {
+        if (!file.isFile) return VerifyResult.SizeMismatch(expectedSize, 0L)
+        val len = file.length()
+        if (expectedSize > 0L && len != expectedSize) {
+            return VerifyResult.SizeMismatch(expectedSize, len)
+        }
+        val normSha = Outbox.normalizeSha256(expectedSha256) ?: return VerifyResult.Ok
+        return file.inputStream().buffered().use { verifyStream(it, expectedSize, normSha) }
+    }
+}
+
+/**
+ * Loops [OutboxReceiver.check] across 100-item pages up to [MAX_ITEMS_PER_RUN] (500) so large PC
+ * bursts drain in a single worker wakeup instead of waiting 15 minutes per 100-item batch.
+ */
+object OutboxDrainLoop {
+    const val MAX_ITEMS_PER_RUN = 500
+
+    data class DrainSummary(
+        val lastOutcome: OutboxReceiver.Outcome,
+        val totalReceived: Int,
+        val totalAcknowledged: Int,
+        val pages: Int,
+    )
+
+    fun drain(
+        maxItems: Int = MAX_ITEMS_PER_RUN,
+        pageLimit: Int = Outbox.MAX_LISTED,
+        shouldStop: () -> Boolean = { false },
+        fetchPage: () -> OutboxReceiver.Outcome,
+    ): DrainSummary {
+        var totalReceived = 0
+        var totalAcknowledged = 0
+        var totalHandled = 0
+        var pages = 0
+        var last: OutboxReceiver.Outcome = OutboxReceiver.Outcome.Stopped
+
+        while (!shouldStop() && totalHandled < maxItems) {
+            val outcome = fetchPage()
+            last = outcome
+            pages++
+            if (outcome !is OutboxReceiver.Outcome.Checked) break
+            totalReceived += outcome.received
+            totalAcknowledged += outcome.acknowledged
+            val progressed = maxOf(outcome.received, outcome.acknowledged)
+            totalHandled += progressed
+            if (outcome.offered < pageLimit || progressed == 0) break
+        }
+
+        return DrainSummary(
+            lastOutcome = last,
+            totalReceived = totalReceived,
+            totalAcknowledged = totalAcknowledged,
+            pages = pages,
+        )
     }
 }

@@ -45,6 +45,7 @@ data class ShelfItem(
     val updated: Long = 0,
     val has_file: Boolean = false,
     val has_thumb: Boolean = false,
+    val sha256: String? = null,
 )
 
 @Serializable
@@ -77,9 +78,25 @@ class ShelfCategoryPrivate(message: String = "category is private") : IOExceptio
 /** Target item is gone or became private on the PC (HTTP 404). */
 class ShelfItemGone(message: String = "item is gone") : IOException(message)
 
+/**
+ * Permanent rejection from the PC (HTTP 400, 411, 413, 422): retrying the exact same payload
+ * will never succeed, so callers must quarantine/surface it instead of blocking the FIFO queue.
+ */
+class ShelfOpPermanentError(
+    val status: Int,
+    val code: String? = null,
+    message: String = "PC rejected request (HTTP $status${code?.let { ": $it" } ?: ""})",
+) : IOException(message)
+
+/** Transient server/rate-limit failure from the PC (HTTP 408, 429, 5xx) that should retry with backoff. */
+class ShelfOpTransientError(
+    val status: Int,
+    message: String = "PC temporarily failed (HTTP $status)",
+) : IOException(message)
+
 /** Result of fetching a full clip file (`GET /lan/v1/shelf/items/{id}/file`). */
 sealed interface ShelfFileFetch {
-    data class Done(val total: Long) : ShelfFileFetch
+    data class Done(val total: Long, val sha256: String? = null) : ShelfFileFetch
     data object Gone : ShelfFileFetch
     data object RangeRejected : ShelfFileFetch
 }
@@ -123,6 +140,13 @@ object ShelfSync {
     internal fun urlEncode(value: String): String =
         URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
+    internal fun parseErrorCode(body: String): String? = try {
+        val obj = json.parseToJsonElement(body) as? JsonObject
+        (obj?.get("error") as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+        null
+    }
+
     /**
      * Parses a `/lan/v1/shelf/changes` JSON response. Unknown fields at any level are ignored, and
      * malformed individual category/item entries are skipped rather than failing the whole sync pass.
@@ -147,7 +171,8 @@ object ShelfSync {
         val items = (root["items"] as? JsonArray)?.mapNotNull { el ->
             try {
                 val item = json.decodeFromJsonElement(ShelfItem.serializer(), el.jsonObject)
-                item.takeIf { it.id.isNotBlank() && it.category.isNotBlank() && it.kind in KINDS && it.size >= 0 }
+                item.takeIf { it.id.isNotBlank() && it.category.isBlank().not() && it.kind in KINDS && it.size >= 0 }
+                    ?.copy(sha256 = Outbox.normalizeSha256(item.sha256))
             } catch (_: Exception) {
                 null
             }
@@ -177,7 +202,7 @@ object ShelfSync {
         if (item.id.isBlank() || item.category.isBlank() || item.kind !in KINDS) {
             throw IOException("malformed shelf item reply")
         }
-        return item
+        return item.copy(sha256 = Outbox.normalizeSha256(item.sha256))
     }
 
     fun parseCategory(body: String): ShelfCategory {
@@ -230,7 +255,11 @@ object ShelfSync {
  * Pulls shared categories and items since [since] (omit or pass null/blank for a full snapshot).
  * Long-polls up to [waitSecs] (0..25 s). Throws [ShelfSyncUnsupported] on 404 (older PC).
  */
-fun LanClient.shelfChanges(since: String? = null, waitSecs: Int = 0): ShelfChanges {
+fun LanClient.shelfChanges(
+    since: String? = null,
+    waitSecs: Int = 0,
+    onSocket: ((java.net.Socket) -> Unit)? = null,
+): ShelfChanges {
     val w = ShelfSync.clampWait(waitSecs)
     val q = buildString {
         append("?wait=$w")
@@ -241,6 +270,7 @@ fun LanClient.shelfChanges(since: String? = null, waitSecs: Int = 0): ShelfChang
         path = "/lan/v1/shelf/changes$q",
         headers = auth,
         readTimeoutMs = maxOf(readTimeoutMs, (w + 15) * 1000),
+        onSocket = onSocket,
     )
     val text = r.text()
     return when (val code = r.code) {
@@ -279,6 +309,9 @@ fun LanClient.fetchShelfFile(
             401, 403 -> throwAuthError(code, r.text())
             else -> throw IOException("PC replied HTTP $code")
         }
+        val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
+            ?: Outbox.normalizeSha256(r.header("etag"))
+        val rangeTotal = if (append) Outbox.contentRangeTotal(r.header("content-range")) else null
         var total = if (append) offset else 0L
         sink(append).use { out ->
             val buf = ByteArray(ShelfSync.BUF)
@@ -291,7 +324,10 @@ fun LanClient.fetchShelfFile(
                 onBytes(total)
             }
         }
-        return ShelfFileFetch.Done(total)
+        if (rangeTotal != null && total != rangeTotal) {
+            throw IOException("shelf file download truncated ($total != $rangeTotal)")
+        }
+        return ShelfFileFetch.Done(total, headerSha)
     }
 }
 
@@ -340,6 +376,8 @@ fun LanClient.addShelfTextItem(
         404 -> throw ShelfCategoryNotFound()
         403 -> throw ShelfCategoryPrivate()
         401 -> throwAuthError(code, body)
+        400, 411, 413, 422 -> throw ShelfOpPermanentError(code, ShelfSync.parseErrorCode(body))
+        408, 429, in 500..599 -> throw ShelfOpTransientError(code)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -383,6 +421,8 @@ fun LanClient.addShelfFileItem(
         404 -> throw ShelfCategoryNotFound()
         403 -> throw ShelfCategoryPrivate()
         401 -> throwAuthError(code, body)
+        400, 411, 413, 422 -> throw ShelfOpPermanentError(code, ShelfSync.parseErrorCode(body))
+        408, 429, in 500..599 -> throw ShelfOpTransientError(code)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -409,6 +449,8 @@ fun LanClient.updateShelfItem(
         404 -> throw ShelfItemGone()
         403 -> throw ShelfCategoryPrivate()
         401 -> throwAuthError(code, body)
+        400, 411, 413, 422 -> throw ShelfOpPermanentError(code, ShelfSync.parseErrorCode(body))
+        408, 429, in 500..599 -> throw ShelfOpTransientError(code)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -417,10 +459,13 @@ fun LanClient.updateShelfItem(
 fun LanClient.deleteShelfItem(id: String): Boolean {
     val r = http.exchange("POST", "/lan/v1/shelf/items/${ShelfSync.urlEncode(id)}/delete", auth, 0)
     val code = r.code
-    val text = if (code == 401 || code == 403) r.text() else { r.close(); "" }
+    val text = if (code in listOf(400, 401, 403, 413, 422)) r.text() else { r.close(); "" }
     return when (code) {
         200, 204, 404 -> { observePcNameHeader(r); true }
-        401, 403 -> throwAuthError(code, text)
+        403 -> throw ShelfCategoryPrivate()
+        401 -> throwAuthError(code, text)
+        400, 411, 413, 422 -> throw ShelfOpPermanentError(code, ShelfSync.parseErrorCode(text))
+        408, 429, in 500..599 -> throw ShelfOpTransientError(code)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -445,7 +490,10 @@ fun LanClient.createShelfCategory(
     val body = r.text()
     return when (val code = r.code) {
         200, 201 -> { observePcNameHeader(r); ShelfSync.parseCategory(body) }
-        401, 403 -> throwAuthError(code, body)
+        403 -> throw ShelfCategoryPrivate()
+        401 -> throwAuthError(code, body)
+        400, 411, 413, 422 -> throw ShelfOpPermanentError(code, ShelfSync.parseErrorCode(body))
+        408, 429, in 500..599 -> throw ShelfOpTransientError(code)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -472,6 +520,8 @@ fun LanClient.updateShelfCategory(
         404 -> throw ShelfCategoryNotFound()
         403 -> throw ShelfCategoryPrivate()
         401 -> throwAuthError(code, body)
+        400, 411, 413, 422 -> throw ShelfOpPermanentError(code, ShelfSync.parseErrorCode(body))
+        408, 429, in 500..599 -> throw ShelfOpTransientError(code)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
@@ -480,10 +530,13 @@ fun LanClient.updateShelfCategory(
 fun LanClient.deleteShelfCategory(id: String): Boolean {
     val r = http.exchange("POST", "/lan/v1/shelf/categories/${ShelfSync.urlEncode(id)}/delete", auth, 0)
     val code = r.code
-    val text = if (code == 401 || code == 403) r.text() else { r.close(); "" }
+    val text = if (code in listOf(400, 401, 403, 413, 422)) r.text() else { r.close(); "" }
     return when (code) {
         200, 204, 404 -> { observePcNameHeader(r); true }
-        401, 403 -> throwAuthError(code, text)
+        403 -> throw ShelfCategoryPrivate()
+        401 -> throwAuthError(code, text)
+        400, 411, 413, 422 -> throw ShelfOpPermanentError(code, ShelfSync.parseErrorCode(text))
+        408, 429, in 500..599 -> throw ShelfOpTransientError(code)
         else -> throw IOException("PC replied HTTP $code")
     }
 }
