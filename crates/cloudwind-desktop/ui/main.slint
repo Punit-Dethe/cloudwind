@@ -1,6 +1,6 @@
 // Cloudwind desktop app shell. Pages live in ui/pages/*.slint; each page is owned by one work package.
 import { Theme } from "../../cloudwind-shelf-ui/ui/theme.slint";
-import { LibraryPage } from "pages/library.slint";
+import { LibraryPage, LibraryState } from "pages/library.slint";
 import { SendPage } from "pages/send.slint";
 import { DevicesPage } from "pages/devices.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -21,6 +21,8 @@ component NavItem inherits Rectangle {
         vertical-alignment: center;
     }
 }
+
+export { LibraryState }
 
 export component MainWindow inherits Window {
     title: "Cloudwind";

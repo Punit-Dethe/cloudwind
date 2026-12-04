@@ -1,6 +1,636 @@
-// Library page: the full clipboard / shelf library (WP-D1).
+// Library page: the full clipboard / shelf library (WP-D1). Data and actions come from
+// src/library.rs through the `LibraryState` global.
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
+import {
+    SearchIcon, PlusIcon, CloseIcon, CopyIcon, OpenIcon, FolderIcon, SendIcon, SaveIcon, StarIcon,
+    TrashIcon, ChevronRightIcon, ChevronLeftIcon, CheckIcon,
+} from "../../../cloudwind-shelf-ui/ui/icons.slint";
+import { LibraryState, LibCard, LibTab, LibOption } from "../library/types.slint";
+import { LibraryCard } from "../library/card.slint";
+import { DetailPanel } from "../library/detail.slint";
+
+export { LibraryState }
+
+component TypeChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    height: 28px;
+    width: t.preferred-width + 22px;
+    border-radius: 14px;
+    background: active ? #2a2a2e : ta.has-hover ? Theme.chip-hover : transparent;
+    border-width: active ? 1px : 0px;
+    border-color: Theme.chip-active-border;
+    accessible-role: button;
+    accessible-label: label;
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    t := Text {
+        text: root.label;
+        color: active ? Theme.chip-active-fg : Theme.chip-ink;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component TabPill inherits Rectangle {
+    in property <LibTab> tab;
+    callback clicked();
+    callback menu(x: length, y: length);
+    height: 30px;
+    width: row.preferred-width;
+    border-radius: 15px;
+    background: ta.has-hover && !tab.active ? Theme.chip-hover : Theme.chip-bg;
+    border-width: tab.active ? 1px : 0px;
+    border-color: Theme.chip-active-border;
+    accessible-role: AccessibleRole.tab;
+    accessible-label: tab.label;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                root.menu(root.absolute-position.x + self.mouse-x, root.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    row := HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        spacing: 6px;
+        Text {
+            text: tab.label;
+            color: tab.active ? Theme.chip-active-fg : Theme.chip-ink;
+            font-size: 12.5px;
+            font-weight: tab.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+        Text {
+            text: tab.count;
+            color: tab.active ? Theme.chip-active-count : Theme.ink-3;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component NameInput inherits Rectangle {
+    in property <string> initial;
+    callback done(text: string);
+    callback cancel();
+    height: 30px;
+    width: 150px;
+    border-radius: 15px;
+    background: Theme.chip-bg;
+    border-width: 1px;
+    border-color: Theme.accent;
+    input := TextInput {
+        x: 13px;
+        width: parent.width - 26px;
+        height: 100%;
+        text: root.initial;
+        color: Theme.ink;
+        font-size: 12.5px;
+        vertical-alignment: center;
+        single-line: true;
+        accepted => { root.done(self.text); }
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.cancel(); return accept; }
+            reject
+        }
+    }
+    if input.text == "" : Text {
+        x: 13px;
+        height: 100%;
+        text: "Category name";
+        color: Theme.ink-3;
+        font-size: 12.5px;
+        vertical-alignment: center;
+    }
+    public function focus-input() { input.focus(); input.select-all(); }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <string> detail;
+    in property <bool> enabled: true;
+    in property <bool> danger;
+    in property <bool> submenu;
+    in property <bool> checked;
+    callback clicked();
+    height: 28px;
+    border-radius: 7px;
+    background: enabled && ta.has-hover ? (danger ? Theme.red-tint : Theme.popup-hover) : transparent;
+    accessible-role: button;
+    accessible-label: text;
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        Rectangle {
+            width: 14px;
+            opacity: root.enabled ? 1 : 0.4;
+            @children
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: !root.enabled ? Theme.ink-3 : root.danger ? Theme.red : Theme.ink;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.detail != "" : Text {
+            text: root.detail;
+            color: Theme.ink-3;
+            font-size: 10.5px;
+            vertical-alignment: center;
+        }
+        if root.checked : CheckIcon { y: 8px; width: 12px; height: 12px; icon-color: Theme.accent; }
+        if root.submenu : ChevronRightIcon { y: 9px; width: 10px; height: 10px; icon-color: Theme.ink-3; }
+    }
+}
+
+component MenuSeparator inherits Rectangle {
+    height: 9px;
+    Rectangle { x: 8px; y: 4px; width: parent.width - 16px; height: 1px; background: Theme.popup-separator; }
+}
 
 export component LibraryPage inherits Rectangle {
-    Text { text: "Library"; color: Theme.ink; font-size: 20px; }
+    background: #000000;
+
+    // Context menu: "" (closed), card, move, send, tab
+    private property <string> menu-mode: "";
+    private property <length> menu-x;
+    private property <length> menu-y;
+    private property <LibCard> menu-card;
+    private property <string> menu-item-id;
+    private property <string> menu-tab-id;
+    private property <bool> menu-from-panel;
+
+    private property <bool> adding-category;
+    private property <string> renaming-id;
+
+    private property <length> tab-scroll-target: 0px;
+    private property <length> tab-scroll-x: root.tab-scroll-target;
+    animate tab-scroll-x { duration: Theme.anim-scroll; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+
+    private property <int> scroll-serial: LibraryState.scroll-serial;
+    changed scroll-serial => { grid.jump-to(LibraryState.scroll-to); }
+    private property <int> focus-search-serial: LibraryState.focus-search-serial;
+    changed focus-search-serial => { search.focus(); search.select-all(); }
+
+    function open-menu(mode: string, x: length, y: length) {
+        root.menu-x = x - root.absolute-position.x;
+        root.menu-y = y - root.absolute-position.y;
+        root.menu-mode = mode;
+        if mode == "send" { LibraryState.load-devices(); }
+    }
+    function close-menu() { root.menu-mode = ""; fs.focus(); }
+    function act(name: string, arg: string) {
+        LibraryState.action(name, root.menu-item-id, arg);
+        root.close-menu();
+    }
+
+    fs := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "\u{6}") {
+                search.focus();
+                search.select-all();
+                return accept;
+            }
+            if e.text == Key.Escape {
+                if root.menu-mode != "" { root.close-menu(); return accept; }
+                LibraryState.key("escape");
+                fs.focus();
+                return accept;
+            }
+            if root.menu-mode != "" { return reject; }
+            if e.text == Key.UpArrow { LibraryState.key("up"); return accept; }
+            if e.text == Key.DownArrow { LibraryState.key("down"); return accept; }
+            if e.text == Key.LeftArrow { LibraryState.key("left"); return accept; }
+            if e.text == Key.RightArrow { LibraryState.key("right"); return accept; }
+            if e.text == Key.Home { LibraryState.key("home"); return accept; }
+            if e.text == Key.End { LibraryState.key("end"); return accept; }
+            if e.text == Key.PageUp { LibraryState.key("pageup"); return accept; }
+            if e.text == Key.PageDown { LibraryState.key("pagedown"); return accept; }
+            if e.text == Key.Return { LibraryState.key("enter"); return accept; }
+            if e.text == Key.Delete { LibraryState.key("delete"); return accept; }
+            reject
+        }
+
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 12px;
+
+            // Search + type filter
+            HorizontalLayout {
+                height: 36px;
+                spacing: 12px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 180px;
+                    border-radius: 10px;
+                    background: Theme.chip-bg;
+                    border-width: 1px;
+                    border-color: search.has-focus ? #ffffff30 : transparent;
+                    SearchIcon { x: 12px; y: 11px; width: 14px; height: 14px; icon-color: Theme.ink-3; }
+                    search := TextInput {
+                        x: 34px;
+                        width: parent.width - 34px - 34px;
+                        height: 100%;
+                        text <=> LibraryState.search;
+                        color: Theme.ink;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        edited => { LibraryState.search-edited(self.text); }
+                        accepted => { fs.focus(); LibraryState.key("first"); }
+                        key-pressed(e) => {
+                            if e.text == Key.DownArrow { fs.focus(); LibraryState.key("first"); return accept; }
+                            reject
+                        }
+                    }
+                    if LibraryState.search == "" : Text {
+                        x: 34px;
+                        height: 100%;
+                        text: "Search everything you copied";
+                        color: Theme.ink-3;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                    if LibraryState.search != "" : Rectangle {
+                        x: parent.width - 30px;
+                        y: 6px;
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: clear-ta.has-hover ? #ffffff14 : transparent;
+                        clear-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { LibraryState.search = ""; LibraryState.search-edited(""); fs.focus(); }
+                        }
+                        CloseIcon { x: 6px; y: 6px; width: 12px; height: 12px; icon-color: Theme.ink-3; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 2px;
+                    alignment: end;
+                    for t in [
+                        { id: "", label: "All types" },
+                        { id: "text", label: "Text" },
+                        { id: "code", label: "Code" },
+                        { id: "link", label: "Links" },
+                        { id: "image", label: "Images" },
+                        { id: "file", label: "Files" },
+                        { id: "color", label: "Colors" },
+                    ] : TypeChip {
+                        y: 4px;
+                        label: t.label;
+                        active: LibraryState.type-filter == t.id;
+                        clicked => { LibraryState.select-type(t.id); fs.focus(); }
+                    }
+                }
+            }
+
+            // Tabs
+            tab-viewport := Rectangle {
+                height: 30px;
+                clip: true;
+                TouchArea {
+                    scroll-event(ev) => {
+                        let d = abs(ev.delta-x) > abs(ev.delta-y) ? ev.delta-x : ev.delta-y;
+                        let max-scroll = max(0px, tab-row.preferred-width - tab-viewport.width);
+                        if d == 0px || max-scroll <= 0px { return reject; }
+                        root.tab-scroll-target = clamp(root.tab-scroll-target - d, 0px, max-scroll);
+                        accept
+                    }
+                    tab-row := HorizontalLayout {
+                        x: -root.tab-scroll-x;
+                        width: max(parent.width, self.preferred-width);
+                        spacing: 6px;
+                        alignment: start;
+                        for tab in LibraryState.tabs : HorizontalLayout {
+                            if root.renaming-id != tab.id : TabPill {
+                                tab: tab;
+                                clicked => { LibraryState.select-tab(tab.id); fs.focus(); }
+                                menu(x, y) => {
+                                    if tab.is-category {
+                                        root.menu-tab-id = tab.id;
+                                        root.open-menu("tab", x, y);
+                                    }
+                                }
+                            }
+                            if root.renaming-id == tab.id : rename-input := NameInput {
+                                initial: tab.label;
+                                init => { self.focus-input(); }
+                                done(text) => { LibraryState.rename-category(tab.id, text); root.renaming-id = ""; fs.focus(); }
+                                cancel => { root.renaming-id = ""; fs.focus(); }
+                            }
+                        }
+                        if root.adding-category : NameInput {
+                            initial: "";
+                            init => { self.focus-input(); }
+                            done(text) => { LibraryState.add-category(text); root.adding-category = false; fs.focus(); }
+                            cancel => { root.adding-category = false; fs.focus(); }
+                        }
+                        if !root.adding-category : Rectangle {
+                            width: 30px;
+                            border-radius: 15px;
+                            background: add-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+                            accessible-role: button;
+                            accessible-label: "New category";
+                            add-ta := TouchArea { mouse-cursor: pointer; clicked => { root.adding-category = true; } }
+                            PlusIcon { x: 8px; y: 8px; width: 14px; height: 14px; icon-color: Theme.ink-2; }
+                        }
+                    }
+                }
+            }
+
+            // Grid + detail panel
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 14px;
+
+                grid := Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    // Smooth wheel scrolling: wheel deltas move the target; the drawn offset eases
+                    // toward it (same feel as the shelf).
+                    in-out property <length> scroll-target: 0px;
+                    property <length> scroll-y: self.scroll-target;
+                    animate scroll-y { duration: 180ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                    property <length> max-scroll: max(0px, LibraryState.content-height - self.height);
+
+                    function report() { LibraryState.viewport-changed(self.scroll-y, self.width, self.height); }
+                    public function jump-to(y: length) {
+                        self.scroll-target = clamp(y, 0px, self.max-scroll);
+                    }
+                    init => { self.report(); }
+                    changed scroll-y => { self.report(); }
+                    changed width => { self.report(); }
+                    changed height => { self.report(); }
+                    changed max-scroll => {
+                        if self.scroll-target > self.max-scroll { self.scroll-target = self.max-scroll; }
+                    }
+
+                    wheel := TouchArea {
+                        scroll-event(ev) => {
+                            if ev.delta-y == 0px { return reject; }
+                            root.menu-mode = "";
+                            grid.scroll-target = clamp(grid.scroll-target - ev.delta-y * 1.2, 0px, grid.max-scroll);
+                            accept
+                        }
+                        clicked => { fs.focus(); }
+
+                        for card in LibraryState.cards : LibraryCard {
+                            x: card.x;
+                            y: card.y - grid.scroll-y;
+                            width: card.w;
+                            height: card.h;
+                            data: card;
+                            menu-open: root.menu-mode == "card" && root.menu-item-id == card.id;
+                            clicked(id, index) => { fs.focus(); LibraryState.card-clicked(id, index); }
+                            select(id) => { fs.focus(); LibraryState.card-selected(id); }
+                            double-clicked(id) => { LibraryState.action("copy", id, ""); }
+                            copy(id) => { LibraryState.action("copy", id, ""); }
+                            favorite(id, on) => { LibraryState.action(on ? "favorite" : "unfavorite", id, ""); }
+                            drag(id) => { LibraryState.card-drag(id); }
+                            menu(id, x, y) => {
+                                root.menu-card = card;
+                                root.menu-item-id = id;
+                                root.menu-from-panel = false;
+                                root.open-menu("card", x, y);
+                            }
+                        }
+                    }
+
+                    // Scrollbar
+                    if grid.max-scroll > 0px : Rectangle {
+                        x: parent.width - 6px;
+                        width: 4px;
+                        height: parent.height;
+                        property <length> thumb-h: max(32px, parent.height * parent.height / LibraryState.content-height);
+                        thumb := Rectangle {
+                            y: (parent.height - parent.thumb-h) * grid.scroll-y / grid.max-scroll;
+                            height: parent.thumb-h;
+                            border-radius: 2px;
+                            background: bar-ta.pressed || bar-ta.has-hover ? #ffffff59 : #ffffff26;
+                            bar-ta := TouchArea {
+                                x: -6px;
+                                width: 14px;
+                                mouse-cursor: default;
+                                property <length> start-target;
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.down { self.start-target = grid.scroll-target; }
+                                }
+                                moved => {
+                                    if self.pressed {
+                                        let travel = max(1px, thumb.parent-height - thumb.height);
+                                        grid.scroll-target = clamp(
+                                            self.start-target + (self.mouse-y - self.pressed-y) * grid.max-scroll / travel,
+                                            0px, grid.max-scroll);
+                                    }
+                                }
+                            }
+                            property <length> parent-height: grid.height;
+                        }
+                    }
+
+                    // Empty / offline state
+                    if LibraryState.total == 0 && !LibraryState.loading : VerticalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        Text {
+                            text: LibraryState.empty-title;
+                            color: Theme.ink-2;
+                            font-size: 15px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: LibraryState.empty-body;
+                            color: Theme.ink-3;
+                            font-size: 12.5px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if LibraryState.detail-open : DetailPanel {
+                    width: clamp(root.width * 0.34, 300px, 380px);
+                    d: LibraryState.detail;
+                    menu-open: root.menu-mode == "move" && root.menu-from-panel;
+                    close => { LibraryState.close-detail(); fs.focus(); }
+                    action(name, id, arg) => { LibraryState.action(name, id, arg); }
+                    category-menu(x, y) => {
+                        root.menu-item-id = LibraryState.detail.id;
+                        root.menu-from-panel = true;
+                        root.open-menu("move", x, y);
+                    }
+                    send-menu(x, y) => {
+                        root.menu-item-id = LibraryState.detail.id;
+                        root.menu-from-panel = true;
+                        root.open-menu("send-up", x, y);
+                    }
+                }
+            }
+        }
+    }
+
+    // Context menu layer
+    if root.menu-mode != "" : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.close-menu(); }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right { root.close-menu(); }
+        }
+        scroll-event(ev) => { root.close-menu(); accept }
+    }
+    if root.menu-mode != "" : menu-box := Rectangle {
+        property <bool> upward: root.menu-mode == "send-up";
+        width: 220px;
+        height: menu-col.preferred-height;
+        x: clamp(root.menu-x, 8px, root.width - self.width - 8px);
+        y: self.upward
+            ? clamp(root.menu-y - self.height, 8px, root.height - self.height - 8px)
+            : clamp(root.menu-y, 8px, root.height - self.height - 8px);
+        border-radius: Theme.radius-menu;
+        background: Theme.popup-bg;
+        border-width: 1px;
+        border-color: Theme.popup-border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000099;
+        TouchArea { }
+        menu-col := VerticalLayout {
+            padding: 5px;
+            if root.menu-mode == "card" : VerticalLayout {
+                MenuRow {
+                    text: "Copy";
+                    detail: "Enter";
+                    clicked => { root.act("copy", ""); }
+                    CopyIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                if root.menu-card.kind != "text" && root.menu-card.kind != "code" && root.menu-card.kind != "color" : MenuRow {
+                    text: "Open";
+                    clicked => { root.act("open", ""); }
+                    OpenIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                if root.menu-card.kind == "file" || root.menu-card.kind == "image" || root.menu-card.kind == "video" : MenuRow {
+                    text: "Show in folder";
+                    clicked => { root.act("reveal", ""); }
+                    FolderIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                MenuRow {
+                    text: "Send to device";
+                    submenu: true;
+                    clicked => { root.menu-mode = "send"; LibraryState.load-devices(); }
+                    SendIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.accent; }
+                }
+                if root.menu-card.can-save : MenuRow {
+                    text: "Keep (stop expiry)";
+                    clicked => { root.act("save", ""); }
+                    SaveIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                MenuRow {
+                    text: root.menu-card.favorite ? "Unstar" : "Star";
+                    clicked => { root.act(root.menu-card.favorite ? "unfavorite" : "favorite", ""); }
+                    StarIcon { y: 7.5px; width: 13px; height: 13px; filled: root.menu-card.favorite; icon-color: Theme.star-gold; }
+                }
+                MenuRow {
+                    text: "Move to category";
+                    submenu: true;
+                    clicked => { root.menu-mode = "move"; }
+                    FolderIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                MenuSeparator { }
+                MenuRow {
+                    text: "Delete";
+                    detail: "Del";
+                    danger: true;
+                    clicked => { root.act("delete", ""); }
+                    TrashIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.red; }
+                }
+            }
+            if root.menu-mode == "move" : VerticalLayout {
+                if !root.menu-from-panel : MenuRow {
+                    text: "Move to category";
+                    clicked => { root.menu-mode = "card"; }
+                    ChevronLeftIcon { y: 9px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
+                }
+                if !root.menu-from-panel : MenuSeparator { }
+                for cat in LibraryState.categories : MenuRow {
+                    text: cat.label;
+                    detail: cat.detail;
+                    checked: cat.checked;
+                    clicked => { root.act("move", cat.id); }
+                }
+            }
+            if root.menu-mode == "send" || root.menu-mode == "send-up" : VerticalLayout {
+                if root.menu-mode == "send" : MenuRow {
+                    text: "Send to device";
+                    clicked => { root.menu-mode = "card"; }
+                    ChevronLeftIcon { y: 9px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
+                }
+                if root.menu-mode == "send" : MenuSeparator { }
+                if LibraryState.devices.length == 0 : MenuRow {
+                    text: "No devices found";
+                    enabled: false;
+                }
+                for dev in LibraryState.devices : MenuRow {
+                    text: dev.label;
+                    detail: dev.detail;
+                    enabled: dev.enabled;
+                    clicked => { root.act("send", dev.id); }
+                    SendIcon { y: 7.5px; width: 13px; height: 13px; icon-color: dev.enabled ? Theme.accent : Theme.ink-3; }
+                }
+            }
+            if root.menu-mode == "tab" : VerticalLayout {
+                MenuRow {
+                    text: "Rename";
+                    clicked => { root.renaming-id = root.menu-tab-id; root.menu-mode = ""; }
+                }
+                MenuRow {
+                    text: "Delete category";
+                    danger: true;
+                    clicked => { LibraryState.delete-category(root.menu-tab-id); root.close-menu(); }
+                    TrashIcon { y: 7.5px; width: 13px; height: 13px; icon-color: Theme.red; }
+                }
+            }
+        }
+    }
+
+    // Toast
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 22px;
+        width: toast-text.preferred-width + 32px;
+        height: 34px;
+        border-radius: 17px;
+        background: Theme.toast-bg;
+        border-width: 1px;
+        border-color: Theme.popup-border;
+        opacity: LibraryState.toast != "" ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.anim-med; }
+        toast-text := Text {
+            text: LibraryState.toast;
+            color: Theme.toast-ink;
+            font-size: 12.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
 }

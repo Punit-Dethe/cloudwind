@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod library;
 
 slint::include_modules!();
 
@@ -20,10 +21,12 @@ fn main() -> anyhow::Result<()> {
             _ => {}
         }
     }
+    let library_backend = std::sync::Arc::new(library::HttpBackend::new(&api_base));
     let _api = api::Api::new(api_base);
 
     let window = MainWindow::new()?;
     window.set_page(page.into());
+    let _library = library::install(&window, library_backend, library::event_loop_poster());
     window.run()?;
     Ok(())
 }

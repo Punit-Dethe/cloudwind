@@ -10,7 +10,7 @@
 //! - `GET  /api/shelf/items?tab=&type=&q=&offset=&limit=` -> one page of item summaries
 //! - `GET  /api/shelf/items/{id}` -> full detail (whole text, file path, link, colour)
 //! - `GET  /api/shelf/items/{id}/thumb` | `/preview` | `/icon` -> image bytes
-//! - `POST /api/shelf/items/{id}/copy` | `/open` | `/reveal` | `/delete`
+//! - `POST /api/shelf/items/{id}/copy` | `/open` | `/reveal` | `/delete` | `/save` (keep a Quick Send item)
 //! - `POST /api/shelf/items/{id}/favorite` `{"favorite":bool}`
 //! - `POST /api/shelf/items/{id}/category` `{"category":id|null}`
 //! - `POST /api/shelf/items/{id}/send` `{"device":id}`
@@ -432,6 +432,10 @@ fn item_route(
             api.reveal(&id);
             ok(stream);
         }
+        ("POST", ["save"]) => match api.promote(&id) {
+            Ok(()) => ok(stream),
+            Err(e) => send_shelf_error(stream, e),
+        },
         ("POST", ["delete"]) => match api.delete(&id) {
             Ok(()) => ok(stream),
             Err(e) => send_shelf_error(stream, e),
