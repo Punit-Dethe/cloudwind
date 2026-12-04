@@ -1,6 +1,774 @@
-// Settings page: shelf, clipboard, LocalSend, backup add-on, startup (WP-D2).
+// Settings page: Shelf, Clipboard, Folders, Startup, and Phone backup (add-on) (WP-D2).
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
+import {
+    SectionHeader,
+    SurfaceCard,
+    Hairline,
+    ToggleSwitch,
+    PillButton,
+    StatusPill,
+    DarkInput,
+    SegChoice,
+    FeedbackBar,
+} from "../settings/controls.slint";
+
+export struct ThroughputBarView {
+    fraction: float,
+    total: int,
+}
+
+export global SettingsState {
+    // Shelf
+    in-out property <bool> shelf-available: true;
+    in-out property <bool> shelf-enabled: true;
+    in-out property <string> hotkey: "Ctrl+Shift+V";
+    in-out property <bool> hot-zone-enabled: true;
+    // "top" | "bottom" | "left" | "right"
+    in-out property <string> hot-zone-edge: "top";
+    in-out property <bool> hover-open-enabled: true;
+    in-out property <string> hover-open-delay-ms: "220";
+    in-out property <bool> auto-reveal: true;
+    in-out property <bool> link-previews: false;
+    in-out property <bool> clipboard-capture: false;
+    in-out property <string> clipboard-max-items: "500";
+    in-out property <string> clipboard-max-days: "15";
+    // "black" | "dark" | "system"
+    in-out property <string> theme: "black";
+
+    // Folders & Quick Send
+    in-out property <string> receive-dir: "";
+    in-out property <string> files-dir: "";
+    in-out property <int> quick-send-ttl-secs: 86400;
+
+    // Startup & Windows / System
+    in-out property <bool> start-on-login: false;
+    in-out property <bool> installed: false;
+    in-out property <string> install-note: "";
+    in-out property <string> ui-port: "47616";
+    in-out property <string> version: "";
+    in-out property <string> lan-port: "";
+    in-out property <string> config-path: "";
+    in-out property <string> exe-path: "";
+    in-out property <string> cert-fingerprint: "";
+
+    // Phone backup (optional add-on)
+    in-out property <string> library-dir: "";
+    in-out property <bool> organize-by-folder: true;
+    in-out property <int> sync-interval-secs: 60;
+    in-out property <bool> backup-syncing: false;
+    in-out property <string> backup-pc-stored: "0";
+    in-out property <string> backup-left-to-sync: "0";
+    in-out property <string> backup-left-bytes: "0 B";
+    in-out property <string> backup-session-direct: "0";
+    in-out property <string> backup-session-cloud: "0";
+    in-out property <string> backup-retrying: "0";
+    in-out property <string> backup-inbox-usage: "Not configured";
+    in-out property <float> backup-inbox-ratio: 0.0;
+    in-out property <string> backup-phone-note: "";
+    in-out property <bool> backup-phone-stalled: false;
+    in-out property <string> backup-throughput-summary: "No transfers in the last hour";
+    in-out property <[ThroughputBarView]> backup-throughput-bars: [];
+
+    in-out property <string> feedback: "";
+    in-out property <bool> feedback-error: false;
+
+    callback refresh();
+    callback set-shelf-enabled(bool);
+    callback save-hotkey(string);
+    callback set-hot-zone-enabled(bool);
+    callback set-hot-zone-edge(string);
+    callback set-hover-open-enabled(bool);
+    callback save-hover-delay(string);
+    callback set-auto-reveal(bool);
+    callback set-link-previews(bool);
+    callback set-clipboard-capture(bool);
+    callback save-clipboard-retention(string, string);
+    callback set-theme(string);
+
+    callback save-receive-dir(string);
+    callback open-receive-dir();
+    callback set-quick-send-ttl(int);
+    callback save-files-dir(string);
+    callback open-files-dir();
+
+    callback set-start-on-login(bool);
+    callback install-app();
+    callback save-ui-port(string);
+
+    // Phone backup add-on callbacks
+    callback trigger-sync();
+    callback save-library-dir(string);
+    callback open-library-dir();
+    callback set-organize-by-folder(bool);
+    callback set-sync-interval(int);
+}
+
+component SettingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+    padding: 15px;
+    spacing: 16px;
+    alignment: space-between;
+
+    VerticalLayout {
+        spacing: 2px;
+        horizontal-stretch: 1;
+        alignment: center;
+        Text {
+            text: root.title;
+            color: Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 13.5px;
+            font-weight: 500;
+        }
+        if root.subtitle != "": Text {
+            text: root.subtitle;
+            color: Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+    }
+
+    @children
+}
+
+component StatTile inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.ink;
+    height: 60px;
+    border-radius: 10px;
+    background: Theme.card-surface-subtle;
+    border-width: 1px;
+    border-color: #ffffff0c;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: 11px;
+        }
+        Text {
+            text: root.value;
+            color: root.value-color;
+            font-family: Theme.font-sans;
+            font-size: 16px;
+            font-weight: 600;
+            overflow: elide;
+        }
+    }
+}
 
 export component SettingsPage inherits Rectangle {
-    Text { text: "Settings"; color: Theme.ink; font-size: 20px; }
+    background: transparent;
+
+    Flickable {
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        content-height: content.preferred-height;
+
+        content := VerticalLayout {
+            width: parent.width;
+            padding: 28px;
+            spacing: 22px;
+            alignment: start;
+
+            // Header
+            HorizontalLayout {
+                alignment: space-between;
+                VerticalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: "Settings";
+                        color: Theme.ink;
+                        font-family: Theme.font-sans;
+                        font-size: 24px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Shelf, clipboard history, folders, startup, and optional phone backup";
+                        color: Theme.ink-2;
+                        font-family: Theme.font-sans;
+                        font-size: 12.5px;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if SettingsState.version != "": StatusPill {
+                            text: "v" + SettingsState.version;
+                            tone: "neutral";
+                            y: (parent.height - self.height) / 2;
+                        }
+                        PillButton {
+                            label: "Refresh";
+                            clicked => { SettingsState.refresh(); }
+                        }
+                    }
+                }
+            }
+
+            if SettingsState.feedback != "": FeedbackBar {
+                message: SettingsState.feedback;
+                is-error: SettingsState.feedback-error;
+            }
+
+            // 1. SHELF & CLIPBOARD
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader { title: "SHELF & CLIPBOARD"; }
+
+                if !SettingsState.shelf-available: SurfaceCard {
+                    HorizontalLayout {
+                        padding: 16px;
+                        Text {
+                            text: "Shelf settings require the agent built with `--features shelf`.";
+                            color: Theme.ink-2;
+                            font-family: Theme.font-sans;
+                            font-size: 12.5px;
+                        }
+                    }
+                }
+
+                if SettingsState.shelf-available: SurfaceCard {
+                    VerticalLayout {
+                        SettingRow {
+                            title: "Enable Shelf";
+                            subtitle: "Top-edge panel for clipboard history, categories, and Quick Send.";
+                            ToggleSwitch {
+                                checked: SettingsState.shelf-enabled;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-shelf-enabled(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Global hotkey";
+                            subtitle: "Opens or hides the Shelf without stealing focus from your app.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 170px;
+                                    mono: true;
+                                    text <=> SettingsState.hotkey;
+                                    placeholder: "Ctrl+Shift+V";
+                                    accepted(h) => { SettingsState.save-hotkey(h); }
+                                }
+                                PillButton {
+                                    label: "Save";
+                                    btn-height: 32px;
+                                    clicked => { SettingsState.save-hotkey(SettingsState.hotkey); }
+                                }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Drag hot zone";
+                            subtitle: "Drag a file, text, or link to a screen edge to drop into Shelf.";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    height: 30px;
+                                    border-radius: 9px;
+                                    background: Theme.card-surface-subtle;
+                                    border-width: 1px;
+                                    border-color: #ffffff10;
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+                                        SegChoice { label: "Top"; active: SettingsState.hot-zone-edge == "top"; clicked => { SettingsState.set-hot-zone-edge("top"); } }
+                                        SegChoice { label: "Bottom"; active: SettingsState.hot-zone-edge == "bottom"; clicked => { SettingsState.set-hot-zone-edge("bottom"); } }
+                                        SegChoice { label: "Left"; active: SettingsState.hot-zone-edge == "left"; clicked => { SettingsState.set-hot-zone-edge("left"); } }
+                                        SegChoice { label: "Right"; active: SettingsState.hot-zone-edge == "right"; clicked => { SettingsState.set-hot-zone-edge("right"); } }
+                                    }
+                                }
+                                ToggleSwitch {
+                                    checked: SettingsState.hot-zone-enabled;
+                                    y: (parent.height - self.height) / 2;
+                                    toggled(v) => { SettingsState.set-hot-zone-enabled(v); }
+                                }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Hover-open at top center";
+                            subtitle: "Rest the pointer at the top center (80–1000 ms) to drop the Shelf down.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 72px;
+                                    mono: true;
+                                    text <=> SettingsState.hover-open-delay-ms;
+                                    placeholder: "220";
+                                    accepted(ms) => { SettingsState.save-hover-delay(ms); }
+                                }
+                                Text {
+                                    text: "ms";
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                PillButton {
+                                    label: "Save";
+                                    btn-height: 32px;
+                                    clicked => { SettingsState.save-hover-delay(SettingsState.hover-open-delay-ms); }
+                                }
+                                ToggleSwitch {
+                                    checked: SettingsState.hover-open-enabled;
+                                    y: (parent.height - self.height) / 2;
+                                    toggled(v) => { SettingsState.set-hover-open-enabled(v); }
+                                }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Auto-reveal on arrival";
+                            subtitle: "Slide the Shelf in briefly when a Quick Send item arrives from your phone.";
+                            ToggleSwitch {
+                                checked: SettingsState.auto-reveal;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-auto-reveal(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Fetch link previews";
+                            subtitle: "Optional: makes outbound HTTP requests from this PC to read link titles and images.";
+                            ToggleSwitch {
+                                checked: SettingsState.link-previews;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-link-previews(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Clipboard capture";
+                            subtitle: "Keeps copied items on this PC only. Skips password managers and private clipboard formats.";
+                            ToggleSwitch {
+                                checked: SettingsState.clipboard-capture;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-clipboard-capture(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Clipboard retention";
+                            subtitle: "Keep newest items younger than max days. Favorites and categories never expire.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 72px;
+                                    mono: true;
+                                    text <=> SettingsState.clipboard-max-items;
+                                    placeholder: "500";
+                                    accepted(_) => { SettingsState.save-clipboard-retention(SettingsState.clipboard-max-items, SettingsState.clipboard-max-days); }
+                                }
+                                Text {
+                                    text: "items";
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                DarkInput {
+                                    width: 60px;
+                                    mono: true;
+                                    text <=> SettingsState.clipboard-max-days;
+                                    placeholder: "15";
+                                    accepted(_) => { SettingsState.save-clipboard-retention(SettingsState.clipboard-max-items, SettingsState.clipboard-max-days); }
+                                }
+                                Text {
+                                    text: "days";
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                PillButton {
+                                    label: "Save";
+                                    btn-height: 32px;
+                                    clicked => { SettingsState.save-clipboard-retention(SettingsState.clipboard-max-items, SettingsState.clipboard-max-days); }
+                                }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Theme";
+                            subtitle: "Shelf stays pure black; desktop window follows your preference.";
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: Theme.card-surface-subtle;
+                                border-width: 1px;
+                                border-color: #ffffff10;
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegChoice { label: "Pure Black"; active: SettingsState.theme == "black"; clicked => { SettingsState.set-theme("black"); } }
+                                    SegChoice { label: "Dark"; active: SettingsState.theme == "dark"; clicked => { SettingsState.set-theme("dark"); } }
+                                    SegChoice { label: "System"; active: SettingsState.theme == "system"; clicked => { SettingsState.set-theme("system"); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. FOLDERS & QUICK SEND
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader { title: "FOLDERS & QUICK SEND"; }
+
+                SurfaceCard {
+                    VerticalLayout {
+                        SettingRow {
+                            title: "Received folder";
+                            subtitle: "Where saved transfers land. Temporary Quick Send files go in its Temp subfolder.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 260px;
+                                    mono: true;
+                                    text <=> SettingsState.receive-dir;
+                                    placeholder: "C:\\Users\\You\\Downloads\\Cloudwind";
+                                    accepted(p) => { SettingsState.save-receive-dir(p); }
+                                }
+                                PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-receive-dir(SettingsState.receive-dir); } }
+                                PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-receive-dir(); } }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Keep Quick Send files";
+                            subtitle: "Auto-deletes unsaved temporary files after this duration.";
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: Theme.card-surface-subtle;
+                                border-width: 1px;
+                                border-color: #ffffff10;
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegChoice { label: "1h"; active: SettingsState.quick-send-ttl-secs == 3600; clicked => { SettingsState.set-quick-send-ttl(3600); } }
+                                    SegChoice { label: "6h"; active: SettingsState.quick-send-ttl-secs == 21600; clicked => { SettingsState.set-quick-send-ttl(21600); } }
+                                    SegChoice { label: "12h"; active: SettingsState.quick-send-ttl-secs == 43200; clicked => { SettingsState.set-quick-send-ttl(43200); } }
+                                    SegChoice { label: "24h"; active: SettingsState.quick-send-ttl-secs == 86400; clicked => { SettingsState.set-quick-send-ttl(86400); } }
+                                    SegChoice { label: "3d"; active: SettingsState.quick-send-ttl-secs == 259200; clicked => { SettingsState.set-quick-send-ttl(259200); } }
+                                    SegChoice { label: "7d"; active: SettingsState.quick-send-ttl-secs == 604800; clicked => { SettingsState.set-quick-send-ttl(604800); } }
+                                }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Files folder";
+                            subtitle: "Where backed-up documents, audio, and other non-media files land.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 260px;
+                                    mono: true;
+                                    text <=> SettingsState.files-dir;
+                                    placeholder: "C:\\Users\\You\\Documents\\Cloudwind";
+                                    accepted(p) => { SettingsState.save-files-dir(p); }
+                                }
+                                PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-files-dir(SettingsState.files-dir); } }
+                                PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-files-dir(); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. WINDOWS & STARTUP
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader { title: "STARTUP & SYSTEM"; }
+
+                SurfaceCard {
+                    VerticalLayout {
+                        SettingRow {
+                            title: "Start with Windows";
+                            subtitle: "Runs the Cloudwind background agent quietly in the system tray at login.";
+                            ToggleSwitch {
+                                checked: SettingsState.start-on-login;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-start-on-login(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Windows Start Menu app";
+                            subtitle: SettingsState.install-note != ""
+                                ? SettingsState.install-note
+                                : "Install Cloudwind into Start Menu and Installed Apps (no admin required).";
+                            PillButton {
+                                label: SettingsState.installed ? "Update App" : "Install App";
+                                btn-height: 30px;
+                                clicked => { SettingsState.install-app(); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Local API port";
+                            subtitle: "Loopback-only port on 127.0.0.1. Applies on next agent restart.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 96px;
+                                    mono: true;
+                                    text <=> SettingsState.ui-port;
+                                    placeholder: "47616";
+                                    accepted(p) => { SettingsState.save-ui-port(p); }
+                                }
+                                PillButton {
+                                    label: "Save";
+                                    btn-height: 32px;
+                                    clicked => { SettingsState.save-ui-port(SettingsState.ui-port); }
+                                }
+                            }
+                        }
+                        Hairline { }
+
+                        VerticalLayout {
+                            padding: 15px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Direct LAN port"; color: Theme.ink-3; font-size: 11.5px; }
+                                Text { text: SettingsState.lan-port; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; }
+                            }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Config file"; color: Theme.ink-3; font-size: 11.5px; }
+                                Text { text: SettingsState.config-path; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; overflow: elide; }
+                            }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text { text: "Agent executable"; color: Theme.ink-3; font-size: 11.5px; }
+                                Text { text: SettingsState.exe-path; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; overflow: elide; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. PHONE BACKUP (OPTIONAL ADD-ON)
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader {
+                    title: "PHONE BACKUP";
+                    badge: "OPTIONAL ADD-ON";
+                    badge-fg: Theme.ink-2;
+                    badge-bg: Theme.chip-bg;
+                }
+
+                SurfaceCard {
+                    VerticalLayout {
+                        // Pipeline & cloud inbox status header
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: "Background photo & file backup";
+                                        color: Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "Optional add-on that backs up your phone's photos to a PC folder with encrypted cloud fallback.";
+                                        color: Theme.ink-2;
+                                        font-family: Theme.font-sans;
+                                        font-size: 12px;
+                                    }
+                                }
+                                PillButton {
+                                    label: SettingsState.backup-syncing ? "Syncing…" : "Sync now";
+                                    enabled: !SettingsState.backup-syncing;
+                                    clicked => { SettingsState.trigger-sync(); }
+                                }
+                            }
+
+                            // Pipeline metrics row
+                            HorizontalLayout {
+                                spacing: 10px;
+                                StatTile { label: "Stored on PC"; value: SettingsState.backup-pc-stored; value-color: Theme.green; }
+                                StatTile {
+                                    label: "Left to sync";
+                                    value: SettingsState.backup-left-to-sync + " (" + SettingsState.backup-left-bytes + ")";
+                                    value-color: SettingsState.backup-left-to-sync == "0" ? Theme.ink : Theme.accent;
+                                }
+                                StatTile {
+                                    label: "Session direct / cloud";
+                                    value: SettingsState.backup-session-direct + " / " + SettingsState.backup-session-cloud;
+                                }
+                                StatTile {
+                                    label: "Retrying";
+                                    value: SettingsState.backup-retrying;
+                                    value-color: SettingsState.backup-retrying == "0" ? Theme.ink-2 : Theme.orange;
+                                }
+                            }
+
+                            // Cloud inbox bar + throughput sparkline
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                // Cloud inbox box
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 10px;
+                                    background: Theme.card-surface-subtle;
+                                    border-width: 1px;
+                                    border-color: #ffffff0c;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text { text: "Cloud inbox"; color: Theme.ink-2; font-size: 12px; font-weight: 500; }
+                                            Text { text: SettingsState.backup-inbox-usage; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; }
+                                        }
+                                        Rectangle {
+                                            height: 5px;
+                                            border-radius: 2.5px;
+                                            background: #ffffff12;
+                                            Rectangle {
+                                                x: 0px;
+                                                width: parent.width * max(0.0, min(1.0, SettingsState.backup-inbox-ratio));
+                                                height: 5px;
+                                                border-radius: 2.5px;
+                                                background: SettingsState.backup-inbox-ratio > 0.85 ? Theme.orange : Theme.accent;
+                                            }
+                                        }
+                                        if SettingsState.backup-phone-note != "": Text {
+                                            text: SettingsState.backup-phone-note;
+                                            color: SettingsState.backup-phone-stalled ? Theme.orange : Theme.ink-3;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Throughput bars box
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 10px;
+                                    background: Theme.card-surface-subtle;
+                                    border-width: 1px;
+                                    border-color: #ffffff0c;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text { text: "Throughput"; color: Theme.ink-2; font-size: 12px; font-weight: 500; }
+                                            Text { text: SettingsState.backup-throughput-summary; color: Theme.ink-3; font-size: 11.5px; }
+                                        }
+                                        HorizontalLayout {
+                                            height: 36px;
+                                            spacing: 4px;
+                                            alignment: stretch;
+                                            for bar in SettingsState.backup-throughput-bars: Rectangle {
+                                                horizontal-stretch: 1;
+                                                background: transparent;
+                                                Rectangle {
+                                                    x: 0px;
+                                                    width: parent.width;
+                                                    height: max(3px, parent.height * max(0.0, min(1.0, bar.fraction)));
+                                                    y: parent.height - self.height;
+                                                    border-radius: 2px;
+                                                    background: bar.total > 0 ? Theme.accent : #ffffff14;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Photo Library folder";
+                            subtitle: "Root folder where backed-up photos and videos are saved.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: 260px;
+                                    mono: true;
+                                    text <=> SettingsState.library-dir;
+                                    placeholder: "D:\\Photos";
+                                    accepted(p) => { SettingsState.save-library-dir(p); }
+                                }
+                                PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-library-dir(SettingsState.library-dir); } }
+                                PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-library-dir(); } }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Organize into subfolders";
+                            subtitle: "Saves each phone album into a 1-level subfolder (Camera, WhatsApp, etc.).";
+                            ToggleSwitch {
+                                checked: SettingsState.organize-by-folder;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-organize-by-folder(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Cloud check interval";
+                            subtitle: "How often this PC polls the cloud inbox and refreshes its LAN address hint.";
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: Theme.card-surface-subtle;
+                                border-width: 1px;
+                                border-color: #ffffff10;
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegChoice { label: "30s"; active: SettingsState.sync-interval-secs == 30; clicked => { SettingsState.set-sync-interval(30); } }
+                                    SegChoice { label: "1m"; active: SettingsState.sync-interval-secs == 60; clicked => { SettingsState.set-sync-interval(60); } }
+                                    SegChoice { label: "2m"; active: SettingsState.sync-interval-secs == 120; clicked => { SettingsState.set-sync-interval(120); } }
+                                    SegChoice { label: "5m"; active: SettingsState.sync-interval-secs == 300; clicked => { SettingsState.set-sync-interval(300); } }
+                                    SegChoice { label: "10m"; active: SettingsState.sync-interval-secs == 600; clicked => { SettingsState.set-sync-interval(600); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,0 +1,548 @@
+//! Settings page controller: Shelf, Clipboard, Folders, Startup, and Phone backup (add-on).
+
+use std::thread;
+
+use serde::Deserialize;
+use slint::{ComponentHandle, ModelRc, VecModel, Weak};
+
+use crate::{api::Api, send::fmt_bytes, MainWindow, SettingsState, ThroughputBarView};
+
+#[derive(Deserialize, Default)]
+struct SettingsPayload {
+    #[serde(default)]
+    start_on_login: bool,
+    #[serde(default)]
+    sync_interval_secs: u64,
+    #[serde(default = "default_true")]
+    organize_by_folder: bool,
+    #[serde(default)]
+    library: String,
+    #[serde(default)]
+    files_dir: String,
+    #[serde(default)]
+    receive_dir: String,
+    #[serde(default)]
+    quick_send_ttl_secs: u64,
+    #[serde(default)]
+    lan_port: u16,
+    #[serde(default)]
+    ui_port: u16,
+    #[serde(default)]
+    config_path: String,
+    #[serde(default)]
+    installed: bool,
+    #[serde(default)]
+    install_dir: Option<String>,
+    #[serde(default)]
+    exe_path: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    theme: String,
+    #[serde(default)]
+    shelf: Option<ShelfPayload>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize, Default)]
+struct ShelfPayload {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    hotkey: String,
+    #[serde(default)]
+    hot_zone_enabled: bool,
+    #[serde(default)]
+    hot_zone_edge: String,
+    #[serde(default)]
+    hover_open_enabled: bool,
+    #[serde(default)]
+    hover_open_delay_ms: u32,
+    #[serde(default)]
+    auto_reveal: bool,
+    #[serde(default)]
+    clipboard_capture: bool,
+    #[serde(default)]
+    link_preview_opt_in: bool,
+    #[serde(default)]
+    retention: RetentionPayload,
+}
+
+#[derive(Deserialize, Default)]
+struct RetentionPayload {
+    #[serde(default)]
+    clipboard_max_items: usize,
+    #[serde(default)]
+    clipboard_max_age_secs: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct StatusPayload {
+    #[serde(default)]
+    syncing: bool,
+    #[serde(default)]
+    cert_fingerprint: String,
+    #[serde(default)]
+    worker_url: Option<String>,
+    #[serde(default)]
+    health: Option<HealthPayload>,
+    #[serde(default)]
+    pipeline: Option<PipelinePayload>,
+    #[serde(default)]
+    throughput: Option<ThroughputPayload>,
+}
+
+#[derive(Deserialize, Default)]
+struct HealthPayload {
+    #[serde(default)]
+    phone_stalled: bool,
+    #[serde(default)]
+    phone_description: String,
+}
+
+#[derive(Deserialize, Default)]
+struct PipelinePayload {
+    #[serde(default)]
+    phone_direct: u64,
+    #[serde(default)]
+    phone_cloud: u64,
+    #[serde(default)]
+    cloud_inbox_bytes: Option<u64>,
+    #[serde(default)]
+    cloud_cap_bytes: Option<u64>,
+    #[serde(default)]
+    pc_stored: usize,
+    #[serde(default)]
+    retrying: usize,
+    #[serde(default)]
+    left_to_sync: u64,
+    #[serde(default)]
+    left_to_sync_bytes: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct ThroughputPayload {
+    #[serde(default)]
+    window_secs: u64,
+    #[serde(default)]
+    total_transfers: u32,
+    #[serde(default)]
+    peak_bucket: u32,
+    #[serde(default)]
+    buckets: Vec<ThroughputBucketPayload>,
+}
+
+#[derive(Deserialize, Default)]
+struct ThroughputBucketPayload {
+    #[serde(default)]
+    total: u32,
+}
+
+pub fn attach(window: &MainWindow, api: Api) {
+    let weak = window.as_weak();
+    let s = window.global::<SettingsState>();
+
+    // Refresh
+    {
+        let weak = weak.clone();
+        let api = api.clone();
+        s.on_refresh(move || fetch_all(weak.clone(), api.clone()));
+    }
+
+    // Shelf switches & inputs
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_shelf_enabled(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "enabled": v } }), "Shelf setting saved");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_save_hotkey(move |hotkey| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "hotkey": hotkey.to_string() } }), "Global hotkey updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_hot_zone_enabled(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "hot_zone_enabled": v } }), "Drag hot zone updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_hot_zone_edge(move |edge| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "hot_zone_edge": edge.to_string() } }), "Hot zone edge updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_hover_open_enabled(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "hover_open_enabled": v } }), "Hover-open setting saved");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_save_hover_delay(move |raw| {
+            match raw.trim().parse::<u32>() {
+                Ok(ms) => patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "hover_open_delay_ms": ms } }), "Hover delay updated"),
+                Err(_) => set_feedback(&weak, "Enter a whole number in milliseconds (80–1000)", true),
+            }
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_auto_reveal(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "auto_reveal": v } }), "Auto-reveal updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_link_previews(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "link_preview_opt_in": v } }), "Link previews updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_clipboard_capture(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "clipboard_capture": v } }), "Clipboard capture updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_save_clipboard_retention(move |items_raw, days_raw| {
+            let Ok(items) = items_raw.trim().parse::<usize>() else {
+                set_feedback(&weak, "Enter a valid number of items", true);
+                return;
+            };
+            let Ok(days) = days_raw.trim().parse::<f64>() else {
+                set_feedback(&weak, "Enter a valid number of days", true);
+                return;
+            };
+            if !days.is_finite() || days < 0.0 {
+                set_feedback(&weak, "Days must be zero or greater", true);
+                return;
+            }
+            let secs = (days * 86_400.0).round() as u64;
+            patch(
+                weak.clone(),
+                api.clone(),
+                serde_json::json!({
+                    "shelf": {
+                        "retention": {
+                            "clipboard_max_items": items,
+                            "clipboard_max_age_secs": secs,
+                        }
+                    }
+                }),
+                "Clipboard retention saved",
+            );
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_theme(move |theme| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "theme": theme.to_string() }), "Theme updated");
+        });
+    }
+
+    // Folders & Quick Send
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_save_receive_dir(move |dir| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "receive_dir": dir.to_string() }), "Received folder updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_open_receive_dir(move || {
+            post_open(weak.clone(), api.clone(), "/api/open-received", Some(serde_json::json!({ "temp": false })));
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_quick_send_ttl(move |secs| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "quick_send_ttl_secs": secs as u64 }), "Quick Send expiry updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_save_files_dir(move |dir| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "files_dir": dir.to_string() }), "Files folder updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_open_files_dir(move || {
+            post_open(weak.clone(), api.clone(), "/api/open-files", None);
+        });
+    }
+
+    // Startup & system
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_start_on_login(move |v| {
+            patch(
+                weak.clone(),
+                api.clone(),
+                serde_json::json!({ "start_on_login": v }),
+                if v { "Starts automatically with Windows" } else { "Startup with Windows off" },
+            );
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_install_app(move || {
+            let api2 = api.clone();
+            let weak2 = weak.clone();
+            thread::spawn(move || {
+                let res: anyhow::Result<SettingsPayload> =
+                    api2.post("/api/install", &serde_json::json!({}));
+                let _ = slint::invoke_from_event_loop(move || match res {
+                    Ok(snap) => {
+                        if let Some(w) = weak2.upgrade() {
+                            apply_settings(&w, snap);
+                        }
+                        set_feedback(&weak2, "Installed Cloudwind to Windows Apps", false);
+                    }
+                    Err(err) => set_feedback(&weak2, &format!("Install failed: {err}"), true),
+                });
+            });
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_save_ui_port(move |raw| match raw.trim().parse::<u16>() {
+            Ok(port) => patch(
+                weak.clone(),
+                api.clone(),
+                serde_json::json!({ "ui_port": port }),
+                "Local API port saved (applies next restart)",
+            ),
+            Err(_) => set_feedback(&weak, "Enter a port between 1024 and 65535", true),
+        });
+    }
+
+    // Phone backup (optional add-on)
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_trigger_sync(move || {
+            let api2 = api.clone();
+            let weak2 = weak.clone();
+            thread::spawn(move || {
+                let res = api2.post_empty("/api/sync");
+                let _ = slint::invoke_from_event_loop(move || match res {
+                    Ok(()) => {
+                        set_feedback(&weak2, "Checking cloud inbox…", false);
+                        fetch_all(weak2.clone(), api2.clone());
+                    }
+                    Err(err) => set_feedback(&weak2, &format!("Sync failed: {err}"), true),
+                });
+            });
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_save_library_dir(move |dir| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "library": dir.to_string() }), "Photo library updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_open_library_dir(move || {
+            post_open(weak.clone(), api.clone(), "/api/open-library", None);
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_organize_by_folder(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "organize_by_folder": v }), "Folder organization updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_sync_interval(move |secs| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "sync_interval_secs": secs as u64 }), "Cloud check interval updated");
+        });
+    }
+
+    fetch_all(weak, api);
+}
+
+pub fn refresh(window: &MainWindow) {
+    window.global::<SettingsState>().invoke_refresh();
+}
+
+fn fetch_all(weak: Weak<MainWindow>, api: Api) {
+    thread::spawn(move || {
+        let settings: anyhow::Result<SettingsPayload> = api.get("/api/settings");
+        let status: anyhow::Result<StatusPayload> = api.get("/api/status");
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else { return };
+            match settings {
+                Ok(snap) => apply_settings(&w, snap),
+                Err(err) => set_feedback(&weak, &format!("Could not load settings: {err}"), true),
+            }
+            if let Ok(st) = status {
+                apply_status(&w, st);
+            }
+        });
+    });
+}
+
+fn patch(weak: Weak<MainWindow>, api: Api, body: serde_json::Value, ok_msg: &'static str) {
+    thread::spawn(move || {
+        let res: anyhow::Result<SettingsPayload> = api.post("/api/settings", &body);
+        let _ = slint::invoke_from_event_loop(move || match res {
+            Ok(snap) => {
+                if let Some(w) = weak.upgrade() {
+                    apply_settings(&w, snap);
+                }
+                set_feedback(&weak, ok_msg, false);
+            }
+            Err(err) => {
+                set_feedback(&weak, &format!("{err}"), true);
+                fetch_all(weak.clone(), api.clone());
+            }
+        });
+    });
+}
+
+fn post_open(weak: Weak<MainWindow>, api: Api, endpoint: &'static str, body: Option<serde_json::Value>) {
+    thread::spawn(move || {
+        let res = match body {
+            Some(b) => api.post::<_, serde_json::Value>(endpoint, &b).map(|_| ()),
+            None => api.post_empty(endpoint),
+        };
+        if let Err(err) = res {
+            let _ = slint::invoke_from_event_loop(move || {
+                set_feedback(&weak, &format!("Could not open folder: {err}"), true);
+            });
+        }
+    });
+}
+
+fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
+    let s = w.global::<SettingsState>();
+    s.set_start_on_login(snap.start_on_login);
+    s.set_sync_interval_secs(snap.sync_interval_secs as i32);
+    s.set_organize_by_folder(snap.organize_by_folder);
+    s.set_library_dir(snap.library.into());
+    s.set_files_dir(snap.files_dir.into());
+    s.set_receive_dir(snap.receive_dir.into());
+    s.set_quick_send_ttl_secs(snap.quick_send_ttl_secs as i32);
+    s.set_lan_port(snap.lan_port.to_string().into());
+    s.set_ui_port(snap.ui_port.to_string().into());
+    s.set_config_path(snap.config_path.into());
+    s.set_exe_path(snap.exe_path.into());
+    s.set_version(snap.version.into());
+    s.set_installed(snap.installed);
+    let install_note = if snap.installed {
+        format!(
+            "Installed in {} and available in Start Menu.",
+            snap.install_dir.as_deref().unwrap_or("Windows Apps")
+        )
+    } else {
+        "Install Cloudwind into Windows Start Menu and Installed Apps (no admin required).".into()
+    };
+    s.set_install_note(install_note.into());
+    s.set_theme(if snap.theme.is_empty() { "black".into() } else { snap.theme.into() });
+
+    match snap.shelf {
+        Some(shelf) => {
+            s.set_shelf_available(true);
+            s.set_shelf_enabled(shelf.enabled);
+            s.set_hotkey(shelf.hotkey.into());
+            s.set_hot_zone_enabled(shelf.hot_zone_enabled);
+            s.set_hot_zone_edge(shelf.hot_zone_edge.into());
+            s.set_hover_open_enabled(shelf.hover_open_enabled);
+            s.set_hover_open_delay_ms(shelf.hover_open_delay_ms.to_string().into());
+            s.set_auto_reveal(shelf.auto_reveal);
+            s.set_link_previews(shelf.link_preview_opt_in);
+            s.set_clipboard_capture(shelf.clipboard_capture);
+            s.set_clipboard_max_items(shelf.retention.clipboard_max_items.to_string().into());
+            let days = shelf.retention.clipboard_max_age_secs as f64 / 86_400.0;
+            let days_str = if (days - days.round()).abs() < 1e-6 {
+                format!("{}", days.round() as u64)
+            } else {
+                format!("{days:.1}")
+            };
+            s.set_clipboard_max_days(days_str.into());
+        }
+        None => {
+            s.set_shelf_available(false);
+        }
+    }
+}
+
+fn apply_status(w: &MainWindow, st: StatusPayload) {
+    let s = w.global::<SettingsState>();
+    s.set_backup_syncing(st.syncing);
+    s.set_cert_fingerprint(st.cert_fingerprint.into());
+
+    if let Some(p) = st.pipeline {
+        s.set_backup_pc_stored(p.pc_stored.to_string().into());
+        s.set_backup_left_to_sync(p.left_to_sync.to_string().into());
+        s.set_backup_left_bytes(fmt_bytes(p.left_to_sync_bytes).into());
+        s.set_backup_session_direct(p.phone_direct.to_string().into());
+        s.set_backup_session_cloud(p.phone_cloud.to_string().into());
+        s.set_backup_retrying(p.retrying.to_string().into());
+        match (p.cloud_inbox_bytes, p.cloud_cap_bytes) {
+            (Some(used), Some(cap)) if cap > 0 => {
+                s.set_backup_inbox_usage(format!("{} / {}", fmt_bytes(used), fmt_bytes(cap)).into());
+                s.set_backup_inbox_ratio((used as f32 / cap as f32).clamp(0.0, 1.0));
+            }
+            _ => {
+                let label = if st.worker_url.is_some() {
+                    "Checking cloud inbox…".into()
+                } else {
+                    "Local inbox (no cloud worker)".into()
+                };
+                s.set_backup_inbox_usage(label);
+                s.set_backup_inbox_ratio(0.0);
+            }
+        }
+    }
+
+    if let Some(h) = st.health {
+        s.set_backup_phone_note(h.phone_description.into());
+        s.set_backup_phone_stalled(h.phone_stalled);
+    } else {
+        s.set_backup_phone_note("Connect your cloud worker to monitor background phone backup.".into());
+        s.set_backup_phone_stalled(false);
+    }
+
+    if let Some(tp) = st.throughput {
+        let win = if tp.window_secs <= 3600 {
+            "Last 1h".to_string()
+        } else {
+            format!("Last {}h", tp.window_secs / 3600)
+        };
+        let summary = format!(
+            "{win} · {} transfer{}",
+            tp.total_transfers,
+            if tp.total_transfers == 1 { "" } else { "s" }
+        );
+        s.set_backup_throughput_summary(summary.into());
+        let peak = tp.peak_bucket.max(1) as f32;
+        let bars: Vec<ThroughputBarView> = tp
+            .buckets
+            .into_iter()
+            .map(|b| ThroughputBarView {
+                fraction: if b.total == 0 { 0.0 } else { (b.total as f32 / peak).clamp(0.15, 1.0) },
+                total: b.total as i32,
+            })
+            .collect();
+        s.set_backup_throughput_bars(ModelRc::new(VecModel::from(bars)));
+    }
+}
+
+fn set_feedback(weak: &Weak<MainWindow>, msg: &str, is_error: bool) {
+    if let Some(w) = weak.upgrade() {
+        let s = w.global::<SettingsState>();
+        s.set_feedback(msg.into());
+        s.set_feedback_error(is_error);
+    }
+}

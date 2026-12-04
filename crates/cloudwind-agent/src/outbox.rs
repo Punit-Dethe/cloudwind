@@ -119,6 +119,7 @@ pub(crate) struct Summary {
     name: Option<String>,
     size: u64,
     bytes_served: Option<u64>,
+    created: u64,
 }
 
 struct Batch {
@@ -284,6 +285,15 @@ impl Outbox {
                 .last_seen
                 .is_some_and(|seen| now.saturating_sub(seen) < ONLINE_SECS),
         )
+    }
+
+    pub(crate) fn last_seen(&self) -> Option<u64> {
+        self.lock().last_seen
+    }
+
+    /// Paired phone display name when reported by the phone (hook for WP-S2 `X-Cloudwind-Device-Name`).
+    pub(crate) fn phone_name(&self) -> Option<String> {
+        None
     }
 
     fn data_path(&self, id: &str) -> PathBuf {
@@ -535,6 +545,7 @@ impl Outbox {
                     name: entry.item.name.clone(),
                     size: entry.item.size,
                     bytes_served: (delivery == Delivery::Sending).then_some(bytes),
+                    created: entry.item.created,
                 }
             })
             .collect())

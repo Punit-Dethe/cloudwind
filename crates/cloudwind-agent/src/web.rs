@@ -23,6 +23,8 @@ const INDEX_HTML: &str = include_str!("ui.html");
 const MAX_HEADER_LINES: usize = 64;
 const MAX_POST_BODY: usize = 16 * 1024;
 #[cfg(feature = "shelf")]
+const MAX_SEND_BODY: usize = 2 * 1024 * 1024;
+#[cfg(feature = "shelf")]
 const LOCALSEND_PROMPTS: &str = "/api/localsend/prompts";
 #[cfg(feature = "shelf")]
 const PHONE_OUTBOX: &str = "/api/outbox";
@@ -153,6 +155,209 @@ struct DropIdReq {
 struct OpenReceivedReq {
     #[serde(default)]
     temp: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ThisPcInfo {
+    name: String,
+    default_name: String,
+    lan_ips: Vec<String>,
+    lan_port: u16,
+    cert_fingerprint: String,
+}
+
+#[derive(serde::Serialize)]
+struct PairedPhoneInfo {
+    id: String,
+    name: String,
+    paired: bool,
+    known: bool,
+    online: bool,
+    queues_offline: bool,
+    last_seen: Option<u64>,
+    can_send: bool,
+    unpair_supported: bool,
+}
+
+#[derive(serde::Serialize)]
+struct LocalSendPeerView {
+    id: String,
+    alias: String,
+    device_type: String,
+    model: Option<String>,
+    online: bool,
+    trusted: bool,
+}
+
+#[derive(serde::Serialize)]
+struct TrustedDeviceView {
+    id: String,
+    alias: String,
+}
+
+#[derive(serde::Serialize)]
+struct DevicesResponse {
+    this_pc: ThisPcInfo,
+    phone: PairedPhoneInfo,
+    shelf_available: bool,
+    localsend_enabled: bool,
+    localsend_pin_set: bool,
+    localsend_devices: Vec<LocalSendPeerView>,
+    trusted_devices: Vec<TrustedDeviceView>,
+}
+
+#[cfg(feature = "shelf")]
+#[derive(serde::Deserialize)]
+struct SendReq {
+    device_id: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[cfg(feature = "shelf")]
+#[derive(serde::Deserialize)]
+struct HandleReq {
+    handle: String,
+}
+
+#[cfg(feature = "shelf")]
+#[derive(serde::Deserialize)]
+struct PinReq {
+    handle: String,
+    pin: String,
+}
+
+#[cfg(feature = "shelf")]
+fn guess_mime_for_path(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("heic") => "image/heic",
+        Some("svg") => "image/svg+xml",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "rs" | "json" | "toml" | "yaml" | "yml" | "csv") => "text/plain",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn build_devices_response(runtime: &Runtime) -> DevicesResponse {
+    let this_pc = ThisPcInfo {
+        name: runtime.device_name(),
+        default_name: crate::runtime::default_device_name(),
+        lan_ips: crate::local_addrs(),
+        lan_port: runtime.lan_port,
+        cert_fingerprint: runtime.cert_fingerprint.clone(),
+    };
+
+    #[cfg(feature = "shelf")]
+    let (phone, shelf_available, localsend_enabled, localsend_pin_set, localsend_devices, trusted_devices) = {
+        use cloudwind_shelf_core::{DeviceType, ShelfApi};
+        let outbox = runtime.outbox.get();
+        let phone_online_opt = outbox.and_then(|o| o.phone_at(crate::outbox::now_secs()));
+        let last_seen = outbox
+            .and_then(|o| o.last_seen())
+            .or_else(|| runtime.health_phone_last_seen());
+        let phone_name = outbox
+            .and_then(|o| o.phone_name())
+            .unwrap_or_else(|| "Your phone".to_string());
+        let phone = PairedPhoneInfo {
+            id: crate::outbox::PHONE_ID.to_string(),
+            name: phone_name,
+            paired: runtime.pairing_code.is_some(),
+            known: phone_online_opt.is_some() || last_seen.is_some(),
+            online: phone_online_opt == Some(true),
+            queues_offline: true,
+            last_seen,
+            can_send: phone_online_opt.is_some(),
+            unpair_supported: false,
+        };
+        let snap = runtime.settings_snapshot();
+        let localsend_enabled = snap.shelf.localsend_enabled;
+        let localsend_pin_set = snap.localsend_pin_set;
+        let trusted_devices = snap
+            .shelf
+            .trusted_devices
+            .into_iter()
+            .map(|d| TrustedDeviceView {
+                id: d.id.0,
+                alias: d.alias,
+            })
+            .collect();
+        let localsend_devices = runtime
+            .shelf_api
+            .get()
+            .map(|api| {
+                api.devices()
+                    .into_iter()
+                    .filter(|d| d.id.0 != crate::outbox::PHONE_ID)
+                    .map(|d| LocalSendPeerView {
+                        id: d.id.0,
+                        alias: d.alias,
+                        device_type: match d.device_type {
+                            DeviceType::Mobile => "mobile",
+                            DeviceType::Desktop => "desktop",
+                            DeviceType::Web => "web",
+                            DeviceType::Headless => "headless",
+                            DeviceType::Server => "server",
+                        }
+                        .to_string(),
+                        model: d.model,
+                        online: d.online,
+                        trusted: d.trusted,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (
+            phone,
+            true,
+            localsend_enabled,
+            localsend_pin_set,
+            localsend_devices,
+            trusted_devices,
+        )
+    };
+
+    #[cfg(not(feature = "shelf"))]
+    let (phone, shelf_available, localsend_enabled, localsend_pin_set, localsend_devices, trusted_devices) = {
+        let last_seen = runtime.health_phone_last_seen();
+        let phone = PairedPhoneInfo {
+            id: "cloudwind-phone".to_string(),
+            name: "Your phone".to_string(),
+            paired: runtime.pairing_code.is_some(),
+            known: last_seen.is_some(),
+            online: false,
+            queues_offline: true,
+            last_seen,
+            can_send: false,
+            unpair_supported: false,
+        };
+        (phone, false, false, false, Vec::new(), Vec::new())
+    };
+
+    DevicesResponse {
+        this_pc,
+        phone,
+        shelf_available,
+        localsend_enabled,
+        localsend_pin_set,
+        localsend_devices,
+        trusted_devices,
+    }
 }
 
 const THROUGHPUT_BUCKETS: usize = 12;
@@ -403,7 +608,17 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         }
     }
 
-    let body = if method == "POST" && content_len > 0 && content_len <= MAX_POST_BODY {
+    let max_body = {
+        #[cfg(feature = "shelf")]
+        {
+            if path == "/api/send" { MAX_SEND_BODY } else { MAX_POST_BODY }
+        }
+        #[cfg(not(feature = "shelf"))]
+        {
+            MAX_POST_BODY
+        }
+    };
+    let body = if method == "POST" && content_len > 0 && content_len <= max_body {
         let mut buf = vec![0u8; content_len];
         if reader.read_exact(&mut buf).is_ok() {
             buf
@@ -422,8 +637,13 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         })
     };
     #[cfg(feature = "shelf")]
-    if (path == LOCALSEND_PROMPTS || path.starts_with("/api/localsend/prompts/")
-        || path == PHONE_OUTBOX || path.starts_with("/api/outbox/")
+    if (path == LOCALSEND_PROMPTS
+        || path.starts_with("/api/localsend/prompts/")
+        || path == PHONE_OUTBOX
+        || path.starts_with("/api/outbox/")
+        || path == "/api/send"
+        || path.starts_with("/api/send/")
+        || path == "/api/devices/scan"
         || path.starts_with(SHELF_CATEGORIES))
         && !shelf_dashboard_allowed()
     {
@@ -628,6 +848,150 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             handle_prompt_decision(
                 &mut stream, runtime, &path[LOCALSEND_PROMPTS.len()..], &body, content_len,
             );
+        }
+        ("GET", "/api/devices") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let resp = build_devices_response(runtime);
+            let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", "/api/devices/scan") => {
+            if let Some(api) = runtime.shelf_api.get() {
+                api.scan_now();
+            }
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", "/api/send") => {
+            use crate::outbox::{Outgoing, PHONE_ID};
+            use cloudwind_shelf_core::{detect_kind, DeviceId, Kind};
+
+            if content_len > MAX_SEND_BODY {
+                write_response(&mut stream, "413 Payload Too Large", "application/json; charset=utf-8", br#"{"error":"payload_too_large"}"#);
+                return;
+            }
+            let Ok(req) = serde_json::from_slice::<SendReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            let mut outgoing = Vec::new();
+            for raw_path in &req.files {
+                let path = std::path::PathBuf::from(raw_path.trim());
+                if !path.is_file() {
+                    let err = serde_json::json!({ "error": "Selected file is not accessible" }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                    return;
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                let mime = guess_mime_for_path(&path).to_string();
+                outgoing.push(Outgoing::File { path, name, mime });
+            }
+            if let Some(text) = req.text {
+                if !text.is_empty() {
+                    if detect_kind(&text) == Kind::Link {
+                        outgoing.push(Outgoing::Link(text.trim().to_string()));
+                    } else {
+                        outgoing.push(Outgoing::Text(text));
+                    }
+                }
+            }
+            if outgoing.is_empty() {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"Nothing to send"}"#);
+                return;
+            }
+            let send_result = if let Some(api) = runtime.shelf_api.get() {
+                api.send_items(&DeviceId(req.device_id.clone()), outgoing)
+                    .map(|h| h.0)
+                    .map_err(|e| e.to_string())
+            } else if req.device_id == PHONE_ID {
+                match runtime.outbox.get().filter(|o| o.phone_at(crate::outbox::now_secs()).is_some()) {
+                    Some(outbox) => outbox
+                        .enqueue(outgoing)
+                        .map(|id| format!("outbox:{id}"))
+                        .map_err(|e| format!("{e:#}")),
+                    None => Err("Phone has not checked in yet".into()),
+                }
+            } else {
+                Err("Sending is unavailable".into())
+            };
+            match send_result {
+                Ok(handle) => {
+                    let out = serde_json::json!({ "ok": true, "handle": handle }).to_string();
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", out.as_bytes());
+                }
+                Err(msg) => {
+                    let out = serde_json::json!({ "error": msg }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", out.as_bytes());
+                }
+            }
+        }
+        #[cfg(feature = "shelf")]
+        ("GET", "/api/send/transfers") => {
+            let list = runtime
+                .shelf_api
+                .get()
+                .map(|api| api.send_transfers())
+                .unwrap_or_default();
+            let out = serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", "/api/send/cancel") => {
+            use cloudwind_shelf_core::{SendHandle, ShelfApi};
+            let Ok(req) = serde_json::from_slice::<HandleReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            let res = if let Some(api) = runtime.shelf_api.get() {
+                api.cancel_send(&SendHandle(req.handle)).map_err(|e| e.to_string())
+            } else {
+                Err("Sending is unavailable".into())
+            };
+            match res {
+                Ok(()) => write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#),
+                Err(msg) => {
+                    let out = serde_json::json!({ "error": msg }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", out.as_bytes());
+                }
+            }
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", "/api/send/pin") => {
+            use cloudwind_shelf_core::{SendHandle, ShelfApi};
+            let Ok(req) = serde_json::from_slice::<PinReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            let res = if let Some(api) = runtime.shelf_api.get() {
+                api.provide_pin(&SendHandle(req.handle), req.pin).map_err(|e| e.to_string())
+            } else {
+                Err("Sending is unavailable".into())
+            };
+            match res {
+                Ok(()) => write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#),
+                Err(msg) => {
+                    let out = serde_json::json!({ "error": msg }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", out.as_bytes());
+                }
+            }
+        }
+        #[cfg(feature = "shelf")]
+        ("POST", "/api/send/dismiss") => {
+            let Ok(req) = serde_json::from_slice::<HandleReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            if let Some(api) = runtime.shelf_api.get() {
+                api.dismiss_transfer(&req.handle);
+            }
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("GET", "/api/pair") => {
             let Some(code) = &runtime.pairing_code else {
@@ -1045,5 +1409,179 @@ mod tests {
         assert_eq!(series.peak_bucket, 2);
         assert_eq!(series.buckets.last().unwrap().direct, 2);
         assert_eq!(series.buckets.iter().map(|b| b.total).sum::<u32>(), 4);
+    }
+
+    #[test]
+    fn devices_endpoint_and_identity_settings_persist() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "key": cloudwind_core::LibraryKey::generate().to_base64(),
+                "library": d.path().join("photos"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = Arc::new(State::load(d.path()).unwrap());
+        let drops = Arc::new(DropStore::load(d.path()).unwrap());
+        let rt = Arc::new(Runtime::new(
+            Some(config.clone()),
+            d.path().join("photos"),
+            d.path().join("files"),
+            d.path().join("received"),
+            86_400,
+            47615,
+            47616,
+            60,
+            true,
+            "abcd".repeat(16),
+            Some("https://cloudwind.example.workers.dev".into()),
+            Some("cloudwind://pair/test".into()),
+            "http://127.0.0.1:0".into(),
+        ));
+        let server = start(0).unwrap();
+        let base = format!("http://{}", server.addr());
+        let (rt2, st2, dr2, srv2) = (rt.clone(), state.clone(), drops.clone(), server.clone());
+        let worker = std::thread::spawn(move || serve(rt2, st2, dr2, srv2));
+
+        // Update device_name and theme via /api/settings
+        let updated: serde_json::Value = ureq::post(&format!("{base}/api/settings"))
+            .send_json(serde_json::json!({ "device_name": "Studio Workstation", "theme": "dark" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(updated["device_name"], "Studio Workstation");
+        assert_eq!(updated["theme"], "dark");
+        assert_eq!(rt.theme(), "dark");
+
+        // Reject invalid theme and remote origin
+        let bad_theme = ureq::post(&format!("{base}/api/settings"))
+            .send_json(serde_json::json!({ "theme": "neon" }));
+        assert!(matches!(bad_theme, Err(ureq::Error::Status(400, _))));
+
+        let bad_origin = ureq::get(&format!("{base}/api/devices"))
+            .set("Origin", "https://evil.example")
+            .call();
+        assert!(matches!(bad_origin, Err(ureq::Error::Status(403, _))));
+
+        // GET /api/devices reflects custom PC name and paired phone metadata
+        let devices: serde_json::Value = ureq::get(&format!("{base}/api/devices"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(devices["this_pc"]["name"], "Studio Workstation");
+        assert_eq!(devices["phone"]["id"], "cloudwind-phone");
+        assert_eq!(devices["phone"]["name"], "Your phone");
+        assert_eq!(devices["phone"]["paired"], true);
+
+        // Reloading config from disk preserves device_name and theme
+        let (reloaded, _) = crate::load(&config).unwrap();
+        assert_eq!(reloaded.device_name.as_deref(), Some("Studio Workstation"));
+        assert_eq!(reloaded.theme.as_deref(), Some("dark"));
+
+        rt.request_shutdown();
+        server.unblock();
+        worker.join().unwrap();
+    }
+
+    #[cfg(feature = "shelf")]
+    #[test]
+    fn send_endpoint_enqueues_to_phone_outbox_and_enforces_local_origin() {
+        let d = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::load(d.path()).unwrap());
+        let drops = Arc::new(DropStore::load(d.path()).unwrap());
+        let rt = Arc::new(Runtime::new(
+            None,
+            d.path().join("photos"),
+            d.path().join("files"),
+            d.path().join("received"),
+            86_400,
+            47615,
+            47616,
+            60,
+            true,
+            "abcd".repeat(16),
+            None,
+            Some("cloudwind://pair/test".into()),
+            "http://127.0.0.1:0".into(),
+        ));
+        let outbox = Arc::new(crate::outbox::Outbox::open(d.path()).unwrap());
+        outbox.record_seen(crate::outbox::now_secs());
+        let _ = rt.outbox.set(outbox);
+
+        let server = start(0).unwrap();
+        let base = format!("http://{}", server.addr());
+        let (rt2, st2, dr2, srv2) = (rt.clone(), state.clone(), drops.clone(), server.clone());
+        let worker = std::thread::spawn(move || serve(rt2, st2, dr2, srv2));
+
+        // Remote origin rejected
+        let blocked = ureq::post(&format!("{base}/api/send"))
+            .set("Origin", "https://remote.example")
+            .send_json(serde_json::json!({ "device_id": "cloudwind-phone", "text": "hello" }));
+        assert!(matches!(blocked, Err(ureq::Error::Status(403, _))));
+
+        // Empty payload rejected
+        let empty = ureq::post(&format!("{base}/api/send"))
+            .send_json(serde_json::json!({ "device_id": "cloudwind-phone" }));
+        assert!(matches!(empty, Err(ureq::Error::Status(400, _))));
+
+        // Send a file and a URL to paired phone
+        let sample = d.path().join("report.pdf");
+        std::fs::write(&sample, b"%PDF-1.7 sample").unwrap();
+        let sent: serde_json::Value = ureq::post(&format!("{base}/api/send"))
+            .send_json(serde_json::json!({
+                "device_id": "cloudwind-phone",
+                "files": [sample.display().to_string()],
+                "text": "https://example.com/docs"
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(sent["ok"], true);
+        assert!(sent["handle"].as_str().unwrap().starts_with("outbox:"));
+
+        // /api/outbox lists both items, and /api/devices marks phone online & sendable
+        let devices: serde_json::Value = ureq::get(&format!("{base}/api/devices"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(devices["phone"]["online"], true);
+        assert_eq!(devices["phone"]["can_send"], true);
+
+        let queued: serde_json::Value = ureq::get(&format!("{base}/api/outbox"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(queued.as_array().unwrap().len(), 2);
+
+        // Cancel both items via /api/outbox/<id>/cancel
+        for entry in queued.as_array().unwrap() {
+            let id = entry["id"].as_str().unwrap();
+            let resp = ureq::post(&format!("{base}/api/outbox/{id}/cancel")).call().unwrap();
+            assert_eq!(resp.status(), 204);
+        }
+        let after: serde_json::Value = ureq::get(&format!("{base}/api/outbox"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(after.as_array().unwrap().is_empty());
+
+        // /api/send/transfers returns an empty array cleanly
+        let transfers: serde_json::Value = ureq::get(&format!("{base}/api/send/transfers"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(transfers, serde_json::json!([]));
+
+        rt.request_shutdown();
+        server.unblock();
+        worker.join().unwrap();
     }
 }

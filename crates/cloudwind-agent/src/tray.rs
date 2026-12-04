@@ -9,7 +9,7 @@ use crate::runtime::Runtime;
 #[cfg(windows)]
 pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     use tray_icon::{
-        menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
         Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
     };
     use windows_sys::Win32::{
@@ -19,47 +19,26 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
         },
     };
 
-    use crate::runtime::open_target;
+    use crate::desktop_launch::open_desktop_or_browser;
 
     let menu = Menu::new();
-    let item_header = MenuItem::new("Cloudwind — Running", false, None);
-    let item_open = MenuItem::new("Open Dashboard", has_ui, None);
+    let item_open = MenuItem::new("Open Cloudwind", has_ui, None);
     #[cfg(feature = "shelf")]
     let item_shelf = MenuItem::new("Open shelf", runtime.shelf_ui.get().is_some(), None);
-    let item_sync = MenuItem::new("Sync Now", true, None);
-    let item_folder = MenuItem::new("Open Photo Folder", true, None);
-    let item_files = MenuItem::new("Open Files Folder", true, None);
-    let item_received = MenuItem::new("Open Received Folder", true, None);
-    let item_autostart = CheckMenuItem::new(
-        "Start with Windows",
-        true,
-        crate::autostart::is_enabled(),
-        None,
-    );
-    let item_quit = MenuItem::new("Quit Cloudwind", true, None);
+    let item_send = MenuItem::new("Send…", has_ui, None);
+    let item_quit = MenuItem::new("Quit", true, None);
 
-    menu.append(&item_header)?;
-    menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_open)?;
     #[cfg(feature = "shelf")]
     menu.append(&item_shelf)?;
-    menu.append(&item_sync)?;
-    menu.append(&item_folder)?;
-    menu.append(&item_files)?;
-    menu.append(&item_received)?;
-    menu.append(&PredefinedMenuItem::separator())?;
-    menu.append(&item_autostart)?;
+    menu.append(&item_send)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_quit)?;
 
     let id_open = item_open.id().clone();
     #[cfg(feature = "shelf")]
     let id_shelf = item_shelf.id().clone();
-    let id_sync = item_sync.id().clone();
-    let id_folder = item_folder.id().clone();
-    let id_files = item_files.id().clone();
-    let id_received = item_received.id().clone();
-    let id_autostart = item_autostart.id().clone();
+    let id_send = item_send.id().clone();
     let id_quit = item_quit.id().clone();
 
     runtime.register_tray_thread(unsafe { GetCurrentThreadId() });
@@ -69,7 +48,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
 
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Cloudwind — Photo Backup")
+        .with_tooltip("Cloudwind")
         .with_icon(icon)
         .build()?;
     crate::runtime::trim_memory();
@@ -89,24 +68,12 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
         }
         if ev.id == id_open {
             if has_ui {
-                open_target(&rt_menu.ui_url);
+                open_desktop_or_browser(&rt_menu.ui_url, Some("library"));
             }
-        } else if ev.id == id_sync {
-            rt_menu.trigger_sync();
-        } else if ev.id == id_folder {
-            open_target(&rt_menu.library_path().display().to_string());
-        } else if ev.id == id_files {
-            let dir = rt_menu.files_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            open_target(&dir.display().to_string());
-        } else if ev.id == id_received {
-            let dir = rt_menu.receive_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            open_target(&dir.display().to_string());
-        } else if ev.id == id_autostart {
-            let want = !crate::autostart::is_enabled();
-            let _ = crate::autostart::set_enabled(want);
-            rt_menu.notify_tray_autostart_changed();
+        } else if ev.id == id_send {
+            if has_ui {
+                open_desktop_or_browser(&rt_menu.ui_url, Some("send"));
+            }
         } else if ev.id == id_quit {
             rt_menu.request_shutdown();
             #[cfg(feature = "shelf")]
@@ -127,7 +94,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
         } = ev
         {
             if has_ui {
-                open_target(&rt_click.ui_url);
+                open_desktop_or_browser(&rt_click.ui_url, Some("library"));
             }
         }
     }));
@@ -142,9 +109,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
             TimerMode::Repeated,
             std::time::Duration::from_millis(250),
             move || {
-                if runtime.take_tray_autostart_dirty() {
-                    item_autostart.set_checked(crate::autostart::is_enabled());
-                }
+                let _ = runtime.take_tray_autostart_dirty();
                 if runtime.is_shutdown() {
                     let _ = slint::quit_event_loop();
                 }
@@ -158,9 +123,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if runtime.take_tray_autostart_dirty() {
-                item_autostart.set_checked(crate::autostart::is_enabled());
-            }
+            let _ = runtime.take_tray_autostart_dirty();
             if runtime.is_shutdown() {
                 break;
             }

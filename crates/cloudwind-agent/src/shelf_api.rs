@@ -20,6 +20,18 @@ use crate::{
 
 const OUTBOX_HANDLE: &str = "outbox:";
 
+fn summarize_outgoing(items: &[Outgoing]) -> String {
+    match items {
+        [] => "Transfer".into(),
+        [Outgoing::File { name, .. }] => name.clone(),
+        #[cfg(windows)]
+        [Outgoing::Png(_)] => "Image".into(),
+        [Outgoing::Link(_)] => "Link".into(),
+        [Outgoing::Text(_)] => "Text message".into(),
+        many => format!("{} items", many.len()),
+    }
+}
+
 pub(crate) struct AgentShelfApi {
     runtime: Arc<Runtime>,
     drops: Arc<DropStore>,
@@ -32,7 +44,26 @@ struct Sending {
     sender: Option<Sender>,
     generation: u64,
     active: Vec<SendId>,
+    tracked: Vec<TrackedSend>,
     subscribers: Vec<mpsc::SyncSender<()>>,
+}
+
+struct TrackedSend {
+    handle: String,
+    device_id: String,
+    device_alias: String,
+    label: String,
+    started_at: u64,
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub(crate) struct TransferSnapshot {
+    pub handle: String,
+    pub device_id: String,
+    pub device_alias: String,
+    pub label: String,
+    pub started_at: u64,
+    pub progress: SendProgress,
 }
 
 impl AgentShelfApi {
@@ -72,13 +103,52 @@ impl AgentShelfApi {
             .retain(|tx| !matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_))));
     }
 
-    #[cfg(windows)]
     pub(crate) fn scan_now(&self) {
         if self.runtime.localsend_enabled() {
             if let Some(sender) = &self.sending().sender {
                 sender.scan_now();
             }
         }
+    }
+
+    pub(crate) fn send_transfers(&self) -> Vec<TransferSnapshot> {
+        let tracked: Vec<(String, String, String, String, u64)> = {
+            let sending = self.sending();
+            sending
+                .tracked
+                .iter()
+                .map(|t| {
+                    (
+                        t.handle.clone(),
+                        t.device_id.clone(),
+                        t.device_alias.clone(),
+                        t.label.clone(),
+                        t.started_at,
+                    )
+                })
+                .collect()
+        };
+        tracked
+            .into_iter()
+            .map(|(handle, device_id, device_alias, label, started_at)| {
+                let progress = self.send_progress(&SendHandle(handle.clone()));
+                TransferSnapshot {
+                    handle,
+                    device_id,
+                    device_alias,
+                    label,
+                    started_at,
+                    progress,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn dismiss_transfer(&self, handle: &str) -> bool {
+        let mut sending = self.sending();
+        let before = sending.tracked.len();
+        sending.tracked.retain(|t| t.handle != handle);
+        sending.tracked.len() != before
     }
 
     pub(crate) fn send_items(
@@ -112,6 +182,7 @@ impl AgentShelfApi {
             .into_iter()
             .find(|peer| peer.online && peer.fingerprint == dev.0)
             .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
+        let label = summarize_outgoing(&items);
         let items = items
             .into_iter()
             .map(|item| match item {
@@ -130,7 +201,19 @@ impl AgentShelfApi {
             .active
             .retain(|id| sender.progress(*id).is_some_and(|p| !p.state.is_finished()));
         sending.active.push(id);
-        Ok(SendHandle(format!("{}:{id}", sending.generation)))
+        let handle = format!("{}:{id}", sending.generation);
+        sending.tracked.push(TrackedSend {
+            handle: handle.clone(),
+            device_id: peer.fingerprint.clone(),
+            device_alias: peer.alias.clone(),
+            label,
+            started_at: outbox::now_secs(),
+        });
+        if sending.tracked.len() > 24 {
+            let overflow = sending.tracked.len() - 24;
+            sending.tracked.drain(0..overflow);
+        }
+        Ok(SendHandle(handle))
     }
 
     pub(crate) fn phone_online(&self) -> Option<bool> {

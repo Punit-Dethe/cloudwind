@@ -15,23 +15,50 @@ impl Api {
         Self { base: base.into().trim_end_matches('/').to_string() }
     }
 
+    #[allow(dead_code)]
     pub fn base(&self) -> &str {
         &self.base
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        ureq::get(&format!("{}{path}", self.base))
-            .call()
-            .with_context(|| format!("GET {path}"))?
-            .into_json()
-            .with_context(|| format!("decoding {path}"))
+        let resp = ureq::get(&format!("{}{path}", self.base))
+            .timeout(std::time::Duration::from_secs(5))
+            .call();
+        match resp {
+            Ok(ok) => ok.into_json().with_context(|| format!("decoding {path}")),
+            Err(ureq::Error::Status(code, resp)) => Err(extract_error(path, code, resp)),
+            Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("GET {path}")),
+        }
     }
 
     pub fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
-        ureq::post(&format!("{}{path}", self.base))
-            .send_json(body)
-            .with_context(|| format!("POST {path}"))?
-            .into_json()
-            .with_context(|| format!("decoding {path}"))
+        let resp = ureq::post(&format!("{}{path}", self.base))
+            .timeout(std::time::Duration::from_secs(10))
+            .send_json(body);
+        match resp {
+            Ok(ok) => ok.into_json().with_context(|| format!("decoding {path}")),
+            Err(ureq::Error::Status(code, resp)) => Err(extract_error(path, code, resp)),
+            Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("POST {path}")),
+        }
     }
+
+    pub fn post_empty(&self, path: &str) -> Result<()> {
+        let resp = ureq::post(&format!("{}{path}", self.base))
+            .timeout(std::time::Duration::from_secs(10))
+            .call();
+        match resp {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::Status(code, resp)) => Err(extract_error(path, code, resp)),
+            Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("POST {path}")),
+        }
+    }
+}
+
+fn extract_error(path: &str, code: u16, resp: ureq::Response) -> anyhow::Error {
+    if let Ok(val) = resp.into_json::<serde_json::Value>() {
+        if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
+            return anyhow::anyhow!("{msg}");
+        }
+    }
+    anyhow::anyhow!("{path} failed (HTTP {code})")
 }

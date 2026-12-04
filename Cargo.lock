@@ -824,11 +824,15 @@ name = "cloudwind-desktop"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "cloudwind-platform",
+ "png",
+ "qrcode",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

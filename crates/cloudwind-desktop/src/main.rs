@@ -4,6 +4,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod devices;
+mod send;
+mod settings;
+mod single_instance;
+
+use std::time::Duration;
+use slint::{Timer, TimerMode};
 
 slint::include_modules!();
 
@@ -20,10 +27,92 @@ fn main() -> anyhow::Result<()> {
             _ => {}
         }
     }
-    let _api = api::Api::new(api_base);
+    let page = single_instance::normalize_page(&page).to_string();
 
+    let Some(_single_guard) = single_instance::try_acquire_or_activate(&api_base, &page) else {
+        return Ok(());
+    };
+
+    #[cfg(windows)]
+    {
+        use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+        // Disable winit's built-in file-only drop target so cloudwind-platform's full OLE
+        // drop target (files, text, links, and images) owns the window.
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_window_attributes_hook(|attrs| attrs.with_drag_and_drop(false))
+            .select()?;
+    }
+
+    let api = api::Api::new(api_base);
     let window = MainWindow::new()?;
     window.set_page(page.into());
+
+    send::attach(&window, api.clone());
+    devices::attach(&window, api.clone());
+    settings::attach(&window, api.clone());
+
+    {
+        let weak = window.as_weak();
+        window.on_page_changed(move |next| {
+            let Some(w) = weak.upgrade() else { return };
+            match next.as_str() {
+                "send" => send::refresh(&w),
+                "devices" => devices::refresh(&w),
+                "settings" => settings::refresh(&w),
+                _ => {}
+            }
+        });
+    }
+
+    let poll_timer = Timer::default();
+    {
+        let weak = window.as_weak();
+        poll_timer.start(TimerMode::Repeated, Duration::from_secs(2), move || {
+            let Some(w) = weak.upgrade() else { return };
+            match w.get_page().as_str() {
+                "send" => send::refresh(&w),
+                "devices" => devices::refresh(&w),
+                "settings" => settings::refresh(&w),
+                _ => {}
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    let _drop_guard_slot = {
+        use std::{cell::RefCell, rc::Rc};
+        use slint::winit_030::WinitWindowAccessor;
+
+        let slot: Rc<RefCell<Option<cloudwind_platform::DropGuard>>> = Rc::new(RefCell::new(None));
+        let slot_bg = slot.clone();
+        let win_bg = window.clone_strong();
+        let api_bg = api.clone();
+        let _ = slint::spawn_local(async move {
+            if let Ok(winit) = win_bg.window().winit_window().await {
+                if let Ok(handle) = cloudwind_platform::ShelfWindowHandle::from_window(winit.as_ref()) {
+                    if let Some(hwnd) = handle.hwnd() {
+                        let weak_act = win_bg.as_weak();
+                        single_instance::install_activate_hook(hwnd, move |target_page| {
+                            let weak = weak_act.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak.upgrade() {
+                                    w.set_page(target_page.into());
+                                    w.invoke_page_changed(target_page.into());
+                                }
+                            });
+                        });
+                    }
+                    let sink = send::create_drop_sink(&win_bg, api_bg);
+                    if let Ok(guard) = cloudwind_platform::register_drop_target(&handle, sink) {
+                        *slot_bg.borrow_mut() = Some(guard);
+                    }
+                }
+            }
+        });
+        slot
+    };
+
     window.run()?;
     Ok(())
 }

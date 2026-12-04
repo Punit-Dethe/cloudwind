@@ -165,6 +165,7 @@ impl ShelfRuntime {
             drops.clone(),
             bridge.clone(),
         ));
+        let _ = runtime.shelf_api.set(api.clone());
         let sync = crate::shelf_sync::ShelfSync::new(api.clone(), bridge.store().clone());
         let store = api.store();
         let events = store.subscribe();
@@ -187,6 +188,7 @@ impl ShelfRuntime {
             .spawn(move || {
                 let _services = services;
                 let mut receiving = false;
+                let mut active_alias = String::new();
                 let mut receiver = None;
                 let mut peers = None;
                 let mut trusted_devices = Vec::new();
@@ -199,11 +201,21 @@ impl ShelfRuntime {
                     }
                     was_enabled = enabled;
                     let receive = worker_rt.localsend_enabled();
-                    if receiving != receive {
+                    let want_alias = worker_rt.device_name();
+                    let alias_changed = receive && receiving && active_alias != want_alias;
+                    if receiving != receive || alias_changed {
+                        if receiving {
+                            peers = None;
+                            worker_api.set_sender(None);
+                            drop(receiver.take());
+                        }
                         receiving = receive;
                         if receive {
+                            let mut cfg = config.clone();
+                            cfg.alias = want_alias.clone();
+                            active_alias = want_alias;
                             receiver = match localsend_glue::start(
-                                config.clone(),
+                                cfg,
                                 worker_rt.clone(),
                                 worker_drops.clone(),
                                 store.clone(),
@@ -221,9 +233,7 @@ impl ShelfRuntime {
                             peers = sender.as_ref().map(cloudwind_localsend::Sender::subscribe);
                             worker_api.set_sender(sender);
                         } else {
-                            peers = None;
-                            worker_api.set_sender(None);
-                            drop(receiver.take());
+                            active_alias.clear();
                         }
                     }
 

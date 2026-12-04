@@ -109,6 +109,9 @@ pub struct SettingsSnapshot {
     pub install_dir: Option<String>,
     pub exe_path: String,
     pub version: String,
+    pub device_name: String,
+    pub default_device_name: String,
+    pub theme: String,
     #[cfg(feature = "shelf")]
     pub shelf: ShelfSettings,
     #[cfg(feature = "shelf")]
@@ -125,6 +128,8 @@ pub struct SettingsPatch {
     pub receive_dir: Option<String>,
     pub quick_send_ttl_secs: Option<u64>,
     pub ui_port: Option<u16>,
+    pub device_name: Option<String>,
+    pub theme: Option<String>,
     #[cfg(feature = "shelf")]
     pub shelf: Option<ShelfSettingsPatch>,
 }
@@ -214,6 +219,8 @@ struct Live {
     files_dir: PathBuf,
     receive_dir: PathBuf,
     ui_port: u16,
+    device_name: Option<String>,
+    theme: String,
     #[cfg(feature = "shelf")]
     shelf: ShelfSettings,
 }
@@ -240,11 +247,39 @@ pub struct Runtime {
     #[cfg(feature = "shelf")]
     pub(crate) shelf_bridge: OnceLock<Arc<ShelfBridge>>,
     #[cfg(feature = "shelf")]
+    pub(crate) shelf_api: OnceLock<Arc<crate::shelf_api::AgentShelfApi>>,
+    #[cfg(feature = "shelf")]
     pub(crate) outbox: OnceLock<Arc<crate::outbox::Outbox>>,
     #[cfg(all(feature = "shelf", windows))]
     pub(crate) shelf_ui: OnceLock<Arc<dyn crate::shelf_runtime::ShelfUiHandle>>,
     #[cfg(feature = "shelf")]
     pub(crate) localsend_prompts: PromptQueue,
+}
+
+pub fn default_device_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "Cloudwind PC".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn normalize_theme(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "black" | "oled" => Some("black"),
+        "dark" => Some("dark"),
+        "system" => Some("system"),
+        _ => None,
+    }
 }
 
 fn now_secs() -> u64 {
@@ -292,6 +327,8 @@ impl Runtime {
                 files_dir,
                 receive_dir,
                 ui_port,
+                device_name: None,
+                theme: "black".to_string(),
                 #[cfg(feature = "shelf")]
                 shelf: ShelfSettings::default(),
             }),
@@ -304,6 +341,8 @@ impl Runtime {
             settings_lock: Mutex::new(()),
             #[cfg(feature = "shelf")]
             shelf_bridge: OnceLock::new(),
+            #[cfg(feature = "shelf")]
+            shelf_api: OnceLock::new(),
             #[cfg(feature = "shelf")]
             outbox: OnceLock::new(),
             #[cfg(all(feature = "shelf", windows))]
@@ -349,6 +388,35 @@ impl Runtime {
 
     pub fn receive_dir(&self) -> PathBuf {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).receive_dir.clone()
+    }
+
+    pub fn load_identity_prefs(&self, device_name: Option<String>, theme: Option<String>) {
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        g.device_name = device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control));
+        if let Some(t) = theme.as_deref().and_then(normalize_theme) {
+            g.theme = t.to_string();
+        }
+    }
+
+    pub fn device_name(&self) -> String {
+        let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        g.device_name.clone().unwrap_or_else(default_device_name)
+    }
+
+    #[cfg(test)]
+    pub fn theme(&self) -> String {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).theme.clone()
+    }
+
+    pub fn health_phone_last_seen(&self) -> Option<u64> {
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .health
+            .as_ref()
+            .and_then(|h| h.phone_last_seen)
     }
 
     pub fn quick_send_ttl_secs(&self) -> u64 {
@@ -491,6 +559,9 @@ impl Runtime {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            device_name: g.device_name.clone().unwrap_or_else(default_device_name),
+            default_device_name: default_device_name(),
+            theme: g.theme.clone(),
             #[cfg(feature = "shelf")]
             shelf,
             #[cfg(feature = "shelf")]
@@ -533,7 +604,7 @@ impl Runtime {
         shelf.trusted_devices.retain(|d| !d.id.0.eq_ignore_ascii_case(&device.id.0));
         shelf.trusted_devices.push(device);
         if let Some(path) = &self.config_path {
-            crate::update_config_file(path, None, None, None, None, None, None, None, Some(&shelf))?;
+            crate::update_config_file(path, None, None, None, None, None, None, None, None, None, Some(&shelf))?;
         }
         g.shelf = shelf;
         Ok(())
@@ -567,6 +638,8 @@ impl Runtime {
         let mut new_quick_ttl: Option<u64> = None;
         let mut new_ui_port: Option<u16> = None;
         let mut new_organize: Option<bool> = None;
+        let mut new_device_name: Option<Option<String>> = None;
+        let mut new_theme: Option<String> = None;
 
         if let Some(secs) = patch.sync_interval_secs {
             if !(10..=3600).contains(&secs) {
@@ -634,6 +707,27 @@ impl Runtime {
             persist_cfg = true;
         }
 
+        if let Some(ref name) = patch.device_name {
+            let trimmed = name.trim();
+            if trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+                bail!("device name must be at most 64 bytes with no control characters");
+            }
+            new_device_name = Some(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            });
+            persist_cfg = true;
+        }
+
+        if let Some(ref raw_theme) = patch.theme {
+            let Some(norm) = normalize_theme(raw_theme) else {
+                bail!("theme must be 'black', 'dark', or 'system'");
+            };
+            new_theme = Some(norm.to_string());
+            persist_cfg = true;
+        }
+
         if persist_cfg {
             if let Some(cfg_path) = &self.config_path {
                 crate::update_config_file(
@@ -645,6 +739,8 @@ impl Runtime {
                     new_interval,
                     new_ui_port,
                     new_organize,
+                    new_device_name.as_ref().map(|o| o.as_deref()),
+                    new_theme.as_deref(),
                     #[cfg(feature = "shelf")]
                     new_shelf.as_ref(),
                 )?;
@@ -677,6 +773,12 @@ impl Runtime {
             }
             if let Some(port) = new_ui_port {
                 g.ui_port = port;
+            }
+            if let Some(name) = new_device_name {
+                g.device_name = name;
+            }
+            if let Some(theme) = new_theme {
+                g.theme = theme;
             }
         }
 
