@@ -316,6 +316,15 @@ impl Lan {
                 }
             });
         }
+        if let (Some(sync), Some(ob)) = (&self.shelf_sync, &outbox) {
+            ob.set_shelf_cursor(sync.current_cursor());
+            let weak = Arc::downgrade(ob);
+            sync.on_shared_change(move |cursor| {
+                if let Some(ob) = weak.upgrade() {
+                    ob.notify_shelf_changed(cursor);
+                }
+            });
+        }
         self.outbox = outbox;
         self
     }
@@ -328,6 +337,15 @@ impl Lan {
             pd.on_revoke(move |_dev_id| {
                 if let Some(s) = weak.upgrade() {
                     s.wake_all();
+                }
+            });
+        }
+        if let (Some(s), Some(ob)) = (&sync, &self.outbox) {
+            ob.set_shelf_cursor(s.current_cursor());
+            let weak = Arc::downgrade(ob);
+            s.on_shared_change(move |cursor| {
+                if let Some(ob) = weak.upgrade() {
+                    ob.notify_shelf_changed(cursor);
                 }
             });
         }
@@ -914,21 +932,32 @@ impl Lan {
                     return;
                 }
             }
-            if req.method == "GET" && path == "/lan/v1/outbox/events" {
+            if req.method == "GET" && (path == "/lan/v1/outbox/events" || path == "/lan/v1/events") {
                 if req.has_body() {
                     req.close_after();
                     req.respond_json(400, r#"{"error":"unexpected_body"}"#);
                     return;
                 }
-                let after = query.split('&')
-                    .find_map(|part| part.strip_prefix("after="))
-                    .and_then(|value| value.parse::<u64>().ok());
-                match self.outbox.as_ref().map(|outbox| outbox.event(&device_id, after, event_wait(&query))) {
-                    Some(Some(generation)) => match self.authenticate(req) {
-                        AuthOutcome::Authorized { .. } => req.respond_json(
-                            200,
-                            &format!(r#"{{"v":1,"generation":"{generation}"}}"#),
-                        ),
+                let q = parse_query(&query);
+                let after = q
+                    .iter()
+                    .find(|(k, _)| k == "after")
+                    .and_then(|(_, value)| value.parse::<u64>().ok());
+                let since_shelf = q
+                    .iter()
+                    .find(|(k, _)| k == "since_shelf")
+                    .map(|(_, value)| value.as_str())
+                    .filter(|s| !s.is_empty());
+                match self
+                    .outbox
+                    .as_ref()
+                    .map(|outbox| outbox.event(&device_id, after, since_shelf, event_wait(&query)))
+                {
+                    Some(Some(reply)) => match self.authenticate(req) {
+                        AuthOutcome::Authorized { .. } => {
+                            let body = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into());
+                            req.respond_json(200, &body);
+                        }
                         _ => {
                             req.close_after();
                             req.respond_json(401, r#"{"error":"device_revoked"}"#);

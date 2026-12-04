@@ -242,7 +242,8 @@ fn phone_outbox_over_pinned_tls() {
     let changed = event.join().unwrap();
     assert_eq!(changed["v"], 1);
     assert_ne!(changed["generation"], snapshot["generation"]);
-    assert_eq!(changed.as_object().unwrap().len(), 2);
+    assert_eq!(changed["kind"], "outbox");
+    assert_eq!(changed["kinds"], json!(["outbox"]));
     assert!(wake_start.elapsed() < Duration::from_secs(3));
     assert_eq!(outbox.event_waiters(), 0);
     fs::remove_file(source).unwrap();
@@ -1009,5 +1010,208 @@ fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
     web_server.unblock();
     lan_server.unblock();
     web_thread.join().unwrap();
+    lan_thread.join().unwrap();
+}
+
+/// Regression (P1-1): Instant Receive long-poll (`/lan/v1/outbox/events` and `/lan/v1/events`)
+/// wakes when a shared category changes on the PC, ignores private/History-only writes, and
+/// coalesces bursts (50 rapid adds -> 1 wake within 150 ms trailing / 1 s max).
+#[test]
+fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let key = LibraryKey::generate();
+    let library = dir.path().join("photos");
+    fs::write(
+        &config,
+        json!({ "key": key.to_base64(), "library": library }).to_string(),
+    )
+    .unwrap();
+    let (cfg, key) = crate::load(&config).unwrap();
+    let state_dir = crate::state_dir(&config).unwrap();
+    let state = Arc::new(State::load(&state_dir).unwrap());
+    let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+    let identity = load_or_create_identity(&state_dir).unwrap();
+    let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
+    let runtime = Arc::new(Runtime::new(
+        Some(config),
+        cfg.library.clone(),
+        dir.path().join("files"),
+        dir.path().join("received"),
+        3600,
+        addr.port(),
+        0,
+        60,
+        true,
+        identity.fingerprint.clone(),
+        None,
+        None,
+        String::new(),
+    ));
+    let outbox = Arc::new(Outbox::open(&state_dir).unwrap());
+    assert!(runtime.outbox.set(outbox.clone()).is_ok());
+    let shelf = ShelfRuntime::start(
+        &state_dir,
+        runtime.clone(),
+        drops.clone(),
+        Arc::new(LogShelfUi::new(&runtime)),
+    )
+    .unwrap();
+    let api = shelf.api();
+    let receiver = Arc::new(
+        Lan::new(cfg.library, state, &key, None)
+            .with_outbox(Some(outbox.clone()))
+            .with_shelf_sync(Some(shelf.sync())),
+    );
+    let lan_thread = {
+        let server = lan_server.clone();
+        thread::spawn(move || serve(receiver, server))
+    };
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(pem_to_der(&identity.cert_pem).unwrap().into())
+        .unwrap();
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client = ureq::AgentBuilder::new()
+        .tls_config(Arc::new(tls))
+        .resolver(move |_: &str| Ok(vec![addr]))
+        .timeout(Duration::from_secs(10))
+        .build();
+    let base = format!("https://cloudwind.local:{}/lan/v1", addr.port());
+    let auth = format!("Bearer {}", key.lan_auth_token());
+
+    // Create one shared category and one private category on the PC.
+    let shared_cat = cloudwind_shelf_core::Category {
+        id: cloudwind_shelf_core::CategoryId("cat-shared".into()),
+        name: "Shared".into(),
+        position: 0,
+    };
+    let private_cat = cloudwind_shelf_core::Category {
+        id: cloudwind_shelf_core::CategoryId("cat-private".into()),
+        name: "Private".into(),
+        position: 1,
+    };
+    api.store().upsert_category(shared_cat.clone()).unwrap();
+    api.store().upsert_category(private_cat.clone()).unwrap();
+    api.set_category_shared(&private_cat.id, false).unwrap();
+    // Let the initial category events settle.
+    thread::sleep(Duration::from_millis(50));
+
+    // 1. Snapshot via combined `/lan/v1/events` includes shelf_cursor.
+    let snap: Value = client
+        .get(&format!("{base}/events"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(snap["v"], 1);
+    assert_eq!(snap["kind"], "none");
+    assert_eq!(snap["kinds"], json!([]));
+    let gen0 = snap["generation"].as_str().unwrap().to_string();
+    let shelf0 = snap["shelf_cursor"].as_str().unwrap().to_string();
+
+    // 2. Writing to History or a private category must NOT spuriously wake the listener.
+    api.store()
+        .insert(NewItem::from_text(
+            Lane::Clipboard,
+            "pc-only-history",
+            Origin::device("PC"),
+            outbox::now_secs(),
+        ))
+        .unwrap();
+    api.store()
+        .insert(
+            NewItem::from_text(
+                Lane::Clipboard,
+                "private-only",
+                Origin::device("PC"),
+                outbox::now_secs(),
+            )
+            .in_category(Some(private_cat.id.clone())),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let still_quiet: Value = client
+        .get(&format!("{base}/outbox/events?after={gen0}&wait=0"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(still_quiet["generation"], gen0);
+    assert_eq!(still_quiet["kind"], "none");
+
+    // 3. Park on `/lan/v1/outbox/events?after=<gen0>&wait=10`, then add 50 items rapidly to the
+    //    shared category. All 50 must coalesce into ONE wake with kind == "shelf" and the final cursor!
+    let t_ev = {
+        let client = client.clone();
+        let url = format!("{base}/outbox/events?after={gen0}&wait=10");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call().unwrap().into_json::<Value>().unwrap())
+    };
+    let wait_park = Instant::now();
+    while outbox.event_waiters() != 1 {
+        assert!(wait_park.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let burst_start = Instant::now();
+    for i in 0..50 {
+        api.store()
+            .insert(
+                NewItem::from_text(
+                    Lane::Clipboard,
+                    format!("burst-item-{i}"),
+                    Origin::device("PC"),
+                    outbox::now_secs(),
+                )
+                .in_category(Some(shared_cat.id.clone())),
+            )
+            .unwrap();
+    }
+
+    let woken = t_ev.join().unwrap();
+    let elapsed = burst_start.elapsed();
+    assert_eq!(woken["v"], 1);
+    assert_ne!(woken["generation"], gen0);
+    assert_eq!(woken["kind"], "shelf");
+    assert_eq!(woken["kinds"], json!(["shelf"]));
+    let shelf1 = woken["shelf_cursor"].as_str().unwrap().to_string();
+    assert_ne!(shelf1, shelf0);
+    // Coalescing must wait >= 120 ms trailing after the burst and finish well within 2 s.
+    assert!(
+        elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(2),
+        "unexpected coalesced wake duration: {elapsed:?}"
+    );
+    // All 50 items should already be covered by the coalesced cursor (no extra wake needed).
+    let gen1 = woken["generation"].as_str().unwrap().to_string();
+    let after_burst: Value = client
+        .get(&format!("{base}/events?after={gen1}&since_shelf={shelf1}&wait=0"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(after_burst["kind"], "none");
+    assert_eq!(after_burst["generation"], gen1);
+
+    // 4. Passing an older `since_shelf` cursor on `/lan/v1/events` returns immediately with kind == "shelf".
+    let missed: Value = client
+        .get(&format!("{base}/events?after={gen1}&since_shelf={shelf0}&wait=5"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(missed["kind"], "shelf");
+    assert_eq!(missed["kinds"], json!(["shelf"]));
+
+    outbox.shutdown();
+    runtime.request_shutdown();
+    lan_server.unblock();
     lan_thread.join().unwrap();
 }

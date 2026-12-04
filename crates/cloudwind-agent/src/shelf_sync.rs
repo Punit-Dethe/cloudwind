@@ -249,6 +249,9 @@ struct WireChanges {
 struct Wake {
     generation: Mutex<u64>,
     cv: Condvar,
+    /// Optional listener notified only when `store.sync_cursor()` advances (a shared category
+    /// or item in a shared category changed — never for private categories or clipboard History).
+    shared_change_hook: Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>,
 }
 
 pub(crate) struct ShelfSync {
@@ -394,17 +397,34 @@ impl ShelfSync {
         let wake = Arc::new(Wake {
             generation: Mutex::new(0),
             cv: Condvar::new(),
+            shared_change_hook: Mutex::new(None),
         });
         let events = store.subscribe();
         let pump = Arc::downgrade(&wake);
+        let pump_store = Arc::downgrade(&store);
+        let initial_cursor = store.sync_cursor();
         let _ = std::thread::Builder::new()
             .name("shelf-sync-wake".into())
             .stack_size(64 * 1024)
             .spawn(move || {
+                let mut last_cursor = initial_cursor;
                 for _ in events {
                     let Some(w) = pump.upgrade() else { return };
                     *w.generation.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                     w.cv.notify_all();
+                    if let Some(st) = pump_store.upgrade() {
+                        let cur = st.sync_cursor();
+                        if cur != last_cursor {
+                            last_cursor = cur.clone();
+                            let hook = w
+                                .shared_change_hook
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref f) = *hook {
+                                f(cur);
+                            }
+                        }
+                    }
                 }
             });
         let device_name = store.meta(DEVICE_NAME_META);
@@ -437,6 +457,21 @@ impl ShelfSync {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Current shared-category sync cursor (`<epoch>.<rev>`).
+    pub(crate) fn current_cursor(&self) -> String {
+        self.store.sync_cursor()
+    }
+
+    /// Register a callback invoked by the existing `shelf-sync-wake` pump thread whenever a
+    /// shared category (or an item in a shared category) changes. Zero extra threads.
+    pub(crate) fn on_shared_change(&self, hook: impl Fn(String) + Send + Sync + 'static) {
+        *self
+            .wake
+            .shared_change_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     /// Immediately wake all parked `/lan/v1/shelf/changes` long-polls (e.g. after device revocation).

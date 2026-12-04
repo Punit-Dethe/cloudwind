@@ -19,7 +19,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Result};
@@ -48,6 +48,10 @@ const DEFAULT_REFERENCE_THRESHOLD: u64 = 16 * 1024 * 1024;
 const STAGE_BUF_SIZE: usize = 64 * 1024;
 /// Maximum queued background staging batches.
 const MAX_STAGING_JOBS: usize = 64;
+/// Trailing debounce for Instant Receive event wakes so bursts (e.g., 50 quick adds) collapse into one wake.
+const COALESCE_TRAILING: Duration = Duration::from_millis(150);
+/// Hard upper bound on burst coalescing so continuous streams still wake promptly.
+const COALESCE_MAX: Duration = Duration::from_millis(1000);
 
 pub(crate) enum Outgoing {
     File {
@@ -338,6 +342,21 @@ struct StagingJob {
     specs: Vec<StagedSourceSpec>,
 }
 
+/// Wire response for `GET /lan/v1/events` and `GET /lan/v1/outbox/events`.
+/// Backward compatible with older Android clients that only read `v` and `generation`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct EventReply {
+    pub(crate) v: u8,
+    pub(crate) generation: String,
+    /// `"none"` (snapshot/heartbeat), `"outbox"`, `"shelf"`, or `"both"`.
+    pub(crate) kind: &'static str,
+    /// Subset of `["outbox", "shelf"]` indicating which planes changed.
+    pub(crate) kinds: Vec<&'static str>,
+    pub(crate) outbox_generation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shelf_cursor: Option<String>,
+}
+
 struct State {
     pending: Vec<Pending>,
     staging: Vec<StagingEntry>,
@@ -350,6 +369,10 @@ struct State {
     waiters: usize,
     generation_seed: u64,
     device_generations: HashMap<String, u64>,
+    last_outbox_change: HashMap<String, Instant>,
+    shelf_generation: u64,
+    shelf_cursor: Option<String>,
+    last_shelf_change: Option<Instant>,
     revoked_epoch: u64,
     event_devices: HashSet<String>,
     max_items_per_device: usize,
@@ -357,19 +380,39 @@ struct State {
 }
 
 impl State {
-    fn generation_for(&self, device_id: &str) -> u64 {
+    fn outbox_generation_for(&self, device_id: &str) -> u64 {
         self.device_generations
             .get(device_id)
             .copied()
-            .unwrap_or(self.generation_seed)
+            .unwrap_or(0)
+    }
+
+    fn generation_for(&self, device_id: &str) -> u64 {
+        self.generation_seed
+            .wrapping_add(self.outbox_generation_for(device_id))
+            .wrapping_add(self.shelf_generation)
     }
 
     fn bump_generation(&mut self, device_id: &str) {
         let entry = self
             .device_generations
             .entry(device_id.to_owned())
-            .or_insert(self.generation_seed);
+            .or_insert(0);
         *entry = entry.wrapping_add(1);
+        self.last_outbox_change
+            .insert(device_id.to_owned(), Instant::now());
+    }
+
+    fn latest_change_at(&self, device_id: &str) -> Option<Instant> {
+        match (
+            self.last_outbox_change.get(device_id).copied(),
+            self.last_shelf_change,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn has_pending_for(&self, device_id: &str) -> bool {
@@ -924,6 +967,10 @@ impl Outbox {
             waiters: 0,
             generation_seed: OsRng.next_u64(),
             device_generations: HashMap::new(),
+            last_outbox_change: HashMap::new(),
+            shelf_generation: 0,
+            shelf_cursor: None,
+            last_shelf_change: None,
             revoked_epoch: 0,
             event_devices: HashSet::new(),
             max_items_per_device: MAX_ITEMS_PER_DEVICE,
@@ -1176,9 +1223,30 @@ impl Outbox {
             item.device_id == device_id
         })?;
         state.device_generations.remove(device_id);
+        state.last_outbox_change.remove(device_id);
         state.revoked_epoch = state.revoked_epoch.wrapping_add(1);
         self.inner.ready.notify_all();
         Ok(count)
+    }
+
+    /// Seed the initial shared-category cursor when ShelfSync is attached (does not wake listeners).
+    pub(crate) fn set_shelf_cursor(&self, cursor: String) {
+        let mut state = self.lock();
+        if state.shelf_cursor.is_none() {
+            state.shelf_cursor = Some(cursor);
+        }
+    }
+
+    /// Record a shared-category change from `ShelfSync` and wake parked Instant Receive listeners.
+    pub(crate) fn notify_shelf_changed(&self, cursor: String) {
+        let mut state = self.lock();
+        if state.shelf_cursor.as_deref() == Some(cursor.as_str()) {
+            return;
+        }
+        state.shelf_cursor = Some(cursor);
+        state.shelf_generation = state.shelf_generation.wrapping_add(1);
+        state.last_shelf_change = Some(Instant::now());
+        self.inner.ready.notify_all();
     }
 
     #[cfg(test)]
@@ -1186,22 +1254,130 @@ impl Outbox {
         self.lock().event_devices.len()
     }
 
-    pub(crate) fn event(&self, device: &str, after: Option<u64>, wait: Duration) -> Option<u64> {
+    /// Combined Instant Receive long-poll covering both per-device outbox enqueues and PC shared
+    /// category changes, with trailing burst coalescing (150 ms trailing, 1 s max).
+    pub(crate) fn event(
+        &self,
+        device: &str,
+        after: Option<u64>,
+        since_shelf: Option<&str>,
+        wait: Duration,
+    ) -> Option<EventReply> {
         let mut state = self.lock();
         if state.event_devices.len() >= EVENT_LIMIT || state.event_devices.contains(device) {
             return None;
         }
         state.event_devices.insert(device.to_owned());
         let start_revoked = state.revoked_epoch;
-        let (mut state, _) = self
-            .inner
-            .ready
-            .wait_timeout_while(state, wait, |s| {
-                after == Some(s.generation_for(device)) && s.revoked_epoch == start_revoked
-            })
-            .unwrap_or_else(|e| e.into_inner());
+        let start_outbox_gen = state.outbox_generation_for(device);
+        let start_shelf_gen = state.shelf_generation;
+        let is_snapshot = after.is_none() && since_shelf.is_none();
+
+        let has_changed = |s: &State| -> bool {
+            after.is_some_and(|a| s.generation_for(device) != a)
+                || since_shelf.is_some_and(|c| s.shelf_cursor.as_deref() != Some(c))
+        };
+
+        let already_changed = !is_snapshot && has_changed(&state);
+        if !is_snapshot && !already_changed && !wait.is_zero() {
+            let (s, _) = self
+                .inner
+                .ready
+                .wait_timeout_while(state, wait, |s| {
+                    !has_changed(s)
+                        && s.revoked_epoch == start_revoked
+                        && !self.inner.stop.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            state = s;
+        }
+
+        let changed_now = !is_snapshot
+            && state.revoked_epoch == start_revoked
+            && !self.inner.stop.load(Ordering::Acquire)
+            && has_changed(&state);
+
+        // Coalesce bursts (150 ms trailing quiet window, capped at 1 s from first wake)
+        // so 50 rapid adds produce a single wake without extra threads.
+        if changed_now && !wait.is_zero() {
+            let hard_deadline = Instant::now() + COALESCE_MAX;
+            loop {
+                if state.revoked_epoch != start_revoked || self.inner.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(latest) = state.latest_change_at(device) else {
+                    break;
+                };
+                let target = (latest + COALESCE_TRAILING).min(hard_deadline);
+                let now = Instant::now();
+                if now >= target {
+                    break;
+                }
+                let (s, _) = self
+                    .inner
+                    .ready
+                    .wait_timeout(state, target - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = s;
+            }
+        }
+
         state.event_devices.remove(device);
-        Some(state.generation_for(device))
+
+        let generation = state.generation_for(device);
+        let outbox_generation = state.outbox_generation_for(device);
+        let shelf_cursor = state.shelf_cursor.clone();
+
+        let (kind, kinds) = if !changed_now {
+            ("none", Vec::new())
+        } else {
+            let mut outbox_changed = outbox_generation != start_outbox_gen;
+            let mut shelf_changed = state.shelf_generation != start_shelf_gen
+                || since_shelf.is_some_and(|c| shelf_cursor.as_deref() != Some(c));
+            // If the change already occurred before we entered `event()` and `since_shelf` wasn't
+            // supplied, attribute using the most recent plane timestamps / pending queue state.
+            if !outbox_changed && !shelf_changed {
+                match (
+                    state.last_outbox_change.get(device).copied(),
+                    state.last_shelf_change,
+                ) {
+                    (Some(oa), Some(sa)) => {
+                        if oa >= sa {
+                            outbox_changed = true;
+                        }
+                        if sa >= oa {
+                            shelf_changed = true;
+                        }
+                    }
+                    (Some(_), None) => outbox_changed = true,
+                    (None, Some(_)) => shelf_changed = true,
+                    (None, None) => {
+                        if state.has_pending_for(device) {
+                            outbox_changed = true;
+                        } else if shelf_cursor.is_some() {
+                            shelf_changed = true;
+                        } else {
+                            outbox_changed = true;
+                        }
+                    }
+                }
+            }
+            match (outbox_changed, shelf_changed) {
+                (true, true) => ("both", vec!["outbox", "shelf"]),
+                (true, false) => ("outbox", vec!["outbox"]),
+                (false, true) => ("shelf", vec!["shelf"]),
+                (false, false) => ("none", Vec::new()),
+            }
+        };
+
+        Some(EventReply {
+            v: 1,
+            generation: generation.to_string(),
+            kind,
+            kinds,
+            outbox_generation: outbox_generation.to_string(),
+            shelf_cursor,
+        })
     }
 
     pub(crate) fn enqueue_for(&self, device_ids: &[String], items: Vec<Outgoing>) -> Result<String> {
