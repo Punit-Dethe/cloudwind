@@ -16,11 +16,14 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [profile.release]
-# Optimize for small code pages (lower resident working set & smaller binary) while keeping crypto hot loops fast.
-opt-level = "s"
-lto = "thin"
+# Optimize for small code pages (lower resident working set & smaller binary) while keeping crypto & renderer hot loops fast.
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.i-slint-renderer-software]
+opt-level = "s"
 
 [profile.release.package.cloudwind-core]
 opt-level = 3

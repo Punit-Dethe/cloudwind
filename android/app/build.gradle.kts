@@ -25,6 +25,8 @@ android {
         targetSdk = 35
         versionCode = 2
         versionName = "0.1.1"
+        // App strings are English-only; drop unused AndroidX / Play Services locale tables.
+        resourceConfigurations += listOf("en")
     }
 
     val releaseStorePath = signingProp("storeFile", "CLOUDWIND_KEYSTORE_PATH")
@@ -45,7 +47,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.findByName("release")
         }
     }
