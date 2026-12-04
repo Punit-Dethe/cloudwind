@@ -1,5 +1,5 @@
 // Six card designs (Image, Video, File, Text, Link, Color) with a minimal hover overlay
-// (Copy, Star, More), a Quick Send TTL pill in the footer, and a pointer drag-out trigger.
+// (Delete; Star, Copy), a Quick Send TTL pill in the footer, and a pointer drag-out trigger.
 //
 // Hover model: every interactive child (the overlay buttons) is nested INSIDE the card's own
 // TouchArea. Slint keeps `has-hover` on ancestor TouchAreas while the pointer is over a nested
@@ -12,7 +12,7 @@ import {
     StarIcon,
     PlayIcon,
     LinkIcon,
-    MoreIcon,
+    TrashIcon,
 } from "icons.slint";
 
 component OverlayButton inherits Rectangle {
@@ -60,6 +60,7 @@ export component ShelfCard inherits Rectangle {
     callback card-double-clicked(id: string);
     callback copy-clicked(id: string);
     callback favorite-clicked(id: string);
+    callback delete-clicked(id: string);
     // Open the card menu anchored at (x, y) in window coordinates.
     // `align-right`: the menu's right edge goes at x (the "more" button) instead of its left edge.
     callback menu-requested(id: string, x: length, y: length, align-right: bool);
@@ -72,14 +73,10 @@ export component ShelfCard inherits Rectangle {
         || data.kind == CardKind.video
         || (data.kind == CardKind.link && data.has-preview-image);
     private property <bool> is-color-card: data.kind == CardKind.color;
-    private property <color> footer-ink:
-        is-media-bg ? #ffffffcc :
-        is-color-card ? (data.swatch-dark-text ? #111113b8 : #ffffffd4) :
-        Theme.ink-3;
-    private property <color> footer-size-ink:
-        is-media-bg ? #ffffffb8 :
-        is-color-card ? (data.swatch-dark-text ? #111113a0 : #ffffffb8) :
-        Theme.ink-3;
+    // One constant, moderately light meta colour on every card kind; the footer scrim below
+    // keeps it readable over photos, light swatches and text alike.
+    private property <color> footer-ink: #d1d1d6;
+    private property <color> footer-size-ink: #d1d1d6;
 
     // Inner padding & footer geometry shared by every kind
     private property <length> pad: 12px;
@@ -294,7 +291,8 @@ export component ShelfCard inherits Rectangle {
     // 7. COLOR swatch card: bold hex code with auto-contrast text
     if is-color-card : Text {
         x: pad;
-        y: footer-y - self.height - 6px;
+        // Sits clear of the footer scrim so dark hex text never lands on the fade.
+        y: footer-y - self.height - 22px;
         width: parent.width - pad * 2;
         text: data.title;
         color: data.swatch-dark-text ? #111113 : #ffffff;
@@ -302,6 +300,23 @@ export component ShelfCard inherits Rectangle {
         font-size: 13px;
         font-weight: 700;
         overflow: elide;
+    }
+
+    // Footer scrim: a short near-black fade (lifted off pure black so it doesn't merge into the
+    // shelf) behind the meta row only, clipped by the card's rounded corners.
+    Rectangle {
+        x: 0px;
+        y: parent.height - self.height;
+        width: 100%;
+        height: 46px;
+        background: @linear-gradient(
+            180deg,
+            #0d0d0f00 0%,
+            #0d0d0f1f 22%,
+            #0d0d0f73 45%,
+            #0d0d0fcc 75%,
+            #0d0d0feb 100%
+        );
     }
 
     // Bottom metadata footer: source-app icon + relative time (or Quick Send TTL), size, star
@@ -468,7 +483,8 @@ export component ShelfCard inherits Rectangle {
             }
         }
 
-        // Minimal hover overlay: soft dark "glass" scrim across the top with Copy / Star / More.
+        // Minimal hover overlay: soft dark "glass" scrim across the top with Delete on the left
+        // and Star / Copy on the right. The full menu stays on right-click.
         overlay := Rectangle {
             x: 0px;
             y: 0px;
@@ -484,25 +500,27 @@ export component ShelfCard inherits Rectangle {
 
             animate opacity { duration: Theme.anim-fast; easing: ease-out; }
 
+            OverlayButton {
+                x: 6px;
+                y: 6px;
+                label: "Delete";
+                clicked => { root.delete-clicked(data.id); }
+                right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
+                TrashIcon {
+                    x: 5.5px;
+                    y: 5.5px;
+                    width: 13px;
+                    height: 13px;
+                    icon-color: #ffffff;
+                }
+            }
+
             HorizontalLayout {
                 x: parent.width - self.width - 6px;
                 y: 6px;
                 width: self.preferred-width;
                 height: 24px;
                 spacing: 2px;
-
-                OverlayButton {
-                    label: "Copy";
-                    clicked => { root.copy-clicked(data.id); }
-                    right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
-                    CopyIcon {
-                        x: 5.5px;
-                        y: 5.5px;
-                        width: 13px;
-                        height: 13px;
-                        icon-color: #ffffff;
-                    }
-                }
 
                 OverlayButton {
                     label: data.favorite ? "Unstar" : "Star";
@@ -518,23 +536,15 @@ export component ShelfCard inherits Rectangle {
                     }
                 }
 
-                more := OverlayButton {
-                    label: "More actions";
-                    active: root.menu-open;
-                    clicked => {
-                        root.menu-requested(
-                            data.id,
-                            self.absolute-position.x + self.width,
-                            self.absolute-position.y + self.height + 4px,
-                            true
-                        );
-                    }
+                OverlayButton {
+                    label: "Copy";
+                    clicked => { root.copy-clicked(data.id); }
                     right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
-                    MoreIcon {
-                        x: 5px;
-                        y: 5px;
-                        width: 14px;
-                        height: 14px;
+                    CopyIcon {
+                        x: 5.5px;
+                        y: 5.5px;
+                        width: 13px;
+                        height: 13px;
                         icon-color: #ffffff;
                     }
                 }
