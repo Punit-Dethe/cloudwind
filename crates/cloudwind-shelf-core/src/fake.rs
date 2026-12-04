@@ -8,7 +8,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         mpsc::{channel, Receiver, Sender},
         Arc, Mutex, MutexGuard,
@@ -150,6 +150,13 @@ impl ItemStore for FakeStore {
         st.find_mut(id)?.favorite = fav;
         st.emit(ShelfEvent::Changed(id.clone()));
         st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
+    fn set_thumb(&self, id: &ItemId, thumb: Option<&Path>) -> Result<()> {
+        let mut st = self.lock();
+        st.find_mut(id)?.thumb = thumb.map(Path::to_path_buf);
+        st.emit(ShelfEvent::Changed(id.clone()));
         Ok(())
     }
 
@@ -1169,6 +1176,68 @@ mod tests {
                 FakeCall::CopyToClipboard(items[1].clone()),
             ]
         );
+    }
+
+    #[test]
+    fn set_thumb_preserves_concurrent_edits_and_never_resurrects() {
+        let s = FakeStore::new();
+        s.upsert_category(Category {
+            id: "assets".into(),
+            name: "Assets".into(),
+            position: 0,
+        })
+        .unwrap();
+        let item = s
+            .insert(NewItem::from_file(
+                Lane::QuickSend,
+                PathBuf::from("/tmp/photo.png"),
+                128,
+                "image/png",
+                None,
+                Origin::device("Pixel"),
+                100,
+            ))
+            .unwrap();
+        // Stale snapshot taken before the user edits the item.
+        let stale = s.get(&item.id).unwrap();
+
+        // User favorites, moves to a category, and link metadata is attached.
+        s.set_favorite(&item.id, true).unwrap();
+        s.set_category(&item.id, Some("assets".into())).unwrap();
+        let meta = LinkMeta {
+            title: Some("Title".into()),
+            image: None,
+            fetched_at: 200,
+        };
+        s.set_link_meta(&item.id, Some(meta.clone())).unwrap();
+
+        // Background thumbnail worker writes only the thumb field.
+        let rx = s.subscribe();
+        let thumb = PathBuf::from("/thumbs/photo.png");
+        s.set_thumb(&stale.id, Some(&thumb)).unwrap();
+        assert_eq!(drain(&rx), vec![ShelfEvent::Changed(item.id.clone())]);
+
+        let after = s.get(&item.id).unwrap();
+        assert_eq!(after.thumb, Some(thumb.clone()));
+        assert!(after.favorite);
+        assert_eq!(after.category, Some("assets".into()));
+        assert_eq!(after.link_meta, Some(meta));
+
+        // Clearing the thumb keeps all other fields intact.
+        s.set_thumb(&stale.id, None).unwrap();
+        let cleared = s.get(&item.id).unwrap();
+        assert_eq!(cleared.thumb, None);
+        assert!(cleared.favorite);
+        assert_eq!(cleared.category, Some("assets".into()));
+
+        // Deleted meanwhile: set_thumb fails with ItemNotFound and does not resurrect.
+        s.delete(&item.id).unwrap();
+        assert!(matches!(
+            s.set_thumb(&stale.id, Some(&thumb)),
+            Err(ShelfError::ItemNotFound(_))
+        ));
+        assert!(s.get(&item.id).is_none());
+        assert!(s.is_empty());
     }
 
     #[test]

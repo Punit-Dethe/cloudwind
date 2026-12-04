@@ -3,11 +3,10 @@ export component Notch inherits Rectangle {
     in property <length> body-height;
     in property <float> reveal: 1;
     in property <float> surface-opacity: 1;
-    out property <length> content-width: content.width;
 
     private property <length> flare: min(16px, notch-height * 0.3);
-    private property <length> notch-width: min(root.width, 88px + (body-width + 32px - 88px) * reveal);
-    private property <length> notch-height: min(root.height, 10px + (body-height - 10px) * reveal);
+    out property <length> notch-width: min(root.width, 88px + (body-width + 32px - 88px) * reveal);
+    out property <length> notch-height: min(root.height, 10px + (body-height - 10px) * reveal);
     private property <length> corner: min(24px, notch-height * 0.6);
     private property <float> content-opacity: clamp((reveal - 0.72) / 0.26, 0, 1);
     opacity: surface-opacity;

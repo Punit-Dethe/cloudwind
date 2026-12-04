@@ -13,7 +13,8 @@ use anyhow::{Context, Result};
 use cloudwind_localsend::OutgoingItem;
 use cloudwind_platform::{
     client_area_animations, place_notch_top_center, register_drop_target, register_global_hotkey,
-    DropGuard, DropSink, HotkeyGuard, IncomingDrag, MonitorChoice, Point, ShelfWindowHandle, Size,
+    DropGuard, DropSink, HotkeyGuard, HoverWindowState, IncomingDrag, MonitorChoice, Point,
+    ShelfWindowHandle, Size,
 };
 use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle};
 use cloudwind_shelf_ui::{
@@ -42,11 +43,13 @@ use windows_sys::Win32::{
 use crate::{
     runtime::{trim_memory, Runtime},
     shelf_api::AgentShelfApi,
-    shelf_runtime::{NativeInputs, ShelfUiHandle, ShowReason},
+    shelf_runtime::{HoverStateSnapshot, NativeInputs, ShelfUiHandle, ShowReason},
 };
 
 const ARRIVAL_IDLE: Duration = Duration::from_secs(5);
 const DROP_GRACE: Duration = Duration::from_millis(180);
+
+static HOVER_STATE: HoverStateSnapshot = HoverStateSnapshot::new();
 
 thread_local! {
     static HOST: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
@@ -80,6 +83,7 @@ impl ShelfUiHandle for SlintShelfUi {
     fn show(&self, reason: ShowReason) {
         queue(move |host| match reason {
             ShowReason::Hotkey => host.hotkey(),
+            ShowReason::Hover(point) => host.hover_open(point),
             ShowReason::Arrival(id) => host.reveal(Reveal::Arrival(id)),
         });
     }
@@ -104,6 +108,10 @@ impl ShelfUiHandle for SlintShelfUi {
         if with_window(|window| window.controller.is_dragging()) != Some(true) {
             queue(|host| host.reveal(Reveal::Drag));
         }
+    }
+
+    fn hover_window_state(&self) -> HoverWindowState {
+        HOVER_STATE.read()
     }
 }
 
@@ -136,6 +144,8 @@ impl DesktopShelf {
 
 impl Drop for DesktopShelf {
     fn drop(&mut self) {
+        HOVER_STATE.set_open(false, false);
+        HOVER_STATE.set_hwnd(None);
         let host = HOST.with_borrow_mut(Option::take);
         if let Some(host) = host {
             host.hide();
@@ -152,6 +162,7 @@ impl Drop for DesktopShelf {
 
 enum Reveal {
     Browse,
+    Hover(Point),
     Drag,
     Arrival(ItemId),
 }
@@ -192,9 +203,19 @@ impl Host {
             .filter(|window| window.shown.get());
         match window {
             Some(window) if window.hwnd() == foreground() => self.hide(),
-            Some(window) if window.ui().get_mode() == UiShelfMode::Normal => window.focus_search(),
+            Some(window) if window.ui().get_mode() == UiShelfMode::Normal => {
+                HOVER_STATE.set_open(true, false);
+                window.focus_search();
+            }
             _ => self.reveal(Reveal::Browse),
         }
+    }
+
+    fn hover_open(&self, point: Point) {
+        if self.is_shown() || self.pending.borrow().is_some() {
+            return;
+        }
+        self.reveal(Reveal::Hover(point));
     }
 
     fn reveal(&self, reason: Reveal) {
@@ -318,6 +339,7 @@ impl DesktopWindow {
             queue(Host::hide);
             slint::CloseRequestResponse::KeepWindowShown
         });
+        HOVER_STATE.set_hwnd(Some(window.hwnd() as isize));
         Ok(window)
     }
 
@@ -333,6 +355,9 @@ impl DesktopWindow {
 
     fn open(self: &Rc<Self>, reason: Reveal) -> Result<()> {
         let was_shown = self.shown.get();
+        if was_shown && matches!(reason, Reveal::Hover(_)) {
+            return Ok(());
+        }
         let drag = matches!(reason, Reveal::Drag);
         // An arrival can update the model while the user is already working in the shelf.
         if matches!(reason, Reveal::Arrival(_))
@@ -347,15 +372,26 @@ impl DesktopWindow {
         } else {
             ShelfMode::Normal
         });
-        match reason {
+        let (monitor_choice, opened_by_hover) = match reason {
+            Reveal::Hover(point) => {
+                self.arrival_idle.set(None);
+                (MonitorChoice::ContainingPoint(point), true)
+            }
             Reveal::Arrival(id) => {
                 self.animate_arrival(id);
                 if !was_shown || self.arrival_idle.get().is_some() {
                     self.arrival_idle.set(Some(Instant::now() + ARRIVAL_IDLE));
                 }
+                (
+                    MonitorChoice::UnderCursor,
+                    was_shown && HOVER_STATE.read().opened_by_hover,
+                )
             }
-            Reveal::Browse | Reveal::Drag => self.arrival_idle.set(None),
-        }
+            Reveal::Browse | Reveal::Drag => {
+                self.arrival_idle.set(None);
+                (MonitorChoice::UnderCursor, false)
+            }
+        };
         if !was_shown || drag {
             place_notch_top_center(
                 &self.native,
@@ -363,7 +399,7 @@ impl DesktopWindow {
                     width: self.ui().get_shelf_canvas_width() as u32,
                     height: self.ui().get_shelf_canvas_height() as u32,
                 },
-                MonitorChoice::UnderCursor,
+                monitor_choice,
             )?;
             self.api.scan_now();
         }
@@ -385,6 +421,9 @@ impl DesktopWindow {
             }
         }
         self.shown.set(true);
+        self.publish_notch_size();
+        HOVER_STATE.set_open(true, opened_by_hover);
+        HOVER_STATE.set_engaged(self.is_engaged());
         self.update_search_hotkey();
         self.ui().window().request_redraw();
         if !was_shown {
@@ -455,6 +494,7 @@ impl DesktopWindow {
         if !self.shown.replace(false) {
             return;
         }
+        HOVER_STATE.set_open(false, false);
         self.input_timer.stop();
         self.search_hotkey.borrow_mut().take();
         self.arrival_idle.set(None);
@@ -503,6 +543,20 @@ impl DesktopWindow {
         }
         self.arrival_idle.set(None);
         self.ui().set_keyboard_active(true);
+        HOVER_STATE.set_engaged(true);
+    }
+
+    fn is_engaged(&self) -> bool {
+        let ui = self.ui();
+        ui.get_keyboard_active()
+            || ui.get_category_menu_open()
+            || ui.get_adding_category()
+            || ui.get_show_about()
+            || ui.get_mode() == UiShelfMode::Drag
+            || ui.get_send_status().active
+            || self.controller.is_dragging()
+            || self.drop_pending.get()
+            || self.drag_position.get().is_some()
     }
 
     fn focus_search(&self) {
@@ -537,7 +591,18 @@ impl DesktopWindow {
         }
     }
 
+    fn publish_notch_size(&self) {
+        let ui = self.ui();
+        let scale = ui.window().scale_factor();
+        HOVER_STATE.set_notch_size(Size {
+            width: (ui.get_visible_notch_width() * scale).round() as u32,
+            height: (ui.get_visible_notch_height() * scale).round() as u32,
+        });
+    }
+
     fn poll_input(&self) {
+        self.publish_notch_size();
+        HOVER_STATE.set_engaged(self.is_engaged());
         let input = Input::read();
         let previous = self.input.replace(input);
         if self.controller.is_dragging() {

@@ -539,13 +539,162 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Replace an item's link preview (WP-J). Emits `Changed`.
+    /// Insert or update an item linked to `external_id` atomically under one lock. On update,
+    /// replaces only the externally-owned fields (`kind`, `lane`, `payload`, `origin`,
+    /// `created_at`, `expires_at`) and preserves user/background fields (`favorite`, `category`,
+    /// `thumb`, `link_meta`). Emits nothing if nothing changed.
+    pub fn upsert_external(&self, external_id: &str, item: NewItem) -> Result<Item> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        let Some(existing) = query_one(&tx, "WHERE external_id = ?1", &[&external_id])? else {
+            check_category(&tx, &item.category)?;
+            let stored = insert_row(&tx, item, Some(external_id))?;
+            tx.commit().db()?;
+            self.emit([
+                ShelfEvent::Added(stored.id.clone()),
+                ShelfEvent::CountsChanged,
+            ]);
+            return Ok(stored);
+        };
+        let updated = Item {
+            kind: item.kind,
+            lane: item.lane,
+            payload: item.payload,
+            origin: item.origin,
+            created_at: item.created_at,
+            expires_at: item.expires_at,
+            ..existing.clone()
+        };
+        if updated == existing {
+            return Ok(existing);
+        }
+        let c = Cols::of(&updated)?;
+        tx.execute(
+            "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
+                file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
+                created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17
+             WHERE id=?1",
+            params![
+                updated.id.0,
+                updated.kind.as_str(),
+                updated.lane.as_str(),
+                c.ptype,
+                c.text,
+                c.file_path,
+                c.file_name,
+                c.file_size,
+                c.mime,
+                c.sha256,
+                updated.origin.device,
+                updated.origin.app.as_ref().map(|a| &a.name),
+                updated.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+                to_db(updated.created_at),
+                updated.expires_at.map(to_db),
+                dedupe_key(&updated.payload),
+                search_body(&updated),
+            ],
+        )
+        .db()?;
+        tx.commit().db()?;
+        if updated.lane != existing.lane {
+            self.emit([
+                ShelfEvent::Changed(updated.id.clone()),
+                ShelfEvent::CountsChanged,
+            ]);
+        } else {
+            self.emit([ShelfEvent::Changed(updated.id.clone())]);
+        }
+        Ok(updated)
+    }
+
+    /// Replace an item's link preview (WP-J). Updates only the link preview and search columns
+    /// atomically under the store lock so concurrent changes to other fields are preserved.
+    /// Emits `Changed`.
     pub fn set_link_meta(&self, id: &ItemId, meta: Option<LinkMeta>) -> Result<()> {
-        let mut item = self
-            .get(id)
+        let _ = opt_path_str(meta.as_ref().and_then(|m| m.image.as_ref()))?;
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        let mut item = query_one(&tx, "WHERE id = ?1", &[&id.0])?
             .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
         item.link_meta = meta;
-        self.update_item(&item)
+        let link = item.link_meta.as_ref();
+        let link_image = opt_path_str(link.and_then(|m| m.image.as_ref()))?;
+        let body = search_body(&item);
+        tx.execute(
+            "UPDATE items SET link_present=?2, link_title=?3, link_image=?4,
+                link_fetched_at=?5, search_body=?6
+             WHERE id=?1",
+            params![
+                id.0,
+                link.is_some(),
+                link.and_then(|m| m.title.as_ref()),
+                link_image,
+                link.map(|m| to_db(m.fetched_at)),
+                body,
+            ],
+        )
+        .db()?;
+        tx.commit().db()?;
+        self.emit([ShelfEvent::Changed(id.clone())]);
+        Ok(())
+    }
+
+    /// Update only an item's `expires_at` timestamp (for promoting Quick Send items without
+    /// clobbering concurrent changes to other columns). Emits `Changed`.
+    pub fn set_expires_at(&self, id: &ItemId, expires_at: Option<u64>) -> Result<()> {
+        let conn = self.lock();
+        let n = conn
+            .execute(
+                "UPDATE items SET expires_at = ?1 WHERE id = ?2",
+                params![expires_at.map(to_db), id.0],
+            )
+            .db()?;
+        if n == 0 {
+            return Err(ShelfError::ItemNotFound(id.0.clone()));
+        }
+        self.emit([ShelfEvent::Changed(id.clone())]);
+        Ok(())
+    }
+
+    /// Recompute `expires_at` for every unsaved (`expires_at IS NOT NULL`) Quick Send item
+    /// atomically in one transaction, touching only the `expires_at` column. Returns how many
+    /// items changed and emits `Changed` for each.
+    pub fn update_quick_send_expiry(&self, compute: impl Fn(u64) -> u64) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        let rows: Vec<(String, i64, i64)> = {
+            let mut st = tx
+                .prepare(
+                    "SELECT id, created_at, expires_at FROM items
+                     WHERE lane = ?1 AND expires_at IS NOT NULL",
+                )
+                .db()?;
+            let mapped = st
+                .query_map([Lane::QuickSend.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .db()?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>().db()?
+        };
+        let mut changed = Vec::new();
+        {
+            let mut st = tx
+                .prepare("UPDATE items SET expires_at = ?1 WHERE id = ?2")
+                .db()?;
+            for (id, created_at, old_expires_at) in rows {
+                let new_expires_at = compute(from_db(created_at));
+                if from_db(old_expires_at) != new_expires_at {
+                    st.execute(params![to_db(new_expires_at), &id]).db()?;
+                    changed.push(ItemId(id));
+                }
+            }
+        }
+        tx.commit().db()?;
+        let count = changed.len();
+        if count > 0 {
+            self.emit(changed.into_iter().map(ShelfEvent::Changed));
+        }
+        Ok(count)
     }
 
     /// Whether `path` resolves to a regular file strictly inside the shelf folder; returns the
@@ -886,6 +1035,22 @@ impl ItemStore for SqliteStore {
             return Err(ShelfError::ItemNotFound(id.0.clone()));
         }
         self.emit([ShelfEvent::Changed(id.clone()), ShelfEvent::CountsChanged]);
+        Ok(())
+    }
+
+    fn set_thumb(&self, id: &ItemId, thumb: Option<&Path>) -> Result<()> {
+        let thumb = thumb.map(path_str).transpose()?;
+        let conn = self.lock();
+        let n = conn
+            .execute(
+                "UPDATE items SET thumb = ?1 WHERE id = ?2",
+                params![thumb, id.0],
+            )
+            .db()?;
+        if n == 0 {
+            return Err(ShelfError::ItemNotFound(id.0.clone()));
+        }
+        self.emit([ShelfEvent::Changed(id.clone())]);
         Ok(())
     }
 

@@ -1,4 +1,8 @@
-// Theme tokens for Cloudwind Shelf: Dark, OLED-Dark (matching ui.html), and Light.
+// Theme tokens for Cloudwind Shelf.
+//
+// The shelf is a black notch hanging from the top of the screen, so every `ShelfTheme`
+// variant (Dark, OLED-Dark and Light) renders the same pure-black palette. `variant` is kept so
+// the Rust `ThemeMode` / `ShelfTheme` API keeps compiling; a light notch would not make sense.
 
 import { ShelfTheme } from "types.slint";
 
@@ -6,188 +10,96 @@ export global Theme {
     in-out property <ShelfTheme> variant: ShelfTheme.dark;
     in-out property <bool> reduced-motion: false;
 
-    out property <bool> is-light: variant == ShelfTheme.light;
-    out property <bool> is-oled: variant == ShelfTheme.oled-dark;
+    // Every variant maps to the black body (Light included), so std-widgets stay dark too.
+    out property <bool> is-light: false;
+    out property <bool> is-oled: true;
 
     out property <duration> anim-fast: reduced-motion ? 0ms : 140ms;
     out property <duration> anim-med: reduced-motion ? 0ms : 220ms;
+    out property <duration> anim-scroll: reduced-motion ? 0ms : 300ms;
 
     // Typography (clean system sans stack)
     out property <string> font-sans: "Segoe UI";
     out property <string> font-mono: "Consolas";
 
-    // Radii
+    // Radii. Slint only has circular corners; 16px on a 150x114 card reads like Apple's
+    // continuous corners at this size without looking bubbly.
     out property <length> radius-panel: 16px;
-    out property <length> radius-card: 11px;
-    out property <length> radius-chip: 9px;
+    out property <length> radius-card: 16px;
+    out property <length> radius-chip: 13px; // half of the 26px pill height
     out property <length> radius-input: 9px;
+    out property <length> radius-menu: 12px;
 
-    // Surfaces
-    out property <color> panel-bg:
-        variant == ShelfTheme.light ? #f2f2f7fa :
-        variant == ShelfTheme.oled-dark ? #000000f6 :
-        #161619f5;
+    // Surfaces (pure black body, lifted greys for content)
+    out property <color> panel-bg: #000000;
+    out property <color> panel-border: #ffffff10;
 
-    out property <color> panel-border:
-        variant == ShelfTheme.light ? #3c3c4324 :
-        variant == ShelfTheme.oled-dark ? #54545875 :
-        #ffffff1c;
+    out property <color> search-bg: transparent;
+    out property <color> search-bg-focus: transparent;
+    out property <color> search-underline: #ffffff2e;
 
-    out property <color> search-bg:
-        variant == ShelfTheme.light ? #7878801c :
-        variant == ShelfTheme.oled-dark ? #111113 :
-        #ffffff12;
+    // Tab pills: quiet inactive, bright active
+    out property <color> chip-bg: #ffffff0d;
+    out property <color> chip-hover: #ffffff1a;
+    out property <color> chip-ink: #ebebf5b3;
+    out property <color> chip-active-bg: #f2f2f7;
+    out property <color> chip-active-fg: #000000;
+    out property <color> chip-active-count: #0000008c;
 
-    out property <color> search-bg-focus:
-        variant == ShelfTheme.light ? #ffffff :
-        variant == ShelfTheme.oled-dark ? #1c1c1e :
-        #ffffff1a;
+    out property <color> card-bg: #161618;
+    out property <color> card-hover-bg: #1c1c1f;
+    out property <color> card-border: #ffffff0f;
+    out property <color> card-focus-border: #ffffff59;
 
-    out property <color> chip-bg:
-        variant == ShelfTheme.light ? #7878801c :
-        variant == ShelfTheme.oled-dark ? #1c1c1e :
-        #ffffff14;
+    // Scroller edge-fade gradient stops (panel surface RGB)
+    out property <color> fade-solid: #000000;
+    out property <color> fade-mid: #000000c8;
+    out property <color> fade-soft: #00000055;
+    out property <color> fade-clear: #00000000;
 
-    out property <color> chip-hover:
-        variant == ShelfTheme.light ? #7878802e :
-        variant == ShelfTheme.oled-dark ? #2c2c2e :
-        #ffffff22;
+    out property <color> card-surface-subtle: #111113;
 
-    out property <color> chip-active-bg:
-        variant == ShelfTheme.light ? #111113 :
-        #ffffff;
+    out property <color> popup-bg: #1c1c1e;
+    out property <color> popup-border: #ffffff1a;
+    out property <color> popup-hover: #ffffff14;
+    out property <color> popup-separator: #ffffff12;
+    out property <color> menu-backdrop: #00000000;
 
-    out property <color> chip-active-fg:
-        variant == ShelfTheme.light ? #ffffff :
-        #111113;
+    // Hover overlay: soft dark "glass" scrim across the top of the card
+    out property <color> overlay-top: #000000b8;
+    out property <color> overlay-mid: #00000059;
+    out property <color> overlay-clear: #00000000;
+    // Same scrim tinted with card-hover-bg (#1c1c1f) for text/file/link cards
+    out property <color> overlay-card-top: #1c1c1ff5;
+    out property <color> overlay-card-mid: #1c1c1fd0;
+    out property <color> overlay-card-clear: #1c1c1f00;
+    out property <color> overlay-button-hover: #ffffff2b;
+    out property <color> overlay-button-active: #ffffff3d;
 
-    out property <color> chip-active-count:
-        variant == ShelfTheme.light ? #ffffff99 :
-        #1111138c;
+    // Legacy aliases kept for compatibility
+    out property <color> action-bar-bg: #000000b8;
+    out property <color> action-bar-border: #ffffff1f;
 
-    out property <color> card-bg:
-        variant == ShelfTheme.light ? #ffffff :
-        variant == ShelfTheme.oled-dark ? #1c1c1e :
-        #232327;
+    out property <color> drop-zone-bg: #111113;
+    out property <color> drop-zone-border: #ffffff17;
 
-    out property <color> card-hover-bg:
-        variant == ShelfTheme.light ? #f7f7fb :
-        variant == ShelfTheme.oled-dark ? #26262a :
-        #2b2b31;
+    // Text hierarchy
+    out property <color> ink: #f5f5f7;
+    out property <color> ink-2: #ebebf599;
+    out property <color> ink-3: #ebebf54d;
 
-    out property <color> card-border:
-        variant == ShelfTheme.light ? #3c3c4322 :
-        variant == ShelfTheme.oled-dark ? #54545875 :
-        #ffffff16;
+    // Semantic accents (iOS dark system colours)
+    out property <color> accent: #0a84ff;
+    out property <color> accent-tint: #0a84ff2e;
+    out property <color> green: #30d158;
+    out property <color> green-tint: #30d15829;
+    out property <color> orange: #ff9f0a;
+    out property <color> orange-tint: #ff9f0a29;
+    out property <color> red: #ff453a;
+    out property <color> red-tint: #ff453a29;
 
-    out property <color> card-focus-border:
-        variant == ShelfTheme.light ? #11111358 :
-        variant == ShelfTheme.oled-dark ? #ffffff70 :
-        #ffffff66;
+    out property <color> star-gold: #ffd60a;
 
-    // Scroller edge-fade gradient stops (matched to panel surface RGB per theme)
-    out property <color> fade-solid:
-        variant == ShelfTheme.light ? #f2f2f7 :
-        variant == ShelfTheme.oled-dark ? #000000 :
-        #161619;
-
-    out property <color> fade-mid:
-        variant == ShelfTheme.light ? #f2f2f7c8 :
-        variant == ShelfTheme.oled-dark ? #000000c8 :
-        #161619c8;
-
-    out property <color> fade-soft:
-        variant == ShelfTheme.light ? #f2f2f755 :
-        variant == ShelfTheme.oled-dark ? #00000055 :
-        #16161955;
-
-    out property <color> fade-clear:
-        variant == ShelfTheme.light ? #f2f2f700 :
-        variant == ShelfTheme.oled-dark ? #00000000 :
-        #16161900;
-
-    out property <color> card-surface-subtle:
-        variant == ShelfTheme.light ? #78788014 :
-        variant == ShelfTheme.oled-dark ? #111113 :
-        #ffffff0c;
-
-    out property <color> popup-bg:
-        variant == ShelfTheme.light ? #fffffff8 :
-        variant == ShelfTheme.oled-dark ? #111113fc :
-        #1e1e22fa;
-
-    out property <color> popup-border:
-        variant == ShelfTheme.light ? #3c3c4328 :
-        variant == ShelfTheme.oled-dark ? #54545888 :
-        #ffffff24;
-
-    out property <color> action-bar-bg:
-        variant == ShelfTheme.light ? #1c1c1ee6 :
-        #111113e2;
-
-    out property <color> action-bar-border: #ffffff26;
-
-    out property <color> drop-zone-bg:
-        variant == ShelfTheme.light ? #ffffffd9 :
-        variant == ShelfTheme.oled-dark ? #111113 :
-        #ffffff0d;
-
-    out property <color> drop-zone-border:
-        variant == ShelfTheme.light ? #3c3c4338 :
-        variant == ShelfTheme.oled-dark ? #54545888 :
-        #ffffff26;
-
-    // Text hierarchy (matches ui.html --ink / --ink-2 / --ink-3)
-    out property <color> ink:
-        variant == ShelfTheme.light ? #000000 :
-        #ffffff;
-
-    out property <color> ink-2:
-        variant == ShelfTheme.light ? #3c3c439e :
-        #ebebf599;
-
-    out property <color> ink-3:
-        variant == ShelfTheme.light ? #3c3c4357 :
-        #ebebf555;
-
-    // Semantic accents (exact match to ui.html)
-    out property <color> accent:
-        variant == ShelfTheme.light ? #007aff :
-        #0a84ff;
-
-    out property <color> accent-tint:
-        variant == ShelfTheme.light ? #007aff1f :
-        #0a84ff2e;
-
-    out property <color> green:
-        variant == ShelfTheme.light ? #34c759 :
-        #30d158;
-
-    out property <color> green-tint:
-        variant == ShelfTheme.light ? #34c75921 :
-        #30d15829;
-
-    out property <color> orange:
-        variant == ShelfTheme.light ? #ff9500 :
-        #ff9f0a;
-
-    out property <color> orange-tint:
-        variant == ShelfTheme.light ? #ff950021 :
-        #ff9f0a29;
-
-    out property <color> red:
-        variant == ShelfTheme.light ? #ff3b30 :
-        #ff453a;
-
-    out property <color> red-tint:
-        variant == ShelfTheme.light ? #ff3b301c :
-        #ff453a29;
-
-    out property <color> star-gold: #fbbf24;
-
-    out property <color> toast-bg:
-        variant == ShelfTheme.light ? #1c1c1ef0 :
-        #2c2c2ef5;
-
+    out property <color> toast-bg: #1c1c1ef5;
     out property <color> toast-ink: #ffffff;
 }

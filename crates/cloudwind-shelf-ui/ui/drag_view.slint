@@ -136,7 +136,7 @@ component DeviceChip inherits Rectangle {
     callback drag-hovered(id: string);
 
     height: 24px;
-    border-radius: 8px;
+    border-radius: 12px;
     opacity: device.online ? 1.0 : 0.48;
     background:
         device.selected && device.online ? Theme.chip-active-bg :
@@ -256,7 +256,7 @@ export component DragModeView inherits VerticalLayout {
             Rectangle {
                 y: 5px;
                 height: 20px;
-                border-radius: 6px;
+                border-radius: 10px;
                 background: Theme.accent-tint;
 
                 HorizontalLayout {
@@ -286,7 +286,7 @@ export component DragModeView inherits VerticalLayout {
         Rectangle {
             y: 4px;
             height: 22px;
-            border-radius: 7px;
+            border-radius: 11px;
             background: cancel-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
 
             cancel-ta := TouchArea {
@@ -310,6 +310,11 @@ export component DragModeView inherits VerticalLayout {
                 }
             }
         }
+    }
+
+    // Absorbs any extra notch height between the header and the drop regions.
+    Rectangle {
+        vertical-stretch: 1;
     }
 
     // Subtle zone labels aligned directly above the two drop regions
@@ -359,7 +364,7 @@ export component DragModeView inherits VerticalLayout {
     // Main split: clipped & faded category drop targets on the left, gap, fixed Quick Send box on the right
     HorizontalLayout {
         spacing: 14px;
-        vertical-stretch: 1;
+        vertical-stretch: 0;
 
         // Left: horizontally scrollable category drop slots (History first), clipped with edge fades
         Rectangle {
@@ -439,7 +444,7 @@ export component DragModeView inherits VerticalLayout {
         quick-box := Rectangle {
             width: 274px;
             height: 116px;
-            border-radius: 13px;
+            border-radius: Theme.radius-card;
             background:
                 send-status.active ? Theme.card-bg :
                 !has-online-device ? Theme.card-surface-subtle :
@@ -478,7 +483,7 @@ export component DragModeView inherits VerticalLayout {
                         Rectangle {
                             width: 22px;
                             height: 22px;
-                            border-radius: 6px;
+                            border-radius: 11px;
                             background:
                                 send-status.is-error ? Theme.red-tint :
                                 send-status.is-done ? Theme.green-tint :
@@ -514,7 +519,7 @@ export component DragModeView inherits VerticalLayout {
                     Rectangle {
                         width: 20px;
                         height: 20px;
-                        border-radius: 6px;
+                        border-radius: 10px;
                         background: dismiss-ta.has-hover ? Theme.chip-hover : transparent;
 
                         dismiss-ta := TouchArea {
@@ -604,7 +609,7 @@ export component DragModeView inherits VerticalLayout {
                         Rectangle {
                             width: 24px;
                             height: 24px;
-                            border-radius: 7px;
+                            border-radius: 12px;
                             background: Theme.accent;
 
                             SendIcon {
@@ -675,7 +680,7 @@ export component DragModeView inherits VerticalLayout {
                         Rectangle {
                             width: 24px;
                             height: 24px;
-                            border-radius: 7px;
+                            border-radius: 12px;
                             background: Theme.chip-bg;
 
                             SendIcon {

@@ -29,11 +29,13 @@ pub(crate) use window::{apply_shelf_window_style, foreground_app};
 mod drag_out;
 mod drop_target;
 mod hot_zone;
+mod hover_zone;
 mod ole;
 
 pub(crate) use drag_out::start_drag;
 pub(crate) use drop_target::{register_drop_target, DropGuardInner};
 pub(crate) use hot_zone::{create_hot_zone, HotZoneInner};
+pub(crate) use hover_zone::{create_hover_zone, HoverZoneInner};
 
 fn todo<T>(what: &'static str) -> Result<T> {
     Err(PlatformError::NotImplemented(what))

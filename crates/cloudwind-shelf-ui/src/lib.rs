@@ -99,11 +99,9 @@ impl ControllerState {
     }
 
     fn card_bg_rgb(&self) -> (u8, u8, u8) {
-        match self.theme {
-            ThemeMode::Light => (255, 255, 255),
-            ThemeMode::OledDark => (28, 28, 30),
-            ThemeMode::Dark => (35, 35, 39),
-        }
+        // Every theme renders the black notch palette; cards sit on Theme.card-bg (#161618).
+        let _ = self.theme;
+        (22, 22, 24)
     }
 
     fn reload_all(&mut self, window: &ShelfWindow) {
@@ -660,6 +658,14 @@ impl ShelfController {
                         Err(err) => state.show_toast(&w, format!("Could not save item: {err}")),
                     }
                 }
+            });
+        }
+
+        // Card menu "Show in folder" -> reveal the backing file in Explorer
+        {
+            let st = Rc::clone(state);
+            window.on_card_reveal(move |id| {
+                st.borrow().api.reveal(&ItemId(id.to_string()));
             });
         }
 

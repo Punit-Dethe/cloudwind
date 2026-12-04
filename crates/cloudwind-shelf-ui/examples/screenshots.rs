@@ -17,7 +17,7 @@ use std::{
 
 use cloudwind_shelf_core::{
     fake::{FakeShelfApi, FakeStore, CAT_ASSETS, CAT_COLORS, CAT_INSPIRATIONS, CAT_PROMPTS},
-    SendProgress, SendState, ShelfApi,
+    Lane, LinkMeta, NewItem, Origin, SendProgress, SendState, ShelfApi, SourceApp,
 };
 use cloudwind_shelf_ui::{ShelfController, ShelfMode, ShelfWindow, ThemeMode};
 use slint::{
@@ -174,7 +174,8 @@ fn main() -> anyhow::Result<()> {
 
     let api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
     let window = screenshot_window()?;
-    let ctrl = ShelfController::attach_deterministic(window, api.clone() as Arc<dyn ShelfApi>, FIXED_NOW);
+    let ctrl =
+        ShelfController::attach_deterministic(window, api.clone() as Arc<dyn ShelfApi>, FIXED_NOW);
     ctrl.set_reduced_motion(true);
     ctrl.window().show()?;
 
@@ -225,27 +226,39 @@ fn main() -> anyhow::Result<()> {
     ctrl.set_search("nonexistent-query-xyz");
     render_window_to_png(&out_dir.join("10_empty_search.png"), false)?;
 
-    // 11. Hover actions bar on a card
+    // 11. Hover overlay (glass scrim + Copy / Star / More) on an image and a text card
     ctrl.select_tab("history");
     ctrl.set_force_hover_index(Some(1));
     render_window_to_png(&out_dir.join("11_hover_actions.png"), false)?;
+    ctrl.set_force_hover_index(Some(3));
+    render_window_to_png(&out_dir.join("11b_hover_actions_text.png"), false)?;
     ctrl.set_force_hover_index(None);
 
-    // 12. Category move popup menu open
+    // 12. Card menu (right-click / "more") open on the image card, then its category page
     ctrl.select_tab("history");
-    ctrl.window().set_category_menu_item_id("fake-0007".into());
-    ctrl.window().set_category_menu_current_cat("".into());
-    ctrl.window().set_category_menu_x(210.0);
-    ctrl.window().set_category_menu_open(true);
-    render_window_to_png(&out_dir.join("12_category_move_menu.png"), false)?;
+    ctrl.window().invoke_open_menu_for_slot(1, 250.0, 104.0);
+    render_window_to_png(&out_dir.join("12_card_menu.png"), false)?;
+    ctrl.window().set_category_menu_page("categories".into());
+    render_window_to_png(&out_dir.join("12b_card_menu_categories.png"), false)?;
+    ctrl.window().set_category_menu_open(false);
+    ctrl.window().set_category_menu_page("main".into());
+
+    // 12c. Menu near the right edge stays inside the window (Quick Send card: Save permanently)
+    ctrl.select_tab("quick-send");
+    ctrl.window().invoke_open_menu_for_slot(4, 900.0, 60.0);
+    render_window_to_png(&out_dir.join("12c_card_menu_edge_quick_send.png"), false)?;
     ctrl.window().set_category_menu_open(false);
 
-    // 13. Multi-select (3 cards selected + batch action header pill)
+    // 13. Search field focused: underline visible (it is hidden until focus)
     ctrl.select_tab("history");
-    ctrl.select_indices(&[0, 1, 3]);
-    render_window_to_png(&out_dir.join("13_multi_select.png"), false)?;
-    ctrl.select_indices(&[0]);
-    ctrl.select_indices(&[]);
+    ctrl.window().invoke_focus_search();
+    render_window_to_png(&out_dir.join("13_search_focused.png"), false)?;
+    ctrl.window().invoke_focus_cards();
+
+    // 13b. Keyboard focus ring after arrow navigation (no selection UI otherwise)
+    ctrl.window().set_keyboard_nav(true);
+    render_window_to_png(&out_dir.join("13b_keyboard_focus.png"), false)?;
+    ctrl.window().set_keyboard_nav(false);
 
     // 14. Inline "+" Add-category flow
     ctrl.select_tab("history");
@@ -289,31 +302,168 @@ fn main() -> anyhow::Result<()> {
     render_window_to_png(&out_dir.join("18_about_screen.png"), false)?;
     ctrl.window().set_show_about(false);
 
-    // 19. Light theme (History tab)
+    // 19. Light theme now maps to the same black notch body (on a light wallpaper)
     ctrl.set_theme(ThemeMode::Light);
     ctrl.select_tab("history");
-    render_window_to_png(&out_dir.join("19_theme_light.png"), true)?;
+    render_window_to_png(&out_dir.join("19_theme_light_is_black.png"), true)?;
+    ctrl.set_theme(ThemeMode::Dark);
 
-    // 19b. Light theme in Drag mode (verifying light fades & drop target contrast)
-    ctrl.set_mode(ShelfMode::Drag);
-    ctrl.window().set_hovered_drop_target(CAT_ASSETS.into());
-    render_window_to_png(&out_dir.join("19b_drag_mode_light.png"), true)?;
-    ctrl.window().set_hovered_drop_target("".into());
-    ctrl.set_mode(ShelfMode::Normal);
-
-    // 20. OLED-Dark theme (History tab — exact ui.html #000000 / #1C1C1E palette)
-    ctrl.set_theme(ThemeMode::OledDark);
+    // 20. Link / long-text clamping: titles and URLs wrap to 2-3 lines, then an ellipsis
+    {
+        let store = api.store();
+        let origin = || {
+            Origin::pc(Some(SourceApp {
+                name: "Firefox".into(),
+                icon_png: None,
+            }))
+        };
+        store.insert(NewItem::from_text(
+            Lane::Clipboard,
+            "Ship the notch shelf: black body, pill tabs, roomy cards, a glass hover bar, \
+             a single menu for every action, smooth wheel scrolling and no more selection \
+             borders. Long notes like this one must stop after three lines.",
+            origin(),
+            FIXED_NOW - 40,
+        ))?;
+        let titled = store.insert(NewItem::from_text(
+            Lane::Clipboard,
+            "https://www.example.com/design/continuous-corners",
+            origin(),
+            FIXED_NOW - 30,
+        ))?;
+        api.fake_store().set_link_meta(
+            &titled.id,
+            Some(LinkMeta {
+                title: Some(
+                    "Why continuous corners make every rounded rectangle on screen feel \
+                     softer, calmer and more natural"
+                        .into(),
+                ),
+                image: None,
+                fetched_at: FIXED_NOW,
+            }),
+        )?;
+        store.insert(NewItem::from_text(
+            Lane::Clipboard,
+            "https://github.com/slint-ui/slint/blob/master/docs/astro/src/content/docs/reference/elements/text.mdx?plain=1#L120-L188",
+            origin(),
+            FIXED_NOW - 20,
+        ))?;
+        store.insert(NewItem::from_text(
+            Lane::Clipboard,
+            "https://docs.rs/slint",
+            origin(),
+            FIXED_NOW - 10,
+        ))?;
+    }
+    ctrl.refresh();
     ctrl.select_tab("history");
-    render_window_to_png(&out_dir.join("20_theme_oled_dark.png"), false)?;
+    render_window_to_png(&out_dir.join("20_link_text_clamp.png"), false)?;
+
+    // 22-24. Real pointer events (not forced state) to verify the interaction fixes.
+    {
+        use slint::{platform::PointerEventButton, platform::WindowEvent, LogicalPosition};
+        let ui = ctrl.window();
+        let win = ui.window();
+        let left = (ui.get_shelf_canvas_width() - ui.get_shelf_width()) / 2.0;
+        let at = |x, y| LogicalPosition::new(left + x, y);
+        // Card slot 1 spans x 172..320; cards start ~16px below the tab row at this height.
+        let card_y = 94.0 + 56.0;
+        win.dispatch_event(WindowEvent::PointerMoved {
+            position: at(240.0, card_y),
+        });
+        // Move onto the "more" button of the overlay (top-right of the card).
+        win.dispatch_event(WindowEvent::PointerMoved {
+            position: at(302.0, 94.0 + 18.0),
+        });
+        render_window_to_png(&out_dir.join("22_pointer_on_overlay_button.png"), false)?;
+
+        // Wheel: three vertical notches scroll the card row horizontally.
+        for _ in 0..3 {
+            win.dispatch_event(WindowEvent::PointerScrolled {
+                position: at(240.0, card_y),
+                delta_x: 0.0,
+                delta_y: -60.0,
+            });
+        }
+        let scrolled = ctrl.window().get_card_scroll_target();
+        println!("wheel: card-scroll-target after 3 notches = {scrolled}px");
+        assert!(
+            scrolled > 200.0,
+            "vertical wheel must scroll the cards horizontally"
+        );
+        render_window_to_png(&out_dir.join("23_wheel_scrolled.png"), false)?;
+
+        // Press-drag on a card (toward bottom-left): fires drag-out, never pans the row.
+        let dragged = Rc::new(RefCell::new(String::new()));
+        let d = dragged.clone();
+        ctrl.window()
+            .on_card_drag_started(move |id| *d.borrow_mut() = id.to_string());
+        win.dispatch_event(WindowEvent::PointerMoved {
+            position: at(400.0, card_y),
+        });
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: at(400.0, card_y),
+            button: PointerEventButton::Left,
+        });
+        for step in 1..=10 {
+            win.dispatch_event(WindowEvent::PointerMoved {
+                position: at(
+                    400.0 - step as f32 * 20.0,
+                    card_y + step as f32 * 3.0,
+                ),
+            });
+        }
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: at(200.0, card_y + 30.0),
+            button: PointerEventButton::Left,
+        });
+        let after = ctrl.window().get_card_scroll_target();
+        println!(
+            "drag: started for {:?}, scroll target {scrolled} -> {after}",
+            dragged.borrow()
+        );
+        assert!(
+            !dragged.borrow().is_empty(),
+            "press-drag must start a drag-out"
+        );
+        assert_eq!(scrolled, after, "press-drag must not pan the card row");
+
+        // Right-click opens the card menu at the pointer.
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: at(560.0, card_y),
+            button: PointerEventButton::Right,
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: at(560.0, card_y),
+            button: PointerEventButton::Right,
+        });
+        assert!(
+            ctrl.window().get_category_menu_open(),
+            "right-click must open the card menu"
+        );
+        render_window_to_png(&out_dir.join("24_right_click_menu.png"), false)?;
+        // Outside click dismisses it.
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: at(60.0, 30.0),
+            button: PointerEventButton::Left,
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: at(60.0, 30.0),
+            button: PointerEventButton::Left,
+        });
+        assert!(
+            !ctrl.window().get_category_menu_open(),
+            "outside click must close the menu"
+        );
+        win.dispatch_event(WindowEvent::PointerExited);
+    }
 
     // 21. Empty shelf state (truly empty store)
     let empty_api = Arc::new(FakeShelfApi::with_store(Arc::new(FakeStore::new()), vec![]));
     let empty_win = screenshot_window()?;
-    let empty_ctrl = ShelfController::attach_deterministic(
-        empty_win,
-        empty_api as Arc<dyn ShelfApi>,
-        FIXED_NOW,
-    );
+    let empty_ctrl =
+        ShelfController::attach_deterministic(empty_win, empty_api as Arc<dyn ShelfApi>, FIXED_NOW);
     empty_ctrl.set_reduced_motion(true);
     empty_ctrl.set_theme(ThemeMode::Dark);
     empty_ctrl.window().show()?;

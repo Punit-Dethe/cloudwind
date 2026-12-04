@@ -1,5 +1,7 @@
 //! Shelf lifetime and native input registration. The UI handle can queue work on any UI loop.
 
+#[cfg(windows)]
+use std::sync::atomic::{AtomicIsize, AtomicU64};
 use std::{
     path::Path,
     sync::{
@@ -23,6 +25,8 @@ use crate::{
 pub(crate) enum ShowReason {
     #[cfg(windows)]
     Hotkey,
+    #[cfg(windows)]
+    Hover(cloudwind_platform::Point),
     Arrival(ItemId),
 }
 
@@ -35,6 +39,73 @@ pub(crate) trait ShelfUiHandle: Send + Sync {
     fn toggle(&self);
     #[cfg_attr(not(windows), allow(dead_code))]
     fn enter_drag_mode(&self);
+    /// Snapshot of window visibility, hover-open origin, engagement and native HWND for the
+    /// hover auto-close monitor. Safe to call from any thread.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn hover_window_state(&self) -> cloudwind_platform::HoverWindowState {
+        cloudwind_platform::HoverWindowState::default()
+    }
+}
+
+/// Lock-free state cell published by the UI host on the UI thread and read by the hover watcher.
+#[cfg(windows)]
+pub(crate) struct HoverStateSnapshot {
+    visible: AtomicBool,
+    opened_by_hover: AtomicBool,
+    engaged: AtomicBool,
+    hwnd: AtomicIsize,
+    notch_size: AtomicU64,
+}
+
+#[cfg(windows)]
+impl HoverStateSnapshot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            visible: AtomicBool::new(false),
+            opened_by_hover: AtomicBool::new(false),
+            engaged: AtomicBool::new(false),
+            hwnd: AtomicIsize::new(0),
+            notch_size: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn set_hwnd(&self, hwnd: Option<isize>) {
+        self.hwnd.store(hwnd.unwrap_or(0), Ordering::Release);
+    }
+
+    pub(crate) fn set_open(&self, visible: bool, opened_by_hover: bool) {
+        self.opened_by_hover
+            .store(opened_by_hover, Ordering::Release);
+        self.visible.store(visible, Ordering::Release);
+        if !visible {
+            self.engaged.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn set_engaged(&self, engaged: bool) {
+        self.engaged.store(engaged, Ordering::Release);
+    }
+
+    pub(crate) fn set_notch_size(&self, size: cloudwind_platform::Size) {
+        let packed = (u64::from(size.width) << 32) | u64::from(size.height);
+        self.notch_size.store(packed, Ordering::Release);
+    }
+
+    pub(crate) fn read(&self) -> cloudwind_platform::HoverWindowState {
+        let visible = self.visible.load(Ordering::Acquire);
+        let raw_hwnd = self.hwnd.load(Ordering::Acquire);
+        let packed = self.notch_size.load(Ordering::Acquire);
+        cloudwind_platform::HoverWindowState {
+            visible,
+            opened_by_hover: self.opened_by_hover.load(Ordering::Acquire),
+            engaged: self.engaged.load(Ordering::Acquire),
+            hwnd: (raw_hwnd != 0).then_some(raw_hwnd),
+            notch_size: (packed != 0).then_some(cloudwind_platform::Size {
+                width: (packed >> 32) as u32,
+                height: packed as u32,
+            }),
+        }
+    }
 }
 
 pub(crate) struct LogShelfUi(Weak<Runtime>);
@@ -217,10 +288,13 @@ fn arrival_suppressed() -> bool {
 
 #[cfg(windows)]
 mod windows {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
-    use cloudwind_platform::{create_hot_zone, register_global_hotkey, Edge, HotZone, HotkeyGuard};
-    use cloudwind_shelf_core::ShelfEdge;
+    use cloudwind_platform::{
+        create_hot_zone, create_hover_zone, register_global_hotkey, Edge, HotZone, HotkeyGuard,
+        HoverWindowState, HoverZone, HoverZoneConfig, HoverZoneHost, Point,
+    };
+    use cloudwind_shelf_core::{clamp_hover_open_delay_ms, ShelfEdge};
     use windows_sys::Win32::{
         Foundation::RECT,
         Graphics::{
@@ -238,12 +312,41 @@ mod windows {
 
     use super::{Runtime, ShelfUiHandle, ShowReason};
 
+    struct RuntimeHoverHost {
+        runtime: Arc<Runtime>,
+        ui: Arc<dyn ShelfUiHandle>,
+    }
+
+    impl HoverZoneHost for RuntimeHoverHost {
+        fn window_state(&self) -> HoverWindowState {
+            self.ui.hover_window_state()
+        }
+
+        fn on_hover_open(&self, point: Point) {
+            if self
+                .runtime
+                .with_shelf_settings(|s| s.enabled && s.hover_open_enabled)
+            {
+                self.ui.show(ShowReason::Hover(point));
+            }
+        }
+
+        fn on_hover_close(&self) {
+            if self.ui.hover_window_state().opened_by_hover {
+                self.ui.hide();
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct NativeInputs {
         hotkey_spec: Option<String>,
         hotkey: Option<HotkeyGuard>,
         hot_zone_edge: Option<ShelfEdge>,
         hot_zone: Option<HotZone>,
+        hover_open_enabled: bool,
+        hover_open_delay_ms: u32,
+        hover_zone: Option<HoverZone>,
     }
 
     impl NativeInputs {
@@ -253,17 +356,20 @@ mod windows {
             ui: &Arc<dyn ShelfUiHandle>,
             notch_mapped: bool,
         ) {
-            let (hotkey_change, edge) = runtime.with_shelf_settings(|s| {
-                let hotkey = s.enabled.then_some(s.hotkey.as_str());
-                let hotkey_change =
-                    (hotkey != self.hotkey_spec.as_deref()).then(|| hotkey.map(str::to_owned));
-                // The OLE strip itself hit-tests even before a drag enters it. While
-                // the notch is mapped its own alpha mask owns the shelf's hit area.
-                let edge = (s.enabled && s.hot_zone_enabled
-                    && !(notch_mapped && s.hot_zone_edge == ShelfEdge::Top))
-                    .then_some(s.hot_zone_edge);
-                (hotkey_change, edge)
-            });
+            let (hotkey_change, edge, hover_enabled, hover_delay_ms) =
+                runtime.with_shelf_settings(|s| {
+                    let hotkey = s.enabled.then_some(s.hotkey.as_str());
+                    let hotkey_change =
+                        (hotkey != self.hotkey_spec.as_deref()).then(|| hotkey.map(str::to_owned));
+                    // The top OLE strip has its own native hit area. While the
+                    // notch is mapped, only its alpha mask should hit-test there.
+                    let edge = (s.enabled && s.hot_zone_enabled
+                        && !(notch_mapped && s.hot_zone_edge == ShelfEdge::Top))
+                        .then_some(s.hot_zone_edge);
+                    let hover_enabled = s.enabled && s.hover_open_enabled;
+                    let hover_delay_ms = clamp_hover_open_delay_ms(s.hover_open_delay_ms);
+                    (hotkey_change, edge, hover_enabled, hover_delay_ms)
+                });
             if let Some(spec) = hotkey_change {
                 self.hotkey.take();
                 self.hotkey_spec = spec;
@@ -313,6 +419,32 @@ mod windows {
                     }
                 }
             }
+            if hover_enabled != self.hover_open_enabled {
+                self.hover_zone.take();
+                self.hover_open_enabled = hover_enabled;
+                self.hover_open_delay_ms = hover_delay_ms;
+                if hover_enabled {
+                    let config = HoverZoneConfig {
+                        open_delay: Duration::from_millis(u64::from(hover_delay_ms)),
+                        ..HoverZoneConfig::default()
+                    };
+                    let host = Arc::new(RuntimeHoverHost {
+                        runtime: runtime.clone(),
+                        ui: ui.clone(),
+                    });
+                    match create_hover_zone(config, host) {
+                        Ok(guard) => self.hover_zone = Some(guard),
+                        Err(err) => {
+                            runtime.record_error(format!("Shelf hover trigger unavailable: {err}"))
+                        }
+                    }
+                }
+            } else if hover_enabled && hover_delay_ms != self.hover_open_delay_ms {
+                self.hover_open_delay_ms = hover_delay_ms;
+                if let Some(zone) = &self.hover_zone {
+                    zone.set_open_delay(Duration::from_millis(u64::from(hover_delay_ms)));
+                }
+            }
         }
     }
 
@@ -356,6 +488,112 @@ mod windows {
                 && frame.top <= bounds.top
                 && frame.right >= bounds.right
                 && frame.bottom >= bounds.bottom
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Mutex;
+
+        use cloudwind_shelf_core::ShelfSettings;
+
+        use super::*;
+        use crate::shelf_runtime::HoverStateSnapshot;
+
+        struct RecordingUi {
+            state: HoverStateSnapshot,
+            shows: Mutex<Vec<ShowReason>>,
+            hides: Mutex<usize>,
+        }
+
+        impl RecordingUi {
+            fn new() -> Self {
+                Self {
+                    state: HoverStateSnapshot::new(),
+                    shows: Mutex::new(Vec::new()),
+                    hides: Mutex::new(0),
+                }
+            }
+        }
+
+        impl ShelfUiHandle for RecordingUi {
+            fn show(&self, reason: ShowReason) {
+                self.shows.lock().unwrap().push(reason);
+            }
+
+            fn hide(&self) {
+                *self.hides.lock().unwrap() += 1;
+            }
+
+            fn toggle(&self) {}
+            fn enter_drag_mode(&self) {}
+
+            fn hover_window_state(&self) -> HoverWindowState {
+                self.state.read()
+            }
+        }
+
+        fn test_runtime(settings: ShelfSettings) -> Arc<Runtime> {
+            let dir = std::env::temp_dir();
+            let rt = Arc::new(Runtime::new(
+                None,
+                dir.clone(),
+                dir.clone(),
+                dir,
+                3600,
+                0,
+                0,
+                60,
+                true,
+                String::new(),
+                None,
+                None,
+                String::new(),
+            ));
+            rt.load_shelf_settings(settings);
+            rt
+        }
+
+        #[test]
+        fn hover_host_respects_settings_and_open_origin() {
+            let ui = Arc::new(RecordingUi::new());
+            let mut settings = ShelfSettings::default();
+            settings.hover_open_enabled = false;
+            let rt = test_runtime(settings);
+            let host = RuntimeHoverHost {
+                runtime: rt.clone(),
+                ui: ui.clone(),
+            };
+
+            // Disabled setting suppresses hover open.
+            host.on_hover_open(Point { x: 960, y: 0 });
+            assert!(ui.shows.lock().unwrap().is_empty());
+
+            // Enable hover open -> forwards ShowReason::Hover with point.
+            rt.load_shelf_settings(ShelfSettings::default());
+            host.on_hover_open(Point { x: 960, y: 0 });
+            assert_eq!(
+                *ui.shows.lock().unwrap(),
+                vec![ShowReason::Hover(Point { x: 960, y: 0 })]
+            );
+
+            // Auto-close ignores hotkey-opened sessions and closes hover-opened sessions.
+            ui.state.set_hwnd(Some(1234));
+            ui.state.set_open(true, false);
+            assert_eq!(host.window_state().hwnd, Some(1234));
+            host.on_hover_close();
+            assert_eq!(*ui.hides.lock().unwrap(), 0);
+
+            ui.state.set_open(true, true);
+            host.on_hover_close();
+            assert_eq!(*ui.hides.lock().unwrap(), 1);
+
+            // Closing clears engaged bit as well.
+            ui.state.set_engaged(true);
+            assert!(host.window_state().engaged);
+            ui.state.set_open(false, false);
+            assert!(!host.window_state().visible);
+            assert!(!host.window_state().engaged);
         }
     }
 }

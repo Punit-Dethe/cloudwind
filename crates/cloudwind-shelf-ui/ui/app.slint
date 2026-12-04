@@ -1,4 +1,4 @@
-// Cloudwind Shelf main window (WP-E).
+// Cloudwind Shelf main window (WP-E, black notch restyle WP-V2).
 
 import { Button, LineEdit, Palette } from "std-widgets.slint";
 import { Notch } from "notch.slint";
@@ -24,6 +24,10 @@ import {
     CheckIcon,
     TrashIcon,
     FolderIcon,
+    OpenIcon,
+    SaveIcon,
+    ChevronRightIcon,
+    ChevronLeftIcon,
 } from "icons.slint";
 import { ShelfCard } from "card.slint";
 import { DragModeView } from "drag_view.slint";
@@ -41,13 +45,14 @@ export {
     SendStatusData,
 }
 
+// Full pill (radius = height / 2): quiet when inactive, bright when active.
 component IconChip inherits Rectangle {
     in property <bool> active: false;
     in property <int> count: -1;
     callback clicked();
 
     height: 26px;
-    border-radius: Theme.radius-chip;
+    border-radius: self.height / 2;
     background:
         active ? Theme.chip-active-bg :
         ta.has-hover ? Theme.chip-hover :
@@ -61,8 +66,8 @@ component IconChip inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: count >= 0 ? 8px : 8px;
+        padding-left: 10px;
+        padding-right: 10px;
         spacing: 5px;
         alignment: center;
 
@@ -70,7 +75,7 @@ component IconChip inherits Rectangle {
 
         if count >= 0 : Text {
             text: count;
-            color: active ? Theme.chip-active-count : Theme.ink-2;
+            color: active ? Theme.chip-active-count : Theme.ink-3;
             font-family: Theme.font-sans;
             font-size: 10.5px;
             font-weight: 500;
@@ -84,7 +89,7 @@ component TextTabChip inherits Rectangle {
     callback clicked(id: string);
 
     height: 26px;
-    border-radius: Theme.radius-chip;
+    border-radius: self.height / 2;
     background:
         tab.active ? Theme.chip-active-bg :
         ta.has-hover ? Theme.chip-hover :
@@ -98,14 +103,14 @@ component TextTabChip inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
         spacing: 5px;
         alignment: center;
 
         Text {
             text: tab.label;
-            color: tab.active ? Theme.chip-active-fg : Theme.ink;
+            color: tab.active ? Theme.chip-active-fg : ta.has-hover ? Theme.ink : Theme.chip-ink;
             font-family: Theme.font-sans;
             font-size: 11.5px;
             font-weight: tab.active ? 600 : 500;
@@ -114,12 +119,88 @@ component TextTabChip inherits Rectangle {
 
         Text {
             text: tab.count;
-            color: tab.active ? Theme.chip-active-count : Theme.ink-2;
+            color: tab.active ? Theme.chip-active-count : Theme.ink-3;
             font-family: Theme.font-sans;
             font-size: 10.5px;
             font-weight: 500;
             vertical-alignment: center;
         }
+    }
+}
+
+// One row of the card menu.
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <string> detail: "";
+    in property <bool> submenu: false;
+    in property <bool> checked: false;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 7px;
+    background: enabled && ta.has-hover ? (danger ? Theme.red-tint : Theme.popup-hover) : transparent;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 14px;
+            opacity: root.enabled ? 1 : 0.4;
+            @children
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: !root.enabled ? Theme.ink-3 : root.danger ? Theme.red : Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.detail != "" : Text {
+            text: root.detail;
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: 10px;
+            vertical-alignment: center;
+        }
+
+        if root.checked : CheckIcon {
+            y: 7px;
+            width: 12px;
+            height: 12px;
+            icon-color: Theme.accent;
+        }
+
+        if root.submenu : ChevronRightIcon {
+            y: 8px;
+            width: 10px;
+            height: 10px;
+            icon-color: Theme.ink-3;
+        }
+    }
+}
+
+component MenuSeparator inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        x: 8px;
+        y: 4px;
+        width: parent.width - 16px;
+        height: 1px;
+        background: Theme.popup-separator;
     }
 }
 
@@ -148,6 +229,8 @@ export component ShelfWindow inherits Window {
     in property <float> notch-reveal: 1;
     in property <float> notch-opacity: 1;
     in property <length> notch-width: root.shelf-width;
+    out property <length> visible-notch-width: panel.notch-width;
+    out property <length> visible-notch-height: panel.notch-height;
     callback shelf-width-changed();
     changed shelf-width => { root.shelf-width-changed(); }
     in property <bool> keyboard-active: false;
@@ -172,18 +255,26 @@ export component ShelfWindow inherits Window {
     in property <int> total-card-count: 0;
     in property <[CardData]> visible-cards;
     in-out property <int> focused-card-index: 0;
+    // Kept for the controller; the shelf no longer shows any selection UI.
     in property <int> selected-count: 0;
     in-out property <string> force-hover-card-id: "";
+    // True after arrow-key navigation (shows the focus ring); cleared by pointer clicks.
+    in-out property <bool> keyboard-nav: false;
 
     // Empty state copy
     in property <string> empty-title: "No items yet";
     in property <string> empty-subtitle: "Copy something or send a file from your phone.";
 
-    // Category move popup menu
+    // Card menu (opened by the card's "more" button or a right-click). The historical
+    // `category-menu-*` names are kept because the agent closes it via `category-menu-open`.
     in-out property <bool> category-menu-open: false;
     in-out property <string> category-menu-item-id: "";
     in-out property <string> category-menu-current-cat: "";
     in-out property <length> category-menu-x: 320px;
+    in-out property <length> category-menu-y: 40px;
+    // "main" (actions) or "categories" (move-to-category list)
+    in-out property <string> category-menu-page: "main";
+    in-out property <CardData> menu-card;
 
     // Devices & Send status (shared by normal-mode send action & drag-mode Quick Send box)
     in property <[DeviceChipData]> devices;
@@ -197,10 +288,36 @@ export component ShelfWindow inherits Window {
     in-out property <string> toast-text: "";
 
     // Geometry constants for horizontal virtualization
-    out property <length> card-width: 144px;
-    out property <length> card-gap: 10px;
-    out property <length> card-stride: 154px;
+    out property <length> card-width: 148px;
+    out property <length> card-gap: 12px;
+    out property <length> card-stride: 160px;
     out property <length> list-pad: 0px;
+
+    // Smooth wheel scrolling: wheel deltas accumulate into `card-scroll-target`; the rendered
+    // offset eases toward it, so consecutive notches glide instead of jumping.
+    in-out property <length> card-scroll-target: 0px;
+    private property <length> card-scroll-x: root.card-scroll-target;
+    animate card-scroll-x { duration: Theme.anim-scroll; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    private property <length> card-content-width:
+        max(0px, root.list-pad * 2 + root.total-card-count * root.card-stride - root.card-gap);
+    private property <length> card-max-scroll: max(0px, root.card-content-width - cards-viewport.width);
+
+    private property <length> tab-scroll-target: 0px;
+    private property <length> tab-scroll-x: root.tab-scroll-target;
+    animate tab-scroll-x { duration: Theme.anim-scroll; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    private property <length> tab-max-scroll: max(0px, tab-row.preferred-width - tab-viewport.width);
+
+    changed card-scroll-x => { root.emit-visible-range(); }
+    changed card-max-scroll => {
+        if root.card-scroll-target > root.card-max-scroll {
+            root.card-scroll-target = root.card-max-scroll;
+        }
+    }
+    changed tab-max-scroll => {
+        if root.tab-scroll-target > root.tab-max-scroll {
+            root.tab-scroll-target = root.tab-max-scroll;
+        }
+    }
 
     // Callbacks wired to Rust ShelfController / ShelfApi
     callback search-changed(query: string);
@@ -215,7 +332,9 @@ export component ShelfWindow inherits Window {
     callback card-save(id: string);
     callback card-move-to-category(item-id: string, category-id: string);
     callback card-send(id: string);
+    callback card-reveal(id: string);
     callback card-drag-started(id: string);
+    // Batch callbacks: no longer emitted by the UI (selection UI removed), kept for the controller.
     callback send-selected-clicked();
     callback delete-selected-clicked();
     callback clear-selection-clicked();
@@ -260,7 +379,7 @@ export component ShelfWindow inherits Window {
     }
 
     public function reset-scroll() {
-        card-flick.content-x = 0px;
+        root.card-scroll-target = 0px;
         root.emit-visible-range();
     }
 
@@ -268,34 +387,47 @@ export component ShelfWindow inherits Window {
         if index < 0 || root.total-card-count <= 0 {
             return;
         }
-        if (root.list-pad + index * root.card-stride + card-flick.content-x) < root.list-pad {
-            card-flick.content-x = -(index * root.card-stride);
-            root.emit-visible-range();
-        } else if (root.list-pad + (index + 1) * root.card-stride + card-flick.content-x) > card-flick.width - root.list-pad {
-            card-flick.content-x = min(
-                0px,
-                card-flick.width - root.list-pad * 2 - (index + 1) * root.card-stride + root.card-gap
-            );
-            root.emit-visible-range();
+        let left = root.list-pad + index * root.card-stride;
+        let right = left + root.card-width;
+        if left < root.card-scroll-target {
+            root.card-scroll-target = max(0px, left);
+        } else if right > root.card-scroll-target + cards-viewport.width {
+            root.card-scroll-target = min(root.card-max-scroll, right - cards-viewport.width);
+        }
+        root.emit-visible-range();
+    }
+
+    // Test/screenshot hook: open the card menu for `visible-cards[slot]` at window coords.
+    public function open-menu-for-slot(slot: int, x: length, y: length) {
+        if slot >= 0 && slot < root.visible-cards.length {
+            root.open-card-menu(root.visible-cards[slot], x, y, false);
         }
     }
 
     function emit-visible-range() {
         root.visible-range-changed(
-            max(0, floor((-card-flick.content-x) / root.card-stride)),
-            max(1, ceil(card-flick.width / root.card-stride) + 2)
+            max(0, floor(root.card-scroll-x / root.card-stride)),
+            max(1, ceil(cards-viewport.width / root.card-stride) + 2)
         );
     }
 
-    function open-category-menu(item-id: string, current-cat: string, card-x-in-viewport: length) {
-        root.category-menu-item-id = item-id;
-        root.category-menu-current-cat = current-cat;
-        root.category-menu-x = clamp(
-            12px + card-x-in-viewport + card-flick.content-x + 20px,
-            14px,
-            panel.content-width - 198px
-        );
+    function scroll-cards-by(delta: length) {
+        root.card-scroll-target = clamp(root.card-scroll-target + delta, 0px, root.card-max-scroll);
+    }
+
+    function open-card-menu(card: CardData, x: length, y: length, align-right: bool) {
+        root.menu-card = card;
+        root.category-menu-item-id = card.id;
+        root.category-menu-current-cat = card.category-id;
+        root.category-menu-page = "main";
+        root.category-menu-x = align-right ? x - 196px : x;
+        root.category-menu-y = y;
         root.category-menu-open = true;
+    }
+
+    function close-card-menu() {
+        root.category-menu-open = false;
+        root.category-menu-page = "main";
     }
 
     // Top-level keyboard navigation scope
@@ -310,7 +442,7 @@ export component ShelfWindow inherits Window {
                     return accept;
                 }
                 if root.category-menu-open {
-                    root.category-menu-open = false;
+                    root.close-card-menu();
                     return accept;
                 }
                 if root.adding-category {
@@ -320,10 +452,6 @@ export component ShelfWindow inherits Window {
                 }
                 if root.mode == UiShelfMode.drag {
                     root.mode = UiShelfMode.normal;
-                    return accept;
-                }
-                if root.selected-count > 1 {
-                    root.clear-selection-clicked();
                     return accept;
                 }
                 root.request-close();
@@ -344,18 +472,22 @@ export component ShelfWindow inherits Window {
             }
 
             if ev.text == Key.LeftArrow {
+                root.keyboard-nav = true;
                 root.key-navigate(-1);
                 return accept;
             }
             if ev.text == Key.RightArrow {
+                root.keyboard-nav = true;
                 root.key-navigate(1);
                 return accept;
             }
             if ev.text == Key.Home {
+                root.keyboard-nav = true;
                 root.key-jump(false);
                 return accept;
             }
             if ev.text == Key.End {
+                root.keyboard-nav = true;
                 root.key-jump(true);
                 return accept;
             }
@@ -382,35 +514,28 @@ export component ShelfWindow inherits Window {
             VerticalLayout {
                 visible: !root.show-about && root.mode == UiShelfMode.normal;
                 padding: 12px;
-                spacing: 8px;
+                spacing: 0px;
 
-                // ROW 1: Search bar + contextual multi-select / active-send / About controls
+                // ROW 1: Search field + active-send pill + About icon
                 HorizontalLayout {
-                    height: 30px;
+                    height: 26px;
                     spacing: 8px;
 
-                    // Search field pill
+                    // Search field: no background, no border; underline only while focused
                     Rectangle {
                         horizontal-stretch: 1;
-                        height: 30px;
-                        border-radius: Theme.radius-input;
-                        background: search-input.has-focus ? Theme.search-bg-focus : Theme.search-bg;
-                        border-width: 1px;
-                        border-color: search-input.has-focus ? Theme.accent : Theme.card-border;
-
-                        animate border-color { duration: Theme.anim-fast; }
-                        animate background { duration: Theme.anim-fast; }
+                        height: 26px;
 
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 7px;
-                            spacing: 7px;
+                            padding-left: 4px;
+                            padding-right: 2px;
+                            spacing: 8px;
 
                             SearchIcon {
-                                y: 8px;
+                                y: 6px;
                                 width: 14px;
                                 height: 14px;
-                                icon-color: search-input.has-focus ? Theme.ink : Theme.ink-2;
+                                icon-color: search-input.has-focus ? Theme.ink : Theme.ink-3;
                             }
 
                             Rectangle {
@@ -421,8 +546,8 @@ export component ShelfWindow inherits Window {
                                     x: 0px;
                                     width: 100%;
                                     height: 100%;
-                                    text: "Search...";
-                                    color: Theme.ink-2;
+                                    text: "Search";
+                                    color: Theme.ink-3;
                                     font-family: Theme.font-sans;
                                     font-size: 12.5px;
                                     vertical-alignment: center;
@@ -433,6 +558,7 @@ export component ShelfWindow inherits Window {
                                     height: 100%;
                                     text <=> root.search-query;
                                     color: Theme.ink;
+                                    selection-background-color: Theme.accent-tint;
                                     font-family: Theme.font-sans;
                                     font-size: 12.5px;
                                     vertical-alignment: center;
@@ -447,10 +573,10 @@ export component ShelfWindow inherits Window {
                             }
 
                             if root.search-query != "" : Rectangle {
-                                y: 5px;
-                                width: 20px;
-                                height: 20px;
-                                border-radius: 10px;
+                                y: 4px;
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 9px;
                                 background: clear-search-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
 
                                 clear-search-ta := TouchArea {
@@ -464,11 +590,24 @@ export component ShelfWindow inherits Window {
                                 CloseIcon {
                                     x: 4px;
                                     y: 4px;
-                                    width: 12px;
-                                    height: 12px;
+                                    width: 10px;
+                                    height: 10px;
                                     icon-color: Theme.ink-2;
                                 }
                             }
+                        }
+
+                        // Focus underline grows from the left edge when the field gains focus.
+                        Rectangle {
+                            x: 0px;
+                            y: parent.height - self.height;
+                            height: 1.5px;
+                            border-radius: 0.75px;
+                            width: search-input.has-focus ? parent.width : 0px;
+                            opacity: search-input.has-focus ? 1 : 0;
+                            background: Theme.accent;
+                            animate width { duration: Theme.anim-med; easing: ease-out; }
+                            animate opacity { duration: Theme.anim-fast; }
                         }
 
                         if root.native-host && !root.keyboard-active : TouchArea {
@@ -480,132 +619,30 @@ export component ShelfWindow inherits Window {
                         }
                     }
 
-                    // Multi-select batch bar (only visible when 2+ cards selected)
-                    if root.selected-count > 1 : Rectangle {
-                        horizontal-stretch: 0;
-                        width: batch-row.preferred-width;
-                        height: 30px;
-                        border-radius: Theme.radius-input;
-                        background: Theme.accent-tint;
-                        border-width: 1px;
-                        border-color: Theme.accent;
-
-                        batch-row := HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 5px;
-                            spacing: 6px;
-                            alignment: center;
-
-                            Text {
-                                text: root.selected-count + " selected";
-                                color: Theme.ink;
-                                font-family: Theme.font-sans;
-                                font-size: 11px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-
-                            if root.has-online-device : Rectangle {
-                                y: 4px;
-                                height: 22px;
-                                border-radius: 6px;
-                                background: batch-send-ta.has-hover ? Theme.accent : Theme.chip-bg;
-
-                                batch-send-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.send-selected-clicked(); }
-                                }
-
-                                HorizontalLayout {
-                                    padding-left: 7px;
-                                    padding-right: 7px;
-                                    spacing: 4px;
-                                    alignment: center;
-                                    SendIcon {
-                                        y: 5px;
-                                        width: 11px;
-                                        height: 11px;
-                                        icon-color: batch-send-ta.has-hover ? #ffffff : Theme.ink;
-                                    }
-                                    Text {
-                                        text: "Send";
-                                        color: batch-send-ta.has-hover ? #ffffff : Theme.ink;
-                                        font-family: Theme.font-sans;
-                                        font-size: 10.5px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                y: 4px;
-                                width: 22px;
-                                height: 22px;
-                                border-radius: 6px;
-                                background: batch-del-ta.has-hover ? Theme.red-tint : transparent;
-
-                                batch-del-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.delete-selected-clicked(); }
-                                }
-
-                                TrashIcon {
-                                    x: 4.5px;
-                                    y: 4.5px;
-                                    width: 13px;
-                                    height: 13px;
-                                    icon-color: Theme.red;
-                                }
-                            }
-
-                            Rectangle {
-                                y: 4px;
-                                width: 22px;
-                                height: 22px;
-                                border-radius: 6px;
-                                background: batch-clr-ta.has-hover ? Theme.chip-hover : transparent;
-
-                                batch-clr-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.clear-selection-clicked(); }
-                                }
-
-                                CloseIcon {
-                                    x: 5px;
-                                    y: 5px;
-                                    width: 12px;
-                                    height: 12px;
-                                    icon-color: Theme.ink-2;
-                                }
-                            }
-                        }
-                    }
-
                     // Active send pill in normal mode
                     if root.send-status.active : Rectangle {
                         horizontal-stretch: 0;
                         width: send-pill-row.preferred-width;
-                        height: 30px;
-                        border-radius: Theme.radius-input;
+                        height: 26px;
+                        border-radius: 13px;
                         background: Theme.card-bg;
                         border-width: 1px;
                         border-color: root.send-status.is-done ? Theme.green : Theme.accent;
 
                         send-pill-row := HorizontalLayout {
-                            padding-left: 9px;
-                            padding-right: 9px;
+                            padding-left: 10px;
+                            padding-right: 4px;
                             spacing: 6px;
                             alignment: center;
 
                             if root.send-status.is-done : CheckIcon {
-                                y: 9px;
+                                y: 7px;
                                 width: 12px;
                                 height: 12px;
                                 icon-color: Theme.green;
                             }
                             if !root.send-status.is-done : SendIcon {
-                                y: 8px;
+                                y: 6.5px;
                                 width: 13px;
                                 height: 13px;
                                 icon-color: Theme.accent;
@@ -628,22 +665,38 @@ export component ShelfWindow inherits Window {
                                 vertical-alignment: center;
                             }
 
-                            Button {
-                                height: 24px;
-                                text: root.send-status.finished ? "Dismiss" : "Cancel";
-                                clicked => { root.dismiss-send-status(); }
+                            Rectangle {
+                                y: 3px;
+                                height: 20px;
+                                width: send-pill-btn.preferred-width;
+                                border-radius: 10px;
+                                background: send-pill-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+
+                                send-pill-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.dismiss-send-status(); }
+                                }
+
+                                send-pill-btn := HorizontalLayout {
+                                    padding-left: 9px;
+                                    padding-right: 9px;
+                                    Text {
+                                        text: root.send-status.finished ? "Dismiss" : "Cancel";
+                                        color: Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 10.5px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // About button (opens About screen with AboutSlint)
+                    // About button: icon only, no border/background, hover tints the icon
                     Rectangle {
-                        width: 30px;
-                        height: 30px;
-                        border-radius: Theme.radius-input;
-                        background: about-ta.has-hover ? Theme.chip-hover : Theme.search-bg;
-                        border-width: 1px;
-                        border-color: Theme.card-border;
+                        width: 26px;
+                        height: 26px;
 
                         about-ta := TouchArea {
                             mouse-cursor: pointer;
@@ -651,225 +704,235 @@ export component ShelfWindow inherits Window {
                         }
 
                         InfoIcon {
-                            x: 8px;
-                            y: 8px;
+                            x: 6px;
+                            y: 6px;
                             width: 14px;
                             height: 14px;
-                            icon-color: about-ta.has-hover ? Theme.ink : Theme.ink-2;
+                            icon-color: about-ta.has-hover ? Theme.ink : Theme.ink-3;
+                            animate icon-color { duration: Theme.anim-fast; }
                         }
                     }
                 }
 
-                // ROW 2: Tab chips (clipped to inner padding with subtle left/right overflow fades)
-                Rectangle {
+                Rectangle { height: 8px; }
+
+                // ROW 2: Tab pills. Wheel scrolls them horizontally; press-drag never pans.
+                tab-viewport := Rectangle {
                     height: 26px;
                     clip: true;
 
-                    tab-flick := Flickable {
+                    TouchArea {
                         width: 100%;
                         height: 100%;
-                        content-height: 26px;
-                        content-width: max(self.width, tab-row.preferred-width);
+                        scroll-event(ev) => {
+                            let d = abs(ev.delta-x) > abs(ev.delta-y) ? ev.delta-x : ev.delta-y;
+                            if d == 0px || root.tab-max-scroll <= 0px {
+                                return reject;
+                            }
+                            root.tab-scroll-target = clamp(root.tab-scroll-target - d, 0px, root.tab-max-scroll);
+                            accept
+                        }
 
                         tab-row := HorizontalLayout {
-                            x: 0px;
+                            x: -root.tab-scroll-x;
                             y: 0px;
+                            width: max(parent.width, self.preferred-width);
                             height: 26px;
                             spacing: 6px;
                             alignment: start;
 
-                        // Star (Favorites) icon chip
-                        IconChip {
-                            active: root.active-tab-id == "favorites";
-                            count: root.favorites-count > 0 ? root.favorites-count : -1;
-                            clicked => { root.tab-selected("favorites"); }
+                            // Star (Favorites) icon chip
+                            IconChip {
+                                active: root.active-tab-id == "favorites";
+                                count: root.favorites-count > 0 ? root.favorites-count : -1;
+                                clicked => { root.tab-selected("favorites"); }
 
-                            StarIcon {
-                                y: 6px;
-                                width: 13px;
-                                height: 13px;
-                                filled: root.active-tab-id == "favorites";
-                                icon-color: root.active-tab-id == "favorites"
-                                    ? Theme.chip-active-fg
-                                    : Theme.ink;
-                            }
-                        }
-
-                        // Grid (All) icon chip
-                        IconChip {
-                            active: root.active-tab-id == "all";
-                            clicked => { root.tab-selected("all"); }
-
-                            GridIcon {
-                                y: 6px;
-                                width: 13px;
-                                height: 13px;
-                                icon-color: root.active-tab-id == "all"
-                                    ? Theme.chip-active-fg
-                                    : Theme.ink;
-                            }
-                        }
-
-                        // Quick Send lane chip
-                        IconChip {
-                            active: root.active-tab-id == "quick-send";
-                            count: root.quick-send-count;
-                            clicked => { root.tab-selected("quick-send"); }
-
-                            SendIcon {
-                                y: 6.5px;
-                                width: 12px;
-                                height: 12px;
-                                icon-color: root.active-tab-id == "quick-send"
-                                    ? Theme.chip-active-fg
-                                    : Theme.accent;
+                                StarIcon {
+                                    y: 6.5px;
+                                    width: 13px;
+                                    height: 13px;
+                                    filled: root.active-tab-id == "favorites";
+                                    icon-color: root.active-tab-id == "favorites"
+                                        ? Theme.chip-active-fg
+                                        : Theme.chip-ink;
+                                }
                             }
 
-                            Text {
-                                text: "Quick Send";
-                                color: root.active-tab-id == "quick-send"
-                                    ? Theme.chip-active-fg
-                                    : Theme.ink;
-                                font-family: Theme.font-sans;
-                                font-size: 11.5px;
-                                font-weight: root.active-tab-id == "quick-send" ? 600 : 500;
-                                vertical-alignment: center;
-                            }
-                        }
+                            // Grid (All) icon chip
+                            IconChip {
+                                active: root.active-tab-id == "all";
+                                clicked => { root.tab-selected("all"); }
 
-                        // History + user category chips
-                        for tab in root.tabs : TextTabChip {
-                            tab: tab;
-                            clicked(id) => { root.tab-selected(id); }
-                        }
-
-                        // Inline "+" add-category button OR active name entry pill
-                        IconChip {
-                            visible: !root.adding-category;
-                            width: root.adding-category ? 0px : self.preferred-width;
-                            active: false;
-                            clicked => {
-                                root.adding-category = true;
-                                root.new-category-name = "";
-                                root.request-text-focus();
-                                new-cat-input.focus();
+                                GridIcon {
+                                    y: 6.5px;
+                                    width: 13px;
+                                    height: 13px;
+                                    icon-color: root.active-tab-id == "all"
+                                        ? Theme.chip-active-fg
+                                        : Theme.chip-ink;
+                                }
                             }
 
-                            PlusIcon {
-                                y: 6.5px;
-                                width: 13px;
-                                height: 13px;
-                                icon-color: Theme.ink-2;
-                            }
-                        }
+                            // Quick Send lane chip
+                            IconChip {
+                                active: root.active-tab-id == "quick-send";
+                                count: root.quick-send-count;
+                                clicked => { root.tab-selected("quick-send"); }
 
-                        Rectangle {
-                            visible: root.adding-category;
-                            height: 26px;
-                            width: root.adding-category ? 158px : 0px;
-                            clip: true;
-                            border-radius: Theme.radius-chip;
-                            background: Theme.search-bg-focus;
-                            border-width: root.adding-category ? 1px : 0px;
-                            border-color: Theme.accent;
-
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 4px;
-                                spacing: 4px;
-
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    height: 100%;
-
-                                    if root.new-category-name == "" : Text {
-                                        width: 100%;
-                                        height: 100%;
-                                        text: "Category name...";
-                                        color: Theme.ink-3;
-                                        font-family: Theme.font-sans;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                    }
-
-                                    new-cat-input := TextInput {
-                                        width: 100%;
-                                        height: 100%;
-                                        text <=> root.new-category-name;
-                                        color: Theme.ink;
-                                        font-family: Theme.font-sans;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                        single-line: true;
-                                        accepted => {
-                                            if self.text != "" {
-                                                root.add-category-submitted(self.text);
-                                            }
-                                            root.adding-category = false;
-                                            root.new-category-name = "";
-                                            key-scope.focus();
-                                        }
-                                    }
+                                SendIcon {
+                                    y: 7px;
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: root.active-tab-id == "quick-send"
+                                        ? Theme.chip-active-fg
+                                        : Theme.accent;
                                 }
 
-                                Rectangle {
-                                    y: 3px;
-                                    width: 20px;
-                                    height: 20px;
-                                    border-radius: 5px;
-                                    background: confirm-cat-ta.has-hover ? Theme.accent : Theme.accent-tint;
+                                Text {
+                                    text: "Quick Send";
+                                    color: root.active-tab-id == "quick-send"
+                                        ? Theme.chip-active-fg
+                                        : Theme.chip-ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    font-weight: root.active-tab-id == "quick-send" ? 600 : 500;
+                                    vertical-alignment: center;
+                                }
+                            }
 
-                                    confirm-cat-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            if root.new-category-name != "" {
-                                                root.add-category-submitted(root.new-category-name);
-                                            }
-                                            root.adding-category = false;
-                                            root.new-category-name = "";
-                                            key-scope.focus();
-                                        }
-                                    }
+                            // History + user category chips
+                            for tab in root.tabs : TextTabChip {
+                                tab: tab;
+                                clicked(id) => { root.tab-selected(id); }
+                            }
 
-                                    CheckIcon {
-                                        x: 4px;
-                                        y: 4px;
-                                        width: 12px;
-                                        height: 12px;
-                                        icon-color: confirm-cat-ta.has-hover ? #ffffff : Theme.accent;
-                                    }
+                            // Inline "+" add-category button OR active name entry pill
+                            IconChip {
+                                visible: !root.adding-category;
+                                width: root.adding-category ? 0px : self.preferred-width;
+                                active: false;
+                                clicked => {
+                                    root.adding-category = true;
+                                    root.new-category-name = "";
+                                    root.request-text-focus();
+                                    new-cat-input.focus();
                                 }
 
-                                Rectangle {
-                                    y: 3px;
-                                    width: 20px;
-                                    height: 20px;
-                                    border-radius: 5px;
-                                    background: cancel-cat-ta.has-hover ? Theme.chip-hover : transparent;
+                                PlusIcon {
+                                    y: 6.5px;
+                                    width: 13px;
+                                    height: 13px;
+                                    icon-color: Theme.ink-2;
+                                }
+                            }
 
-                                    cancel-cat-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            root.adding-category = false;
-                                            root.new-category-name = "";
-                                            key-scope.focus();
+                            Rectangle {
+                                visible: root.adding-category;
+                                height: 26px;
+                                width: root.adding-category ? 168px : 0px;
+                                clip: true;
+                                border-radius: 13px;
+                                background: Theme.chip-bg;
+                                border-width: root.adding-category ? 1px : 0px;
+                                border-color: Theme.accent;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 3px;
+                                    spacing: 3px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 100%;
+
+                                        if root.new-category-name == "" : Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: "Category name";
+                                            color: Theme.ink-3;
+                                            font-family: Theme.font-sans;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        new-cat-input := TextInput {
+                                            width: 100%;
+                                            height: 100%;
+                                            text <=> root.new-category-name;
+                                            color: Theme.ink;
+                                            font-family: Theme.font-sans;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            accepted => {
+                                                if self.text != "" {
+                                                    root.add-category-submitted(self.text);
+                                                }
+                                                root.adding-category = false;
+                                                root.new-category-name = "";
+                                                key-scope.focus();
+                                            }
                                         }
                                     }
 
-                                    CloseIcon {
-                                        x: 4px;
-                                        y: 4px;
-                                        width: 12px;
-                                        height: 12px;
-                                        icon-color: Theme.ink-2;
+                                    Rectangle {
+                                        y: 3px;
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 10px;
+                                        background: confirm-cat-ta.has-hover ? Theme.accent : Theme.accent-tint;
+
+                                        confirm-cat-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if root.new-category-name != "" {
+                                                    root.add-category-submitted(root.new-category-name);
+                                                }
+                                                root.adding-category = false;
+                                                root.new-category-name = "";
+                                                key-scope.focus();
+                                            }
+                                        }
+
+                                        CheckIcon {
+                                            x: 4px;
+                                            y: 4px;
+                                            width: 12px;
+                                            height: 12px;
+                                            icon-color: confirm-cat-ta.has-hover ? #ffffff : Theme.accent;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: 3px;
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 10px;
+                                        background: cancel-cat-ta.has-hover ? Theme.chip-hover : transparent;
+
+                                        cancel-cat-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.adding-category = false;
+                                                root.new-category-name = "";
+                                                key-scope.focus();
+                                            }
+                                        }
+
+                                        CloseIcon {
+                                            x: 4px;
+                                            y: 4px;
+                                            width: 12px;
+                                            height: 12px;
+                                            icon-color: Theme.ink-2;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    }
 
-                    if tab-flick.content-x < -2px : Rectangle {
+                    if root.tab-scroll-x > 2px : Rectangle {
                         x: 0px;
                         y: 0px;
                         width: 24px;
@@ -882,7 +945,7 @@ export component ShelfWindow inherits Window {
                         );
                     }
 
-                    if (tab-flick.content-width + tab-flick.content-x) > (tab-flick.width + 2px) : Rectangle {
+                    if root.tab-scroll-x < root.tab-max-scroll - 2px : Rectangle {
                         x: parent.width - self.width;
                         y: 0px;
                         width: 26px;
@@ -896,10 +959,19 @@ export component ShelfWindow inherits Window {
                     }
                 }
 
-                // ROW 3: Virtualized horizontal card list (clipped inside inner padding with edge fades)
+                // Breathing room between the tab row and the cards. Grows with any extra
+                // window height (the notch host adds ~12-20px), never below 10px.
                 Rectangle {
+                    min-height: 10px;
                     vertical-stretch: 1;
-                    min-height: 110px;
+                }
+
+                // ROW 3: Virtualized horizontal card strip (clipped, edge fades). No Flickable:
+                // the wheel (vertical or horizontal) scrolls with easing and press-drag never pans,
+                // so dragging a card out in any direction always starts an OLE drag instead.
+                cards-viewport := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 112px;
                     clip: true;
 
                     // Empty state
@@ -927,36 +999,37 @@ export component ShelfWindow inherits Window {
                         }
                     }
 
-                    // Virtualized horizontal Flickable
-                    card-flick := Flickable {
+                    changed width => {
+                        root.emit-visible-range();
+                    }
+
+                    cards-wheel := TouchArea {
                         visible: root.total-card-count > 0;
                         width: 100%;
                         height: 100%;
-                        content-height: self.height;
-                        content-width: max(
-                            self.width,
-                            root.list-pad * 2 + root.total-card-count * root.card-stride - root.card-gap
-                        );
 
-                        changed content-x => {
-                            root.emit-visible-range();
-                        }
-
-                        changed width => {
-                            root.emit-visible-range();
+                        scroll-event(ev) => {
+                            // Vertical wheel maps to horizontal; horizontal wheel / touchpad too.
+                            let d = abs(ev.delta-x) > abs(ev.delta-y) ? ev.delta-x : ev.delta-y;
+                            if d == 0px {
+                                return reject;
+                            }
+                            root.scroll-cards-by(-d * 1.5);
+                            accept
                         }
 
                         for card in root.visible-cards : ShelfCard {
-                            x: root.list-pad + card.model-index * root.card-stride;
+                            x: root.list-pad + card.model-index * root.card-stride - root.card-scroll-x;
                             y: max(0px, (parent.height - self.height) / 2) + (root.arrival-pending && root.arriving-item == card.id ? 11px : 0px);
                             opacity: root.arrival-pending && root.arriving-item == card.id ? 0 : 1;
                             animate y, opacity { duration: Theme.anim-med; easing: ease-out; }
                             data: card;
                             force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
-                            multi-select-active: root.selected-count > 1;
-                            can-send: root.has-online-device;
+                            menu-open: root.category-menu-open && root.category-menu-item-id == card.id;
+                            focus-visible: root.keyboard-nav && card.focused;
 
                             card-clicked(id, idx, ctrl, shift) => {
+                                root.keyboard-nav = false;
                                 key-scope.focus();
                                 root.card-clicked(id, idx, ctrl, shift);
                             }
@@ -969,17 +1042,8 @@ export component ShelfWindow inherits Window {
                             favorite-clicked(id) => {
                                 root.card-favorite(id);
                             }
-                            delete-clicked(id) => {
-                                root.card-delete(id);
-                            }
-                            save-clicked(id) => {
-                                root.card-save(id);
-                            }
-                            move-clicked(id, anchor-x) => {
-                                root.open-category-menu(id, card.category-id, anchor-x);
-                            }
-                            send-clicked(id) => {
-                                root.card-send(id);
+                            menu-requested(id, x, y, align-right) => {
+                                root.open-card-menu(card, x, y, align-right);
                             }
                             drag-started(id) => {
                                 root.card-drag-started(id);
@@ -988,7 +1052,7 @@ export component ShelfWindow inherits Window {
                     }
 
                     // Subtle left-edge fade mask when more cards exist to the left
-                    if root.total-card-count > 0 && card-flick.content-x < -2px : Rectangle {
+                    if root.total-card-count > 0 && root.card-scroll-x > 2px : Rectangle {
                         x: 0px;
                         y: 0px;
                         width: 44px;
@@ -1004,8 +1068,7 @@ export component ShelfWindow inherits Window {
                     }
 
                     // Subtle right-edge fade mask when more cards exist to the right
-                    if root.total-card-count > 0
-                        && (card-flick.content-width + card-flick.content-x) > (card-flick.width + 2px) : Rectangle {
+                    if root.total-card-count > 0 && root.card-scroll-x < root.card-max-scroll - 2px : Rectangle {
                         x: parent.width - self.width;
                         y: 0px;
                         width: 48px;
@@ -1091,136 +1154,144 @@ export component ShelfWindow inherits Window {
                 }
             }
 
-            // Move-to-category popup overlay
-            if root.category-menu-open : Rectangle {
+            // Card menu: drawn inside the shelf window (no native popup window, so it can never
+            // steal focus or activate anything). Outside click or Esc dismisses it.
+            if root.category-menu-open : menu-layer := Rectangle {
                 width: 100%;
                 height: 100%;
-                background: #00000038;
+                background: Theme.menu-backdrop;
 
                 TouchArea {
                     width: 100%;
                     height: 100%;
-                    clicked => { root.category-menu-open = false; }
+                    clicked => { root.close-card-menu(); }
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button != PointerEventButton.left {
+                            root.close-card-menu();
+                        }
+                    }
+                    scroll-event(ev) => {
+                        root.close-card-menu();
+                        accept
+                    }
                 }
 
-                Rectangle {
-                    x: root.category-menu-x;
-                    y: 16px;
-                    width: 186px;
-                    height: min(menu-col.preferred-height, parent.height - 28px);
-                    border-radius: 12px;
+                menu-box := Rectangle {
+                    // Anchor arrives in window coordinates; convert to this layer and keep inside.
+                    x: clamp(root.category-menu-x - menu-layer.absolute-position.x, 6px, parent.width - self.width - 6px);
+                    y: clamp(root.category-menu-y - menu-layer.absolute-position.y, 6px, max(6px, parent.height - self.height - 6px));
+                    width: 196px;
+                    height: min(
+                        root.category-menu-page == "main" ? main-col.preferred-height : cat-col.preferred-height,
+                        parent.height - 12px
+                    );
+                    border-radius: Theme.radius-menu;
                     background: Theme.popup-bg;
                     border-width: 1px;
                     border-color: Theme.popup-border;
                     clip: true;
 
-                    menu-col := VerticalLayout {
+                    // Swallow clicks on the menu chrome so they don't dismiss it.
+                    TouchArea {}
+
+                    main-col := VerticalLayout {
+                        visible: root.category-menu-page == "main";
                         padding: 5px;
-                        spacing: 2px;
+                        spacing: 1px;
 
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            padding-top: 2px;
-                            padding-bottom: 3px;
-                            spacing: 6px;
-
-                            FolderIcon {
-                                y: 2px;
-                                width: 12px;
-                                height: 12px;
-                                icon-color: Theme.ink-2;
+                        if root.menu-card.kind != CardKind.text && root.menu-card.kind != CardKind.color : MenuRow {
+                            text: "Open";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-double-clicked(root.menu-card.id);
                             }
-                            Text {
-                                text: "Move to category";
-                                color: Theme.ink-2;
-                                font-family: Theme.font-sans;
-                                font-size: 10.5px;
-                                font-weight: 600;
-                            }
+                            OpenIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
                         }
 
-                        // Option: None (History only)
-                        Rectangle {
-                            height: 23px;
-                            border-radius: 7px;
-                            background: none-ta.has-hover ? Theme.chip-hover : transparent;
+                        if root.menu-card.kind == CardKind.file || root.menu-card.kind == CardKind.image || root.menu-card.kind == CardKind.video : MenuRow {
+                            text: "Show in folder";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-reveal(root.menu-card.id);
+                            }
+                            FolderIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                        }
 
-                            none-ta := TouchArea {
-                                mouse-cursor: pointer;
+                        MenuRow {
+                            text: "Send to device";
+                            enabled: root.has-online-device;
+                            detail: root.has-online-device ? root.selected-device-alias : "Offline";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-send(root.menu-card.id);
+                            }
+                            SendIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.accent; }
+                        }
+
+                        if root.menu-card.can-save : MenuRow {
+                            text: "Save permanently";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-save(root.menu-card.id);
+                            }
+                            SaveIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                        }
+
+                        MenuRow {
+                            text: "Move to category";
+                            submenu: true;
+                            clicked => { root.category-menu-page = "categories"; }
+                            FolderIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                        }
+
+                        MenuSeparator {}
+
+                        MenuRow {
+                            text: "Delete";
+                            danger: true;
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-delete(root.menu-card.id);
+                            }
+                            TrashIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.red; }
+                        }
+                    }
+
+                    Flickable {
+                        visible: root.category-menu-page == "categories";
+                        width: 100%;
+                        height: 100%;
+                        mouse-drag-pan-enabled: false;
+                        content-height: cat-col.preferred-height;
+
+                        cat-col := VerticalLayout {
+                            padding: 5px;
+                            spacing: 1px;
+
+                            MenuRow {
+                                text: "Move to category";
+                                clicked => { root.category-menu-page = "main"; }
+                                ChevronLeftIcon { y: 8px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
+                            }
+
+                            MenuSeparator {}
+
+                            MenuRow {
+                                text: "None (History)";
+                                checked: root.category-menu-current-cat == "";
                                 clicked => {
                                     root.card-move-to-category(root.category-menu-item-id, "");
-                                    root.category-menu-open = false;
+                                    root.close-card-menu();
                                 }
                             }
 
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                alignment: space-between;
-
-                                Text {
-                                    text: "None (History)";
-                                    color: Theme.ink;
-                                    font-family: Theme.font-sans;
-                                    font-size: 11.5px;
-                                    vertical-alignment: center;
-                                }
-
-                                if root.category-menu-current-cat == "" : CheckIcon {
-                                    y: 5.5px;
-                                    width: 12px;
-                                    height: 12px;
-                                    icon-color: Theme.accent;
-                                }
-                            }
-                        }
-
-                        for cat in root.categories : Rectangle {
-                            height: 23px;
-                            border-radius: 7px;
-                            background: cat-ta.has-hover ? Theme.chip-hover : transparent;
-
-                            cat-ta := TouchArea {
-                                mouse-cursor: pointer;
+                            for cat in root.categories : MenuRow {
+                                text: cat.name;
+                                detail: cat.count;
+                                checked: root.category-menu-current-cat == cat.id;
                                 clicked => {
                                     root.card-move-to-category(root.category-menu-item-id, cat.id);
-                                    root.category-menu-open = false;
-                                }
-                            }
-
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                alignment: space-between;
-
-                                Text {
-                                    text: cat.name;
-                                    color: Theme.ink;
-                                    font-family: Theme.font-sans;
-                                    font-size: 11.5px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: end;
-
-                                    Text {
-                                        text: cat.count;
-                                        color: Theme.ink-2;
-                                        font-family: Theme.font-sans;
-                                        font-size: 10px;
-                                        vertical-alignment: center;
-                                    }
-
-                                    if root.category-menu-current-cat == cat.id : CheckIcon {
-                                        y: 5.5px;
-                                        width: 12px;
-                                        height: 12px;
-                                        icon-color: Theme.accent;
-                                    }
+                                    root.close-card-menu();
                                 }
                             }
                         }
@@ -1245,7 +1316,7 @@ export component ShelfWindow inherits Window {
                 border-radius: 13px;
                 background: Theme.toast-bg;
                 border-width: 1px;
-                border-color: #ffffff22;
+                border-color: #ffffff1a;
 
                 HorizontalLayout {
                     padding-left: 12px;
