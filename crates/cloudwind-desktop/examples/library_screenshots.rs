@@ -108,17 +108,17 @@ impl Fake {
         };
         add("text", "Hi Sam,\n\nJust following up on my last message about the quarterly review. Could we move it to Thursday afternoon?", 60 * 4, Some("Outlook"), json!({}));
         let p1 = add("image", "sunset-ridge.png", 60 * 11, Some("Microsoft Edge"), json!({"has_thumb": true, "size": 482_133, "mime": "image/png"}));
-        add("color", "#FF8F4A", 60 * 25, Some("Figma"), json!({}));
+        add("color", "#F5A353", 60 * 25, Some("Figma"), json!({}));
         add("link", "https://www.rust-lang.org/learn", 60 * 40, Some("Microsoft Edge"), json!({"link_title": "Learn Rust"}));
         add("code", "fn main() {\n    let items = load_shelf();\n    for item in items.iter().filter(|i| i.favorite) {\n        println!(\"{}\", item.title);\n    }\n}", 3_600, Some("Visual Studio Code"), json!({"favorite": true}));
         let p2 = add("image", "Screenshot 2026-12-04.png", 3_600 * 2, Some("Snipping Tool"), json!({"has_thumb": true, "size": 1_204_551, "mime": "image/png"}));
         add("file", "Quarterly report.pdf", 3_600 * 3, None, json!({"size": 3_670_016, "mime": "application/pdf", "lane": "quick_send", "source_device": "Pixel 8", "expires_at": now + 3_600 * 20}));
-        add("color", "#DB4678", 3_600 * 4, Some("Figma"), json!({}));
-        add("text", "Minneapolis 55410, 2941 Rocket Drive, United States", 3_600 * 5, Some("Maps"), json!({}));
+        add("color", "#C83B79", 3_600 * 4, Some("Figma"), json!({}));
+        add("text", "Meet at the east entrance, next to the bike racks.", 3_600 * 5, Some("Maps"), json!({}));
         add("link", "https://github.com/slint-ui/slint/releases", 3_600 * 6, Some("Microsoft Edge"), json!({}));
         add("code", "cargo test -p cloudwind-agent --features shelf", 3_600 * 7, Some("Windows Terminal"), json!({}));
         let p3 = add("image", "IMG_2031.jpg", 3_600 * 9, None, json!({"has_thumb": true, "size": 2_811_002, "mime": "image/jpeg", "lane": "quick_send", "source_device": "Pixel 8", "expires_at": now + 3_600 * 5}));
-        add("color", "#006FFF", 3_600 * 12, Some("Figma"), json!({}));
+        add("color", "#3478F6", 3_600 * 12, Some("Figma"), json!({}));
         add("text", "Remember to buy: milk, eggs, coffee beans, and a new phone charger.", 86_400 + 100, Some("Notepad"), json!({}));
         add("file", "design-notes.docx", 86_400 * 2, Some("File Explorer"), json!({"size": 48_211, "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}));
         add("color", "#30D158", 86_400 * 3, Some("Figma"), json!({}));
@@ -149,9 +149,9 @@ impl library::Backend for Fake {
                 "rev": 1,
                 "counts": { "history": self.items.len(), "favorites": 1, "all": self.items.len(), "quick_send": 2 },
                 "categories": [
-                    { "id": "c1", "name": "Assets", "count": 4, "shared": true },
-                    { "id": "c2", "name": "Colors", "count": 6, "shared": true },
-                    { "id": "c3", "name": "Email templates", "count": 3, "shared": false },
+                    { "id": "c1", "name": "Project files", "count": 4, "shared": true },
+                    { "id": "c2", "name": "Palette", "count": 6, "shared": true },
+                    { "id": "c3", "name": "Draft replies", "count": 3, "shared": false },
                 ],
             }),
             "/api/shelf/items" => {
