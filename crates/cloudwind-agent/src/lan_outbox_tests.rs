@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    outbox::{self, Outbox, PHONE_ID},
+    outbox::{self, Outbox, ALL_PHONES_ID},
+    paired_devices::LEGACY_DEVICE_ID,
     shelf_runtime::{LogShelfUi, ShelfRuntime},
     web,
 };
@@ -102,7 +103,7 @@ fn phone_outbox_over_pinned_tls() {
             .request(method, &format!("{base}{path}"))
             .set("Authorization", &auth)
     };
-    let phone = DeviceId(PHONE_ID.into());
+    let phone = DeviceId(LEGACY_DEVICE_ID.into());
     let device_events = api.subscribe_devices();
 
     for (method, path) in [
@@ -241,7 +242,8 @@ fn phone_outbox_over_pinned_tls() {
     let changed = event.join().unwrap();
     assert_eq!(changed["v"], 1);
     assert_ne!(changed["generation"], snapshot["generation"]);
-    assert_eq!(changed.as_object().unwrap().len(), 2);
+    assert_eq!(changed["kind"], "outbox");
+    assert_eq!(changed["kinds"], json!(["outbox"]));
     assert!(wake_start.elapsed() < Duration::from_secs(3));
     assert_eq!(outbox.event_waiters(), 0);
     fs::remove_file(source).unwrap();
@@ -512,7 +514,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     assert_ne!(id_a, id_b);
     assert_ne!(tok_a, tok_b);
 
-    // Seed a shared category (via Phone B) and one outbox item so every route has real targets.
+    // Seed a shared category (via Phone B) and fan out one outbox item to both phones so every route has real targets.
     let cat: Value = lan_client
         .post(&format!("{lan_base}/shelf/categories"))
         .set("Authorization", &format!("Bearer {tok_b}"))
@@ -521,12 +523,45 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         .into_json()
         .unwrap();
     let cat_id = cat["id"].as_str().unwrap().to_string();
-    outbox.enqueue(vec![outbox::Outgoing::Text("hello".into())]).unwrap();
-    let outbox_id = outbox.list(Duration::ZERO).unwrap();
-    let outbox_id = serde_json::to_value(&outbox_id).unwrap()["items"][0]["id"]
-        .as_str()
+    // Send a targeted file to Phone A and a fan-out text to ALL_PHONES_ID.
+    let private_file = dir.path().join("only-a.txt");
+    fs::write(&private_file, b"secret-for-phone-a").unwrap();
+    let send_a: Value = local
+        .post(&format!("{dashboard}/api/send"))
+        .send_json(json!({
+            "device_id": id_a,
+            "files": [private_file.display().to_string()],
+        }))
         .unwrap()
-        .to_string();
+        .into_json()
+        .unwrap();
+    assert_eq!(send_a["ok"], true);
+    let send_all: Value = local
+        .post(&format!("{dashboard}/api/send"))
+        .send_json(json!({
+            "device_id": ALL_PHONES_ID,
+            "text": "hello-both",
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(send_all["ok"], true);
+    outbox.wait_staging_idle();
+    // Phone B only sees its own fan-out item, NOT Phone A's private file.
+    let list_a_before = outbox.list(&id_a, Duration::ZERO).unwrap();
+    let list_a_val = serde_json::to_value(&list_a_before).unwrap();
+    assert_eq!(list_a_val["items"].as_array().unwrap().len(), 2);
+    let outbox_id = list_a_val["items"][0]["id"].as_str().unwrap().to_string();
+    let list_b_before = outbox.list(&id_b, Duration::ZERO).unwrap();
+    let list_b_val = serde_json::to_value(&list_b_before).unwrap();
+    assert_eq!(list_b_val["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list_b_val["items"][0]["text"], "hello-both");
+    // Shelf API lists both paired phones plus the "All paired phones" fan-out target.
+    let shelf_devs = api.devices();
+    assert_eq!(shelf_devs.len(), 3);
+    assert!(shelf_devs.iter().any(|d| d.id.0 == id_a));
+    assert!(shelf_devs.iter().any(|d| d.id.0 == id_b));
+    assert!(shelf_devs.iter().any(|d| d.id.0 == ALL_PHONES_ID));
 
     // Check GET /lan/v1/hello returns PC name + X-Cloudwind-Pc-Name header and propagates phone name updates.
     let hello_resp = lan_client
@@ -586,7 +621,8 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     assert_eq!(phone_a_after["name"], "Work Phone");
     assert_eq!(phone_a_after["reported_name"], "Pixel 8 Renamed");
 
-    // Unpair / revoke Phone A via agent API
+    // Unpair / revoke Phone A via agent API — must purge Phone A's pending outbox items and staged files
+    // while keeping Phone B's pending items intact!
     let after_unpair: Value = local
         .post(&format!("{dashboard}/api/devices/phones/{id_a}/unpair"))
         .call()
@@ -595,6 +631,21 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         .unwrap();
     assert_eq!(after_unpair["paired_phones"].as_array().unwrap().len(), 1);
     assert_eq!(after_unpair["paired_phones"][0]["id"], id_b);
+    assert!(
+        serde_json::to_value(&outbox.list(&id_a, Duration::ZERO).unwrap()).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "unpairing Phone A must purge Phone A's outbox items"
+    );
+    assert_eq!(
+        serde_json::to_value(&outbox.list(&id_b, Duration::ZERO).unwrap()).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "unpairing Phone A must not purge Phone B's outbox items"
+    );
 
     // Helper: assert a request gets 401 {"error":"device_revoked"}
     let assert_revoked = |res: std::result::Result<ureq::Response, ureq::Error>, label: &str| {
@@ -722,5 +773,445 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     web_server.unblock();
     lan_server.unblock();
     web_thread.join().unwrap();
+    lan_thread.join().unwrap();
+}
+
+/// Regression (P1-7): revoking a paired phone must immediately wake all parked long-polls
+/// (`/outbox/events`, `/outbox?wait=25`, `/shelf/changes?wait=25`) with 401 `device_revoked`
+/// and abort an active upload mid-transfer with 401 `device_revoked` without committing the file.
+#[test]
+fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
+    use crate::paired_devices::PairedDevices;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let key = LibraryKey::generate();
+    let library = dir.path().join("photos");
+    fs::write(
+        &config,
+        json!({ "key": key.to_base64(), "library": library }).to_string(),
+    )
+    .unwrap();
+    let (cfg, key) = crate::load(&config).unwrap();
+    let state_dir = crate::state_dir(&config).unwrap();
+    let state = Arc::new(State::load(&state_dir).unwrap());
+    let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+    let identity = load_or_create_identity(&state_dir).unwrap();
+    let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
+    let web_server = web::start(0).unwrap();
+    let dashboard = format!("http://{}", web_server.addr());
+    let recv_dir = dir.path().join("received");
+    let runtime = Arc::new(Runtime::new(
+        Some(config),
+        cfg.library.clone(),
+        dir.path().join("files"),
+        recv_dir.clone(),
+        3600,
+        addr.port(),
+        web_server.addr().port(),
+        60,
+        true,
+        identity.fingerprint.clone(),
+        None,
+        None,
+        dashboard.clone(),
+    ));
+    runtime.set_pairing_source(cfg.pairing_source(&identity, addr.port()));
+    let paired_devices = Arc::new(PairedDevices::load(&state_dir, None).unwrap());
+    runtime.set_paired_devices(paired_devices.clone());
+
+    let outbox = Arc::new(Outbox::open(&state_dir).unwrap());
+    assert!(runtime.outbox.set(outbox.clone()).is_ok());
+    let shelf = ShelfRuntime::start(
+        &state_dir,
+        runtime.clone(),
+        drops.clone(),
+        Arc::new(LogShelfUi::new(&runtime)),
+    )
+    .unwrap();
+    let receiver = Arc::new(
+        Lan::new(cfg.library, state.clone(), &key, None)
+            .with_runtime(runtime.clone())
+            .with_drops(drops.clone(), recv_dir.clone())
+            .with_paired_devices(paired_devices.clone())
+            .with_outbox(Some(outbox.clone()))
+            .with_shelf_sync(Some(shelf.sync())),
+    );
+    let lan_thread = {
+        let server = lan_server.clone();
+        thread::spawn(move || serve(receiver, server))
+    };
+    let web_thread = {
+        let server = web_server.clone();
+        let runtime = runtime.clone();
+        let drops = drops.clone();
+        thread::spawn(move || web::serve(runtime, state, drops, server))
+    };
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(pem_to_der(&identity.cert_pem).unwrap().into())
+        .unwrap();
+    let tls_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let lan_client = ureq::AgentBuilder::new()
+        .tls_config(tls_cfg.clone())
+        .resolver(move |_: &str| Ok(vec![addr]))
+        .timeout(Duration::from_secs(10))
+        .build();
+    let local = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let lan_base = format!("https://cloudwind.local:{}/lan/v1", addr.port());
+
+    let offer = paired_devices
+        .create_offer(crate::paired_devices::now_secs())
+        .unwrap();
+    let (dev, tok) = paired_devices
+        .redeem_offer(&offer, Some("Pixel Revoke"), crate::paired_devices::now_secs())
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {tok}");
+
+    let ev_snap: Value = lan_client
+        .get(&format!("{lan_base}/outbox/events"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let ev_gen = ev_snap["generation"].as_str().unwrap().to_string();
+
+    let shelf_snap: Value = lan_client
+        .get(&format!("{lan_base}/shelf/changes?wait=0"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let shelf_cursor = shelf_snap["cursor"].as_str().unwrap().to_string();
+
+    let t_events = {
+        let client = lan_client.clone();
+        let url = format!("{lan_base}/outbox/events?after={ev_gen}&wait=30");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+    };
+    let t_outbox = {
+        let client = lan_client.clone();
+        let url = format!("{lan_base}/outbox?wait=25");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+    };
+    let t_shelf = {
+        let client = lan_client.clone();
+        let url = format!("{lan_base}/shelf/changes?since={shelf_cursor}&wait=25");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+    };
+
+    let sync = shelf.sync();
+    let wait_parked = Instant::now();
+    while outbox.event_waiters() != 1 || outbox.waiters() != 1 || sync.waiters() != 1 {
+        assert!(
+            wait_parked.elapsed() < Duration::from_secs(3),
+            "long-polls failed to park"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let payload = vec![0x5Au8; 600_000];
+    let sha = hash_reader(payload.as_slice()).unwrap().0;
+    let upload_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_second_chunk = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_upload = {
+        let tls_cfg = tls_cfg.clone();
+        let auth = auth.clone();
+        let started = upload_started.clone();
+        let cont = allow_second_chunk.clone();
+        let payload = payload.clone();
+        thread::spawn(move || -> String {
+            use std::io::{Read, Write};
+            let sock = std::net::TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let name = rustls::pki_types::ServerName::try_from("cloudwind.local").unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ClientConnection::new(tls_cfg, name).unwrap(),
+                sock,
+            );
+            let head = format!(
+                "PUT /lan/v1/file/{sha}?size={}&offset=0&name=slow.bin&delivery=quick HTTP/1.1\r\n\
+                 Host: cloudwind.local\r\n\
+                 Authorization: {auth}\r\n\
+                 Content-Length: {}\r\n\
+                 \r\n",
+                payload.len(),
+                payload.len()
+            );
+            tls.write_all(head.as_bytes()).unwrap();
+            tls.write_all(&payload[..300_000]).unwrap();
+            tls.flush().unwrap();
+            started.store(true, std::sync::atomic::Ordering::Release);
+            while !cont.load(std::sync::atomic::Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = tls.write_all(&payload[300_000..]);
+            let _ = tls.flush();
+            let mut resp = Vec::new();
+            let _ = tls.read_to_end(&mut resp);
+            String::from_utf8_lossy(&resp).into_owned()
+        })
+    };
+    while !upload_started.load(std::sync::atomic::Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(50));
+
+    let revoke_start = Instant::now();
+    local
+        .post(&format!("{dashboard}/api/devices/phones/{}/unpair", dev.id))
+        .call()
+        .unwrap();
+    allow_second_chunk.store(true, std::sync::atomic::Ordering::Release);
+
+    let assert_revoked = |res: std::result::Result<ureq::Response, ureq::Error>, label: &str| {
+        let Err(ureq::Error::Status(401, resp)) = res else {
+            panic!("{label}: expected 401 device_revoked, got {res:?}");
+        };
+        let v: Value = resp.into_json().unwrap();
+        assert_eq!(v["error"], "device_revoked", "{label}: body={v}");
+    };
+
+    assert_revoked(t_events.join().unwrap(), "/outbox/events");
+    assert_revoked(t_outbox.join().unwrap(), "/outbox?wait=25");
+    assert_revoked(t_shelf.join().unwrap(), "/shelf/changes?wait=25");
+    assert!(
+        revoke_start.elapsed() < Duration::from_secs(3),
+        "revocation must wake all parked long-polls immediately, elapsed={:?}",
+        revoke_start.elapsed()
+    );
+
+    let upload_resp = t_upload.join().unwrap();
+    assert!(
+        upload_resp.starts_with("HTTP/1.1 401") && upload_resp.contains("device_revoked"),
+        "active upload must abort with 401 device_revoked, got: {upload_resp}"
+    );
+    assert_eq!(
+        drops.quick_count(86_400),
+        0,
+        "aborted upload must not be committed"
+    );
+
+    outbox.shutdown();
+    runtime.request_shutdown();
+    web_server.unblock();
+    lan_server.unblock();
+    web_thread.join().unwrap();
+    lan_thread.join().unwrap();
+}
+
+/// Regression (P1-1): Instant Receive long-poll (`/lan/v1/outbox/events` and `/lan/v1/events`)
+/// wakes when a shared category changes on the PC, ignores private/History-only writes, and
+/// coalesces bursts (50 rapid adds -> 1 wake within 150 ms trailing / 1 s max).
+#[test]
+fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let key = LibraryKey::generate();
+    let library = dir.path().join("photos");
+    fs::write(
+        &config,
+        json!({ "key": key.to_base64(), "library": library }).to_string(),
+    )
+    .unwrap();
+    let (cfg, key) = crate::load(&config).unwrap();
+    let state_dir = crate::state_dir(&config).unwrap();
+    let state = Arc::new(State::load(&state_dir).unwrap());
+    let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+    let identity = load_or_create_identity(&state_dir).unwrap();
+    let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
+    let runtime = Arc::new(Runtime::new(
+        Some(config),
+        cfg.library.clone(),
+        dir.path().join("files"),
+        dir.path().join("received"),
+        3600,
+        addr.port(),
+        0,
+        60,
+        true,
+        identity.fingerprint.clone(),
+        None,
+        None,
+        String::new(),
+    ));
+    let outbox = Arc::new(Outbox::open(&state_dir).unwrap());
+    assert!(runtime.outbox.set(outbox.clone()).is_ok());
+    let shelf = ShelfRuntime::start(
+        &state_dir,
+        runtime.clone(),
+        drops.clone(),
+        Arc::new(LogShelfUi::new(&runtime)),
+    )
+    .unwrap();
+    let api = shelf.api();
+    let receiver = Arc::new(
+        Lan::new(cfg.library, state, &key, None)
+            .with_outbox(Some(outbox.clone()))
+            .with_shelf_sync(Some(shelf.sync())),
+    );
+    let lan_thread = {
+        let server = lan_server.clone();
+        thread::spawn(move || serve(receiver, server))
+    };
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(pem_to_der(&identity.cert_pem).unwrap().into())
+        .unwrap();
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client = ureq::AgentBuilder::new()
+        .tls_config(Arc::new(tls))
+        .resolver(move |_: &str| Ok(vec![addr]))
+        .timeout(Duration::from_secs(10))
+        .build();
+    let base = format!("https://cloudwind.local:{}/lan/v1", addr.port());
+    let auth = format!("Bearer {}", key.lan_auth_token());
+
+    // Create one shared category and one private category on the PC.
+    let shared_cat = cloudwind_shelf_core::Category {
+        id: cloudwind_shelf_core::CategoryId("cat-shared".into()),
+        name: "Shared".into(),
+        position: 0,
+    };
+    let private_cat = cloudwind_shelf_core::Category {
+        id: cloudwind_shelf_core::CategoryId("cat-private".into()),
+        name: "Private".into(),
+        position: 1,
+    };
+    api.store().upsert_category(shared_cat.clone()).unwrap();
+    api.store().upsert_category(private_cat.clone()).unwrap();
+    api.set_category_shared(&private_cat.id, false).unwrap();
+    // Let the initial category events settle.
+    thread::sleep(Duration::from_millis(50));
+
+    // 1. Snapshot via combined `/lan/v1/events` includes shelf_cursor.
+    let snap: Value = client
+        .get(&format!("{base}/events"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(snap["v"], 1);
+    assert_eq!(snap["kind"], "none");
+    assert_eq!(snap["kinds"], json!([]));
+    let gen0 = snap["generation"].as_str().unwrap().to_string();
+    let shelf0 = snap["shelf_cursor"].as_str().unwrap().to_string();
+
+    // 2. Writing to History or a private category must NOT spuriously wake the listener.
+    api.store()
+        .insert(NewItem::from_text(
+            Lane::Clipboard,
+            "pc-only-history",
+            Origin::device("PC"),
+            outbox::now_secs(),
+        ))
+        .unwrap();
+    api.store()
+        .insert(
+            NewItem::from_text(
+                Lane::Clipboard,
+                "private-only",
+                Origin::device("PC"),
+                outbox::now_secs(),
+            )
+            .in_category(Some(private_cat.id.clone())),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let still_quiet: Value = client
+        .get(&format!("{base}/outbox/events?after={gen0}&wait=0"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(still_quiet["generation"], gen0);
+    assert_eq!(still_quiet["kind"], "none");
+
+    // 3. Park on `/lan/v1/outbox/events?after=<gen0>&wait=10`, then add 50 items rapidly to the
+    //    shared category. All 50 must coalesce into ONE wake with kind == "shelf" and the final cursor!
+    let t_ev = {
+        let client = client.clone();
+        let url = format!("{base}/outbox/events?after={gen0}&wait=10");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call().unwrap().into_json::<Value>().unwrap())
+    };
+    let wait_park = Instant::now();
+    while outbox.event_waiters() != 1 {
+        assert!(wait_park.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let burst_start = Instant::now();
+    for i in 0..50 {
+        api.store()
+            .insert(
+                NewItem::from_text(
+                    Lane::Clipboard,
+                    format!("burst-item-{i}"),
+                    Origin::device("PC"),
+                    outbox::now_secs(),
+                )
+                .in_category(Some(shared_cat.id.clone())),
+            )
+            .unwrap();
+    }
+
+    let woken = t_ev.join().unwrap();
+    let elapsed = burst_start.elapsed();
+    assert_eq!(woken["v"], 1);
+    assert_ne!(woken["generation"], gen0);
+    assert_eq!(woken["kind"], "shelf");
+    assert_eq!(woken["kinds"], json!(["shelf"]));
+    let shelf1 = woken["shelf_cursor"].as_str().unwrap().to_string();
+    assert_ne!(shelf1, shelf0);
+    // Coalescing must wait >= 120 ms trailing after the burst and finish well within 2 s.
+    assert!(
+        elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(2),
+        "unexpected coalesced wake duration: {elapsed:?}"
+    );
+    // All 50 items should already be covered by the coalesced cursor (no extra wake needed).
+    let gen1 = woken["generation"].as_str().unwrap().to_string();
+    let after_burst: Value = client
+        .get(&format!("{base}/events?after={gen1}&since_shelf={shelf1}&wait=0"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(after_burst["kind"], "none");
+    assert_eq!(after_burst["generation"], gen1);
+
+    // 4. Passing an older `since_shelf` cursor on `/lan/v1/events` returns immediately with kind == "shelf".
+    let missed: Value = client
+        .get(&format!("{base}/events?after={gen1}&since_shelf={shelf0}&wait=5"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(missed["kind"], "shelf");
+    assert_eq!(missed["kinds"], json!(["shelf"]));
+
+    outbox.shutdown();
+    runtime.request_shutdown();
+    lan_server.unblock();
     lan_thread.join().unwrap();
 }

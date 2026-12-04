@@ -32,6 +32,9 @@ use crate::{
 pub const DEFAULT_PORT: u16 = 47615;
 const MAX_JSON_BODY: u64 = 8 << 20;
 const MAX_PAIR_BODY: u64 = 4096;
+const QUICK_IDEMPOTENCY_TTL_SECS: u64 = 24 * 3600;
+const MAX_QUICK_RECEIPTS: usize = 512;
+const MAX_CLIENT_ID_LEN: usize = 128;
 
 /// What the receiver needs from the cloud route (so it can be faked in tests).
 pub trait CloudLink: Send + Sync {
@@ -106,9 +109,12 @@ pub struct PlanItem {
     /// The cloud object this file was already uploaded as, if any.
     #[serde(default)]
     pub object_id: Option<String>,
-    /// Optional delivery mode (`"files"` for non-media Files Backup).
+    /// Optional delivery mode (`"files"` for non-media Files Backup, `"quick"` / `"save"` for Send to PC).
     #[serde(default)]
     pub delivery: Option<String>,
+    /// Optional client-generated idempotency ID for Quick Send / Save to PC retries (24 h window per device).
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,16 +144,89 @@ pub enum Received {
     Progress { have: u64 },
     /// Complete and verified. `path` is None when the PC already had these bytes.
     Stored { path: Option<PathBuf> },
+    /// Complete and verified Send-to-PC drop with `client_id` idempotency tracking.
+    DropStored {
+        path: Option<PathBuf>,
+        drop_id: String,
+        duplicate: bool,
+    },
     /// The offset didn't match what the PC holds; resume from `have`.
     Conflict { have: u64 },
     /// Hash mismatch: the partial file was discarded, start again from 0.
     BadHash,
     /// Another transfer of the same file is running.
     Busy,
+    /// The paired device was revoked mid-transfer.
+    Revoked,
 }
 
 fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_client_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_CLIENT_ID_LEN
+        && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct QuickSendReceipt {
+    device_id: String,
+    client_id: String,
+    drop_id: String,
+    recorded_at: u64,
+}
+
+struct QuickReceiptStore {
+    path: PathBuf,
+    entries: Mutex<Vec<QuickSendReceipt>>,
+}
+
+impl QuickReceiptStore {
+    fn load(path: PathBuf) -> Self {
+        let now = crate::paired_devices::now_secs();
+        let mut entries: Vec<QuickSendReceipt> = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        entries.retain(|r| now < r.recorded_at.saturating_add(QUICK_IDEMPOTENCY_TTL_SECS));
+        Self {
+            path,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn lookup(&self, device_id: &str, client_id: &str, now: u64) -> Option<QuickSendReceipt> {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|r| now < r.recorded_at.saturating_add(QUICK_IDEMPOTENCY_TTL_SECS));
+        g.iter()
+            .find(|r| r.device_id == device_id && r.client_id == client_id)
+            .cloned()
+    }
+
+    fn record(&self, device_id: &str, client_id: &str, drop_id: &str, now: u64) {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|r| now < r.recorded_at.saturating_add(QUICK_IDEMPOTENCY_TTL_SECS));
+        g.retain(|r| !(r.device_id == device_id && r.client_id == client_id));
+        g.push(QuickSendReceipt {
+            device_id: device_id.to_owned(),
+            client_id: client_id.to_owned(),
+            drop_id: drop_id.to_owned(),
+            recorded_at: now,
+        });
+        if g.len() > MAX_QUICK_RECEIPTS {
+            let excess = g.len() - MAX_QUICK_RECEIPTS;
+            g.drain(0..excess);
+        }
+        if let Ok(data) = serde_json::to_vec(&*g) {
+            let tmp = self.path.with_extension("json.tmp");
+            if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &self.path).is_err() {
+                let _ = fs::write(&self.path, &data);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 // ---- the receiver ----------------------------------------------------------------------------
@@ -173,6 +252,7 @@ pub struct Lan {
     runtime: Option<Arc<Runtime>>,
     paired_devices: Option<Arc<PairedDevices>>,
     drops: Option<Arc<DropStore>>,
+    quick_receipts: QuickReceiptStore,
     receive_dir: Option<PathBuf>,
     files_dir: Option<PathBuf>,
     #[cfg(feature = "shelf")]
@@ -198,6 +278,12 @@ impl Drop for Flight<'_> {
 
 impl Lan {
     pub fn new(library: PathBuf, state: Arc<State>, key: &LibraryKey, link: Option<Arc<dyn CloudLink>>) -> Self {
+        let receipts_path = state
+            .lan_part_path("receipts")
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("quick_ids.json");
+        let quick_receipts = QuickReceiptStore::load(receipts_path);
         Self {
             library,
             state,
@@ -210,6 +296,7 @@ impl Lan {
             runtime: None,
             paired_devices: None,
             drops: None,
+            quick_receipts,
             receive_dir: None,
             files_dir: None,
             #[cfg(feature = "shelf")]
@@ -221,6 +308,23 @@ impl Lan {
 
     #[cfg(feature = "shelf")]
     pub(crate) fn with_outbox(mut self, outbox: Option<Arc<crate::outbox::Outbox>>) -> Self {
+        if let (Some(pd), Some(ob)) = (&self.paired_devices, &outbox) {
+            let weak = Arc::downgrade(ob);
+            pd.on_revoke(move |dev_id| {
+                if let Some(ob) = weak.upgrade() {
+                    let _ = ob.purge_device(dev_id);
+                }
+            });
+        }
+        if let (Some(sync), Some(ob)) = (&self.shelf_sync, &outbox) {
+            ob.set_shelf_cursor(sync.current_cursor());
+            let weak = Arc::downgrade(ob);
+            sync.on_shared_change(move |cursor| {
+                if let Some(ob) = weak.upgrade() {
+                    ob.notify_shelf_changed(cursor);
+                }
+            });
+        }
         self.outbox = outbox;
         self
     }
@@ -228,6 +332,23 @@ impl Lan {
     /// Shared-category sync (`/lan/v1/shelf/*`, docs/SHELF_SYNC.md).
     #[cfg(feature = "shelf")]
     pub(crate) fn with_shelf_sync(mut self, sync: Option<Arc<crate::shelf_sync::ShelfSync>>) -> Self {
+        if let (Some(pd), Some(s)) = (&self.paired_devices, &sync) {
+            let weak = Arc::downgrade(s);
+            pd.on_revoke(move |_dev_id| {
+                if let Some(s) = weak.upgrade() {
+                    s.wake_all();
+                }
+            });
+        }
+        if let (Some(s), Some(ob)) = (&sync, &self.outbox) {
+            ob.set_shelf_cursor(s.current_cursor());
+            let weak = Arc::downgrade(ob);
+            s.on_shared_change(move |cursor| {
+                if let Some(ob) = weak.upgrade() {
+                    ob.notify_shelf_changed(cursor);
+                }
+            });
+        }
         self.shelf_sync = sync;
         self
     }
@@ -238,8 +359,33 @@ impl Lan {
     }
 
     pub fn with_paired_devices(mut self, paired_devices: Arc<PairedDevices>) -> Self {
+        #[cfg(feature = "shelf")]
+        {
+            if let Some(ob) = &self.outbox {
+                let weak = Arc::downgrade(ob);
+                paired_devices.on_revoke(move |dev_id| {
+                    if let Some(ob) = weak.upgrade() {
+                        let _ = ob.purge_device(dev_id);
+                    }
+                });
+            }
+            if let Some(s) = &self.shelf_sync {
+                let weak = Arc::downgrade(s);
+                paired_devices.on_revoke(move |_dev_id| {
+                    if let Some(s) = weak.upgrade() {
+                        s.wake_all();
+                    }
+                });
+            }
+        }
         self.paired_devices = Some(paired_devices);
         self
+    }
+
+    fn is_device_active(&self, device_id: &str) -> bool {
+        self.paired_devices
+            .as_ref()
+            .is_none_or(|pd| pd.is_device_active(device_id))
     }
 
     pub fn with_drops(mut self, drops: Arc<DropStore>, receive_dir: PathBuf) -> Self {
@@ -302,14 +448,26 @@ impl Lan {
         }
     }
 
+    #[allow(dead_code)]
     pub fn plan(&self, items: &[PlanItem]) -> PlanReply {
+        self.plan_for_device(crate::paired_devices::LEGACY_DEVICE_ID, items)
+    }
+
+    pub fn plan_for_device(&self, device_id: &str, items: &[PlanItem]) -> PlanReply {
         let mut in_cloud = None;
         let mut r = PlanReply::default();
+        let now = crate::paired_devices::now_secs();
         for it in items {
             if !valid_sha(&it.sha256) {
                 continue;
             }
             if DropMode::parse(it.delivery.as_deref()).is_some() {
+                if let Some(cid) = it.client_id.as_deref().map(str::trim).filter(|s| valid_client_id(s)) {
+                    if self.quick_receipts.lookup(device_id, cid, now).is_some() {
+                        r.have.push(it.id.clone());
+                        continue;
+                    }
+                }
                 // Send-to-PC transfers never skip via photo dedup, but report their partial offset for LAN resume.
                 let part = self.state.lan_drop_part_path(&it.sha256);
                 let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -357,6 +515,7 @@ impl Lan {
     }
 
     /// Like [`receive`], also supporting Send-to-PC delivery modes (`"save"` | `"quick"`).
+    #[allow(clippy::too_many_arguments)]
     pub fn receive_with_delivery(
         &self,
         sha256: &str,
@@ -369,11 +528,61 @@ impl Lan {
         object: Option<&str>,
         body: &mut dyn Read,
     ) -> Result<Received> {
+        self.receive_for_device(
+            crate::paired_devices::LEGACY_DEVICE_ID,
+            sha256,
+            size,
+            offset,
+            name,
+            folder,
+            delivery,
+            None,
+            modified,
+            object,
+            crate::paired_devices::now_secs(),
+            body,
+        )
+    }
+
+    /// Per-device receive with optional `client_id` idempotency for Quick Send / Save to PC drops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_for_device(
+        &self,
+        device_id: &str,
+        sha256: &str,
+        size: u64,
+        offset: u64,
+        name: &str,
+        folder: Option<&str>,
+        delivery: Option<&str>,
+        client_id: Option<&str>,
+        modified: Option<u64>,
+        object: Option<&str>,
+        now: u64,
+        body: &mut dyn Read,
+    ) -> Result<Received> {
         if !valid_sha(sha256) {
             bail!("bad hash");
         }
         let drop_mode = DropMode::parse(delivery);
         let is_files = delivery == Some(DELIVERY_FILES);
+        let clean_client_id = client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cid) = clean_client_id {
+            if !valid_client_id(cid) {
+                bail!("bad client_id");
+            }
+            if drop_mode.is_some() {
+                if let Some(existing) = self.quick_receipts.lookup(device_id, cid, now) {
+                    return Ok(Received::DropStored {
+                        path: None,
+                        drop_id: existing.drop_id,
+                        duplicate: true,
+                    });
+                }
+            }
+        }
         if drop_mode.is_none() {
             let already = if is_files {
                 self.state.has_seen_file(sha256)
@@ -386,7 +595,11 @@ impl Lan {
             }
         }
         let flight_key = if drop_mode.is_some() {
-            format!("drop:{sha256}")
+            if let Some(cid) = clean_client_id {
+                format!("drop:{device_id}:{cid}")
+            } else {
+                format!("drop:{sha256}")
+            }
         } else if is_files {
             format!("file:{sha256}")
         } else {
@@ -394,6 +607,17 @@ impl Lan {
         };
         let Some(gen) = self.acquire(&flight_key) else { return Ok(Received::Busy) };
         let _flight = Flight { lan: self, sha: flight_key.clone(), gen };
+        if drop_mode.is_some() {
+            if let Some(cid) = clean_client_id {
+                if let Some(existing) = self.quick_receipts.lookup(device_id, cid, now) {
+                    return Ok(Received::DropStored {
+                        path: None,
+                        drop_id: existing.drop_id,
+                        duplicate: true,
+                    });
+                }
+            }
+        }
 
         let part = if drop_mode.is_some() {
             self.state.lan_drop_part_path(sha256)
@@ -421,8 +645,18 @@ impl Lan {
         let mut buf = vec![0u8; crate::lan_http::BUF];
         let mut len = offset;
         loop {
+            if !self.is_device_active(device_id) {
+                drop(out);
+                let _ = fs::remove_file(&part);
+                return Ok(Received::Revoked);
+            }
             let (n, ended) = read_full(&mut limited, &mut buf);
             if n > 0 {
+                if !self.is_device_active(device_id) {
+                    drop(out);
+                    let _ = fs::remove_file(&part);
+                    return Ok(Received::Revoked);
+                }
                 if !self.write_owned(&flight_key, gen, &mut out, &buf[..n])? {
                     return Ok(Received::Busy); // a retry took over while we were stalled
                 }
@@ -435,6 +669,10 @@ impl Lan {
         }
         out.flush()?;
         drop(out);
+        if !self.is_device_active(device_id) {
+            let _ = fs::remove_file(&part);
+            return Ok(Received::Revoked);
+        }
 
         if len < size {
             return Ok(Received::Progress { have: len });
@@ -457,6 +695,15 @@ impl Lan {
             println!("received {} (direct, {})", entry.path.display(), mode.as_str());
             if let Some(rt) = &self.runtime {
                 rt.record_drop(&entry.name, mode == DropMode::Quick, true);
+            }
+            if let Some(cid) = clean_client_id {
+                self.quick_receipts.record(device_id, cid, &entry.id, now);
+                crate::runtime::trim_memory_when_idle();
+                return Ok(Received::DropStored {
+                    path: Some(entry.path),
+                    drop_id: entry.id,
+                    duplicate: false,
+                });
             }
             crate::runtime::trim_memory_when_idle();
             return Ok(Received::Stored { path: Some(entry.path) });
@@ -584,7 +831,6 @@ impl Lan {
         let now = crate::paired_devices::now_secs();
         match pd.redeem_offer(&parsed.pair_token, reported_name, now) {
             Ok(Some((dev, lan_token))) => {
-                req.trust();
                 let pc_name = self.pc_name();
                 req.set_response_header("X-Cloudwind-Pc-Name", percent_encode_header(&pc_name));
                 #[cfg(feature = "shelf")]
@@ -640,7 +886,6 @@ impl Lan {
                 return;
             }
         };
-        req.trust();
         if let Some(rt) = &self.runtime {
             req.set_response_header("X-Cloudwind-Pc-Name", percent_encode_header(&rt.device_name()));
         }
@@ -676,30 +921,43 @@ impl Lan {
                     sync.record_device_name(name);
                 }
                 if let Some(suffix) = path.strip_prefix("/lan/v1/shelf/") {
+                    let is_active = || self.is_device_active(&device_id);
                     crate::shelf_sync::serve_lan(
                         sync,
                         req,
                         &format!("/{suffix}"),
                         explicit_device_name.as_deref(),
+                        &is_active,
                     );
                     return;
                 }
             }
-            if req.method == "GET" && path == "/lan/v1/outbox/events" {
+            if req.method == "GET" && (path == "/lan/v1/outbox/events" || path == "/lan/v1/events") {
                 if req.has_body() {
                     req.close_after();
                     req.respond_json(400, r#"{"error":"unexpected_body"}"#);
                     return;
                 }
-                let after = query.split('&')
-                    .find_map(|part| part.strip_prefix("after="))
-                    .and_then(|value| value.parse::<u64>().ok());
-                match self.outbox.as_ref().map(|outbox| outbox.event(&device_id, after, event_wait(&query))) {
-                    Some(Some(generation)) => match self.authenticate(req) {
-                        AuthOutcome::Authorized { .. } => req.respond_json(
-                            200,
-                            &format!(r#"{{"v":1,"generation":"{generation}"}}"#),
-                        ),
+                let q = parse_query(&query);
+                let after = q
+                    .iter()
+                    .find(|(k, _)| k == "after")
+                    .and_then(|(_, value)| value.parse::<u64>().ok());
+                let since_shelf = q
+                    .iter()
+                    .find(|(k, _)| k == "since_shelf")
+                    .map(|(_, value)| value.as_str())
+                    .filter(|s| !s.is_empty());
+                match self
+                    .outbox
+                    .as_ref()
+                    .map(|outbox| outbox.event(&device_id, after, since_shelf, event_wait(&query)))
+                {
+                    Some(Some(reply)) => match self.authenticate(req) {
+                        AuthOutcome::Authorized { .. } => {
+                            let body = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into());
+                            req.respond_json(200, &body);
+                        }
                         _ => {
                             req.close_after();
                             req.respond_json(401, r#"{"error":"device_revoked"}"#);
@@ -718,7 +976,7 @@ impl Lan {
                 .filter(|s| s.is_empty() || s.starts_with('/'))
             {
                 if let Some(outbox) = &self.outbox {
-                    handle_outbox(outbox, req, suffix, &query);
+                    self.handle_outbox(outbox, &device_id, req, suffix, &query);
                 } else {
                     req.respond_json(500, r#"{"error":"outbox_unavailable"}"#);
                 }
@@ -744,35 +1002,86 @@ impl Lan {
             ("POST", "/lan/v1/plan") => {
                 let mut buf = String::new();
                 match req.take(MAX_JSON_BODY).read_to_string(&mut buf).ok().and_then(|_| serde_json::from_str::<PlanRequest>(&buf).ok()) {
-                    Some(p) => (200, serde_json::to_string(&self.plan(&p.items)).unwrap()),
+                    Some(p) => (200, serde_json::to_string(&self.plan_for_device(&device_id, &p.items)).unwrap()),
                     None => (400, r#"{"error":"bad_request"}"#.to_string()),
                 }
             }
             ("PUT", p) if p.starts_with("/lan/v1/file/") => {
                 let sha = p.trim_start_matches("/lan/v1/file/").to_string();
-                self.handle_put(req, &sha, &query)
+                self.handle_put(&device_id, req, &sha, &query)
             }
             _ => (404, r#"{"error":"not_found"}"#.to_string()),
         };
         req.respond_json(status, &body);
     }
 
-    fn handle_put(&self, req: &mut crate::lan_http::Request<'_>, sha: &str, query: &str) -> (u16, String) {
+    fn handle_put(
+        &self,
+        device_id: &str,
+        req: &mut crate::lan_http::Request<'_>,
+        sha: &str,
+        query: &str,
+    ) -> (u16, String) {
         let q = parse_query(query);
         let get = |k: &str| q.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
         let (Some(size), Some(offset)) = (get("size").and_then(|v| v.parse().ok()), get("offset").and_then(|v| v.parse().ok())) else {
             return (400, r#"{"error":"size_and_offset_required"}"#.into());
         };
+        let client_id = get("client_id").map(str::trim).filter(|s| !s.is_empty());
+        if let Some(cid) = client_id {
+            if !valid_client_id(cid) {
+                return (400, r#"{"error":"bad_client_id"}"#.into());
+            }
+        }
         let name = get("name").unwrap_or("file");
         let folder = get("folder");
         let delivery = get("delivery");
         let modified = get("modified").and_then(|v| v.parse().ok());
-        match self.receive_with_delivery(sha, size, offset, name, folder, delivery, modified, get("object"), req) {
+        match self.receive_for_device(
+            device_id,
+            sha,
+            size,
+            offset,
+            name,
+            folder,
+            delivery,
+            client_id,
+            modified,
+            get("object"),
+            crate::paired_devices::now_secs(),
+            req,
+        ) {
             Ok(Received::Progress { have }) => (202, format!(r#"{{"have":{have}}}"#)),
             Ok(Received::Stored { path }) => (200, format!(r#"{{"stored":{}}}"#, path.is_some())),
+            Ok(Received::DropStored { drop_id, duplicate, .. }) => {
+                if duplicate {
+                    (
+                        200,
+                        serde_json::json!({
+                            "stored": true,
+                            "duplicate": true,
+                            "drop_id": drop_id,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "stored": true,
+                            "drop_id": drop_id,
+                        })
+                        .to_string(),
+                    )
+                }
+            }
             Ok(Received::Conflict { have }) => (409, format!(r#"{{"error":"offset_mismatch","have":{have}}}"#)),
             Ok(Received::BadHash) => (422, r#"{"error":"hash_mismatch"}"#.into()),
             Ok(Received::Busy) => (423, r#"{"error":"busy"}"#.into()),
+            Ok(Received::Revoked) => {
+                req.close_after();
+                (401, r#"{"error":"device_revoked"}"#.into())
+            }
             Err(e) => (500, format!(r#"{{"error":"{}"}}"#, e.to_string().replace('"', "'"))),
         }
     }
@@ -818,57 +1127,75 @@ fn outbox_wait(query: &str) -> Duration {
 }
 
 #[cfg(feature = "shelf")]
-fn handle_outbox(outbox: &crate::outbox::Outbox, req: &mut crate::lan_http::Request<'_>, suffix: &str, query: &str) {
-    use crate::outbox::Download;
+impl Lan {
+    fn handle_outbox(
+        &self,
+        outbox: &crate::outbox::Outbox,
+        device_id: &str,
+        req: &mut crate::lan_http::Request<'_>,
+        suffix: &str,
+        query: &str,
+    ) {
+        use crate::outbox::Download;
 
-    const UNAVAILABLE: &str = r#"{"error":"outbox_unavailable"}"#;
-    const NOT_FOUND: &str = r#"{"error":"not_found"}"#;
-    match (req.method.as_str(), suffix) {
-        ("GET", "") => {
-            // Each connection has its own thread. Only two of those may wait on the queue's
-            // condvar, so backup requests on other connections are never starved.
-            match outbox.list(outbox_wait(query)) {
-                Ok(list) => {
-                    let body = serde_json::to_string(&list).unwrap();
-                    if req.respond_stream(200, &[("Content-Type", "application/json")], body.len() as u64, &mut body.as_bytes()) {
-                        list.mark_inline_served();
+        const UNAVAILABLE: &str = r#"{"error":"outbox_unavailable"}"#;
+        const NOT_FOUND: &str = r#"{"error":"not_found"}"#;
+        match (req.method.as_str(), suffix) {
+            ("GET", "") => {
+                // Each connection has its own thread. Only two of those may wait on the queue's
+                // condvar, so backup requests on other connections are never starved.
+                match outbox.list(device_id, outbox_wait(query)) {
+                    Ok(list) => {
+                        if !self.is_device_active(device_id) {
+                            req.close_after();
+                            req.respond_json(401, r#"{"error":"device_revoked"}"#);
+                            return;
+                        }
+                        let body = serde_json::to_string(&list).unwrap();
+                        if req.respond_stream(200, &[("Content-Type", "application/json")], body.len() as u64, &mut body.as_bytes()) {
+                            list.mark_inline_served();
+                        }
                     }
+                    Err(_) => req.respond_json(500, UNAVAILABLE),
                 }
-                Err(_) => req.respond_json(500, UNAVAILABLE),
             }
-        }
-        ("GET", path) if path.len() > 1 && !path[1..].contains('/') => {
-            let range = req.header("Range").map(str::to_string);
-            match outbox.download(&path[1..], range.as_deref()) {
-                Ok(Download::Body { mut body, size, offset, mime }) => {
-                    let content_range = format!("bytes {offset}-{}/{size}", size.saturating_sub(1));
-                    let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
-                    if range.is_some() {
-                        headers.push(("Content-Range", content_range.as_str()));
+            ("GET", path) if path.len() > 1 && !path[1..].contains('/') => {
+                let range = req.header("Range").map(str::to_string);
+                match outbox.download(device_id, &path[1..], range.as_deref()) {
+                    Ok(Download::Body { mut body, size, offset, mime, sha256 }) => {
+                        let content_range = format!("bytes {offset}-{}/{size}", size.saturating_sub(1));
+                        let etag = sha256.as_ref().map(|h| format!("\"{h}\""));
+                        let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
+                        if let Some(ref tag) = etag {
+                            headers.push(("ETag", tag.as_str()));
+                        }
+                        if range.is_some() {
+                            headers.push(("Content-Range", content_range.as_str()));
+                        }
+                        let status = if range.is_some() { 206 } else { 200 };
+                        req.respond_stream(status, &headers, size - offset, &mut body);
                     }
-                    let status = if range.is_some() { 206 } else { 200 };
-                    req.respond_stream(status, &headers, size - offset, &mut body);
+                    Ok(Download::Missing) => req.respond_json(404, NOT_FOUND),
+                    Ok(Download::Unsatisfiable(size)) => {
+                        let cr = format!("bytes */{size}");
+                        req.respond_empty(416, &[("Content-Range", cr.as_str()), ("Accept-Ranges", "bytes")]);
+                    }
+                    Err(_) => req.respond_json(500, UNAVAILABLE),
                 }
-                Ok(Download::Missing) => req.respond_json(404, NOT_FOUND),
-                Ok(Download::Unsatisfiable(size)) => {
-                    let cr = format!("bytes */{size}");
-                    req.respond_empty(416, &[("Content-Range", cr.as_str()), ("Accept-Ranges", "bytes")]);
+            }
+            ("POST", path) => {
+                let id = path
+                    .strip_prefix('/')
+                    .and_then(|p| p.strip_suffix("/ack"))
+                    .filter(|id| !id.is_empty() && !id.contains('/'));
+                match id {
+                    Some(id) if outbox.ack(device_id, id).is_ok() => req.respond_empty(204, &[]),
+                    Some(_) => req.respond_json(500, UNAVAILABLE),
+                    None => req.respond_json(404, NOT_FOUND),
                 }
-                Err(_) => req.respond_json(500, UNAVAILABLE),
             }
+            _ => req.respond_json(404, NOT_FOUND),
         }
-        ("POST", path) => {
-            let id = path
-                .strip_prefix('/')
-                .and_then(|p| p.strip_suffix("/ack"))
-                .filter(|id| !id.is_empty() && !id.contains('/'));
-            match id {
-                Some(id) if outbox.ack(id).is_ok() => req.respond_empty(204, &[]),
-                Some(_) => req.respond_json(500, UNAVAILABLE),
-                None => req.respond_json(404, NOT_FOUND),
-            }
-        }
-        _ => req.respond_json(404, NOT_FOUND),
     }
 }
 
@@ -986,10 +1313,10 @@ mod tests {
         e.cloud.pending.lock().unwrap().insert("obj-b".into());
 
         let items = vec![
-            PlanItem { id: "1".into(), sha256: sha(&a), size: a.len() as u64, object_id: Some("obj-a".into()), delivery: None },
-            PlanItem { id: "2".into(), sha256: sha(&b), size: b.len() as u64, object_id: Some("obj-b".into()), delivery: None },
-            PlanItem { id: "3".into(), sha256: sha(&c), size: c.len() as u64, object_id: None, delivery: None },
-            PlanItem { id: "4".into(), sha256: "../../etc".into(), size: 1, object_id: None, delivery: None },
+            PlanItem { id: "1".into(), sha256: sha(&a), size: a.len() as u64, object_id: Some("obj-a".into()), delivery: None, client_id: None },
+            PlanItem { id: "2".into(), sha256: sha(&b), size: b.len() as u64, object_id: Some("obj-b".into()), delivery: None, client_id: None },
+            PlanItem { id: "3".into(), sha256: sha(&c), size: c.len() as u64, object_id: None, delivery: None, client_id: None },
+            PlanItem { id: "4".into(), sha256: "../../etc".into(), size: 1, object_id: None, delivery: None, client_id: None },
         ];
         let r = e.lan.plan(&items);
         assert_eq!(r.have, vec!["1"]);
@@ -1018,7 +1345,7 @@ mod tests {
         let r = e.lan.receive(&s, 300_000, 0, "v.mp4", None, None, None, &mut Cursor::new(&data[..100_000])).unwrap();
         assert_eq!(r, Received::Progress { have: 100_000 });
         // The plan now tells the phone where to continue.
-        let plan = e.lan.plan(&[PlanItem { id: "9".into(), sha256: s.clone(), size: 300_000, object_id: None, delivery: None }]);
+        let plan = e.lan.plan(&[PlanItem { id: "9".into(), sha256: s.clone(), size: 300_000, object_id: None, delivery: None, client_id: None }]);
         assert_eq!(plan.want, vec![Want { id: "9".into(), offset: 100_000 }]);
         // A wrong offset is refused with the truth.
         let r = e.lan.receive(&s, 300_000, 50_000, "v.mp4", None, None, None, &mut Cursor::new(&data[50_000..])).unwrap();
@@ -1144,14 +1471,16 @@ mod tests {
         // 1. hello
         write!(c.get_mut(), "GET /lan/v1/hello HTTP/1.1\r\nHost: x\r\n{auth}\r\n").unwrap();
         assert_eq!(response(&mut c).0, 200);
-        // 2. a PUT at the wrong offset with a 3 MB body: answered 409, the body is drained.
-        let data = vec![7u8; 3_000_000];
-        let s = sha(&data);
-        write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=3000000&offset=5&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 2999995\r\n\r\n").unwrap();
-        c.get_mut().write_all(&data[5..]).unwrap();
+        // 2. a PUT at the wrong offset with a <= 1 MiB body: answered 409, the body is drained and connection stays alive.
+        let small = vec![7u8; 512 * 1024];
+        let s_small = sha(&small);
+        write!(c.get_mut(), "PUT /lan/v1/file/{s_small}?size=524288&offset=5&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 524283\r\n\r\n").unwrap();
+        c.get_mut().write_all(&small[5..]).unwrap();
         let (status, body, close) = response(&mut c);
         assert_eq!((status, close), (409, false), "{body}");
         // 3. the real upload with Expect: 100-continue, still on the same connection.
+        let data = vec![7u8; 3_000_000];
+        let s = sha(&data);
         write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=3000000&offset=0&name=a.bin&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Expect: 100-continue\r\nContent-Length: 3000000\r\n\r\n").unwrap();
         c.get_mut().flush().unwrap();
         let mut line = String::new();
@@ -1162,7 +1491,13 @@ mod tests {
         let (status, body, _) = response(&mut c);
         assert_eq!(status, 200, "{body}");
         assert_eq!(fs::read(recv.join("a.bin")).unwrap(), data);
-        // 4. a wrong token is answered and the connection closed.
+        // 4. a rejected authenticated PUT with an unread body > 1 MiB closes instead of draining unbounded bytes.
+        write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=104857600&offset=5&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 104857595\r\n\r\n").unwrap();
+        c.get_mut().flush().unwrap();
+        let (status, body, close) = response(&mut c);
+        assert_eq!((status, close), (409, true), "{body}");
+        // 5. a wrong token is answered and the connection closed.
+        let mut c = connect();
         write!(c.get_mut(), "GET /lan/v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\n\r\n").unwrap();
         let (status, _, close) = response(&mut c);
         assert_eq!((status, close), (401, true));
@@ -1225,7 +1560,7 @@ mod tests {
             .receive_with_delivery(&bs, 4000, 0, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[..1500]))
             .unwrap();
         assert_eq!(p0, Received::Progress { have: 1500 });
-        let pl = lan.plan(&[PlanItem { id: "d1".into(), sha256: bs.clone(), size: 4000, object_id: Some("old-object-id".into()), delivery: Some("quick".into()) }]);
+        let pl = lan.plan(&[PlanItem { id: "d1".into(), sha256: bs.clone(), size: 4000, object_id: Some("old-object-id".into()), delivery: Some("quick".into()), client_id: None }]);
         assert_eq!(pl.want, vec![Want { id: "d1".into(), offset: 1500 }]);
         let p1 = lan
             .receive_with_delivery(&bs, 4000, 1500, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[1500..]))
@@ -1244,7 +1579,7 @@ mod tests {
 
         let doc = b"quarterly report pdf".to_vec();
         let s = sha(&doc);
-        let plan0 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s.clone(), size: doc.len() as u64, object_id: None, delivery: Some("files".into()) }]);
+        let plan0 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s.clone(), size: doc.len() as u64, object_id: None, delivery: Some("files".into()), client_id: None }]);
         assert_eq!(plan0.want.len(), 1);
 
         let r = lan
@@ -1253,7 +1588,211 @@ mod tests {
         assert_eq!(r, Received::Stored { path: Some(files_dir.join("Documents").join("Finance").join("2026").join("Q4.pdf")) });
         assert!(!lib.join("Documents").exists());
 
-        let plan1 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s, size: doc.len() as u64, object_id: None, delivery: Some("files".into()) }]);
+        let plan1 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s, size: doc.len() as u64, object_id: None, delivery: Some("files".into()), client_id: None }]);
         assert_eq!(plan1.have, vec!["f1"]);
+    }
+
+    #[test]
+    fn quick_send_client_id_is_idempotent_per_device_for_24h_and_survives_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let state_dir = d.path().join("state");
+        let state = Arc::new(State::load(&state_dir).unwrap());
+        let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+        let lib = d.path().join("photos");
+        let recv = d.path().join("Downloads").join("Cloudwind");
+        fs::create_dir_all(&lib).unwrap();
+        let key = LibraryKey::generate();
+        let lan = Lan::new(lib.clone(), state.clone(), &key, None).with_drops(drops.clone(), recv.clone());
+
+        let data = b"quick send retry payload".to_vec();
+        let s = sha(&data);
+        let t0 = crate::paired_devices::now_secs();
+
+        // 1. First Quick Send with client_id stores the file and records the receipt.
+        let r1 = lan
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        let Received::DropStored {
+            path: Some(p1),
+            drop_id: id1,
+            duplicate: false,
+        } = r1
+        else {
+            panic!("expected initial DropStored, got {r1:?}");
+        };
+        assert!(p1.exists());
+        assert_eq!(drops.quick_count(86_400), 1);
+
+        // 2. Retried upload from the SAME device with the SAME client_id within 24h returns
+        //    the original drop_id without creating a duplicate file.
+        let r2 = lan
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + 60,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert_eq!(
+            r2,
+            Received::DropStored {
+                path: None,
+                drop_id: id1.clone(),
+                duplicate: true,
+            }
+        );
+        assert_eq!(drops.quick_count(86_400), 1);
+
+        // 3. Plan with client_id also short-circuits as `have` for the same device, but `want` for another device.
+        let plan_a = lan.plan_for_device(
+            "dev-a",
+            &[PlanItem {
+                id: "q1".into(),
+                sha256: s.clone(),
+                size: data.len() as u64,
+                object_id: None,
+                delivery: Some("quick".into()),
+                client_id: Some("job-uuid-1".into()),
+            }],
+        );
+        assert_eq!(plan_a.have, vec!["q1"]);
+        assert!(plan_a.want.is_empty());
+
+        let plan_b = lan.plan_for_device(
+            "dev-b",
+            &[PlanItem {
+                id: "q1".into(),
+                sha256: s.clone(),
+                size: data.len() as u64,
+                object_id: None,
+                delivery: Some("quick".into()),
+                client_id: Some("job-uuid-1".into()),
+            }],
+        );
+        assert!(plan_b.have.is_empty());
+        assert_eq!(plan_b.want, vec![Want { id: "q1".into(), offset: 0 }]);
+
+        // 4. Reloading Lan from disk preserves the 24h idempotency receipt across restarts.
+        let lan_reloaded = Lan::new(lib.clone(), state.clone(), &key, None).with_drops(drops.clone(), recv.clone());
+        let r3 = lan_reloaded
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + 120,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert_eq!(
+            r3,
+            Received::DropStored {
+                path: None,
+                drop_id: id1.clone(),
+                duplicate: true,
+            }
+        );
+        assert_eq!(drops.quick_count(86_400), 1);
+
+        // 5. Same client_id from a DIFFERENT device is NOT deduplicated.
+        let r_other = lan_reloaded
+            .receive_for_device(
+                "dev-b",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + 120,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert!(matches!(
+            r_other,
+            Received::DropStored {
+                path: Some(_),
+                duplicate: false,
+                ..
+            }
+        ));
+        assert_eq!(drops.quick_count(86_400), 2);
+
+        // 6. Same (device, client_id) AFTER 24h is accepted as a new drop.
+        let r_expired = lan_reloaded
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                Some("job-uuid-1"),
+                None,
+                None,
+                t0 + QUICK_IDEMPOTENCY_TTL_SECS,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert!(matches!(
+            r_expired,
+            Received::DropStored {
+                path: Some(_),
+                duplicate: false,
+                ..
+            }
+        ));
+        assert_eq!(drops.quick_count(86_400), 3);
+
+        // 7. Old clients without client_id keep working unchanged (each upload creates a new drop).
+        let r_old = lan_reloaded
+            .receive_for_device(
+                "dev-a",
+                &s,
+                data.len() as u64,
+                0,
+                "clip.txt",
+                None,
+                Some("quick"),
+                None,
+                None,
+                None,
+                t0 + 10,
+                &mut Cursor::new(&data),
+            )
+            .unwrap();
+        assert!(matches!(r_old, Received::Stored { path: Some(_) }));
+        assert_eq!(drops.quick_count(86_400), 4);
     }
 }

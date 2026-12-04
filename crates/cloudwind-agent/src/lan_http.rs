@@ -32,9 +32,9 @@ const IDLE: Duration = Duration::from_secs(20);
 /// Per read/write while a request is in progress. A phone that vanished mid-upload frees its thread
 /// after this; the file stays resumable and a retry may take it over sooner (`Lan::stale_after`).
 const IO: Duration = Duration::from_secs(60);
-/// Unread body of an unauthenticated request we still swallow to keep the connection alive. Bodies of
-/// authenticated requests are always drained: older phones (HttpsURLConnection) write the whole body
-/// before reading the answer, and fail with a broken pipe if a 409/423 is followed by a close.
+/// Maximum unread request body we will drain to keep a connection alive. Bodies larger than this
+/// are never drained (even for authenticated clients): the server replies with `Connection: close`
+/// and closes via `lingering_close` so a rejected multi-GB upload cannot tie up a worker thread.
 const DRAIN_LIMIT: u64 = 1 << 20;
 pub(crate) const BUF: usize = 256 * 1024;
 
@@ -111,6 +111,7 @@ impl Server {
 
     fn connection<H: Fn(&mut Request<'_>)>(&self, sock: TcpStream, handler: &H) -> io::Result<()> {
         sock.set_nodelay(true)?;
+        let _ = enable_tcp_keepalive(&sock);
         sock.set_write_timeout(Some(IO))?;
         sock.set_read_timeout(Some(IO))?;
         let tls = ServerConnection::new(self.tls.clone()).map_err(io::Error::other)?;
@@ -130,20 +131,25 @@ impl Server {
             if !req.responded {
                 req.respond_json(500, r#"{"error":"internal"}"#);
             }
-            let (keep, left, failed, trusted) = (req.keep_alive, req.remaining, req.failed, req.trusted);
+            let (keep, left, failed) = (req.keep_alive, req.remaining, req.failed);
             drop(req);
             if failed || self.stop.load(Relaxed) {
                 break;
             }
-            if left > 0 {
-                // The handler answered without reading the whole body (refusal or conflict).
-                if (!trusted && left > DRAIN_LIMIT) || !drain(&mut conn, left) {
+            if !keep {
+                if left > 0 {
                     lingering_close(&mut conn);
                     return Ok(());
                 }
-            }
-            if !keep {
                 break;
+            }
+            if left > 0 {
+                // The handler answered without reading the whole body (refusal or conflict).
+                // Always bound draining to `DRAIN_LIMIT`, even for authenticated requests.
+                if left > DRAIN_LIMIT || !drain(&mut conn, left) {
+                    lingering_close(&mut conn);
+                    return Ok(());
+                }
             }
         }
         let tls = conn.get_mut();
@@ -222,9 +228,11 @@ fn reason(status: u16) -> &'static str {
         206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         411 => "Length Required",
+        413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
         422 => "Unprocessable Content",
         423 => "Locked",
@@ -271,7 +279,6 @@ pub struct Request<'a> {
     keep_alive: bool,
     responded: bool,
     failed: bool,
-    trusted: bool,
 }
 
 impl<'a> Request<'a> {
@@ -319,17 +326,11 @@ impl<'a> Request<'a> {
             keep_alive,
             responded: false,
             failed: false,
-            trusted: false,
         })
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-    }
-
-    /// The request is authenticated: an unread body is drained instead of closing the connection.
-    pub fn trust(&mut self) {
-        self.trusted = true;
     }
 
     /// Attach an extra response header emitted on the single reply write.
@@ -364,6 +365,9 @@ impl<'a> Request<'a> {
             return;
         }
         self.responded = true;
+        if status == 413 || self.remaining > DRAIN_LIMIT {
+            self.keep_alive = false;
+        }
         let keep = self.keep_alive;
         let extra = std::mem::take(&mut self.extra_headers);
         if write_simple(self.out(), status, body, keep, &extra).is_err() {
@@ -378,6 +382,9 @@ impl<'a> Request<'a> {
             return false;
         }
         self.responded = true;
+        if status == 413 || self.remaining > DRAIN_LIMIT {
+            self.keep_alive = false;
+        }
         let mut head = format!("HTTP/1.1 {status} {}\r\nContent-Length: {len}\r\n", reason(status));
         for (k, v) in headers {
             head.push_str(k);
@@ -452,5 +459,80 @@ impl Read for Request<'_> {
                 Err(e)
             }
         }
+    }
+}
+
+/// Enable TCP keepalive (20 s idle, 5 s probe interval) so silently dropped Wi-Fi peers free
+/// long-poll and transfer threads within ~30 s instead of hanging for the OS 2-hour default.
+#[cfg(windows)]
+pub(crate) fn enable_tcp_keepalive(sock: &TcpStream) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        tcp_keepalive, WSAIoctl, SIO_KEEPALIVE_VALS, SOCKET, SOCKET_ERROR,
+    };
+
+    let ka = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: 20_000,
+        keepaliveinterval: 5_000,
+    };
+    let mut returned: u32 = 0;
+    let rc = unsafe {
+        WSAIoctl(
+            sock.as_raw_socket() as SOCKET,
+            SIO_KEEPALIVE_VALS,
+            (&ka as *const tcp_keepalive).cast(),
+            std::mem::size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn enable_tcp_keepalive(_sock: &TcpStream) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_keepalive_enables_on_lan_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server_sock, _) = listener.accept().unwrap();
+        enable_tcp_keepalive(&server_sock).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                getsockopt, SOCKET, SOL_SOCKET, SO_KEEPALIVE,
+            };
+            let mut val: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as i32;
+            let rc = unsafe {
+                getsockopt(
+                    server_sock.as_raw_socket() as SOCKET,
+                    SOL_SOCKET as i32,
+                    SO_KEEPALIVE as i32,
+                    (&mut val as *mut i32).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_ne!(val, 0, "SO_KEEPALIVE must be enabled on LAN socket");
+        }
+        drop(client);
     }
 }

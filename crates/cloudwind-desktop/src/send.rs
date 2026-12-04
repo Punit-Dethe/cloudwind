@@ -13,10 +13,24 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::{api::Api, MainWindow, OutgoingItemView, ReceivedItemView, SendState, SendTarget};
 
+const ALL_PHONES_TARGET_ID: &str = "all-phones";
+
 #[derive(Deserialize, Default)]
 struct DevicesPayload {
     #[serde(default)]
     phone: PhonePayload,
+    #[serde(default)]
+    paired_phones: Vec<PairedPhoneRecord>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct PairedPhoneRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    online: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -36,10 +50,16 @@ struct PhonePayload {
 #[derive(Deserialize)]
 struct OutboxSummary {
     id: String,
+    #[serde(default)]
+    device_id: String,
     kind: String,
     name: Option<String>,
     size: u64,
     bytes_served: Option<u64>,
+    #[serde(default)]
+    bytes_staged: Option<u64>,
+    #[serde(default)]
+    state: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -404,6 +424,21 @@ impl cloudwind_platform::DropSink for DesktopDropSink {
                 });
                 let res: anyhow::Result<serde_json::Value> = api2.post("/api/send", &body);
                 if let Some(tmp) = temp_image_path {
+                    if res.is_ok() {
+                        // Staging runs off-thread on the agent; wait briefly until staging finishes
+                        // before removing the temporary PNG we wrote for the drag drop.
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while std::time::Instant::now() < deadline {
+                            let still_staging = api2
+                                .get::<Vec<OutboxSummary>>("/api/outbox")
+                                .map(|items| items.iter().any(|it| it.state == "staging"))
+                                .unwrap_or(false);
+                            if !still_staging {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
                     let _ = std::fs::remove_file(tmp);
                 }
                 let _ = slint::invoke_from_event_loop(move || match res {
@@ -521,12 +556,39 @@ fn refresh_with_cache(weak: Weak<MainWindow>, api: Api, drops_cache: Arc<Mutex<C
 
 fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<CachedDrops>>) {
     let s = w.global::<SendState>();
-    s.set_phone_paired(snap.devices.phone.paired);
+    let has_paired = !snap.devices.paired_phones.is_empty() || snap.devices.phone.paired;
+    s.set_phone_paired(has_paired);
 
-    // Build target chips
+    // Build target chips: per paired phone, plus "All paired phones" when 2+ phones are paired.
+    // With a single paired phone, this shows the exact same single chip as before.
     let mut targets = Vec::new();
     let phone = &snap.devices.phone;
-    if phone.can_send {
+    if !snap.devices.paired_phones.is_empty() {
+        for p in &snap.devices.paired_phones {
+            let subtitle = if p.online {
+                "Cloudwind · Online".to_string()
+            } else {
+                "Cloudwind · Queues offline".to_string()
+            };
+            targets.push(SendTarget {
+                id: p.id.clone().into(),
+                name: p.name.clone().into(),
+                subtitle: subtitle.into(),
+                online: p.online,
+                can_send: true,
+            });
+        }
+        if snap.devices.paired_phones.len() >= 2 {
+            let any_online = snap.devices.paired_phones.iter().any(|p| p.online);
+            targets.push(SendTarget {
+                id: ALL_PHONES_TARGET_ID.into(),
+                name: "All paired phones".into(),
+                subtitle: format!("{} phones", snap.devices.paired_phones.len()).into(),
+                online: any_online,
+                can_send: true,
+            });
+        }
+    } else if phone.can_send {
         let subtitle = if phone.online {
             "Cloudwind · Online".to_string()
         } else {
@@ -562,6 +624,13 @@ fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<Ca
         phone.name.clone()
     };
     for item in &snap.outbox {
+        let target_name = snap
+            .devices
+            .paired_phones
+            .iter()
+            .find(|p| p.id == item.device_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| phone_display.clone());
         let kind_label = match item.kind.as_str() {
             "file" => "FILE",
             "link" => "LINK",
@@ -574,23 +643,36 @@ fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<Ca
                 "link" => "Link".into(),
                 _ => "Text message".into(),
             });
-        let (status_text, sending, progress) = match item.bytes_served {
-            Some(served) if item.size > 0 => {
-                let frac = (served as f32 / item.size as f32).clamp(0.0, 1.0);
-                (
-                    format!("Downloading to phone · {}%", (frac * 100.0).round() as u32),
-                    true,
-                    frac,
-                )
+        let (status_text, sending, progress) = if item.state == "staging" {
+            let frac = item
+                .bytes_staged
+                .filter(|_| item.size > 0)
+                .map(|staged| (staged as f32 / item.size as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.05);
+            (
+                format!("Preparing… {}%", (frac * 100.0).round() as u32),
+                true,
+                frac,
+            )
+        } else {
+            match item.bytes_served {
+                Some(served) if item.size > 0 => {
+                    let frac = (served as f32 / item.size as f32).clamp(0.0, 1.0);
+                    (
+                        format!("Downloading to phone · {}%", (frac * 100.0).round() as u32),
+                        true,
+                        frac,
+                    )
+                }
+                Some(_) => ("Delivering to phone…".into(), true, 0.5),
+                None => ("Queued · waiting for phone".into(), false, 0.08),
             }
-            Some(_) => ("Delivering to phone…".into(), true, 0.5),
-            None => ("Queued · waiting for phone".into(), false, 0.08),
         };
         outgoing.push(OutgoingItemView {
             id: item.id.clone().into(),
             kind_label: kind_label.into(),
             title: title.into(),
-            target_name: phone_display.clone().into(),
+            target_name: target_name.into(),
             size_text: fmt_bytes(item.size).into(),
             status_text: status_text.into(),
             sending,
