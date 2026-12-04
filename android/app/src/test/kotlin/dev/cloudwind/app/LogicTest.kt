@@ -303,4 +303,31 @@ class LogicTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun unpair_cleanup_clears_send_queue_and_incomplete_cache_partials() {
+        val sendDir = java.nio.file.Files.createTempDirectory("cw-unpair-send").toFile()
+        val cacheDir = java.nio.file.Files.createTempDirectory("cw-unpair-cache").toFile()
+        try {
+            val q = SendQueue(sendDir)
+            val j1 = q.stageText("secret for PC A", SendDelivery.QUICK)
+            java.io.File(sendDir, "stage-orphan.tmp").writeText("half")
+            assertEquals(1, q.list().size)
+            assertTrue(q.fileFor(j1).exists())
+
+            q.clearAll()
+            assertEquals(emptyList<SendJob>(), SendQueue(sendDir).list())
+            assertEquals(0, sendDir.listFiles()?.size ?: 0)
+
+            val done = java.io.File(cacheDir, "item-done.png").apply { writeBytes(byteArrayOf(1, 2)) }
+            val part = java.io.File(cacheDir, "item-partial.part").apply { writeBytes(byteArrayOf(3)) }
+            val tmp = java.io.File(cacheDir, "item-thumb.img.tmp").apply { writeBytes(byteArrayOf(4)) }
+            assertEquals(2, ShelfCache.deleteIncompleteFilesIn(cacheDir))
+            assertTrue(done.exists())
+            assertFalse(part.exists())
+            assertFalse(tmp.exists())
+        } finally {
+            sendDir.deleteRecursively()
+            cacheDir.deleteRecursively()
+        }
+    }
 }

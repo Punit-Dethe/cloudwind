@@ -714,6 +714,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 cachedPairing = enrolled
                 pairingChecked = true
                 db.clear()
+                SendQueue.clearAll(app)
+                OutboxStore(app).clearPendingDownloads(app)
                 shelfDb.clearAll()
                 ShelfCache.clearAll(app)
                 LanSession.reset()
@@ -743,9 +745,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun unpair() {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
+            InstantReceiveService.disable(app)
             Scheduler.cancelAll(app)
             SendScheduler.cancel(app)
-            OutboxStore(app).clearAll()
+            SendQueue.clearAll(app)
+            OutboxStore(app).clearAll(app)
             shelfDb.clearAll()
             ShelfCache.clearAll(app)
             LanSession.reset()

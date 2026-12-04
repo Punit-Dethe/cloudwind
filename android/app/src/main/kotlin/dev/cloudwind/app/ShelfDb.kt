@@ -702,6 +702,12 @@ class ShelfDb(context: Context) :
             buildMap { while (c.moveToNext()) put(c.getString(0), c.getLong(1)) }
         }
 
+    /** Drops all unsent pending/quarantined edits and staged upload files while keeping synced mirror data. */
+    fun clearPendingOps() {
+        writableDatabase.delete("pending_ops", null, null)
+        File(appCtx.filesDir, "shelf_queue").deleteRecursively()
+    }
+
     fun clearAll() {
         val db = writableDatabase
         db.beginTransaction()

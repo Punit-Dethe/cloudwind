@@ -151,6 +151,23 @@ object ShelfCache {
         }
     }
 
+    fun clearPartials(ctx: Context) {
+        deleteIncompleteFilesIn(thumbDir(ctx))
+        deleteIncompleteFilesIn(fileDir(ctx))
+        stageDir(ctx).deleteRecursively()
+    }
+
+    internal fun deleteIncompleteFilesIn(dir: File): Int {
+        val files = dir.listFiles() ?: return 0
+        var deleted = 0
+        for (f in files) {
+            if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".tmp"))) {
+                if (f.delete()) deleted++
+            }
+        }
+        return deleted
+    }
+
     fun clearAll(ctx: Context) {
         thumbDir(ctx).deleteRecursively()
         fileDir(ctx).deleteRecursively()

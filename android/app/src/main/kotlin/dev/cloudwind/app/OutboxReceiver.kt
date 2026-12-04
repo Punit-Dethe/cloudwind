@@ -102,7 +102,27 @@ class OutboxStore(context: Context) {
         get() = sp.getInt("last_port", 0)
         set(v) = sp.edit().putInt("last_port", v).apply()
 
-    fun clearAll() {
+    /** Deletes incomplete MediaStore `IS_PENDING` rows and clears in-flight per-PC outbox state. */
+    fun clearPendingDownloads(context: Context) {
+        val writer = DownloadsWriter(context.applicationContext)
+        for (id in partialIds()) {
+            partialUri(id)?.let {
+                try { writer.delete(Uri.parse(it)) } catch (_: Exception) {}
+            }
+        }
+        val editor = sp.edit()
+        for (key in sp.all.keys) {
+            if (key.startsWith("partial_") || key.startsWith("fail_") || key.startsWith("failnote_") ||
+                key.startsWith("approved_") || key.startsWith("prompted_")
+            ) {
+                editor.remove(key)
+            }
+        }
+        editor.apply()
+    }
+
+    fun clearAll(context: Context? = null) {
+        if (context != null) clearPendingDownloads(context)
         sp.edit().clear().apply()
         synchronized(LOCK) { deliveredFile.delete(); receivedFile.delete() }
     }

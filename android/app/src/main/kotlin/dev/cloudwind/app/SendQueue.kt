@@ -304,6 +304,12 @@ class SendQueue(private val dir: File) {
         saveLocked(all.filterNot { it.id == jobId })
     }
 
+    /** Deletes the manifest, every staged payload, and any temp files (called on unpair / revocation). */
+    fun clearAll() = synchronized(LOCK) {
+        dir.listFiles()?.forEach { it.deleteRecursively() }
+        manifest.delete()
+    }
+
     private fun saveLocked(jobs: List<SendJob>) {
         val tmp = File(dir, "jobs.tsv.tmp")
         tmp.writeText(SendNaming.encodeManifest(jobs))
@@ -315,6 +321,14 @@ class SendQueue(private val dir: File) {
 
     companion object {
         private val LOCK = Any()
+
+        /** Deletes `filesDir/send_queue/` and all staged Quick Send files for the unpaired PC. */
+        fun clearAll(context: Context) {
+            val dir = File(context.applicationContext.filesDir, "send_queue")
+            synchronized(LOCK) {
+                dir.deleteRecursively()
+            }
+        }
 
         fun extractUris(intent: Intent): List<Uri> {
             val out = LinkedHashSet<Uri>()
