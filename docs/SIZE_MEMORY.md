@@ -87,7 +87,7 @@ shelf runtime 2/s, services and tray ~0. While the user works, the main thread r
 ### Instant receive listener (2026-12-04)
 
 Release Shelf agent on Windows 11 x64 (Core i5-14600KF), with a scratch config on loopback ports
-`48615` (LAN) and `48616` (dashboard). Tray, hot zone, hover, clipboard capture and link previews
+`48615` (LAN) and `48616` (local API). Tray, hot zone, hover, clipboard capture and link previews
 were off. A Java 17 client pinned the agent certificate and authenticated with the scratch library's legacy
 LAN token. Each of three agent runs first fetched a cursor and closed that warm-up connection. Five samples
 per state used Windows `PrivateMemorySize64` and process thread count, with the active samples taken during

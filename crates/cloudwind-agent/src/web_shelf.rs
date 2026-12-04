@@ -2,7 +2,7 @@
 //!
 //! The agent stays the only owner of `shelf.db`: the desktop app lists, previews and changes
 //! items only through these endpoints. Every route is restricted to local requests with a
-//! `127.0.0.1` / `localhost` Host header (see `web::is_shelf_dashboard_request`); the native app
+//! `127.0.0.1` / `localhost` Host header (see `web::is_local_app_request`); the native app
 //! sends no Origin header. Clipboard contents are never logged.
 //!
 //! Routes (ids are path segments, JSON bodies are small):

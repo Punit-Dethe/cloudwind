@@ -962,7 +962,7 @@ pub(crate) fn serve_lan(
     }
 }
 
-// ---- dashboard (web UI) helpers --------------------------------------------------------------
+// ---- local API helpers (desktop app) ---------------------------------------------------------
 
 #[derive(Serialize)]
 struct DashCategory {

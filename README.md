@@ -43,7 +43,7 @@ Launched on demand from the system tray — stays at **0 MB** when closed so the
     <img src="docs/screenshots/desktop/library-detail-image.png" width="796" alt="Desktop Library detail inspector showing image preview, metadata, Open, Show in folder, Send to, and Copy to clipboard">
   </p>
   <p>
-    <img src="docs/screenshots/desktop/05_settings_viewport.png" width="796" alt="Desktop Settings page: Shelf hotkey, drag hot zone, hover-open delay, clipboard capture, retention limits, and Pure Black / Dark / System theme">
+    <img src="docs/screenshots/desktop/05_settings_viewport.png" width="796" alt="Desktop Settings page: Shelf hotkey, drag hot zone, hover-open delay, clipboard capture, retention limits, folders, and startup settings">
   </p>
 </details>
 
@@ -95,12 +95,12 @@ The Shelf is a pure-black panel anchored to the top of your monitor that holds i
 
 ### Native Desktop App (`cloudwind-desktop`)
 
-Click the tray icon (or choose **Open Cloudwind** / **Send…**) to launch the on-demand native Slint desktop app (falls back to the local browser dashboard at `http://127.0.0.1:47616` if `cloudwind-desktop.exe` is not present):
+Besides the Shelf, the desktop app is Cloudwind's only UI (the old browser dashboard is retired). Click the tray icon (or choose **Open Cloudwind** / **Send…**) to launch it on demand; it is a separate `cloudwind-desktop.exe` that talks to the agent's loopback-only JSON API (`127.0.0.1:47616`) and exits completely when closed, so the always-running agent carries no UI. If `cloudwind-desktop.exe` is missing, the tray shows a message asking you to reinstall.
 
 - **Library:** Full-window search, type filters (Text, Code, Links, Images, Files, Colors), shared & private categories, drag-to-category, and a right-hand detail inspector (**Open**, **Show in folder**, **Send to…**, **Copy to clipboard**).
 - **Send:** Drag-and-drop or **Paste & send** to your paired phone, monitor outgoing progress, and **Save** / **Open** / **Delete** received files.
 - **Devices:** Rename this PC, view the compact LAN pairing QR code, and manage per-phone pairing records (rename or revoke access).
-- **Settings:** Configure Shelf triggers, clipboard capture & retention, theme (**Pure Black**, **Dark**, **System**), folders, autostart, and optional phone backup.
+- **Settings:** Configure Shelf triggers, clipboard capture & retention, folders, autostart, the Start Menu install, and optional phone backup (photo library, cloud inbox status, last check, sync errors, throughput). A **Recent activity** list shows this session's backups, received files, and errors. Dark only.
 
 ### Shared categories & two-way Android app
 
@@ -122,7 +122,7 @@ Measured on Windows 11 x64 (details in [`docs/LAN_SPEED.md`](docs/LAN_SPEED.md) 
 
 ## Optional add-on: Phone Backup (Photos, Videos & Files)
 
-Cloudwind's full phone backup stays built in as an optional add-on under **Settings → Backup (add-on)**.
+Cloudwind's full phone backup stays built in as an optional add-on under **Settings → Phone backup** in the desktop app.
 
 - **Direct at home, encrypted cloud inbox away from home:** On home Wi-Fi, photos and files transfer directly to your PC with no size limits. Away from home, cloud-enabled folders encrypt on-device with **XChaCha20-Poly1305** and upload to your own free Cloudflare R2/D1 inbox, which drains automatically once your PC verifies each file's SHA-256 hash.
 - **Media & Files tabs:** Auto-discovers Camera, WhatsApp, Telegram, Canva, Screenshots, and more (mapped to clean 1-level PC subfolders in your **Photo Library**), plus a dedicated **Files** tab for Documents, Downloads, Music, Recordings, WhatsApp Documents, and custom SAF folders (backed up into a separate **Files Backup** folder preserving nested subfolders). Every folder supports custom PC folder mapping and a **Home Wi-Fi Only** toggle.
@@ -130,7 +130,7 @@ Cloudwind's full phone backup stays built in as an optional add-on under **Setti
 - **Resilient controls:** Optional **Start Delay** grace period (`Off`–`10 min`, default `1 min`), **Large Files** threshold (default `50 MB`), **Wi-Fi Only** and **Wait for Charger / Battery** gates, persistent 4-column **History** with cached 320px WebP thumbnails, and stall warnings.
 
 <details>
-  <summary>Backup add-on &amp; local web dashboard screenshots</summary>
+  <summary>Backup add-on screenshots</summary>
   <p>
     <img src="docs/screenshots/sync-dark.png" width="195" alt="Backup Sync screen in OLED Dark Mode: 3-color precision ring while connected directly to Home PC">
     <img src="docs/screenshots/folders-dark.png" width="195" alt="Backup Folders screen in OLED Dark Mode: auto-discovered device folders and custom folder picker">
@@ -138,7 +138,7 @@ Cloudwind's full phone backup stays built in as an optional add-on under **Setti
     <img src="docs/screenshots/settings-dark.png" width="195" alt="Backup Rules &amp; Settings in OLED Dark Mode: Start Delay, Large Files, Wi-Fi Only, and Battery rules">
   </p>
   <p>
-    <img src="docs/screenshots/dashboard/overview-dark-1280.png" width="796" alt="Local browser dashboard Overview in Dark Mode: pipeline status, throughput chart, Quick Send &amp; Shelf queue, and live Recent Activity">
+    <img src="docs/screenshots/desktop/04_settings_full.png" width="796" alt="Desktop Settings page, Phone backup section: stored and pending counts, cloud inbox usage, throughput, cloud worker host, last check, folders, and Recent activity">
   </p>
 </details>
 
@@ -297,11 +297,11 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | Path | What |
 | --- | --- |
 | `crates/cloudwind-core` | Encrypted file format and crypto (XChaCha20-Poly1305 STREAM, Rust). |
-| `crates/cloudwind-agent` | Background PC agent (`init`, `pair`, `run`, `sync`, `status`), LAN server, cloud pull, tray, and local web dashboard. `--features shelf` enables the Shelf. |
+| `crates/cloudwind-agent` | Background PC agent (`init`, `pair`, `run`, `sync`, `status`), LAN server, cloud pull, tray, and the loopback JSON API the desktop app uses (no UI of its own). `--features shelf` enables the Shelf. |
 | `crates/cloudwind-shelf-core` | Shelf item model, SQLite store, shared-category sync, retention, clipboard capture rules, thumbnails, and link previews (OS-independent). |
 | `crates/cloudwind-platform` | Native Windows Shelf bindings: no-focus notch window, OLE drag-and-drop, hot zone, hover trigger, hotkeys, clipboard listener, and shell thumbnails. |
 | `crates/cloudwind-shelf-ui` | The top-edge Shelf window (Slint). |
-| `crates/cloudwind-desktop` | On-demand native desktop app (Slint): Library, Send, Devices, and Settings. |
+| `crates/cloudwind-desktop` | On-demand native desktop app (Slint), the only Cloudwind UI: Library, Send, Devices, and Settings. |
 | `worker/` | Optional Cloudflare Worker (R2 inbox + D1 status DB) for away-from-home phone backup. |
 | `android/core` | Plain Kotlin: crypto, file format, keep-alive `LanHttp`, shelf sync, outbox, and cloud clients. |
 | `android/app` | Clipboard-first Android app (Jetpack Compose, WorkManager, and optional Backup add-on). |

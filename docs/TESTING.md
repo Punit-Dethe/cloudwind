@@ -99,7 +99,7 @@ cargo run -p cloudwind-agent --features shelf --bin cloudwind -- --config "$shel
 ```
 
 In that config, set `files_dir` and `receive_dir` to folders inside `$shelfTest` (double backslashes in JSON). The agent
-keeps its state (`shelf.db`, `shelf\`, `shelf\thumbs\`) next to the config. Leave the dashboard's Windows startup and
+keeps its state (`shelf.db`, `shelf\`, `shelf\thumbs\`) next to the config. Leave the desktop app's Windows startup and
 install settings alone during the test.
 
 ```powershell
@@ -107,11 +107,11 @@ cargo run -p cloudwind-agent --features shelf --bin cloudwind -- --config "$shel
 ```
 
 If your build still uses the logging stand-in for the Shelf window, the window items below show up as **Shelf preview:
-show / toggle / enter drag mode** entries in the dashboard's Overview activity instead.
+show / toggle / enter drag mode** entries in the desktop app's **Settings → Recent activity** instead.
 
-### Shelf settings
-- [ ] Open **Settings → Shelf** → **Clipboard capture** and **Link previews** are off.
-- [ ] Enter an invalid hotkey → the dashboard shows an error. Save a valid one, change the hot-zone edge and the clipboard
+### Desktop settings
+- [ ] Open the desktop app's **Settings → Shelf & clipboard** → **Clipboard capture** and **Link previews** are off.
+- [ ] Enter an invalid hotkey → the desktop app shows an error. Save a valid one, change the hot-zone edge and the clipboard
   retention, restart with the same config → all settings persisted.
 
 ### Window, hotkey and tray (from SPIKE_RESULTS.md)
@@ -162,7 +162,7 @@ config or open the test Shelf with its tray menu.
 - [ ] Before pairing and the first LAN check-in, confirm **Your phone (Cloudwind)** is absent. Open the paired Android
   app on home Wi-Fi and confirm the device appears with an online indicator.
 - [ ] With the phone app open, drop a photo on the phone chip. Confirm a **Saved to Downloads** notification within
-  about two seconds, an entry under **Sync → From your PC**, and removal from the PC dashboard after delivery.
+  about two seconds, an entry under **Sync → From your PC**, and removal from the desktop app's **Send** page after delivery.
 - [ ] Drop three files together. Confirm one grouped notification, original contents and names in **Downloads**, and
   a numbered suffix such as `name (1).ext` if a name is taken. **View** opens the file or the Downloads screen.
 - [ ] Drop non-ASCII text and a link. Confirm **Copy** preserves the exact text and **Open** launches the link. Send
@@ -173,11 +173,11 @@ config or open the test Shelf with its tray menu.
   Reconnect the phone on home Wi-Fi with the app in the background and confirm pickup at its next background check
   (typically around 15 minutes, subject to Android scheduling). Sharing something to the PC from the phone can also
   trigger a check.
-- [ ] Queue a file while offline, then cancel it from **Quick Send & Shelf** in the PC dashboard before reconnecting.
+- [ ] Queue a file while offline, then cancel it from the desktop app's **Send** page before reconnecting.
   Confirm the row disappears and the phone never receives it.
 - [ ] Start a large file download, briefly disconnect Wi-Fi, and reconnect. Confirm the file resumes and becomes
   visible in **Downloads** once complete. While the app is polling, confirm an ordinary backup still uploads.
-- [ ] Cancel a large file from the PC dashboard while the phone is still downloading it. Confirm the row disappears
+- [ ] Cancel a large file from the desktop app's **Send** page while the phone is still downloading it. Confirm the row disappears
   on the PC and no completed file or success notification appears on the phone.
 - [ ] Stop the PC agent after the phone publishes a file and before the acknowledgement reaches the PC. Restart the
   agent and confirm the queue clears on the next acknowledgement, with one saved copy and one notification.
@@ -314,7 +314,7 @@ See `docs/HOVER_TRIGGER.md` for the adaptive polling design, idle measurements, 
   - Start a Quick Send transfer → stays open while active/needing attention.
 - [ ] Open the Shelf via **Ctrl+Shift+V** or tray **Open shelf**, then move the pointer away for >2 s → stays open until
   Esc, hotkey, tray toggle, or clicking outside (does **not** hover auto-close).
-- [ ] Dashboard **Settings → Shelf**: turn **Open when the pointer rests at the top center** off → hovering immediately
+- [ ] Desktop app **Settings → Shelf & clipboard**: turn **Open when the pointer rests at the top center** off → hovering immediately
   stops working without restart. Turn it back on, change the delay (e.g. `120` ms and `600` ms) and click **Save** →
   takes effect live and persists across agent restarts.
 
@@ -344,7 +344,8 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
 ### Native Desktop App (`cloudwind-desktop.exe`)
 - [ ] Put `cloudwind-desktop.exe` next to `cloudwind.exe` / `cloudwind-app.exe` and click **Open Cloudwind** in the tray → opens the native desktop app pointing at `http://127.0.0.1:<ui_port>`.
 - [ ] Click **Send…** in the tray while the desktop app is already open on another page → focuses the existing window and switches it to the **Send** page (no second window opens).
-- [ ] Remove/rename `cloudwind-desktop.exe` and click **Open Cloudwind** → falls back to opening the browser dashboard cleanly.
+- [ ] Remove/rename `cloudwind-desktop.exe` and click **Open Cloudwind** → a Cloudwind message box says the desktop app is missing (no browser opens; the agent keeps running).
+- [ ] Open `http://127.0.0.1:<ui_port>/` in a browser → a one-line plain-text note (no dashboard). A browser page calling `/api/*` with an `Origin` header gets `403`.
 - [ ] **Send page:** drag-and-drop files, text, or a URL onto the drop zone, use **Choose files…**, and **Paste & send**; confirm outgoing queue shows progress/cancel and **Received** lists Quick Send / Saved drops with Save / Open / Show in folder / Delete.
 - [ ] **Devices page:** rename this PC and confirm the paired Android app displays the new PC name (Home pill, Settings, From `<PC>`, Sync tab, notifications); toggle **Pair phone / QR** and confirm QR + copy pairing code + **New QR**; pair a phone and confirm it appears in **Paired Cloudwind phones** with name and last-seen; change **Device Name** in Android Settings and confirm the PC updates immediately; use **Rename** on the PC to set a label override (and clear it to revert to the phone's name); pair a second phone, click **Unpair → Confirm Unpair** on the first phone, and confirm the revoked phone stops background sync, keeps its local clips/downloads/settings, and shows the unpaired re-pair banner while the second phone continues syncing normally.
-- [ ] **Settings page:** update Shelf hotkey, hot-zone edge, hover-open delay, clipboard capture/retention, theme, Received/Files folders, Start with Windows, and inspect the **Phone backup (Optional add-on)** status & settings.
+- [ ] **Settings page:** update Shelf hotkey, hot-zone edge, hover-open delay, clipboard capture/retention, Received/Files folders, Start with Windows, Install App, and inspect the **Phone backup (Optional add-on)** status (cloud inbox host, last check, sync errors) & settings and **Recent activity**. There is no theme switch (dark only).
