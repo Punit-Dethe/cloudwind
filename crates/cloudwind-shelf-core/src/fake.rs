@@ -119,7 +119,10 @@ impl ItemStore for FakeStore {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, old)| crate::is_duplicate(&item, old))
+            .filter(|(_, old)| {
+                crate::is_duplicate(&item, old)
+                    || (refresh_history && crate::is_history_recopy(&item, old))
+            })
             .min_by_key(|(_, old)| &old.id)
         {
             let mut dup = dup.clone();

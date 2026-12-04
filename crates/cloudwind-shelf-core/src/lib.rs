@@ -45,7 +45,7 @@ pub use capture::{
     PlannedItem, SkipReason, DEFAULT_COPY_FILES_UP_TO_BYTES, DEFAULT_MAX_IMAGE_BYTES,
     DEFAULT_MAX_TEXT_BYTES, DEFAULT_PAUSE_HOTKEY,
 };
-pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, DEDUPE_WINDOW_SECS};
+pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, is_history_recopy, DEDUPE_WINDOW_SECS};
 pub use error::{Result, ShelfError};
 pub use kind::{detect_kind, kind_for_file, normalize_hex};
 pub use library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter};
@@ -56,6 +56,7 @@ pub use model::{
 pub use retention::{
     clipboard_survivors, is_exempt, items_to_expire, quick_send_expires_at, RetentionPolicy,
     DEFAULT_CLIPBOARD_MAX_AGE_SECS, DEFAULT_CLIPBOARD_MAX_ITEMS, DEFAULT_QUICK_SEND_TTL_SECS,
+    MIN_CLIPBOARD_MAX_AGE_SECS, MIN_CLIPBOARD_MAX_ITEMS,
 };
 pub use store::{Counts, ItemStore, Query, ShelfEvent};
 

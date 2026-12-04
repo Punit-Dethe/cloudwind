@@ -1058,6 +1058,7 @@ impl SqliteStore {
     }
 
     fn try_sweep(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
+        let policy = &policy.normalized();
         let mut total = 0;
         loop {
             let n = self.sweep_batch(now, policy)?;
@@ -1335,17 +1336,23 @@ impl ItemStore for SqliteStore {
             };
             let lo = to_db(item.created_at.saturating_sub(DEDUPE_WINDOW_SECS));
             let hi = to_db(item.created_at.saturating_add(DEDUPE_WINDOW_SECS));
+            // Re-copying something already in uncategorized History moves it to the top at any
+            // age (Ditto/CopyQ/Maccy behaviour); everything else only dedupes within the window.
+            let history =
+                refresh_history && item.lane == Lane::Clipboard && item.category.is_none();
             // Signed storage wraps once within the u64 time domain.
-            let time = if lo <= hi {
-                "created_at BETWEEN ?6 AND ?7"
+            let time = if history {
+                "?6 = ?6 AND ?7 = ?7 ORDER BY created_at DESC, seq DESC"
+            } else if lo <= hi {
+                "created_at BETWEEN ?6 AND ?7 ORDER BY seq"
             } else {
-                "(created_at >= ?6 OR created_at <= ?7)"
+                "(created_at >= ?6 OR created_at <= ?7) ORDER BY seq"
             };
             if let Some(mut dup) = query_one(
                 &tx,
                 &format!(
                     "WHERE dedupe_key = ?1 AND lane = ?2 AND category IS ?3
-                          AND origin_device = ?4 AND file_name IS ?5 AND {time} ORDER BY seq"
+                          AND origin_device = ?4 AND file_name IS ?5 AND {time}"
                 ),
                 &[
                     &key,

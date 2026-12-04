@@ -1537,7 +1537,8 @@ mod tests {
         };
         let p = active_policy();
 
-        // Text inserted at t=100, duplicated at t=101 (within 2s), new at t=104 (outside 2s after the refresh).
+        // Text inserted at t=100, duplicated at t=101 (within 2s); copied again at t=104 (outside
+        // 2s) it is still the same History item, moved to the top (Ditto/CopyQ/Maccy behaviour).
         let r1 = execute_capture(&store, &writer, &text_input("hello"), &p, 100).unwrap();
         let CaptureOutcome::Stored(v1) = r1 else {
             panic!("expected Stored");
@@ -1556,9 +1557,10 @@ mod tests {
         let CaptureOutcome::Stored(v3) = r3 else {
             panic!("expected Stored");
         };
-        assert!(v3[0].inserted);
-        assert_ne!(v3[0].item.id, v1[0].item.id);
-        assert_eq!(store.counts().clipboard, 2);
+        assert!(!v3[0].inserted);
+        assert_eq!(v3[0].item.id, v1[0].item.id);
+        assert_eq!(v3[0].item.created_at, 104);
+        assert_eq!(store.counts().clipboard, 1);
 
         // Image inserted at t=200, same image at t=201 keeps only one owned PNG.
         let img_in = CaptureInput {

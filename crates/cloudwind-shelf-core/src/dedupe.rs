@@ -1,9 +1,11 @@
 //! De-duplication (SHELF_PLAN 5): the same file hash or the same text within
-//! [`DEDUPE_WINDOW_SECS`] seconds is one item.
+//! [`DEDUPE_WINDOW_SECS`] seconds is one item. Uncategorized History is stricter: copying an
+//! item that is already in History again (at any age) moves that item to the top instead of
+//! adding a second entry, like Ditto, CopyQ and Maccy ([`is_history_recopy`]).
 
 use sha2::{Digest, Sha256};
 
-use crate::model::{Item, NewItem, Payload};
+use crate::model::{Item, Lane, NewItem, Payload};
 
 /// Two inserts with the same [`dedupe_key`] whose `created_at` differ by at most this many seconds
 /// (inclusive) are duplicates.
@@ -34,6 +36,18 @@ pub fn dedupe_key(p: &Payload) -> Option<String> {
 
 /// Whether inserting `new` would duplicate the already stored `existing`.
 pub fn is_duplicate(new: &NewItem, existing: &Item) -> bool {
+    same_identity(new, existing)
+        && new.created_at.abs_diff(existing.created_at) <= DEDUPE_WINDOW_SECS
+}
+
+/// Whether `new` is a copy of an item already in uncategorized History, regardless of age.
+/// Callers move `existing` to the top instead of inserting `new`.
+pub fn is_history_recopy(new: &NewItem, existing: &Item) -> bool {
+    new.lane == Lane::Clipboard && new.category.is_none() && same_identity(new, existing)
+}
+
+/// Same lane, collection, origin, file name and content key; ignores time.
+fn same_identity(new: &NewItem, existing: &Item) -> bool {
     if new.lane != existing.lane
         || new.category != existing.category
         || new.origin.device != existing.origin.device
@@ -46,9 +60,6 @@ pub fn is_duplicate(new: &NewItem, existing: &Item) -> bool {
         if a != b {
             return false;
         }
-    }
-    if new.created_at.abs_diff(existing.created_at) > DEDUPE_WINDOW_SECS {
-        return false;
     }
     match (dedupe_key(&new.payload), dedupe_key(&existing.payload)) {
         (Some(a), Some(b)) => a == b,
@@ -67,7 +78,7 @@ pub fn find_duplicate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ItemId, Lane, Origin};
+    use crate::model::{ItemId, Origin};
 
     fn text(s: &str, at: u64) -> NewItem {
         NewItem::from_text(Lane::Clipboard, s, Origin::pc(None), at)
@@ -97,6 +108,16 @@ mod tests {
         assert!(is_duplicate(&text("hello", 98), &e));
         assert!(!is_duplicate(&text("hello", 103), &e));
         assert!(!is_duplicate(&text("hello!", 100), &e));
+    }
+
+    #[test]
+    fn history_recopy_ignores_age_but_not_lane_or_content() {
+        let e = stored(text("hello", 100));
+        assert!(is_history_recopy(&text("hello", 10_000), &e));
+        assert!(!is_history_recopy(&text("hello!", 10_000), &e));
+        let mut quick = text("hello", 10_000);
+        quick.lane = Lane::QuickSend;
+        assert!(!is_history_recopy(&quick, &stored(quick.clone())));
     }
 
     #[test]

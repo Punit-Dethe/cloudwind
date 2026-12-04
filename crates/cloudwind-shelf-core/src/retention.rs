@@ -47,6 +47,20 @@ impl Default for RetentionPolicy {
     }
 }
 
+/// Smallest History limits: at least one item, kept for at least one day.
+pub const MIN_CLIPBOARD_MAX_ITEMS: usize = 1;
+pub const MIN_CLIPBOARD_MAX_AGE_SECS: u64 = 86_400;
+
+impl RetentionPolicy {
+    /// The policy with History limits raised to their minimums, so a stored or sent `0` can never
+    /// wipe all of History.
+    pub fn normalized(mut self) -> Self {
+        self.clipboard_max_items = self.clipboard_max_items.max(MIN_CLIPBOARD_MAX_ITEMS);
+        self.clipboard_max_age_secs = self.clipboard_max_age_secs.max(MIN_CLIPBOARD_MAX_AGE_SECS);
+        self
+    }
+}
+
 /// Favorites and categorized items are exempt from every expiry rule.
 pub fn is_exempt(item: &Item) -> bool {
     item.favorite || item.category.is_some()
@@ -60,6 +74,7 @@ pub fn quick_send_expires_at(created_at: u64, policy: &RetentionPolicy) -> u64 {
 /// Ids of the items that should be removed at `now` under `policy`. Order: TTL expiries first in
 /// input order, then clipboard evictions oldest-first. Never contains duplicates.
 pub fn items_to_expire(items: &[Item], now: u64, policy: &RetentionPolicy) -> Vec<ItemId> {
+    let policy = &policy.normalized();
     let mut out: Vec<ItemId> = Vec::new();
     let mut clip: Vec<&Item> = Vec::new();
     for it in items.iter().filter(|it| !is_exempt(it)) {
@@ -247,14 +262,14 @@ mod tests {
     fn custom_policy_and_combined() {
         let pol = RetentionPolicy {
             clipboard_max_items: 2,
-            clipboard_max_age_secs: 10,
+            clipboard_max_age_secs: 10 * DAY,
             ..p()
         };
         let items = vec![
-            clip(1, NOW),      // kept
-            clip(2, NOW - 5),  // kept
-            clip(3, NOW - 6),  // over the count
-            clip(4, NOW - 50), // too old
+            clip(1, NOW),            // kept
+            clip(2, NOW - 5 * DAY),  // kept
+            clip(3, NOW - 6 * DAY),  // over the count
+            clip(4, NOW - 50 * DAY), // too old
         ];
         assert_eq!(
             items_to_expire(&items, NOW, &pol),
@@ -264,7 +279,8 @@ mod tests {
             clipboard_max_items: 0,
             ..p()
         };
-        assert_eq!(items_to_expire(&items, NOW, &zero).len(), 4);
+        // 0 is raised to the 1-item minimum: the newest History item always survives.
+        assert_eq!(items_to_expire(&items, NOW, &zero).len(), 3);
     }
 
     #[test]

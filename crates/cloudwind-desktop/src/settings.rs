@@ -251,8 +251,12 @@ pub fn attach(window: &MainWindow, api: Api) {
                 set_feedback(&weak, "Enter a valid number of days", true);
                 return;
             };
-            if !days.is_finite() || days < 0.0 {
-                set_feedback(&weak, "Days must be zero or greater", true);
+            if items < 1 {
+                set_feedback(&weak, "History must keep at least 1 item", true);
+                return;
+            }
+            if !days.is_finite() || days < 1.0 {
+                set_feedback(&weak, "History must keep items for at least 1 day", true);
                 return;
             }
             let secs = (days * 86_400.0).round() as u64;

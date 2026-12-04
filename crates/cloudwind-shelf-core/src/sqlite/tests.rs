@@ -664,6 +664,15 @@ fn history_refresh_respects_lane_collection_origin_and_file_name() {
     store.insert(clip("another clip", 102)).unwrap();
     store.insert_with_status(clip("same", 102), true).unwrap();
     assert_eq!(store.list(&Query::All, 1, 0)[0].id, history.id);
+    // Copied again much later: still the same History item, moved to the top, no second entry.
+    store.insert(clip("newer clip", 5_000)).unwrap();
+    let (recopied, inserted) = store.insert_with_status(clip("same", 90_000), true).unwrap();
+    assert!(!inserted);
+    assert_eq!(recopied.id, history.id);
+    assert_eq!(store.list(&Query::All, 1, 0)[0].id, history.id);
+    // Without the History refresh flag (e.g. a non-capture insert) the 2 s window still applies.
+    let (_, inserted) = store.insert_with_status(clip("same", 200_000), false).unwrap();
+    assert!(inserted);
     let first = store
         .insert(file_item(Path::new("/a.png"), Some("ABC"), 200))
         .unwrap();

@@ -180,6 +180,13 @@ impl ShelfSettingsPatch {
         s.clipboard_capture = self.clipboard_capture.unwrap_or(s.clipboard_capture);
         s.link_preview_opt_in = self.link_preview_opt_in.unwrap_or(s.link_preview_opt_in);
         if let Some(retention) = self.retention {
+            if retention.clipboard_max_items == Some(0)
+                || retention
+                    .clipboard_max_age_secs
+                    .is_some_and(|secs| secs < cloudwind_shelf_core::MIN_CLIPBOARD_MAX_AGE_SECS)
+            {
+                bail!("History must keep at least 1 item for at least 1 day");
+            }
             if let Some(items) = retention.clipboard_max_items {
                 s.retention.clipboard_max_items = items;
             }
