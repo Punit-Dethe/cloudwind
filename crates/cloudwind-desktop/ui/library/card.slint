@@ -85,7 +85,7 @@ export component LibraryCard inherits Rectangle {
         color: Theme.ink;
         font-family: Theme.font-sans;
         font-size: 13px;
-        wrap: char-wrap;
+        wrap: word-wrap;
         overflow: elide;
         vertical-alignment: top;
     }
@@ -119,7 +119,7 @@ export component LibraryCard inherits Rectangle {
             font-family: Theme.font-sans;
             font-size: 13px;
             font-weight: 600;
-            wrap: char-wrap;
+            wrap: word-wrap;
             overflow: elide;
             height: min(self.preferred-height, 36px);
         }
@@ -201,7 +201,7 @@ export component LibraryCard inherits Rectangle {
             color: Theme.ink;
             font-size: 13px;
             font-weight: 500;
-            wrap: char-wrap;
+            wrap: word-wrap;
             overflow: elide;
             vertical-stretch: 1;
             vertical-alignment: top;

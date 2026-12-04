@@ -129,7 +129,7 @@ component SettingRow inherits HorizontalLayout {
             color: Theme.ink-2;
             font-family: Theme.font-sans;
             font-size: 11.5px;
-            wrap: char-wrap;
+            wrap: word-wrap;
         }
     }
 
@@ -707,7 +707,7 @@ export component SettingsPage inherits Rectangle {
                                             text: SettingsState.backup-phone-note;
                                             color: SettingsState.backup-phone-stalled ? Theme.orange : Theme.ink-3;
                                             font-size: 11.5px;
-                                            wrap: char-wrap;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
