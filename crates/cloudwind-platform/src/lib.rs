@@ -20,6 +20,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use cloudwind_shelf_core::thumbs::Thumbnail;
@@ -32,9 +33,14 @@ pub use cloudwind_shelf_core::SourceApp;
 mod drag;
 pub mod geometry;
 pub mod hotkey;
+pub mod hover;
 
 pub use geometry::{hot_zone_rect, monitor_for_point, top_center_rect, Edge, Point, Rect, Size};
 pub use hotkey::{parse_hotkey, HotkeySpec, Modifiers};
+pub use hover::{
+    hover_activation_band, hover_approach_band, hover_exit_band, hover_keep_open_rect,
+    should_suppress_hover, HoverBandConfig, DEFAULT_AUTO_CLOSE_DELAY,
+};
 
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
@@ -277,6 +283,62 @@ pub struct ClipGuard {
     _inner: imp::ClipGuardInner,
 }
 
+/// Configuration for [`create_hover_zone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoverZoneConfig {
+    /// How long the pointer must rest in the top-center band before opening.
+    pub open_delay: Duration,
+    /// How long the pointer must stay outside the shelf bounds (+ margin) before auto-closing.
+    pub close_delay: Duration,
+    /// Logical-pixel geometry for activation, exit hysteresis, approach zone and close margin.
+    pub band: HoverBandConfig,
+}
+
+impl Default for HoverZoneConfig {
+    fn default() -> Self {
+        Self {
+            open_delay: Duration::from_millis(cloudwind_shelf_core::DEFAULT_HOVER_OPEN_DELAY_MS.into()),
+            close_delay: DEFAULT_AUTO_CLOSE_DELAY,
+            band: HoverBandConfig::default(),
+        }
+    }
+}
+
+/// Snapshot of the shelf window state queried by [`HoverZone`] on active ticks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HoverWindowState {
+    /// Whether the shelf window is currently visible (from any trigger).
+    pub visible: bool,
+    /// Whether the current open session was initiated by top-center hover (so auto-close applies).
+    pub opened_by_hover: bool,
+    /// Whether the user is engaged (search focused, popup/menu open, drag or send active).
+    pub engaged: bool,
+    /// Native window handle (Win32 `HWND` as `isize`), if created.
+    pub hwnd: Option<isize>,
+}
+
+/// Host callbacks for [`create_hover_zone`]. Methods are called from the hover watcher thread and
+/// should return promptly without blocking.
+pub trait HoverZoneHost: Send + Sync {
+    fn window_state(&self) -> HoverWindowState;
+    fn on_hover_open(&self, point: Point);
+    fn on_hover_close(&self);
+}
+
+/// Watches the top-center screen edge for deliberate hover-to-open and tracks hover auto-close;
+/// stops cleanly on drop.
+#[must_use = "the hover zone stops when dropped"]
+pub struct HoverZone {
+    _inner: imp::HoverZoneInner,
+}
+
+impl HoverZone {
+    /// Update the hover-open dwell delay live without restarting the watcher.
+    pub fn set_open_delay(&self, delay: Duration) {
+        self._inner.set_open_delay(delay);
+    }
+}
+
 /// One clipboard change, as captured by [`watch_clipboard`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardSnapshot {
@@ -329,6 +391,14 @@ pub fn create_hot_zone(
     on_drag_enter: Box<dyn Fn() + Send>,
 ) -> Result<HotZone> {
     imp::create_hot_zone(edge, thickness_px, on_drag_enter).map(|i| HotZone { _inner: i })
+}
+
+/// Start the top-center hover trigger and hover auto-close monitor. Safe to create from any thread.
+pub fn create_hover_zone(
+    config: HoverZoneConfig,
+    host: Arc<dyn HoverZoneHost>,
+) -> Result<HoverZone> {
+    imp::create_hover_zone(config, host).map(|i| HoverZone { _inner: i })
 }
 
 /// Register a global hotkey such as `"Ctrl+Shift+V"` (see [`parse_hotkey`]).
