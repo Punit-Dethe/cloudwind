@@ -41,8 +41,9 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        mpsc::{channel, Receiver, Sender},
-        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError},
+        Arc, Mutex, MutexGuard,
     },
 };
 
@@ -81,7 +82,31 @@ const COLS: &str = "id, kind, lane, ptype, text, file_path, file_name, file_size
 const ORDER_NEWEST: &str = "ORDER BY created_at DESC, COALESCE(refreshed_order, seq) DESC";
 
 /// An event channel plus an optional hook run after events were sent on it.
-type Subscriber = (Sender<ShelfEvent>, Option<Box<dyn Fn() + Send + Sync>>);
+type Subscriber = (EventSender, Option<Box<dyn Fn() + Send + Sync>>);
+
+enum EventSender {
+    All(Sender<ShelfEvent>),
+    Bounded(SyncSender<ShelfEvent>, Arc<AtomicBool>),
+}
+
+impl EventSender {
+    fn send(&self, event: ShelfEvent) -> bool {
+        match self {
+            Self::All(tx) => tx.send(event).is_ok(),
+            Self::Bounded(tx, overflow) => match tx.try_send(event) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    overflow.store(true, Ordering::Release);
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            },
+        }
+    }
+}
+
+/// Item identity, source path and kind needed to generate a thumbnail.
+pub type ThumbnailJob = (ItemId, PathBuf, Kind);
 
 /// Persistent, thread-safe [`ItemStore`] backed by SQLite.
 pub struct SqliteStore {
@@ -350,7 +375,7 @@ impl SqliteStore {
         let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
         let mut sent = false;
         for ev in events {
-            subs.retain(|(tx, _)| tx.send(ev.clone()).is_ok());
+            subs.retain(|(tx, _)| tx.send(ev.clone()));
             sent = true;
         }
         if sent {
@@ -372,8 +397,67 @@ impl SqliteStore {
         self.subscribers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((tx, Some(Box::new(wake))));
+            .push((EventSender::All(tx), Some(Box::new(wake))));
         rx
+    }
+
+    /// A bounded stream for recoverable background work. A full stream sets the overflow flag
+    /// so the consumer can reconstruct work from the database.
+    pub fn subscribe_bounded_with_wake(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (Receiver<ShelfEvent>, Arc<AtomicBool>) {
+        let (tx, rx) = sync_channel(256);
+        let overflow = Arc::new(AtomicBool::new(false));
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((
+                EventSender::Bounded(tx, overflow.clone()),
+                Some(Box::new(wake)),
+            ));
+        (rx, overflow)
+    }
+
+    /// Page file metadata and return jobs whose cached PNG is absent. The cursor advances
+    /// across cached entries as well, so recovery also reaches older missing thumbnails.
+    pub fn pending_thumbnail_jobs(
+        &self,
+        after: i64,
+    ) -> Result<(Option<i64>, Vec<ThumbnailJob>)> {
+        let limit = 16;
+        let page = {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, id, file_path, kind, thumb FROM items
+                     WHERE seq > ?1 AND file_path IS NOT NULL
+                       AND length(CAST(file_path AS BLOB)) <= 131072
+                       AND (thumb IS NULL OR length(CAST(thumb AS BLOB)) <= 131072)
+                     ORDER BY seq LIMIT ?2",
+                )
+                .db()?;
+            let rows = stmt
+                .query_map(params![after, limit], |row| {
+                    let kind: String = row.get(3)?;
+                    Ok((
+                        row.get(0)?,
+                        ItemId(row.get(1)?),
+                        PathBuf::from(row.get::<_, String>(2)?),
+                        kind_from_str(&kind).unwrap_or(Kind::File),
+                        row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                    ))
+                })
+                .db()?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().db()?
+        };
+        let next = page.last().filter(|_| page.len() == limit).map(|row| row.0);
+        let jobs = page
+            .into_iter()
+            .filter(|(_, _, _, _, thumb)| !thumb.as_ref().is_some_and(|path| path.is_file()))
+            .map(|(_, id, path, kind, _)| (id, path, kind))
+            .collect();
+        Ok((next, jobs))
     }
 
     /// The app-owned shelf folder (as passed to `open`).
@@ -1205,7 +1289,7 @@ impl ItemStore for SqliteStore {
         self.subscribers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((tx, None));
+            .push((EventSender::All(tx), None));
         rx
     }
 }

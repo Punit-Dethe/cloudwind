@@ -627,6 +627,31 @@ fn history_refresh_respects_lane_collection_origin_and_file_name() {
 }
 
 #[test]
+fn pending_thumbnail_jobs_find_old_files_past_recent_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = mem(dir.path());
+    let file = store
+        .insert(file_item(Path::new("/old.png"), None, 100))
+        .unwrap();
+    for i in 0..280 {
+        store.insert(clip(&format!("text {i}"), 101 + i)).unwrap();
+    }
+    store
+        .set_thumb(&file.id, Some(&dir.path().join("deleted.png")))
+        .unwrap();
+    let cached = store
+        .insert(file_item(Path::new("/cached.png"), None, 100))
+        .unwrap();
+    let cache_path = dir.path().join("cached.png");
+    std::fs::write(&cache_path, b"cached thumbnail").unwrap();
+    store.set_thumb(&cached.id, Some(&cache_path)).unwrap();
+    let (next, jobs) = store.pending_thumbnail_jobs(0).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, file.id);
+    assert!(next.is_none());
+}
+
+#[test]
 fn subscribe_fans_out_and_forgets_dropped_receivers() {
     let d = tempfile::tempdir().unwrap();
     let s = mem(d.path());
