@@ -216,6 +216,19 @@ pub trait ShelfApi: Send + Sync {
     fn set_category(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
         self.store().set_category(id, category)
     }
+    /// Whether a category is shared with the paired phone (`docs/SHELF_SYNC.md`); `None` if
+    /// unknown or the implementation has no sync.
+    fn category_shared(&self, _id: &CategoryId) -> Option<bool> {
+        None
+    }
+    /// Share a category with the paired phone (the default) or make it private (PC only).
+    fn set_category_shared(&self, _id: &CategoryId, _shared: bool) -> Result<()> {
+        Err(crate::ShelfError::Unsupported("shared categories".into()))
+    }
+    /// Delete a category. Its items are kept and become uncategorized.
+    fn delete_category(&self, _id: &CategoryId) -> Result<()> {
+        Err(crate::ShelfError::Unsupported("deleting categories".into()))
+    }
     fn settings(&self) -> ShelfSettings;
     /// Open the item with its default app (files) or browser (links).
     fn open(&self, id: &ItemId);

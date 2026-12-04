@@ -630,7 +630,8 @@ fn migrates_v1_database() {
     assert_eq!(found[0].category, Some("p".into()));
     assert_eq!(s.counts().category(&"p".into()), 1);
     // New ids continue after the old max seq.
-    assert_eq!(s.insert(clip("new", 2000)).unwrap().id.0, "it-000000000008");
+    let new_id = s.insert(clip("new", 2000)).unwrap().id.0;
+    assert!(new_id.starts_with("it-000000000008-"), "{new_id}");
     // External ids (added in v2) work on the migrated table.
     let (e, new) = s.insert_external("drop:x", clip("ext", 3000)).unwrap();
     assert!(new);
