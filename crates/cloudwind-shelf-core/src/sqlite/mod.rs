@@ -29,6 +29,9 @@
 //! empty value if the database fails; mutations return `ShelfError::Other`.
 
 mod schema;
+mod sync;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +48,7 @@ use std::{
 use rusqlite::{params, Connection, OptionalExtension, Row, ToSql};
 
 pub use schema::SCHEMA_VERSION;
+pub use sync::{CreatedCategory, SyncCategory, SyncChanges, SyncItem, TOMBSTONE_RETENTION_MS};
 
 use crate::{
     dedupe::{dedupe_key, find_duplicate},
@@ -875,8 +879,10 @@ fn query_one(conn: &Connection, filter: &str, args: &[&dyn ToSql]) -> Result<Opt
         .next())
 }
 
-/// Allocate the next id (`it-000000000001`, ...; zero-padded so string order = insertion order,
-/// which `list` and retention use as the tie-break). Never reuses ids.
+/// Allocate the next id (`it-000000000001-<12 hex>`, ...): the zero-padded sequence keeps string
+/// order = insertion order (which `list` and retention use as the tie-break), the random suffix
+/// makes ids unique across databases and devices (shared-category sync). Never reuses ids.
+/// Items from before schema v3 keep their `it-<seq>` ids, which still sort before newer ones.
 fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
     let next: i64 = schema::get_meta(conn, schema::META_NEXT_SEQ)
         .db()?
@@ -890,7 +896,8 @@ fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
         )
         + 1;
     schema::set_meta(conn, schema::META_NEXT_SEQ, &next.to_string()).db()?;
-    Ok((next, ItemId(format!("it-{next:012}"))))
+    let suffix = sync::id_suffix(conn).db()?;
+    Ok((next, ItemId(format!("it-{next:012}-{suffix}"))))
 }
 
 fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Result<Item> {

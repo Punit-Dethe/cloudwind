@@ -1,0 +1,751 @@
+//! Shared-category sync support for [`SqliteStore`] (schema v3, `docs/SHELF_SYNC.md`).
+//!
+//! Kept apart from the rest of the store on purpose: everything here is driven by SQLite
+//! triggers, so the regular write paths (`insert`, `set_favorite`, `update_item`, `sweep`, ...)
+//! need no changes and cannot forget to record a change.
+//!
+//! # Design
+//! - One global, monotonic change counter `sync_state.rev`. Every write that the phone can see
+//!   bumps it and stamps the written row (`items.rev` / `categories.rev`) with the new value, so
+//!   every row carries the revision of its **latest** visible change and revisions are unique.
+//! - Deletes of visible rows leave a tombstone (`sync_tombstones`, keyed by its own revision).
+//! - "Visible" = a shared category, or an item whose category is shared. A change that moves an
+//!   item out of view (into a private category, back to History, category made private) also
+//!   bumps the row; `sync_changes` then reports it under `deleted`.
+//! - Cursor = `"<epoch>.<rev>"`. The epoch is random per database, so a recreated database (or a
+//!   cursor from another PC) is detected and answered with a full snapshot. Tombstones older than
+//!   [`TOMBSTONE_RETENTION_MS`] are pruned; cursors older than the newest pruned tombstone (the
+//!   `floor`) also get a full snapshot.
+//! - All writes go through the store's single connection mutex and `sync_changes` reads under the
+//!   same mutex, so a page never sees half of a transaction and no revision can appear "behind"
+//!   a cursor that was already handed out.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use sha2::{Digest, Sha256};
+
+use super::{
+    clean_file_name, row_to_item_at, DbResult, SqliteStore, COLS, PART_SUFFIX,
+};
+use crate::{
+    error::{Result, ShelfError},
+    model::{CategoryId, Item, ItemId},
+    store::ShelfEvent,
+};
+
+/// Tombstones are kept this long (30 days). A phone that has not synced for longer gets a full
+/// snapshot instead of a delta.
+pub const TOMBSTONE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Current time in Unix milliseconds as SQLite computes it inside the triggers.
+const NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+
+/// Visible-category predicate used by the triggers.
+const SHARED: &str = "(SELECT id FROM categories WHERE shared = 1)";
+
+/// v3 DDL: sync columns, change counter, tombstones and the triggers that maintain them.
+fn v3_sql() -> String {
+    let bump = "UPDATE sync_state SET rev = rev + 1 WHERE k = 1;";
+    let cur = "(SELECT rev FROM sync_state WHERE k = 1)";
+    format!(
+        "
+ALTER TABLE categories ADD COLUMN shared     INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE categories ADD COLUMN color      TEXT;
+ALTER TABLE categories ADD COLUMN rev        INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE categories ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE categories ADD COLUMN client_id  TEXT;
+CREATE UNIQUE INDEX categories_client ON categories(client_id) WHERE client_id IS NOT NULL;
+
+ALTER TABLE items ADD COLUMN rev        INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN sync_touch INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX items_rev ON items(rev);
+
+CREATE TABLE sync_state (
+    k     INTEGER PRIMARY KEY CHECK (k = 1),
+    rev   INTEGER NOT NULL,
+    epoch TEXT NOT NULL,
+    floor INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO sync_state (k, rev, epoch, floor) VALUES (1, 0, lower(hex(randomblob(8))), 0);
+
+CREATE TABLE sync_tombstones (
+    rev        INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL,          -- item | category
+    id         TEXT NOT NULL,
+    deleted_ms INTEGER NOT NULL
+);
+
+CREATE TRIGGER sync_items_ai AFTER INSERT ON items
+WHEN new.category IN {SHARED}
+BEGIN
+    {bump}
+    UPDATE items SET rev = {cur}, updated_ms = {NOW_MS} WHERE seq = new.seq;
+END;
+
+CREATE TRIGGER sync_items_au AFTER UPDATE ON items
+WHEN old.sync_touch IS NOT new.sync_touch
+  OR ((old.category IN {SHARED} OR new.category IN {SHARED}) AND (
+        old.category IS NOT new.category OR old.favorite IS NOT new.favorite
+     OR old.kind IS NOT new.kind OR old.ptype IS NOT new.ptype OR old.text IS NOT new.text
+     OR old.file_path IS NOT new.file_path OR old.file_name IS NOT new.file_name
+     OR old.file_size IS NOT new.file_size OR old.mime IS NOT new.mime
+     OR old.thumb IS NOT new.thumb OR old.link_image IS NOT new.link_image
+     OR old.link_title IS NOT new.link_title OR old.app_name IS NOT new.app_name
+     OR old.origin_device IS NOT new.origin_device OR old.created_at IS NOT new.created_at))
+BEGIN
+    {bump}
+    UPDATE items SET rev = {cur}, updated_ms = {NOW_MS} WHERE seq = new.seq;
+END;
+
+CREATE TRIGGER sync_items_ad AFTER DELETE ON items
+WHEN old.category IN {SHARED}
+BEGIN
+    {bump}
+    INSERT INTO sync_tombstones (rev, kind, id, deleted_ms) VALUES ({cur}, 'item', old.id, {NOW_MS});
+END;
+
+CREATE TRIGGER sync_categories_ai AFTER INSERT ON categories
+WHEN new.shared = 1
+BEGIN
+    {bump}
+    UPDATE categories SET rev = {cur}, updated_ms = {NOW_MS} WHERE id = new.id;
+    DELETE FROM sync_tombstones WHERE kind = 'category' AND id = new.id;
+END;
+
+-- One trigger (not two) so the category's revision is always lower than the revisions of the
+-- items it re-announces: a page boundary can never deliver items before their category.
+CREATE TRIGGER sync_categories_au AFTER UPDATE ON categories
+WHEN (old.shared = 1 OR new.shared = 1) AND (
+        old.name IS NOT new.name OR old.position IS NOT new.position
+     OR old.color IS NOT new.color OR old.shared IS NOT new.shared)
+BEGIN
+    {bump}
+    UPDATE categories SET rev = {cur}, updated_ms = {NOW_MS} WHERE id = new.id;
+    UPDATE items SET sync_touch = sync_touch + 1
+        WHERE category = new.id AND old.shared IS NOT new.shared;
+END;
+
+CREATE TRIGGER sync_categories_ad AFTER DELETE ON categories
+WHEN old.shared = 1
+BEGIN
+    {bump}
+    INSERT INTO sync_tombstones (rev, kind, id, deleted_ms)
+        VALUES ({cur}, 'category', old.id, {NOW_MS});
+END;
+"
+    )
+}
+
+/// Schema step 3: add the sync columns and triggers, then give every existing category and every
+/// item in a category its first revision (categories first, so a paged snapshot never delivers
+/// an item before its category).
+pub(super) fn migrate_v3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(&v3_sql())?;
+    tx.execute_batch(&format!(
+        "
+UPDATE categories SET
+    rev = (SELECT n FROM (SELECT id AS cid, row_number() OVER (ORDER BY position, id) AS n
+                          FROM categories) WHERE cid = categories.id),
+    updated_ms = {NOW_MS};
+UPDATE items SET
+    rev = (SELECT COUNT(*) FROM categories)
+        + (SELECT n FROM (SELECT seq AS s, row_number() OVER (ORDER BY seq) AS n
+                          FROM items WHERE category IS NOT NULL) WHERE s = items.seq),
+    updated_ms = created_at * 1000
+WHERE category IS NOT NULL;
+UPDATE sync_state SET rev = MAX(
+    (SELECT COALESCE(MAX(rev), 0) FROM categories),
+    (SELECT COALESCE(MAX(rev), 0) FROM items)) WHERE k = 1;
+"
+    ))
+}
+
+/// A category as the sync layer sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncCategory {
+    pub id: CategoryId,
+    pub name: String,
+    /// `#RRGGBB` (uppercase) or `None`.
+    pub color: Option<String>,
+    pub position: u32,
+    /// `false` = private (stays on this PC).
+    pub shared: bool,
+    /// Last visible change, Unix milliseconds.
+    pub updated_ms: u64,
+}
+
+/// An item plus its sync metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncItem {
+    pub item: Item,
+    /// Last visible change, Unix milliseconds (0 if the item never was visible).
+    pub updated_ms: u64,
+}
+
+/// One page of `changes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncChanges {
+    /// Opaque cursor for the next call.
+    pub cursor: String,
+    /// The receiver must replace its mirror with this page (and the pages that follow).
+    pub full: bool,
+    /// Call again immediately with `cursor`.
+    pub more: bool,
+    /// Shared categories (created or changed).
+    pub categories: Vec<SyncCategory>,
+    /// Items in shared categories (created or changed).
+    pub items: Vec<SyncItem>,
+    pub deleted_categories: Vec<CategoryId>,
+    pub deleted_items: Vec<ItemId>,
+}
+
+impl SyncChanges {
+    /// Nothing to report (the cursor may still have moved).
+    pub fn is_empty(&self) -> bool {
+        !self.full
+            && self.categories.is_empty()
+            && self.items.is_empty()
+            && self.deleted_categories.is_empty()
+            && self.deleted_items.is_empty()
+    }
+}
+
+/// Result of [`SqliteStore::sync_create_category`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedCategory {
+    pub category: SyncCategory,
+    /// `false` when `client_id` was already used (idempotent retry).
+    pub created: bool,
+}
+
+struct SyncState {
+    rev: u64,
+    epoch: String,
+    floor: u64,
+}
+
+fn read_state(conn: &Connection) -> rusqlite::Result<SyncState> {
+    conn.query_row(
+        "SELECT rev, epoch, floor FROM sync_state WHERE k = 1",
+        [],
+        |r| {
+            Ok(SyncState {
+                rev: r.get::<_, i64>(0)?.max(0) as u64,
+                epoch: r.get(1)?,
+                floor: r.get::<_, i64>(2)?.max(0) as u64,
+            })
+        },
+    )
+}
+
+fn cursor(epoch: &str, rev: u64) -> String {
+    format!("{epoch}.{rev}")
+}
+
+/// The revision in `cursor` if it belongs to this database and is still answerable.
+fn parse_cursor(cursor: &str, st: &SyncState) -> Option<u64> {
+    let (epoch, rev) = cursor.split_once('.')?;
+    let rev: u64 = rev.parse().ok()?;
+    (epoch == st.epoch && rev >= st.floor && rev <= st.rev).then_some(rev)
+}
+
+const CAT_COLS: &str = "id, name, color, position, shared, updated_ms";
+
+fn row_to_category(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncCategory> {
+    Ok(SyncCategory {
+        id: CategoryId(r.get(0)?),
+        name: r.get(1)?,
+        color: r.get(2)?,
+        position: r.get::<_, i64>(3)?.clamp(0, u32::MAX as i64) as u32,
+        shared: r.get(4)?,
+        updated_ms: r.get::<_, i64>(5)?.max(0) as u64,
+    })
+}
+
+fn category_row(conn: &Connection, id: &str) -> rusqlite::Result<Option<SyncCategory>> {
+    conn.query_row(
+        &format!("SELECT {CAT_COLS} FROM categories WHERE id = ?1"),
+        [id],
+        row_to_category,
+    )
+    .optional()
+}
+
+/// `(item, updated_ms, visible)` for items with `lo < rev <= hi` (or every visible item when
+/// `visible_only`), oldest revision first.
+fn items_in_range(
+    conn: &Connection,
+    lo: u64,
+    hi: u64,
+    visible_only: bool,
+    limit: usize,
+) -> rusqlite::Result<Vec<(Item, u64, bool, u64)>> {
+    let filter = if visible_only {
+        format!("rev > ?1 AND rev <= ?2 AND category IN {SHARED}")
+    } else {
+        "rev > ?1 AND rev <= ?2".to_owned()
+    };
+    let sql = format!(
+        "SELECT {COLS}, updated_ms, category IN {SHARED}, rev FROM items WHERE {filter}
+         ORDER BY rev LIMIT ?3"
+    );
+    let mut st = conn.prepare(&sql)?;
+    let n = COLS.split(',').count();
+    let rows = st.query_map(
+        params![lo as i64, hi as i64, i64::try_from(limit).unwrap_or(i64::MAX)],
+        |r| {
+            Ok((
+                row_to_item_at(r, 0)?,
+                r.get::<_, i64>(n)?.max(0) as u64,
+                r.get::<_, Option<bool>>(n + 1)?.unwrap_or(false),
+                r.get::<_, i64>(n + 2)?.max(0) as u64,
+            ))
+        },
+    )?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+fn random_hex(conn: &Connection, bytes: u32) -> rusqlite::Result<String> {
+    conn.query_row("SELECT lower(hex(randomblob(?1)))", [bytes], |r| r.get(0))
+}
+
+/// Random suffix for new item ids (keeps ids unique across databases and devices).
+pub(super) fn id_suffix(conn: &Connection) -> rusqlite::Result<String> {
+    random_hex(conn, 6)
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl SqliteStore {
+    /// The cursor for "now" (what a phone holding the current state would send).
+    pub fn sync_cursor(&self) -> String {
+        read_state(&self.lock())
+            .map(|s| cursor(&s.epoch, s.rev))
+            .unwrap_or_default()
+    }
+
+    /// Changes after `since` (`None` or an unknown / too old cursor = full snapshot), at most
+    /// `limit` entries (items + categories + deletes; a full snapshot's first page carries every
+    /// shared category in addition). Prunes old tombstones first.
+    pub fn sync_changes(&self, since: Option<&str>, limit: usize) -> Result<SyncChanges> {
+        let limit = limit.max(1);
+        let conn = self.lock();
+        prune(&conn, now_ms().saturating_sub(TOMBSTONE_RETENTION_MS)).db()?;
+        let st = read_state(&conn).db()?;
+        match since.and_then(|c| parse_cursor(c, &st)) {
+            None => full_page(&conn, &st, limit),
+            Some(rev) => delta_page(&conn, &st, rev, limit),
+        }
+        .db()
+    }
+
+    /// Drop tombstones deleted before `before_ms` (Unix ms); cursors older than the newest
+    /// dropped tombstone will get a full snapshot. Returns how many were dropped.
+    pub fn sync_prune_tombstones(&self, before_ms: u64) -> Result<usize> {
+        prune(&self.lock(), before_ms).db()
+    }
+
+    /// Every category with its sync fields (sorted like [`crate::ItemStore::categories`]).
+    pub fn sync_categories(&self) -> Vec<SyncCategory> {
+        let conn = self.lock();
+        let run = || -> rusqlite::Result<Vec<SyncCategory>> {
+            let mut st = conn.prepare(&format!(
+                "SELECT {CAT_COLS} FROM categories ORDER BY position, name"
+            ))?;
+            let rows = st.query_map([], row_to_category)?;
+            rows.collect()
+        };
+        run().unwrap_or_default()
+    }
+
+    /// One category with its sync fields.
+    pub fn sync_category(&self, id: &CategoryId) -> Option<SyncCategory> {
+        category_row(&self.lock(), &id.0).ok().flatten()
+    }
+
+    /// Whether the category exists and is shared with the phone.
+    pub fn category_shared(&self, id: &CategoryId) -> Option<bool> {
+        self.sync_category(id).map(|c| c.shared)
+    }
+
+    /// Mark a category shared (synced to the phone, the default) or private (PC only). Making it
+    /// private reports the category and its items as deleted to the phone; making it shared again
+    /// re-sends them. Emits `CountsChanged`.
+    pub fn set_category_shared(&self, id: &CategoryId, shared: bool) -> Result<()> {
+        let conn = self.lock();
+        let n = conn
+            .execute(
+                "UPDATE categories SET shared = ?1 WHERE id = ?2",
+                params![shared, id.0],
+            )
+            .db()?;
+        if n == 0 {
+            return Err(ShelfError::CategoryNotFound(id.0.clone()));
+        }
+        self.emit([ShelfEvent::CountsChanged]);
+        Ok(())
+    }
+
+    /// Rename and/or recolor a category. `color`: `None` = unchanged, `Some(None)` = clear.
+    /// The name must not be empty; the color must already be normalized by the caller.
+    pub fn update_category(
+        &self,
+        id: &CategoryId,
+        name: Option<&str>,
+        color: Option<Option<&str>>,
+    ) -> Result<SyncCategory> {
+        if name.is_some_and(|n| n.trim().is_empty()) {
+            return Err(ShelfError::InvalidInput("category name is empty".into()));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        if category_row(&tx, &id.0).db()?.is_none() {
+            return Err(ShelfError::CategoryNotFound(id.0.clone()));
+        }
+        if let Some(name) = name {
+            tx.execute(
+                "UPDATE categories SET name = ?1 WHERE id = ?2",
+                params![name.trim(), id.0],
+            )
+            .db()?;
+        }
+        if let Some(color) = color {
+            tx.execute(
+                "UPDATE categories SET color = ?1 WHERE id = ?2",
+                params![color, id.0],
+            )
+            .db()?;
+        }
+        let out = category_row(&tx, &id.0)
+            .db()?
+            .ok_or_else(|| ShelfError::CategoryNotFound(id.0.clone()))?;
+        tx.commit().db()?;
+        self.emit([ShelfEvent::CountsChanged]);
+        Ok(out)
+    }
+
+    /// Create a shared category for a remote request, idempotent by `client_id`: a retry with
+    /// the same `client_id` returns the category created the first time (`created: false`), even
+    /// if it was renamed since. Fails with `CategoryNotFound` if that category was deleted.
+    /// The new category gets a random id (`cat-<16 hex>`) and goes last.
+    pub fn sync_create_category(
+        &self,
+        client_id: &str,
+        name: &str,
+        color: Option<&str>,
+    ) -> Result<CreatedCategory> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ShelfError::InvalidInput("category name is empty".into()));
+        }
+        if client_id.is_empty() {
+            return Err(ShelfError::InvalidInput("client_id is empty".into()));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM categories WHERE client_id = ?1",
+                [client_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()?;
+        if let Some(id) = existing {
+            let category = category_row(&tx, &id)
+                .db()?
+                .ok_or_else(|| ShelfError::CategoryNotFound(id.clone()))?;
+            return Ok(CreatedCategory {
+                category,
+                created: false,
+            });
+        }
+        let id = format!("cat-{}", random_hex(&tx, 8).db()?);
+        let position: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM categories",
+                [],
+                |r| r.get(0),
+            )
+            .db()?;
+        tx.execute(
+            "INSERT INTO categories (id, name, position, color, client_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, position, color, client_id],
+        )
+        .db()?;
+        let category = category_row(&tx, &id)
+            .db()?
+            .ok_or_else(|| ShelfError::CategoryNotFound(id.clone()))?;
+        tx.commit().db()?;
+        self.emit([ShelfEvent::CountsChanged]);
+        Ok(CreatedCategory {
+            category,
+            created: true,
+        })
+    }
+
+    /// Delete a category. Its items are **kept** and become uncategorized (they go back to their
+    /// lane, History or Quick Send, and follow its retention rules again). Returns `false` if the
+    /// category did not exist. Emits `Changed` for each moved item and `CountsChanged`.
+    pub fn delete_category(&self, id: &CategoryId) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().db()?;
+        if category_row(&tx, &id.0).db()?.is_none() {
+            return Ok(false);
+        }
+        let moved: Vec<String> = {
+            let mut st = tx
+                .prepare("SELECT id FROM items WHERE category = ?1")
+                .db()?;
+            let rows = st.query_map([&id.0], |r| r.get(0)).db()?;
+            rows.collect::<rusqlite::Result<_>>().db()?
+        };
+        tx.execute(
+            "UPDATE items SET category = NULL WHERE category = ?1",
+            [&id.0],
+        )
+        .db()?;
+        tx.execute("DELETE FROM categories WHERE id = ?1", [&id.0])
+            .db()?;
+        tx.commit().db()?;
+        self.emit(
+            moved
+                .into_iter()
+                .map(|i| ShelfEvent::Changed(ItemId(i)))
+                .chain([ShelfEvent::CountsChanged]),
+        );
+        Ok(true)
+    }
+
+    /// The item with its last-visible-change time (Unix ms; 0 if never visible to the phone).
+    pub fn sync_item(&self, id: &ItemId) -> Option<SyncItem> {
+        let conn = self.lock();
+        let n = COLS.split(',').count();
+        conn.query_row(
+            &format!("SELECT {COLS}, updated_ms FROM items WHERE id = ?1"),
+            [&id.0],
+            |r| {
+                Ok(SyncItem {
+                    item: row_to_item_at(r, 0)?,
+                    updated_ms: r.get::<_, i64>(n)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Stream exactly `expected_len` bytes from `reader` into a new file in the shelf folder
+    /// (same crash-safe temp-file + rename contract as [`SqliteStore::write_owned_file`]).
+    /// Fails (and leaves nothing behind) if the body is shorter or longer than announced.
+    /// Returns the final path and the lowercase hex SHA-256.
+    pub fn write_owned_file_from(
+        &self,
+        file_name: &str,
+        reader: &mut dyn Read,
+        expected_len: u64,
+    ) -> Result<(PathBuf, String)> {
+        let dir = self.shelf_dir.clone();
+        fs::create_dir_all(&dir)?;
+        let clean = clean_file_name(file_name);
+        let part = dir.join(format!(
+            "{clean}.{}{PART_SUFFIX}",
+            random_hex(&self.lock(), 4).db()?
+        ));
+        let result = (|| -> Result<String> {
+            let mut f = fs::File::create(&part)?;
+            let mut hasher = Sha256::new();
+            let mut limited = reader.take(expected_len.saturating_add(1));
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = limited.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > expected_len {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                f.write_all(&buf[..n])?;
+            }
+            if total != expected_len {
+                return Err(ShelfError::InvalidInput(format!(
+                    "body length {total} does not match Content-Length {expected_len}"
+                )));
+            }
+            f.sync_all()?;
+            Ok(to_hex(&hasher.finalize()))
+        })();
+        let sha = match result {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+        };
+        let (stem, ext) = match clean.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+            _ => (clean.clone(), String::new()),
+        };
+        for n in 0u32.. {
+            let candidate = if n == 0 {
+                dir.join(&clean)
+            } else {
+                dir.join(format!("{stem} ({n}){ext}"))
+            };
+            if candidate.exists() {
+                continue;
+            }
+            return match fs::rename(&part, &candidate) {
+                Ok(()) => Ok((candidate, sha)),
+                Err(e) => {
+                    let _ = fs::remove_file(&part);
+                    Err(e.into())
+                }
+            };
+        }
+        unreachable!("u32 range exhausted")
+    }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn prune(conn: &Connection, before_ms: u64) -> rusqlite::Result<usize> {
+    let before = i64::try_from(before_ms).unwrap_or(i64::MAX);
+    let newest: Option<i64> = conn.query_row(
+        "SELECT MAX(rev) FROM sync_tombstones WHERE deleted_ms < ?1",
+        [before],
+        |r| r.get(0),
+    )?;
+    let Some(newest) = newest else { return Ok(0) };
+    conn.execute(
+        "UPDATE sync_state SET floor = MAX(floor, ?1) WHERE k = 1",
+        [newest],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_tombstones WHERE deleted_ms < ?1",
+        [before],
+    )
+}
+
+fn full_page(conn: &Connection, st: &SyncState, limit: usize) -> rusqlite::Result<SyncChanges> {
+    let categories = {
+        let mut q = conn.prepare(&format!(
+            "SELECT {CAT_COLS} FROM categories WHERE shared = 1 ORDER BY position, name"
+        ))?;
+        let rows = q.query_map([], row_to_category)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut rows = items_in_range(conn, 0, st.rev, true, limit + 1)?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let end = if more {
+        rows.last().map_or(st.rev, |r| r.3)
+    } else {
+        st.rev
+    };
+    Ok(SyncChanges {
+        cursor: cursor(&st.epoch, end),
+        full: true,
+        more,
+        categories,
+        items: rows
+            .into_iter()
+            .map(|(item, updated_ms, _, _)| SyncItem { item, updated_ms })
+            .collect(),
+        deleted_categories: Vec::new(),
+        deleted_items: Vec::new(),
+    })
+}
+
+fn delta_page(
+    conn: &Connection,
+    st: &SyncState,
+    since: u64,
+    limit: usize,
+) -> rusqlite::Result<SyncChanges> {
+    // Find the page's last revision: the `limit`-th changed row after `since`.
+    let revs: Vec<u64> = {
+        let mut q = conn.prepare(
+            "SELECT rev FROM categories WHERE rev > ?1
+             UNION ALL SELECT rev FROM items WHERE rev > ?1
+             UNION ALL SELECT rev FROM sync_tombstones WHERE rev > ?1
+             ORDER BY rev LIMIT ?2",
+        )?;
+        let rows = q.query_map(
+            params![since as i64, i64::try_from(limit + 1).unwrap_or(i64::MAX)],
+            |r| r.get::<_, i64>(0),
+        )?;
+        rows.map(|r| r.map(|v| v.max(0) as u64))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let more = revs.len() > limit;
+    let end = if more { revs[limit - 1] } else { st.rev };
+    let mut out = SyncChanges {
+        cursor: cursor(&st.epoch, end),
+        ..Default::default()
+    };
+    {
+        let mut q = conn.prepare(&format!(
+            "SELECT {CAT_COLS} FROM categories WHERE rev > ?1 AND rev <= ?2 ORDER BY rev"
+        ))?;
+        for c in q.query_map(params![since as i64, end as i64], row_to_category)? {
+            let c = c?;
+            if c.shared {
+                out.categories.push(c);
+            } else {
+                out.deleted_categories.push(c.id);
+            }
+        }
+    }
+    for (item, updated_ms, visible, _) in items_in_range(conn, since, end, false, usize::MAX)? {
+        if visible {
+            out.items.push(SyncItem { item, updated_ms });
+        } else {
+            out.deleted_items.push(item.id);
+        }
+    }
+    {
+        let mut q = conn.prepare(
+            "SELECT kind, id FROM sync_tombstones WHERE rev > ?1 AND rev <= ?2 ORDER BY rev",
+        )?;
+        let rows = q.query_map(params![since as i64, end as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (kind, id) = row?;
+            if kind == "category" {
+                // A re-created category with the same id wins over its older tombstone.
+                let id = CategoryId(id);
+                let live = out.categories.iter().any(|c| c.id == id);
+                if !live && !out.deleted_categories.contains(&id) {
+                    out.deleted_categories.push(id);
+                }
+            } else {
+                let id = ItemId(id);
+                if !out.deleted_items.contains(&id) {
+                    out.deleted_items.push(id);
+                }
+            }
+        }
+    }
+    out.more = more;
+    Ok(out)
+}

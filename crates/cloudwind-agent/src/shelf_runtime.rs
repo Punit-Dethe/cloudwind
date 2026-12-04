@@ -142,6 +142,7 @@ impl ShelfUiHandle for LogShelfUi {
 
 pub(crate) struct ShelfRuntime {
     api: Arc<AgentShelfApi>,
+    sync: Arc<crate::shelf_sync::ShelfSync>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -164,6 +165,7 @@ impl ShelfRuntime {
             drops.clone(),
             bridge.clone(),
         ));
+        let sync = crate::shelf_sync::ShelfSync::new(api.clone(), bridge.store().clone());
         let store = api.store();
         let events = store.subscribe();
         let stop = Arc::new(AtomicBool::new(false));
@@ -261,6 +263,7 @@ impl ShelfRuntime {
         let _ = runtime.shelf_bridge.set(bridge);
         Ok(Self {
             api,
+            sync,
             stop,
             worker: Some(worker),
         })
@@ -268,6 +271,11 @@ impl ShelfRuntime {
 
     pub(crate) fn api(&self) -> Arc<AgentShelfApi> {
         self.api.clone()
+    }
+
+    /// The phone-facing shared-category sync service (`/lan/v1/shelf/*`).
+    pub(crate) fn sync(&self) -> Arc<crate::shelf_sync::ShelfSync> {
+        self.sync.clone()
     }
 }
 

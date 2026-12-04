@@ -1,0 +1,186 @@
+# Shared shelf categories (phone ↔ PC sync), contract v1
+
+Shelf categories are **shared** with the paired Cloudwind phone by default: the phone mirrors every shared category and
+its items, and can add, star, move and delete items and create, rename, recolor and delete categories. The PC is the
+single source of truth. Phone edits are requests the PC applies in the order they arrive (last write wins), through the
+same code paths the PC shelf uses, so they appear on the PC immediately. Categories can be made **private** (PC only).
+
+Not synced: History (the raw clipboard stream) and Quick Send items that are not in a category (Quick Send to the phone
+has its own queue, [PHONE_OUTBOX.md](PHONE_OUTBOX.md)). LAN only for now; the cloud inbox does not carry shelf sync.
+
+PC code: `crates/cloudwind-shelf-core/src/sqlite/sync.rs` (store: revisions, tombstones, triggers) and
+`crates/cloudwind-agent/src/shelf_sync.rs` (HTTP-independent handlers; `lan.rs` only routes `/lan/v1/shelf/*`).
+
+## Transport
+
+Same as `/lan/v1/hello`: HTTPS with the pinned PC certificate and `Authorization: Bearer <LAN token>` on every request
+(401 otherwise). Bodies are JSON (`Content-Type: application/json`) unless noted; both sides ignore unknown fields.
+Errors are `{"error":"<code>"}`.
+
+The phone sends `X-Cloudwind-Device-Name: <URL-encoded name>` on **every** LAN request. The PC keeps the latest value
+(control characters removed, at most 64 characters) in `shelf.db` and shows it on the shelf's phone chip and as the
+source of phone-added items.
+
+## Objects
+
+Category:
+
+```json
+{"id":"cat-1f0c…","name":"Ideas","color":"#A1B2C3","order":3,"updated":1764849000123}
+```
+
+- `id`: opaque string. Categories made on the PC have slug ids (`cat-prompts`); categories made on the phone get
+  `cat-<16 hex>`. A PC slug can be reused after a delete (see *Deletes*).
+- `color`: `#RRGGBB` (uppercase) or `null`. `order`: ascending sort order. `updated`: Unix ms of the last change.
+
+Item:
+
+```json
+{"id":"it-000000000042-9f3a1c0b7e21","category":"cat-…","kind":"text","text":"hello","title":null,"url":null,
+ "color":null,"name":null,"mime":"text/plain","size":5,"favorite":false,"source":"Phone (Pixel 8)",
+ "created":1764849000000,"updated":1764849000123,"has_file":false,"has_thumb":false}
+```
+
+| kind | fields |
+| --- | --- |
+| `text` | `text` (inline, see below), `mime` `text/plain` |
+| `link` | `url`, and `text` = the URL; `title` = page title if the PC fetched link previews |
+| `color` | `color` `#RRGGBB` or `#RRGGBBAA`, and `text` = the same string |
+| `image`, `file` | `name`, `mime`, `size` (bytes), `has_file: true` |
+
+- The PC never sends `code` (it has no code kind; see *Adding items*). **PC video items are sent as `file`** with a
+  `video/*` `mime`.
+- `size`: file size, or UTF-8 byte length of the text.
+- Text up to 64 KiB is inline. Longer text is cut (at a character boundary) to at most 65,536 bytes and has
+  `has_file: true`; the full text comes from the file endpoint.
+- `source`: the source app for PC clipboard items, `"Phone (<device name>)"` for phone-added items, the sender for
+  Quick Send items, `null` for things made on this PC without a known app.
+- `created`: Unix ms (second precision). `updated`: Unix ms of the last change the phone can see.
+- `has_thumb`: the PC has a thumbnail (images, videos, files the shell can preview) or a link preview image.
+- Ids are opaque. New item ids are `it-<seq>-<12 hex>` and unique across devices; items created before this version
+  keep `it-<seq>`.
+
+## Endpoints
+
+### `GET /lan/v1/shelf/changes?since=<cursor>&wait=<0..25>`
+
+```json
+{"v":1,"cursor":"<opaque>","full":false,"more":false,
+ "categories":[…],"items":[…],"deleted":{"categories":["…"],"items":["…"]}}
+```
+
+- No `since` (or one the PC cannot answer: from another database, older than the tombstone window, malformed): a
+  **full snapshot**, `full: true`. The phone must drop its mirror and rebuild it from this page and the pages that follow.
+- Otherwise only what changed after `since`. Each object is sent in its **current** state; an id appears at most once
+  per page; apply `deleted` and the upserts in any order.
+- `categories` / `items`: only shared categories and items in them. An item that left the phone's view (moved to a
+  private category, back to History, or its category made private or deleted) is listed under `deleted.items`; a
+  category made private is listed under `deleted.categories` together with its items.
+- Paging: at most 500 entries (categories + items + deletes; a full snapshot's first page carries every shared category
+  on top). `more: true`: call again **immediately** with the returned `cursor` (with `wait=0`). Within a sync, a
+  category always arrives no later than its items.
+- `wait=N`: long-poll. If nothing changed, the PC holds the request up to N seconds (clamped to 0..25) and answers as soon
+  as something changes, or with an empty delta and the same cursor on timeout. At most 4 polls wait at once; further
+  polls answer immediately (like the outbox).
+- Store the cursor only after the page has been applied.
+
+### `GET /lan/v1/shelf/items/{id}/file` and `/thumb`
+
+- `/file`: the file's bytes with its `Content-Type`, or the full text (`text/plain; charset=utf-8`) for text-like items.
+  `Range: bytes=N-` → `206` with `Content-Range: bytes N-(size-1)/size` and exact `Content-Length`; a start at or beyond
+  the size (or any other Range form) → `416` with `Content-Range: bytes */size`. No compression, no chunking.
+- `/thumb`: a PNG or JPEG thumbnail (`Content-Type` says which), or 404 if there is none yet. Thumbnails are generated
+  in the background, so `has_thumb` may turn true in a later change.
+- 404 for unknown ids and for anything not visible to the phone (private, History).
+
+### `POST /lan/v1/shelf/items` — add an item
+
+Text, link, color, code:
+
+```json
+{"client_id":"<uuid>","category":"<id>","kind":"text|link|color|code","text":"…"}
+```
+
+`code` is stored (and later reported) as `text`. `link` is trimmed. `color` accepts `#RGB`, `#RRGGBB`, `#RRGGBBAA`
+(400 `bad_color` otherwise). Empty text → 400; text over 1 MiB → 413.
+
+File / image: raw body, `Content-Type` = the file's MIME type, `Content-Length` required (411 without it), query
+`?client_id=<uuid>&category=<id>&kind=file|image&name=<URL-encoded file name>`. The PC streams the body into its shelf
+folder (temp file → rename; a body shorter than `Content-Length` leaves nothing behind and answers 400
+`length_mismatch`). Limits match the PC's own shelf copies: images up to 64 MiB, other files up to 50 MiB (413
+`too_large`, checked before reading). The kind is derived from the MIME type / extension.
+
+Response 200: the item. 404 `unknown_category`, 403 `private_category`. **Idempotent by `client_id`**: a retry returns
+the same item (200) without storing the body again. (If the item was deleted on the PC in between, a retry adds it
+again.) Phone items land in the category with source `Phone (<device name>)` and show up on the PC shelf at once.
+
+### `POST /lan/v1/shelf/items/{id}/update`
+
+`{"favorite":true?,"category":"<id>"?}` → 200 item. 404 `not_found` if the item is not visible to the phone,
+404 `unknown_category` / 403 `private_category` for the target. Moving an item that is still a pending (unsaved) Quick
+Send drop into a category saves it first, exactly like on the PC.
+
+### `POST /lan/v1/shelf/items/{id}/delete`
+
+204, idempotent. Deletes only items the phone can see; ids of private, History or unknown items answer 204 and change
+nothing. Files the shelf owns are removed with the item; Quick Send drops are removed through their drop store.
+
+### `POST /lan/v1/shelf/categories`
+
+`{"client_id":"<uuid>","name":"…","color":"#RRGGBB"?}` → 200 category, idempotent by `client_id` (the retry returns
+the category created the first time). New categories are shared and go last.
+
+### `POST /lan/v1/shelf/categories/{id}/update`
+
+`{"name":"…"?,"color":"#RRGGBB"|null?}` (`null` clears the color; absent = unchanged) → 200 category.
+404 `unknown_category` for unknown or private categories.
+
+### `POST /lan/v1/shelf/categories/{id}/delete`
+
+204, idempotent (unknown ids → 204; private → 404). **Deleting a category keeps its items**: they become uncategorized
+on the PC (back in History or Quick Send, under that lane's normal retention again) and are reported to the phone as
+deleted. This is also what the PC shelf's category delete does (`ShelfApi::delete_category`); before this change the PC
+had no way to delete a category.
+
+## Semantics
+
+- **Conflicts**: none to resolve on the PC. Requests are applied in arrival order; the next `changes` returns the
+  result. An edit to something that is gone or private fails (404/403) or is a no-op (delete); the phone should drop
+  its local copy then and resync.
+- **Offline edits on the phone**: queue them and send them in order once the PC is reachable, then pull `changes`.
+- **Revisions and cursor**: every write the phone can see bumps one database-wide counter and stamps the row with it
+  (SQLite triggers on `items` and `categories`, so every PC write path is covered). The cursor is
+  `<random database epoch>.<revision>`; writes and reads share one connection lock, so pages are consistent and nothing
+  is missed or repeated.
+- **Deletes and tombstones**: deleting a visible item or shared category leaves a tombstone. Tombstones are kept for
+  **30 days**; a phone whose cursor is older than the newest pruned tombstone gets `full: true`. A category recreated
+  with the same id is sent as a live category, not as deleted.
+- **Private categories**: `shared = false` keeps a category and its items on the PC. Making a category private reports
+  it and its items as deleted; making it shared again sends them again. History changes are never reported, not even as
+  deletes.
+
+## PC side: private toggle and settings
+
+- `ShelfApi::category_shared(id)`, `ShelfApi::set_category_shared(id, shared)`, `ShelfApi::delete_category(id)`
+  (default methods; the agent implements them). The desktop app should show a "Private (don't sync to phone)" toggle in
+  the category menu.
+- Dashboard API (same local-origin check as the other shelf endpoints):
+  - `GET /api/shelf/categories` → `{"categories":[{"id","name","color","order","shared"}]}`
+  - `POST /api/shelf/categories/{id}/shared` with `{"shared":false}` → `{"id","shared"}` (404 unknown, 400 bad body).
+
+## Database (schema v3, migrated automatically)
+
+- `categories`: `shared` (default 1, so existing categories are shared), `color`, `rev`, `updated_ms`, `client_id`
+  (unique when set).
+- `items`: `rev`, `updated_ms`, `sync_touch` (internal: re-announces items when their category's sharing changes);
+  index on `rev`.
+- `sync_state` (one row: `rev`, random `epoch`, `floor` = newest pruned tombstone) and `sync_tombstones`
+  (`rev`, `kind`, `id`, `deleted_ms`).
+- Migration gives existing categories and categorized items their first revisions (categories first) and
+  `updated_ms = created_at`. The phone's name is in `meta` under `phone.device_name`; phone-added items carry
+  `external_id = phone:<client_id>`.
+
+## Privacy
+
+The PC never logs item contents or file names for sync requests. Private categories never leave the PC. Requests
+without the LAN token are refused before any shelf code runs.
