@@ -113,8 +113,11 @@ import dev.cloudwind.app.ui.springClickable
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfItem
 import dev.cloudwind.core.ShelfSync
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -196,12 +199,36 @@ fun formatBytes(b: Long): String = when {
 fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}, onReceiveNotifications: () -> Unit = {}) {
     val ui by vm.state.collectAsState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    // Keep status fresh while the screen is visible.
+    // Refresh once on resume, then react immediately to in-process data change notifications
+    // instead of polling SQLite and thumbnail files every 4 seconds while idle.
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
-                vm.refresh()
-                delay(4000)
+            vm.refresh()
+            // StateFlows conflate, so the short pause coalesces a burst of writes (a sync page, a
+            // replay) into one re-read instead of one per row.
+            launch {
+                DataChangeBus.shelfVersion.drop(1).collect {
+                    delay(150)
+                    withContext(Dispatchers.IO) { vm.refreshShelf(force = true) }
+                }
+            }
+            launch {
+                DataChangeBus.outboxVersion.drop(1).collect {
+                    vm.refreshFromPcNow()
+                }
+            }
+            // A backup pass notifies per file; the full status refresh is heavier, so at most every 4 s.
+            launch {
+                DataChangeBus.backupVersion.drop(1).collect {
+                    vm.refresh()
+                    delay(4000)
+                }
+            }
+            launch {
+                while (true) {
+                    delay(60_000)
+                    vm.tickClock()
+                }
             }
         }
     }

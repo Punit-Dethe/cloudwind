@@ -11,6 +11,13 @@ class Settings(context: Context) {
     private companion object { const val INSTANT_RECEIVE = "instant_receive" }
     private val sp = context.applicationContext.getSharedPreferences("cloudwind_settings", Context.MODE_PRIVATE)
 
+    /** In-process change notifications (main thread). The caller must keep a strong reference to [l]. */
+    fun addChangeListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp.registerOnSharedPreferenceChangeListener(l)
+
+    fun removeChangeListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp.unregisterOnSharedPreferenceChangeListener(l)
+
     var instantReceive: Boolean
         get() = sp.getBoolean(INSTANT_RECEIVE, false)
         set(v) = sp.edit().putBoolean(INSTANT_RECEIVE, v).apply()

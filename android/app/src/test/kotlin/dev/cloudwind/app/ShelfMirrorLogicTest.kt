@@ -433,6 +433,39 @@ class ShelfMirrorLogicTest {
     }
 
     @Test
+    fun compaction_never_drops_an_op_enqueued_while_replay_is_compacting() {
+        val store = FakeOpStore()
+        store.enqueue(PendingShelfOp.UpdateItem(1L, "srv-1", favorite = true, categoryId = null, createdAt = 10L))
+        store.enqueue(PendingShelfOp.UpdateItem(2L, "srv-1", favorite = false, categoryId = null, createdAt = 11L))
+        // The share sheet adds a clip between the replayer reading the queue and writing the compaction back.
+        store.afterNextList = {
+            store.enqueue(PendingShelfOp.AddTextItem(3L, "cid-late", "cat1", ShelfSync.KIND_TEXT, "late", 12L))
+        }
+        val calls = mutableListOf<String>()
+        val transport = object : ShelfOpTransport {
+            override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem {
+                calls += "add:$clientId"
+                return item("srv-late", categoryId, kind, text)
+            }
+            override fun addFileItem(clientId: String, categoryId: String, kind: String, name: String, mime: String, size: Long, file: File): ShelfItem = error("unused")
+            override fun updateItem(id: String, favorite: Boolean?, categoryId: String?): ShelfItem {
+                calls += "update:$id:$favorite"
+                return item(id, "c1", fav = favorite ?: false)
+            }
+            override fun deleteItem(id: String) = true
+            override fun createCategory(clientId: String, name: String, color: String?) = error("unused")
+            override fun updateCategory(id: String, name: String?, color: String?) = error("unused")
+            override fun deleteCategory(id: String) = true
+        }
+
+        val summary = ShelfOpReplayer.replayAll(store, transport)
+
+        assertEquals(listOf("update:srv-1:false", "add:cid-late"), calls)
+        assertEquals(2, summary.applied)
+        assertEquals(0, summary.remaining)
+    }
+
+    @Test
     fun share_to_category_enforces_50mb_file_limit() {
         val fiftyMb = 50L * 1024L * 1024L
         assertFalse(ShelfShareLimits.isFileTooLarge(fiftyMb))
@@ -451,6 +484,24 @@ class ShelfMirrorLogicTest {
         assertEquals("Couldn't reach PC", SyncNowStatus.messageFor(ShelfSyncManager.Outcome.PcNotFound, ""))
     }
 
+    @Test
+    fun data_change_bus_increments_independently_for_shelf_outbox_and_backup() {
+        val s0 = DataChangeBus.shelfVersion.value
+        val o0 = DataChangeBus.outboxVersion.value
+        val b0 = DataChangeBus.backupVersion.value
+
+        DataChangeBus.notifyShelfChanged()
+        assertEquals(s0 + 1L, DataChangeBus.shelfVersion.value)
+        assertEquals(o0, DataChangeBus.outboxVersion.value)
+        assertEquals(b0, DataChangeBus.backupVersion.value)
+
+        DataChangeBus.notifyOutboxChanged()
+        assertEquals(o0 + 1L, DataChangeBus.outboxVersion.value)
+
+        DataChangeBus.notifyBackupChanged()
+        assertEquals(b0 + 1L, DataChangeBus.backupVersion.value)
+    }
+
     private class FakeOpStore : ShelfOpStore {
         private val ops = mutableListOf<PendingShelfOp>()
         private val quarantined = mutableListOf<QuarantinedShelfOp>()
@@ -459,7 +510,9 @@ class ShelfMirrorLogicTest {
         val items = LinkedHashMap<String, ShelfItem>()
 
         fun enqueue(op: PendingShelfOp) { ops += op }
-        override fun listPendingOps(): List<PendingShelfOp> = ops.toList()
+        override fun listPendingOps(): List<PendingShelfOp> = ops.toList().also {
+            afterNextList?.let { hook -> afterNextList = null; hook() }
+        }
         override fun removePendingOp(opId: Long) { ops.removeAll { it.opId == opId } }
         override fun quarantinePendingOp(opId: Long, reason: QuarantineReason, error: String?) {
             val target = ops.firstOrNull { it.opId == opId } ?: return
@@ -471,10 +524,17 @@ class ShelfMirrorLogicTest {
             retryCounts[opId] = next
             return next
         }
-        override fun replacePendingOps(ops: List<PendingShelfOp>) {
-            this.ops.clear()
-            this.ops.addAll(ops)
+        /** Same contract as ShelfDb: rewrite/delete only the rows in [original], by id, in place. */
+        override fun replacePendingOps(original: List<PendingShelfOp>, compacted: List<PendingShelfOp>) {
+            val keep = compacted.associateBy { it.opId }
+            val originalIds = original.mapTo(HashSet()) { it.opId }
+            val next = ops.mapNotNull { op -> if (op.opId in originalIds) keep[op.opId] else op }
+            ops.clear()
+            ops.addAll(next)
         }
+
+        /** Runs [hook] once, right after the next [listPendingOps] (simulates a concurrent enqueue). */
+        var afterNextList: (() -> Unit)? = null
         override fun listQuarantinedOps(): List<QuarantinedShelfOp> = quarantined.toList()
 
         override fun remapPendingCategory(oldCategoryId: String, newCategoryId: String) {

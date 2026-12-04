@@ -502,7 +502,8 @@ private fun NotSyncedBannerCard(
             )
         }
         InsetCard {
-            ops.forEachIndexed { idx, q ->
+            // The header shows the full count; handling a row reveals the next one. Keeps the card short.
+            ops.take(MAX_NOT_SYNCED_ROWS).forEachIndexed { idx, q ->
                 if (idx > 0) Hairline(indent = 16.dp)
                 Column(
                     modifier = Modifier
@@ -563,3 +564,5 @@ private fun NotSyncedBannerCard(
         }
     }
 }
+
+private const val MAX_NOT_SYNCED_ROWS = 5

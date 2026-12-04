@@ -149,6 +149,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val replayNudge = Channel<Unit>(Channel.CONFLATED)
     private val manualSyncRunning = AtomicBoolean(false)
     @Volatile private var fromPcStamp = -1L
+    @Volatile private var observedShelfVersion = -1L
+
+    /**
+     * PC status lives in [Settings] and changes from workers / LAN sessions; react to those writes
+     * (delivered on the main thread, only when a value really changes) instead of polling.
+     */
+    private val statusListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key in STATUS_KEYS) {
+            _state.update {
+                it.copy(
+                    pcOnNetwork = settings.pcOnNetwork,
+                    pcName = settings.pcName.orEmpty(),
+                    pcHost = settings.lastLanHost,
+                    revokedByPc = settings.revokedByPc,
+                    revokedPcName = settings.revokedPcName.orEmpty(),
+                )
+            }
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -156,7 +175,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (seq > 0L) onRevokedInUi()
             }
         }
+        settings.addChangeListener(statusListener)
         refresh()
+    }
+
+    override fun onCleared() {
+        settings.removeChangeListener(statusListener)
+        super.onCleared()
     }
 
     private fun onRevokedInUi() {
@@ -182,8 +207,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(fromPc = list ?: it.fromPc, notificationsOn = notifOn) }
     }
 
-    /** Refreshes the local shelf mirror (with optimistic pending ops overlaid) and cached thumb paths. */
-    fun refreshShelf() {
+    /** Triggered by [DataChangeBus.outboxVersion] when a background worker or Instant Receive saves an item. */
+    fun refreshFromPcNow() {
+        viewModelScope.launch(Dispatchers.IO) { refreshFromPc() }
+    }
+
+    /** Pure in-memory clock tick for relative timestamps ("2 min ago") with zero DB or disk I/O. */
+    fun tickClock() {
+        _state.update { it.copy(nowSecs = System.currentTimeMillis() / 1000) }
+    }
+
+    /**
+     * Refreshes the local shelf mirror (with optimistic pending ops overlaid) and cached thumb paths.
+     * Skips SQLite reads and thumbnail filesystem stats when [DataChangeBus.shelfVersion] hasn't moved
+     * unless [force] is true.
+     */
+    fun refreshShelf(force: Boolean = false) {
+        val curVersion = DataChangeBus.shelfVersion.value
+        val curPcOnNetwork = settings.pcOnNetwork
+        val curPcName = settings.pcName.orEmpty()
+        val curDeviceName = settings.effectiveDeviceName()
+        val curHost = settings.lastLanHost
+        val prev = _state.value
+        if (!force &&
+            observedShelfVersion == curVersion &&
+            prev.pcOnNetwork == curPcOnNetwork &&
+            prev.pcName == curPcName &&
+            prev.deviceName == curDeviceName &&
+            prev.pcHost == curHost
+        ) {
+            return
+        }
         val app = getApplication<Application>()
         val mirror = shelfDb.readEffectiveMirror()
         val cats = mirror.categories.values.sortedWith(compareBy<ShelfCategory> { it.order }.thenBy { it.name.lowercase() })
@@ -193,12 +247,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val syncedAt = shelfDb.lastSyncedAtMs
         val unsupported = shelfDb.pcUnsupported
         val recents = shelfDb.recentCategoryOrder()
+        val knownThumbs = prev.shelfThumbPaths
         val thumbs = HashMap<String, String>()
         for (item in items) {
-            if (item.has_thumb) {
+            if (item.has_thumb && item.id !in knownThumbs) {
                 ShelfCache.existingThumbPath(app, item.id)?.let { thumbs[item.id] = it }
             }
         }
+        observedShelfVersion = curVersion
         _state.update {
             it.copy(
                 shelfCategories = cats,
@@ -207,13 +263,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 quarantinedOps = quarantined,
                 shelfLastSyncedAtMs = syncedAt,
                 shelfUnsupported = unsupported,
-                shelfThumbPaths = it.shelfThumbPaths + thumbs,
+                shelfThumbPaths = if (thumbs.isEmpty()) it.shelfThumbPaths else it.shelfThumbPaths + thumbs,
                 recentCategoryIds = recents,
-                deviceName = settings.effectiveDeviceName(),
+                deviceName = curDeviceName,
                 darkTheme = settings.darkTheme,
-                pcHost = settings.lastLanHost,
-                pcName = settings.pcName.orEmpty(),
-                pcOnNetwork = settings.pcOnNetwork,
+                pcHost = curHost,
+                pcName = curPcName,
+                pcOnNetwork = curPcOnNetwork,
                 revokedByPc = settings.revokedByPc,
                 revokedPcName = settings.revokedPcName.orEmpty(),
             )
@@ -1027,5 +1083,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pendingUris.clear()
         refresh()
         return null
+    }
+
+    private companion object {
+        val STATUS_KEYS = setOf("pc_on_network", "pc_name", "last_lan_host", "revoked_by_pc", "revoked_pc_name")
     }
 }

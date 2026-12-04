@@ -114,6 +114,12 @@ class OutboxLogicTest {
         assertEquals("PC answered instantly with nothing", 3 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(0, 0), 0, 100))
         assertEquals(0L, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(2, 2), 0, 100))
         assertEquals("stuck item: slow down", 15 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(1, 0), 0, 100))
+        assertEquals(
+            "only >100 MB files waiting for a Download tap: don't re-ask the PC every few seconds",
+            5 * 60 * s,
+            OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(2, 0, 0, deferred = 2), 0, 100),
+        )
+        assertEquals(15 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Checked(3, 0, 0, deferred = 2), 0, 100))
         assertEquals(20 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.PcNotFound, 10 * s, 0))
         assertEquals(120 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.PcNotFound, 100 * s, 0))
         assertTrue(OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.OffNetwork, 0, 0) >= 10 * s)

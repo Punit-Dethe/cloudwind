@@ -69,6 +69,7 @@ class OutboxStore(context: Context) {
 
     fun addReceived(e: ReceivedEntry) = synchronized(LOCK) {
         write(receivedFile, ReceivedEntry.encode(ReceivedEntry.prepend(received(), e)))
+        DataChangeBus.notifyOutboxChanged()
     }
 
     /** Changes whenever the list does; lets the UI skip re-reading it. */
@@ -139,6 +140,7 @@ class OutboxStore(context: Context) {
         if (context != null) clearPendingDownloads(context)
         sp.edit().clear().apply()
         synchronized(LOCK) { deliveredFile.delete(); receivedFile.delete() }
+        DataChangeBus.notifyOutboxChanged()
     }
 
     companion object {
@@ -343,8 +345,7 @@ class OutboxReceiver(context: Context) {
                     !store.isDownloadApproved(item.id)
                 ) {
                     deferred++
-                    if (!store.isLargePrompted(item.id)) {
-                        FromPcNotifications.showLargeFilePrompt(ctx, item)
+                    if (!store.isLargePrompted(item.id) && FromPcNotifications.showLargeFilePrompt(ctx, item)) {
                         store.markLargePrompted(item.id)
                     }
                     continue
@@ -585,11 +586,11 @@ class OutboxWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             shelfOutcome = ShelfSyncManager(ctx).syncOnce(waitSecs = 0, shouldStop = { isStopped })
             if (shelfOutcome == ShelfSyncManager.Outcome.Revoked) return@withContext Result.success()
         }
-        val pendingShelfRetry = (shelfOutcome == ShelfSyncManager.Outcome.PcNotFound ||
-            shelfOutcome == ShelfSyncManager.Outcome.OffNetwork ||
-            (shelfOutcome is ShelfSyncManager.Outcome.Synced && shelfOutcome.pendingRemaining > 0)) &&
-            ShelfDb(ctx).pendingCount() > 0
-        // Stopped mid-file, or pending shelf edits still waiting on PC: retry with exponential WorkManager backoff.
+        // The PC answered but replay stopped on a transient error: retry with WorkManager backoff. When the PC
+        // isn't on this Wi-Fi at all, don't: the periodic check covers it without back-off wakeups on a
+        // network where the PC will never appear.
+        val pendingShelfRetry = shelfOutcome is ShelfSyncManager.Outcome.Synced && shelfOutcome.pendingRemaining > 0
+        // Stopped mid-file, or pending shelf edits the PC couldn't take yet: retry with exponential backoff.
         if (outcome == OutboxReceiver.Outcome.Stopped || pendingShelfRetry) Result.retry() else Result.success()
     }
 }

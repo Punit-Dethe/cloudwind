@@ -13,6 +13,40 @@ import dev.cloudwind.core.ShelfOpTransientError
 import dev.cloudwind.core.ShelfSync
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Lightweight in-process change notifications so the foreground UI reacts immediately to mutations
+ * from sync loops, Share sheet, Instant Receive, and workers without unconditional idle polling.
+ */
+object DataChangeBus {
+    private val shelfSeq = AtomicLong(0L)
+    private val outboxSeq = AtomicLong(0L)
+    private val backupSeq = AtomicLong(0L)
+
+    private val _shelfVersion = MutableStateFlow(0L)
+    private val _outboxVersion = MutableStateFlow(0L)
+    private val _backupVersion = MutableStateFlow(0L)
+
+    val shelfVersion: StateFlow<Long> = _shelfVersion.asStateFlow()
+    val outboxVersion: StateFlow<Long> = _outboxVersion.asStateFlow()
+    val backupVersion: StateFlow<Long> = _backupVersion.asStateFlow()
+
+    fun notifyShelfChanged() {
+        _shelfVersion.value = shelfSeq.incrementAndGet()
+    }
+
+    fun notifyOutboxChanged() {
+        _outboxVersion.value = outboxSeq.incrementAndGet()
+    }
+
+    fun notifyBackupChanged() {
+        _backupVersion.value = backupSeq.incrementAndGet()
+    }
+}
 
 /**
  * Pure mirror state & pending-operation queue engine for the local clipboard shelf.
@@ -266,26 +300,33 @@ data class QuarantinedShelfOp(
     val op: PendingShelfOp,
     val reason: QuarantineReason,
     val error: String? = null,
+    /** Whether an add's staged file is still on disk; checked when the row is read (off the UI thread). */
+    val stagedFileExists: Boolean = true,
 ) {
     val opId: Long get() = op.opId
     val createdAt: Long get() = op.createdAt
 
-    val title: String
-        get() = when (op) {
-            is PendingShelfOp.AddFileItem -> op.name
-            is PendingShelfOp.AddTextItem -> op.text.trim().replace(Regex("\\s+"), " ").take(80).ifEmpty { "Text clip" }
-            is PendingShelfOp.CreateCategory -> "Category “${op.name}”"
-            is PendingShelfOp.UpdateCategory -> op.name?.let { "Rename category to “$it”" } ?: "Category update"
-            is PendingShelfOp.DeleteCategory -> "Delete category"
-            is PendingShelfOp.UpdateItem -> "Clip update"
-            is PendingShelfOp.DeleteItem -> "Delete clip"
-        }
+    /** Computed once per row, not per recomposition. */
+    val title: String = when (op) {
+        is PendingShelfOp.AddFileItem -> op.name
+        is PendingShelfOp.AddTextItem -> op.text.trim().replace(WHITESPACE, " ").take(80).ifEmpty { "Text clip" }
+        is PendingShelfOp.CreateCategory -> "Category “${op.name}”"
+        is PendingShelfOp.UpdateCategory -> op.name?.let { "Rename category to “$it”" } ?: "Category update"
+        is PendingShelfOp.DeleteCategory -> "Delete category"
+        is PendingShelfOp.UpdateItem -> "Clip update"
+        is PendingShelfOp.DeleteItem -> "Delete clip"
+    }
 
     val canMoveToCategory: Boolean
-        get() = op is PendingShelfOp.AddTextItem || op is PendingShelfOp.AddFileItem
+        // Another category has the same size cap, so a too-large item can only be Quick Sent.
+        get() = reason != QuarantineReason.TOO_LARGE && canQuickSend
 
     val canQuickSend: Boolean
-        get() = op is PendingShelfOp.AddTextItem || (op is PendingShelfOp.AddFileItem && File(op.stagedPath).exists())
+        get() = op is PendingShelfOp.AddTextItem || (op is PendingShelfOp.AddFileItem && stagedFileExists)
+
+    private companion object {
+        val WHITESPACE = Regex("\\s+")
+    }
 }
 
 /** Size limits for sharing from the phone directly into a synced shelf category (owner decision 2026-12-05). */
@@ -519,12 +560,13 @@ interface ShelfOpTransport {
 interface ShelfOpStore {
     fun listPendingOps(): List<PendingShelfOp>
     fun removePendingOp(opId: Long)
-    fun quarantinePendingOp(opId: Long, reason: QuarantineReason, error: String? = null) {
-        removePendingOp(opId)
-    }
-    fun incrementOpRetry(opId: Long): Int = 0
-    fun replacePendingOps(ops: List<PendingShelfOp>) {}
-    fun listQuarantinedOps(): List<QuarantinedShelfOp> = emptyList()
+    /** Moves the op out of the replay queue, keeping its payload (and staged file) for the user. */
+    fun quarantinePendingOp(opId: Long, reason: QuarantineReason, error: String? = null)
+    /** Bumps and returns the op's server-error retry count. */
+    fun incrementOpRetry(opId: Long): Int
+    /** Applies a compaction of [original] (see [ShelfOpCompactor]); must leave ops outside [original] alone. */
+    fun replacePendingOps(original: List<PendingShelfOp>, compacted: List<PendingShelfOp>)
+    fun listQuarantinedOps(): List<QuarantinedShelfOp>
     fun remapPendingCategory(oldCategoryId: String, newCategoryId: String)
     fun remapPendingItem(oldItemId: String, newItemId: String)
     fun upsertCategory(cat: ShelfCategory)
@@ -567,7 +609,7 @@ object ShelfOpReplayer {
         if (initialOps.size >= 2) {
             val compacted = ShelfOpCompactor.compact(initialOps)
             if (compacted.changed) {
-                store.replacePendingOps(compacted.ops)
+                store.replacePendingOps(initialOps, compacted.ops)
                 for (path in compacted.filesToDelete) {
                     try { File(path).delete() } catch (_: Exception) {}
                 }
@@ -692,7 +734,8 @@ object ShelfOpReplayer {
                     is ShelfOpErrorKind.Permanent -> {
                         val reason = if (kind.status == 413) QuarantineReason.TOO_LARGE else QuarantineReason.REJECTED
                         // Preserve staged file on quarantine so the user can Quick Send or delete it.
-                        store.quarantinePendingOp(op.opId, reason, kind.reason)
+                        // User-facing text: the summary covers 413; otherwise name the status, never a raw error code.
+                        store.quarantinePendingOp(op.opId, reason, if (kind.status == 413) null else "Your PC rejected this (HTTP ${kind.status})")
                         quarantined++
                     }
                     is ShelfOpErrorKind.Transient -> {

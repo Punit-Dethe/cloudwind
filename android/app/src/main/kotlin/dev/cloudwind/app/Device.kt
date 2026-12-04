@@ -113,10 +113,13 @@ object Device {
      */
     fun localNetworkConstraints(): Constraints = Constraints.Builder()
         .setRequiredNetworkRequest(
+            // JobScheduler checks the app's *default* network, which is the VPN while one is up (a VPN
+            // carries its underlying Wi-Fi transport). So NOT_VPN (also a Builder default) must go, as
+            // JobInfo itself does; the worker then binds its sockets to the real Wi-Fi network.
             NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build(),
             NetworkType.UNMETERED,

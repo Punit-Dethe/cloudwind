@@ -143,9 +143,13 @@ object FromPcNotifications {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    /** Prompt shown for PC -> phone outbox files larger than 100 MB instead of auto-downloading. */
-    fun showLargeFilePrompt(ctx: Context, item: OutboxItem) {
-        try {
+    /**
+     * Prompt shown for PC -> phone outbox files larger than 100 MB instead of auto-downloading.
+     * Returns false when it couldn't be shown (notifications off), so the caller asks again next time.
+     */
+    fun showLargeFilePrompt(ctx: Context, item: OutboxItem): Boolean {
+        if (!enabled(ctx)) return false
+        return try {
             Notifications.ensureChannel(ctx)
             val id = OutboxActions.notificationId(item.id)
             val pcLabel = Settings(ctx).pcName ?: "your PC"
@@ -163,8 +167,9 @@ object FromPcNotifications {
                 .addAction(0, "Download", download)
                 .build()
             NotificationManagerCompat.from(ctx).notify(id, n)
+            true
         } catch (_: SecurityException) {
-            // POST_NOTIFICATIONS not granted.
+            false // POST_NOTIFICATIONS not granted.
         }
     }
 
