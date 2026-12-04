@@ -58,7 +58,7 @@ pub(super) fn foreground_is_fullscreen(
             && foreground.bottom() >= monitor.bottom())
 }
 
-/// Center the OLE strip on the requested edge, including its outermost pixel.
+/// The OLE strip spans the whole requested edge, including its outermost pixel.
 /// The native strip is only visible while a mouse button is held.
 pub(super) fn drag_strip(monitor: Rect, edge: Edge, thickness_px: u32) -> Option<Rect> {
     let length = match edge {
@@ -68,8 +68,8 @@ pub(super) fn drag_strip(monitor: Rect, edge: Edge, thickness_px: u32) -> Option
     if monitor.width == 0 || monitor.height == 0 {
         return None;
     }
-    let center_length = (u64::from(length) * 3 / 10).max(1) as u32;
-    Some(hot_zone_rect(monitor, edge, thickness_px, center_length))
+    // Only OLE drags (never window moves or plain clicks) can enter it, so the full edge is safe.
+    Some(hot_zone_rect(monitor, edge, thickness_px, length))
 }
 
 #[cfg(test)]
@@ -123,24 +123,24 @@ mod tests {
     }
 
     #[test]
-    fn covers_outer_pixel_and_centers_on_physical_monitor() {
+    fn covers_outer_pixel_and_whole_edge_on_physical_monitor() {
         let monitor = Rect::new(-1920, -200, 1920, 1080);
         let top = drag_strip(monitor, Edge::Top, 3).unwrap();
-        assert_eq!(top, Rect::new(-1248, -200, 576, 3));
+        assert_eq!(top, Rect::new(-1920, -200, 1920, 3));
         assert!(top.contains(Point { x: -960, y: -200 }));
         assert!(top.contains(Point { x: -960, y: -199 }));
         assert!(!top.contains(Point { x: -960, y: -196 }));
         assert_eq!(
             drag_strip(monitor, Edge::Bottom, 3),
-            Some(Rect::new(-1248, 877, 576, 3))
+            Some(Rect::new(-1920, 877, 1920, 3))
         );
         assert_eq!(
             drag_strip(monitor, Edge::Left, 3),
-            Some(Rect::new(-1920, 178, 3, 324))
+            Some(Rect::new(-1920, -200, 3, 1080))
         );
         assert_eq!(
             drag_strip(monitor, Edge::Right, 3),
-            Some(Rect::new(-3, 178, 3, 324))
+            Some(Rect::new(-3, -200, 3, 1080))
         );
         assert_eq!(drag_strip(Rect::new(0, 0, 5, 0), Edge::Top, 3), None);
     }

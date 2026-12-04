@@ -118,6 +118,9 @@ impl Position {
         if desired == self.shown.get() && (desired.is_none() || below == self.placed_below.get()) {
             return Ok(());
         }
+        if trace_enabled() && desired != self.shown.get() {
+            eprintln!("Shelf hot-zone strip: {desired:?}");
+        }
         if let Some(rect) = desired {
             unsafe {
                 SetWindowPos(
@@ -190,11 +193,15 @@ pub(crate) fn create_hot_zone(
                 y: point.y,
             };
             let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL) };
-            if monitor_bounds(monitor).is_some_and(|bounds| {
+            let accepted = monitor_bounds(monitor).is_some_and(|bounds| {
                 !fullscreen_on(monitor, bounds)
                     && drag_strip(bounds, edge, thickness_px)
                         .is_some_and(|rect| rect.contains(point))
-            }) {
+            });
+            if trace_enabled() {
+                eprintln!("Shelf hot-zone DragEnter at {point:?}: accepted={accepted}");
+            }
+            if accepted {
                 callback();
             }
         }),
@@ -249,6 +256,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         );
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CLOUDWIND_SHELF_DRAG_TRACE").is_some())
 }
 
 fn monitor_bounds(monitor: HMONITOR) -> Option<Rect> {

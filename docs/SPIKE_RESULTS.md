@@ -378,8 +378,9 @@ strip while the notch HWND was mapped. Drags that did enter the visible notch le
 it in browse mode. Starting a drag outside a visible shelf also triggered its
 outside-click dismissal on mouse-down.
 
-The strip now covers the outer 16 physical pixels over the center 30% of the
-configured edge. It is hit-testable while a mouse button is held and remains
+The strip now covers the outer 16 physical pixels along the whole configured edge
+(it was the center 30% until the user found that drags to the top missed it; only
+OLE drags can enter the strip, so the full edge adds no false opens). It is hit-testable while a mouse button is held and remains
 behind the notch in the topmost window band. A real OLE entry opens the drag view.
 The strip still suppresses fullscreen foreground windows. A drag into the visible
 shelf switches it to drop targets, and a browse click outside dismisses on release.
