@@ -128,7 +128,9 @@ impl AgentShelfApi {
         input: &cloudwind_shelf_core::capture::CaptureInput,
         category: Option<CategoryId>,
     ) -> Result<()> {
-        use cloudwind_shelf_core::capture::{execute_capture, CaptureOutcome, CapturePolicy};
+        use cloudwind_shelf_core::capture::{
+            execute_capture_in_category, CaptureOutcome, CapturePolicy,
+        };
 
         let _settings = self.runtime.lock_settings();
         let store = self.bridge.store().as_ref();
@@ -141,21 +143,24 @@ impl AgentShelfApi {
             enabled: true,
             ..Default::default()
         };
-        let CaptureOutcome::Stored(items) = execute_capture(
+        match execute_capture_in_category(
             store,
             store,
             input,
             &policy,
             cloudwind_shelf_core::now_secs(),
-        )?
-        else {
-            return Err(ShelfError::InvalidInput(
-                "Drop a file, image, link or text".into(),
-            ));
-        };
-        if let Some(category) = category {
-            for entry in items {
-                self.categorize(&entry.item.id, Some(category.clone()))?;
+            category,
+        )? {
+            CaptureOutcome::Stored(_) => {}
+            CaptureOutcome::Partial { failed_files, .. } => {
+                return Err(ShelfError::Other(anyhow::anyhow!(
+                    "Could not save {failed_files} file(s)"
+                )));
+            }
+            CaptureOutcome::Skipped(_) => {
+                return Err(ShelfError::InvalidInput(
+                    "Drop a file, image, link or text".into(),
+                ));
             }
         }
         Ok(())

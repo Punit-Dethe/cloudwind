@@ -52,7 +52,7 @@ pub use schema::SCHEMA_VERSION;
 pub use sync::{CreatedCategory, SyncCategory, SyncChanges, SyncItem, TOMBSTONE_RETENTION_MS};
 
 use crate::{
-    dedupe::{dedupe_key, find_duplicate},
+    dedupe::{dedupe_key, DEDUPE_WINDOW_SECS},
     error::{Result, ShelfError},
     model::{
         Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload,
@@ -78,7 +78,7 @@ const COLS: &str = "id, kind, lane, ptype, text, file_path, file_name, file_size
     origin_device, app_name, app_icon, created_at, expires_at, favorite, category, thumb, \
     link_present, link_title, link_image, link_fetched_at";
 
-const ORDER_NEWEST: &str = "ORDER BY created_at DESC, id DESC";
+const ORDER_NEWEST: &str = "ORDER BY created_at DESC, COALESCE(refreshed_order, seq) DESC";
 
 /// An event channel plus an optional hook run after events were sent on it.
 type Subscriber = (Sender<ShelfEvent>, Option<Box<dyn Fn() + Send + Sync>>);
@@ -912,11 +912,8 @@ fn query_one(conn: &Connection, filter: &str, args: &[&dyn ToSql]) -> Result<Opt
         .next())
 }
 
-/// Allocate the next id (`it-000000000001-<12 hex>`, ...): the zero-padded sequence keeps string
-/// order = insertion order (which `list` and retention use as the tie-break), the random suffix
-/// makes ids unique across databases and devices (shared-category sync). Never reuses ids.
-/// Items from before schema v3 keep their `it-<seq>` ids, which still sort before newer ones.
-fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
+/// Allocate a monotonic order for insertions and History refreshes.
+fn next_order(conn: &Connection) -> Result<i64> {
     let next: i64 = schema::get_meta(conn, schema::META_NEXT_SEQ)
         .db()?
         .and_then(|v| v.parse().ok())
@@ -929,6 +926,12 @@ fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
         )
         + 1;
     schema::set_meta(conn, schema::META_NEXT_SEQ, &next.to_string()).db()?;
+    Ok(next)
+}
+
+/// Allocate a globally unique item id, with the insertion order as its prefix.
+fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
+    let next = next_order(conn)?;
     let suffix = sync::id_suffix(conn).db()?;
     Ok((next, ItemId(format!("it-{next:012}-{suffix}"))))
 }
@@ -1032,15 +1035,55 @@ impl ItemStore for SqliteStore {
             .flatten()
     }
 
-    fn insert(&self, item: NewItem) -> Result<Item> {
+    fn insert_with_status(&self, item: NewItem, refresh_history: bool) -> Result<(Item, bool)> {
         let mut conn = self.lock();
         let tx = conn.transaction().db()?;
         check_category(&tx, &item.category)?;
         if let Some(key) = dedupe_key(&item.payload) {
-            // Insertion order, like FakeStore's Vec, so the "first duplicate" is the same item.
-            let same_key = query_many(&tx, "WHERE dedupe_key = ?1 ORDER BY seq", &[&key])?;
-            if let Some(dup) = find_duplicate(&item, &same_key) {
-                return Ok(dup.clone());
+            let name = match &item.payload {
+                Payload::File { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            let lo = to_db(item.created_at.saturating_sub(DEDUPE_WINDOW_SECS));
+            let hi = to_db(item.created_at.saturating_add(DEDUPE_WINDOW_SECS));
+            // Signed storage wraps once within the u64 time domain.
+            let time = if lo <= hi {
+                "created_at BETWEEN ?6 AND ?7"
+            } else {
+                "(created_at >= ?6 OR created_at <= ?7)"
+            };
+            if let Some(mut dup) = query_one(
+                &tx,
+                &format!(
+                    "WHERE dedupe_key = ?1 AND lane = ?2 AND category IS ?3
+                          AND origin_device = ?4 AND file_name IS ?5 AND {time} ORDER BY seq"
+                ),
+                &[
+                    &key,
+                    &item.lane.as_str(),
+                    &item.category.as_ref().map(|c| &c.0),
+                    &item.origin.device,
+                    &name,
+                    &lo,
+                    &hi,
+                ],
+            )? {
+                if refresh_history
+                    && item.lane == Lane::Clipboard
+                    && item.category.is_none()
+                    && item.created_at >= dup.created_at
+                {
+                    dup.created_at = item.created_at;
+                    let order = next_order(&tx)?;
+                    tx.execute(
+                        "UPDATE items SET created_at = ?1, refreshed_order = ?2 WHERE id = ?3",
+                        params![to_db(dup.created_at), order, dup.id.0],
+                    )
+                    .db()?;
+                    tx.commit().db()?;
+                    self.emit([ShelfEvent::Changed(dup.id.clone())]);
+                }
+                return Ok((dup, false));
             }
         }
         let stored = insert_row(&tx, item, None)?;
@@ -1049,7 +1092,7 @@ impl ItemStore for SqliteStore {
             ShelfEvent::Added(stored.id.clone()),
             ShelfEvent::CountsChanged,
         ]);
-        Ok(stored)
+        Ok((stored, true))
     }
 
     fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()> {

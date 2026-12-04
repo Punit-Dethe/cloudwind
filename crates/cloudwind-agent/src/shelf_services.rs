@@ -29,7 +29,7 @@ use std::{
 
 use cloudwind_platform::ClipboardSnapshot;
 use cloudwind_shelf_core::{
-    capture::{execute_capture, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome},
+    capture::{execute_owned_capture, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome},
     linkmeta::{log_host, sqlite_image_writer, LinkEvent, LinkPreviewConfig, LinkPreviewer},
     now_secs,
     sqlite::SqliteStore,
@@ -187,7 +187,12 @@ impl ShelfServices {
     /// Capture one clipboard update (what the OS watcher calls). Exposed for tests.
     #[cfg(test)]
     fn capture(&self, input: &CaptureInput) -> Option<CaptureOutcome> {
-        self.shared.capture(input)
+        capture(
+            &self.shared.store,
+            &self.shared.runtime,
+            input.clone(),
+            &self.shared.policy(),
+        )
     }
 }
 
@@ -331,21 +336,7 @@ impl Shared {
         }
     }
 
-    /// Store one clipboard update. Never logs content; errors are reported without details.
-    fn capture(&self, input: &CaptureInput) -> Option<CaptureOutcome> {
-        let store: &SqliteStore = &self.store;
-        match execute_capture(store, store, input, &self.policy(), now_secs()) {
-            Ok(outcome) => Some(outcome),
-            Err(err) => {
-                self.runtime
-                    .record_error("Clipboard capture could not save an item".into());
-                debug_log(|| format!("clipboard capture failed: {err}"));
-                None
-            }
-        }
-    }
-
-    fn on_added(&self, id: &ItemId, backlog: &mut VecDeque<(ItemId, PathBuf, Kind)>) {
+    fn on_added(&self, id: &ItemId, backlog: &mut ThumbBacklog) -> bool {
         let Some(item) = self.store.get(id) else {
             return;
         };
@@ -411,6 +402,29 @@ impl Shared {
                 .for_each(|(id, url)| {
                     previewer.request(id, &url);
                 });
+        }
+    }
+}
+
+/// Store one clipboard update. Never logs content; errors are reported without details.
+fn capture(
+    store: &SqliteStore,
+    runtime: &Runtime,
+    input: CaptureInput,
+    policy: &CapturePolicy,
+) -> Option<CaptureOutcome> {
+    match execute_owned_capture(store, store, input, policy, now_secs()) {
+        Ok(outcome) => {
+            if let CaptureOutcome::Partial { failed_files, .. } = &outcome {
+                runtime.record_error(format!(
+                    "Clipboard capture could not save {failed_files} file(s)"
+                ));
+            }
+            Some(outcome)
+        }
+        Err(_) => {
+            runtime.record_error("Clipboard capture could not save an item".into());
+            None
         }
     }
 }
@@ -485,7 +499,7 @@ mod native {
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
     };
 
-    use super::{capture_input, Shared};
+    use super::{capture, capture_input, Shared};
 
     /// OS registrations owned by the services thread (the hotkey must be dropped there).
     #[derive(Default)]
@@ -503,9 +517,15 @@ mod native {
             }
             let weak = Arc::downgrade(shared);
             match watch_clipboard(Box::new(move |snapshot| {
-                if let Some(shared) = weak.upgrade() {
-                    shared.capture(&capture_input(snapshot));
+                let Some(shared) = weak.upgrade() else { return };
+                let policy = shared.policy();
+                if !policy.is_active() || shared.runtime.is_shutdown() {
+                    return;
                 }
+                let store = shared.store.clone();
+                let runtime = shared.runtime.clone();
+                drop(shared);
+                capture(&store, &runtime, capture_input(snapshot), &policy);
             })) {
                 Ok(guard) => self.watcher = Some(guard),
                 Err(err) => {

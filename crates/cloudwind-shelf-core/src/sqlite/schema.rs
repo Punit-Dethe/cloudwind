@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 /// The schema version this build writes. Databases with a higher version are refused (a newer
 /// Cloudwind created them), lower versions are migrated step by step.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// `meta` key: `"1"` when the FTS5 index exists, `"0"` when this SQLite lacks FTS5 (search then
 /// uses the `instr()` fallback).
@@ -129,6 +129,16 @@ fn apply(step: i32, tx: &Transaction<'_>) -> anyhow::Result<()> {
         }
         // v3: shared-category sync (rev counter, tombstones, triggers); see `super::sync`.
         3 => super::sync::migrate_v3(tx)?,
+        4 => tx.execute_batch(
+            "ALTER TABLE items ADD COLUMN refreshed_order INTEGER;
+             DROP INDEX items_newest;
+             CREATE INDEX items_newest ON items(created_at DESC, COALESCE(refreshed_order, seq) DESC);
+             DROP INDEX items_dedupe;
+             CREATE INDEX items_dedupe ON items(
+                dedupe_key, lane, category, origin_device, file_name, created_at
+             ) WHERE dedupe_key IS NOT NULL;
+             CREATE INDEX items_thumb_sources ON items(seq) WHERE file_path IS NOT NULL;",
+        )?,
         _ => anyhow::bail!("unknown shelf schema step {step}"),
     }
     Ok(())

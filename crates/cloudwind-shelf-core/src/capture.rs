@@ -16,6 +16,7 @@
 //!   redact text/HTML payloads in their `Debug` implementations (reporting byte lengths only).
 
 use std::{
+    borrow::Cow,
     fmt, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -25,11 +26,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    dedupe::{find_duplicate, is_duplicate},
     error::{Result, ShelfError},
     kind::kind_for_file,
     model::{Item, Kind, Lane, NewItem, Origin, Payload, SourceApp},
-    store::{ItemStore, Query},
+    store::ItemStore,
 };
 
 /// Suggested default global hotkey for toggling clipboard capture pause (wired by WP-M2).
@@ -406,6 +406,15 @@ pub enum CaptureDecision {
 /// 4. **HTML fallback** (`HTML Format`): when neither files, non-empty plain text, nor image are
 ///    present, converts the HTML fragment to plain text and classifies it via [`crate::detect_kind`].
 pub fn plan_capture(input: &CaptureInput, policy: &CapturePolicy, now: u64) -> CaptureDecision {
+    plan_capture_with_image(input, None, policy, now)
+}
+
+fn plan_capture_with_image(
+    input: &CaptureInput,
+    owned_image: Option<CaptureImage>,
+    policy: &CapturePolicy,
+    now: u64,
+) -> CaptureDecision {
     if !policy.enabled {
         return CaptureDecision::Skip(SkipReason::Disabled);
     }
@@ -447,7 +456,11 @@ pub fn plan_capture(input: &CaptureInput, policy: &CapturePolicy, now: u64) -> C
                 mime,
                 kind,
                 sha256: f.sha256.clone(),
-                mode,
+                mode: if f.size.is_some() {
+                    mode
+                } else {
+                    FileMode::Reference
+                },
                 origin: origin.clone(),
                 created_at: now,
             });
@@ -474,7 +487,10 @@ pub fn plan_capture(input: &CaptureInput, policy: &CapturePolicy, now: u64) -> C
     }
 
     // 3. Image (`PNG` / `CF_DIBV5` / `CF_DIB`).
-    if let Some(image) = input.image.as_ref() {
+    let image = owned_image
+        .map(Cow::Owned)
+        .or_else(|| input.image.as_ref().map(Cow::Borrowed));
+    if let Some(image) = image {
         if !image.is_valid() {
             return CaptureDecision::Skip(SkipReason::InvalidImage);
         }
@@ -485,7 +501,7 @@ pub fn plan_capture(input: &CaptureInput, policy: &CapturePolicy, now: u64) -> C
             });
         }
         return CaptureDecision::Capture(vec![PlannedItem::WritePngImage {
-            image: image.clone(),
+            image: image.into_owned(),
             suggested_name: format!("clip-{now}.png"),
             origin,
             created_at: now,
@@ -513,9 +529,7 @@ pub fn plan_capture(input: &CaptureInput, policy: &CapturePolicy, now: u64) -> C
 fn choose_file_mode(files: &[CaptureFile], max_copy_bytes: u64) -> FileMode {
     let mut total: u64 = 0;
     for f in files {
-        let Some(size) = f.size else {
-            return FileMode::Reference;
-        };
+        let Some(size) = f.size else { continue };
         match total.checked_add(size) {
             Some(next) if next <= max_copy_bytes => total = next,
             _ => return FileMode::Reference,
@@ -567,12 +581,33 @@ fn mime_for_file_name(name: &str) -> &'static str {
 /// `Fn(&str, &[u8]) -> Result<PathBuf>` in tests.
 pub trait OwnedFileWriter {
     fn write_owned_file(&self, file_name: &str, data: &[u8]) -> Result<PathBuf>;
+
+    fn stream_owned_file(
+        &self,
+        _name: &str,
+        _source: &mut dyn Read,
+        _size: u64,
+    ) -> Result<(PathBuf, String)> {
+        Err(ShelfError::Unsupported("streaming clipboard files".into()))
+    }
 }
 
 #[cfg(feature = "sqlite")]
 impl OwnedFileWriter for crate::sqlite::SqliteStore {
     fn write_owned_file(&self, file_name: &str, data: &[u8]) -> Result<PathBuf> {
-        crate::sqlite::SqliteStore::write_owned_file(self, file_name, data, false)
+        let size = data.len() as u64;
+        let mut data = data;
+        self.write_owned_file_from(file_name, &mut data, size)
+            .map(|(path, _)| path)
+    }
+
+    fn stream_owned_file(
+        &self,
+        name: &str,
+        source: &mut dyn Read,
+        size: u64,
+    ) -> Result<(PathBuf, String)> {
+        self.write_owned_file_from(name, source, size)
     }
 }
 
@@ -599,207 +634,191 @@ pub struct CaptureItemResult {
 pub enum CaptureOutcome {
     Skipped(SkipReason),
     Stored(Vec<CaptureItemResult>),
+    Partial {
+        items: Vec<CaptureItemResult>,
+        failed_files: usize,
+    },
 }
 
-/// Single function the agent calls per clipboard snapshot.
-///
-/// Runs [`plan_capture`], then executes each [`PlannedItem`]:
-/// - `Direct`: inserts into `store`, relying on `shelf-core` de-duplication (same text/link/color
-///   within 2 seconds returns the existing item with `inserted = false`).
-/// - `WritePngImage`: encodes RGBA pixels to PNG, computes SHA-256, checks recent items for a
-///   2-second duplicate *before* writing to disk so no orphan file is created, writes via `writer`
-///   (temp-then-rename), and inserts into `store`.
-/// - `File`: when [`FileMode::CopyToStorage`], reads up to `policy.copy_files_up_to_bytes`,
-///   computes SHA-256, checks for a 2-second duplicate before writing via `writer`, and inserts;
-///   when [`FileMode::Reference`] (or if the file grew past the copy limit before read), inserts a
-///   reference to `source_path` without copying.
-pub fn execute_capture<S, W>(
+/// Capture into the uncategorized History stream.
+pub fn execute_capture<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
     store: &S,
     writer: &W,
     input: &CaptureInput,
     policy: &CapturePolicy,
     now: u64,
-) -> Result<CaptureOutcome>
-where
-    S: ItemStore + ?Sized,
-    W: OwnedFileWriter + ?Sized,
-{
-    let planned = match plan_capture(input, policy, now) {
+) -> Result<CaptureOutcome> {
+    execute_capture_in_category(store, writer, input, policy, now, None)
+}
+
+/// Capture into the destination collection before applying duplicate detection.
+pub fn execute_capture_in_category<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
+    store: &S,
+    writer: &W,
+    input: &CaptureInput,
+    policy: &CapturePolicy,
+    now: u64,
+    category: Option<crate::CategoryId>,
+) -> Result<CaptureOutcome> {
+    execute_plan(
+        store,
+        writer,
+        plan_capture(input, policy, now),
+        policy,
+        category,
+    )
+}
+
+/// Consume a listener snapshot so capture can reuse its decoded pixel buffer.
+pub fn execute_owned_capture<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
+    store: &S,
+    writer: &W,
+    mut input: CaptureInput,
+    policy: &CapturePolicy,
+    now: u64,
+) -> Result<CaptureOutcome> {
+    let image = input.image.take();
+    execute_plan(
+        store,
+        writer,
+        plan_capture_with_image(&input, image, policy, now),
+        policy,
+        None,
+    )
+}
+
+fn execute_plan<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
+    store: &S,
+    writer: &W,
+    decision: CaptureDecision,
+    policy: &CapturePolicy,
+    category: Option<crate::CategoryId>,
+) -> Result<CaptureOutcome> {
+    let planned = match decision {
         CaptureDecision::Skip(reason) => return Ok(CaptureOutcome::Skipped(reason)),
         CaptureDecision::Capture(items) => items,
     };
-
-    let recent = store.list(&Query::All, 64, 0);
     let mut results = Vec::with_capacity(planned.len());
+    let mut failed_files = 0;
+    let mut remaining = policy.copy_files_up_to_bytes;
 
     for action in planned {
-        match action {
-            PlannedItem::Direct(new_item) => {
-                let res = insert_with_dedupe_status(store, &recent, new_item)?;
-                results.push(res);
+        let store_item = |item: NewItem, owned: Option<&Path>| {
+            let result = store.insert_with_status(item.in_category(category.clone()), true);
+            if !matches!(&result, Ok((_, true))) {
+                if let Some(path) = owned {
+                    let _ = fs::remove_file(path);
+                }
             }
+            result.map(|(item, inserted)| CaptureItemResult { item, inserted })
+        };
+        let result = match action {
+            PlannedItem::Direct(item) => store_item(item, None)?,
             PlannedItem::WritePngImage {
                 image,
                 suggested_name,
                 origin,
                 created_at,
             } => {
-                let png_bytes = encode_rgba_to_png(&image)?;
-                let sha = sha256_hex(&png_bytes);
-                let probe = NewItem::from_file(
-                    Lane::Clipboard,
-                    PathBuf::from(&suggested_name),
-                    png_bytes.len() as u64,
-                    "image/png",
-                    Some(sha.clone()),
-                    origin.clone(),
-                    created_at,
-                );
-                if let Some(dup) = find_duplicate(&probe, &recent) {
-                    results.push(CaptureItemResult {
-                        item: dup.clone(),
-                        inserted: false,
-                    });
-                    continue;
-                }
-                let path = writer.write_owned_file(&suggested_name, &png_bytes)?;
-                let new_item = NewItem::from_file(
-                    Lane::Clipboard,
-                    path.clone(),
-                    png_bytes.len() as u64,
-                    "image/png",
-                    Some(sha),
+                let bytes = encode_rgba_to_png(&image)?;
+                let path = writer.write_owned_file(&suggested_name, &bytes)?;
+                let item = capture_file_item(
+                    &path,
+                    "clip.png",
+                    bytes.len() as u64,
+                    "image/png".into(),
+                    Some(sha256_hex(&bytes)),
                     origin,
                     created_at,
                 );
-                let stored = store.insert(new_item)?;
-                let inserted = stored_matches_written_path(&stored, &path);
-                if !inserted {
-                    let _ = fs::remove_file(&path);
-                }
-                results.push(CaptureItemResult {
-                    item: stored,
-                    inserted,
-                });
+                store_item(item, Some(&path))?
             }
             PlannedItem::File {
                 source_path,
                 name,
-                size,
                 mime,
-                kind: _,
-                sha256,
                 mode,
                 origin,
                 created_at,
+                ..
             } => {
-                if mode == FileMode::CopyToStorage {
-                    if let Some(bytes) =
-                        read_bounded_file(&source_path, policy.copy_files_up_to_bytes)?
-                    {
-                        let sha = sha256.unwrap_or_else(|| sha256_hex(&bytes));
-                        let probe = NewItem::from_file(
-                            Lane::Clipboard,
-                            PathBuf::from(&name),
-                            bytes.len() as u64,
-                            mime.clone(),
-                            Some(sha.clone()),
-                            origin.clone(),
-                            created_at,
-                        );
-                        if let Some(dup) = find_duplicate(&probe, &recent) {
-                            results.push(CaptureItemResult {
-                                item: dup.clone(),
-                                inserted: false,
-                            });
-                            continue;
-                        }
-                        let path = writer.write_owned_file(&name, &bytes)?;
-                        let new_item = NewItem::from_file(
-                            Lane::Clipboard,
-                            path.clone(),
-                            bytes.len() as u64,
+                let captured = (|| {
+                    let meta = fs::metadata(&source_path)?;
+                    let size = if meta.is_file() { meta.len() } else { 0 };
+                    if mode == FileMode::CopyToStorage && meta.is_file() && size <= remaining {
+                        let mut file = fs::File::open(&source_path)?;
+                        remaining -= size;
+                        let (path, hash) = writer.stream_owned_file(&name, &mut file, size)?;
+                        let item = capture_file_item(
+                            &path,
+                            &name,
+                            size,
                             mime,
-                            Some(sha),
+                            Some(hash),
                             origin,
                             created_at,
                         );
-                        let stored = store.insert(new_item)?;
-                        let inserted = stored_matches_written_path(&stored, &path);
-                        if !inserted {
-                            let _ = fs::remove_file(&path);
-                        }
-                        results.push(CaptureItemResult {
-                            item: stored,
-                            inserted,
-                        });
+                        store_item(item, Some(&path))
+                    } else {
+                        let item = capture_file_item(
+                            &source_path,
+                            &name,
+                            size,
+                            mime,
+                            None,
+                            origin,
+                            created_at,
+                        );
+                        store_item(item, None)
+                    }
+                })();
+                match captured {
+                    Ok(result) => result,
+                    Err(_) => {
+                        failed_files += 1;
                         continue;
                     }
-                    // File grew above `copy_files_up_to_bytes` after planning: fall back to reference.
                 }
-
-                let actual_size = fs::metadata(&source_path)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| m.len())
-                    .unwrap_or(size);
-                let new_item = NewItem::from_file(
-                    Lane::Clipboard,
-                    source_path,
-                    actual_size,
-                    mime,
-                    sha256,
-                    origin,
-                    created_at,
-                );
-                let res = insert_with_dedupe_status(store, &recent, new_item)?;
-                results.push(res);
             }
+        };
+        results.push(result);
+    }
+
+    Ok(if failed_files == 0 {
+        CaptureOutcome::Stored(results)
+    } else {
+        CaptureOutcome::Partial {
+            items: results,
+            failed_files,
         }
-    }
-
-    Ok(CaptureOutcome::Stored(results))
-}
-
-fn insert_with_dedupe_status<S: ItemStore + ?Sized>(
-    store: &S,
-    recent: &[Item],
-    new_item: NewItem,
-) -> Result<CaptureItemResult> {
-    if let Some(dup) = find_duplicate(&new_item, recent) {
-        return Ok(CaptureItemResult {
-            item: dup.clone(),
-            inserted: false,
-        });
-    }
-    let stored = store.insert(new_item.clone())?;
-    let was_deduped = recent.iter().any(|it| it.id == stored.id)
-        || (stored.created_at != new_item.created_at && is_duplicate(&new_item, &stored));
-    Ok(CaptureItemResult {
-        item: stored,
-        inserted: !was_deduped,
     })
 }
 
-fn stored_matches_written_path(stored: &Item, written_path: &Path) -> bool {
-    matches!(&stored.payload, Payload::File { path, .. } if path == written_path)
-}
-
-/// Read `path` into memory if its length does not exceed `limit`. Returns `Ok(None)` if the file
-/// exceeds `limit` (caller falls back to storing a reference).
-fn read_bounded_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
-    let file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > limit {
-        return Ok(None);
+fn capture_file_item(
+    path: &Path,
+    name: &str,
+    size: u64,
+    mime: String,
+    sha256: Option<String>,
+    origin: Origin,
+    created_at: u64,
+) -> NewItem {
+    let mut item = NewItem::from_file(
+        Lane::Clipboard,
+        path,
+        size,
+        mime,
+        sha256,
+        origin,
+        created_at,
+    );
+    if let Payload::File {
+        name: stored_name, ..
+    } = &mut item.payload
+    {
+        *stored_name = name.to_owned();
     }
-    let mut buf = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
-    let mut limited = file.take(limit.saturating_add(1));
-    limited.read_to_end(&mut buf)?;
-    if buf.len() as u64 > limit {
-        return Ok(None);
-    }
-    Ok(Some(buf))
+    item
 }
 
 /// Encode an RGBA8 [`CaptureImage`] into PNG bytes.
@@ -1510,7 +1529,7 @@ mod tests {
         };
         let p = active_policy();
 
-        // Text inserted at t=100, duplicated at t=101 (within 2s), new at t=103 (outside 2s).
+        // Text inserted at t=100, duplicated at t=101 (within 2s), new at t=104 (outside 2s after the refresh).
         let r1 = execute_capture(&store, &writer, &text_input("hello"), &p, 100).unwrap();
         let CaptureOutcome::Stored(v1) = r1 else {
             panic!("expected Stored");
@@ -1525,7 +1544,7 @@ mod tests {
         assert_eq!(v2[0].item.id, v1[0].item.id);
         assert_eq!(store.counts().clipboard, 1);
 
-        let r3 = execute_capture(&store, &writer, &text_input("hello"), &p, 103).unwrap();
+        let r3 = execute_capture(&store, &writer, &text_input("hello"), &p, 104).unwrap();
         let CaptureOutcome::Stored(v3) = r3 else {
             panic!("expected Stored");
         };
@@ -1533,7 +1552,7 @@ mod tests {
         assert_ne!(v3[0].item.id, v1[0].item.id);
         assert_eq!(store.counts().clipboard, 2);
 
-        // Image inserted at t=200, same image at t=201 must dedupe WITHOUT writing a second PNG!
+        // Image inserted at t=200, same image at t=201 keeps only one owned PNG.
         let img_in = CaptureInput {
             image: Some(sample_image(3, 2)),
             ..Default::default()
@@ -1560,37 +1579,37 @@ mod tests {
         };
         assert!(!iv2[0].inserted);
         assert_eq!(iv2[0].item.id, iv1[0].item.id);
-        assert_eq!(write_count.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn execute_capture_copies_small_files_and_references_large_files() {
-        let store = FakeStore::new();
         let src_dir = tempfile::tempdir().unwrap();
         let shelf_dir = tempfile::tempdir().unwrap();
+        let store = crate::sqlite::SqliteStore::open_in_state_dir(shelf_dir.path()).unwrap();
 
         let small = src_dir.path().join("note.txt");
         fs::write(&small, b"small file").unwrap();
 
         let large = src_dir.path().join("big.bin");
-        fs::write(&large, vec![7u8; 256]).unwrap();
-
-        let writer = |name: &str, bytes: &[u8]| -> Result<PathBuf> {
-            let p = shelf_dir.path().join(name);
-            fs::write(&p, bytes)?;
-            Ok(p)
-        };
+        fs::write(&large, [7u8; 256]).unwrap();
 
         let mut p = active_policy();
         p.copy_files_up_to_bytes = 100;
 
         // Small file -> copied into shelf_dir.
         let small_in = CaptureInput {
-            files: vec![CaptureFile::from_disk(&small)],
+            files: vec![
+                CaptureFile::from_disk(src_dir.path().join("missing.txt")),
+                CaptureFile::from_disk(&small),
+            ],
             ..Default::default()
         };
-        let CaptureOutcome::Stored(s_res) =
-            execute_capture(&store, &writer, &small_in, &p, 300).unwrap()
+        let CaptureOutcome::Partial {
+            items: s_res,
+            failed_files: 1,
+        } = execute_capture(&store, &store, &small_in, &p, 300).unwrap()
         else {
             panic!("expected Stored");
         };
@@ -1613,7 +1632,7 @@ mod tests {
             ..Default::default()
         };
         let CaptureOutcome::Stored(l_res) =
-            execute_capture(&store, &writer, &large_in, &p, 301).unwrap()
+            execute_capture(&store, &store, &large_in, &p, 301).unwrap()
         else {
             panic!("expected Stored");
         };
