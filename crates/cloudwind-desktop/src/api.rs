@@ -1,4 +1,4 @@
-//! Client for the agent's local API (the same 127.0.0.1 endpoints the web dashboard uses).
+//! Client for the agent's local JSON API on 127.0.0.1 (this app is the only Cloudwind UI).
 //! The agent stays the single owner of the shelf database and settings; this app only reads
 //! and asks for changes through the API.
 

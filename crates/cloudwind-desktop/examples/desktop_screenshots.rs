@@ -305,6 +305,23 @@ fn populate_devices_fake(w: &MainWindow) {
 }
 
 fn populate_settings_fake(w: &MainWindow) {
+    // Same middle elision as the app (src/settings.rs) so path fields render their text.
+    w.global::<PathDisplay>().on_middle_elide(|path, max_chars| {
+        let chars: Vec<char> = path.chars().collect();
+        let max = max_chars.max(0) as usize;
+        if chars.len() <= max {
+            return path;
+        }
+        if max == 0 {
+            return "".into();
+        }
+        let head = (max - 1) / 3;
+        let tail = max - 1 - head;
+        let mut out: String = chars[..head].iter().collect();
+        out.push('…');
+        out.extend(&chars[chars.len() - tail..]);
+        out.into()
+    });
     let s = w.global::<SettingsState>();
     s.set_shelf_available(true);
     s.set_shelf_enabled(true);
@@ -318,7 +335,6 @@ fn populate_settings_fake(w: &MainWindow) {
     s.set_clipboard_capture(true);
     s.set_clipboard_max_items("500".into());
     s.set_clipboard_max_days("15".into());
-    s.set_theme("black".into());
 
     s.set_receive_dir("C:\\Users\\punit\\Downloads\\Cloudwind".into());
     s.set_files_dir("C:\\Users\\punit\\Documents\\Cloudwind".into());
@@ -358,6 +374,28 @@ fn populate_settings_fake(w: &MainWindow) {
         })
         .collect();
     s.set_backup_throughput_bars(ModelRc::new(VecModel::from(bars)));
+    s.set_cert_fingerprint(
+        "9F:2C:41:7A:D0:63:B8:11:4E:5A:C9:07:3D:E2:88:6B:10:F4:AB:52:9C:3E:71:D6:05:BB:48:2F:E9:60:1A:C7".into(),
+    );
+    s.set_backup_worker_host("cloudwind-inbox.example.workers.dev".into());
+    s.set_backup_last_check("Just now".into());
+    s.set_backup_problem("".into());
+    let ev = |kind: &str, message: &str, ago: &str| ActivityView {
+        kind: kind.into(),
+        message: message.into(),
+        ago: ago.into(),
+    };
+    s.set_activity(ModelRc::new(VecModel::from(vec![
+        ev("direct", "Camera / IMG_20261205_101500.jpg", "Just now"),
+        ev(
+            "quick",
+            "Received / invoice-december-final-version-with-a-very-long-file-name-that-must-wrap.pdf",
+            "2 min ago",
+        ),
+        ev("cloud", "WhatsApp / VID-20261204-WA0007.mp4", "14 min ago"),
+        ev("error", "Cloud sync: worker returned HTTP 503 (Service Unavailable)", "31 min ago"),
+        ev("info", "Paired a new phone", "1 h ago"),
+    ])));
 }
 
 fn main() -> anyhow::Result<()> {
@@ -391,10 +429,28 @@ fn main() -> anyhow::Result<()> {
 
     // 4. Settings page — full capture (Shelf & Clipboard, Folders, Startup, Phone backup add-on)
     window.set_page("settings".into());
-    render_window_to_png(&window, 1100.0, 1820.0, &out.join("04_settings_full.png"))?;
+    render_window_to_png(&window, 1100.0, 2300.0, &out.join("04_settings_full.png"))?;
 
     // 5. Settings page at standard desktop viewport size (1100x760)
     render_window_to_png(&window, 1100.0, 760.0, &out.join("05_settings_viewport.png"))?;
+
+    // 6. Settings page at the minimum window width (820 px): nothing may clip on the right.
+    let settings = window.global::<SettingsState>();
+    settings.set_backup_problem(
+        "Cloud sync: listing inbox: https://cloudwind-inbox.example.workers.dev/v1/pending: Connection Failed: \
+         Connect error: No connection could be made because the target machine actively refused it. (os error 10061)"
+            .into(),
+    );
+    settings.set_library_dir(
+        r"D:\Photos\A very long photo library folder name that should elide in the middle\Cloudwind Phone Backup".into(),
+    );
+    let long_root = r"C:\Users\someone\AppData\Local\Temp\a-rather-deep\scratch\folder\home";
+    settings.set_receive_dir(format!(r"{long_root}\Downloads\Cloudwind received files with a long folder name").into());
+    settings.set_files_dir(format!(r"{long_root}\Documents\Cloudwind").into());
+    settings.set_config_path(format!(r"{long_root}\.config\cloudwind\config.json").into());
+    settings.set_exe_path(r"C:\Users\someone\source\worktrees\cloudwind\a-long-worktree-name\target\release\cloudwind.exe".into());
+    settings.set_cert_fingerprint("f03b369bf92fb5bf9f9bfbd4415c2c9c077a2a5f975316ba50334b91408bcfff".into());
+    render_window_to_png(&window, 820.0, 2600.0, &out.join("06_settings_min_width.png"))?;
 
     Ok(())
 }

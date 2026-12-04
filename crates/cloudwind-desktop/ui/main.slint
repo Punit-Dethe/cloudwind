@@ -4,7 +4,7 @@ import { ButtonFocus, PathDisplay } from "settings/controls.slint";
 import { LibraryPage, LibraryState } from "pages/library.slint";
 import { SendPage, SendState, SendTarget, OutgoingItemView, ReceivedItemView, IncomingPromptView } from "pages/send.slint";
 import { DevicesPage, DevicesState, PairedPhoneView, NearbyPeerView, TrustedPeerView } from "pages/devices.slint";
-import { SettingsPage, SettingsState, ThroughputBarView } from "pages/settings.slint";
+import { SettingsPage, SettingsState, ThroughputBarView, ActivityView } from "pages/settings.slint";
 
 export {
     PathDisplay,
@@ -19,6 +19,7 @@ export {
     TrustedPeerView,
     SettingsState,
     ThroughputBarView,
+    ActivityView,
 }
 
 component NavItem inherits Rectangle {
@@ -51,7 +52,8 @@ export component MainWindow inherits Window {
     preferred-height: 720px;
     min-width: 820px;
     min-height: 500px;
-    background: SettingsState.theme == "dark" ? #0c0c0e : #000000;
+    // Dark only (no light mode or theme switch).
+    background: #000000;
 
     // "library" | "send" | "devices" | "settings"
     in-out property <string> page: "library";

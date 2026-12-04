@@ -1,11 +1,19 @@
-//! Settings page controller: Shelf, Clipboard, Folders, Startup, and Phone backup (add-on).
+//! Settings page controller: Shelf, Clipboard, Folders, Startup, Phone backup (add-on), and the
+//! session activity log. The desktop app is the only Cloudwind UI (the web dashboard is retired).
 
 use std::thread;
 
 use serde::Deserialize;
 use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 
-use crate::{api::Api, send::fmt_bytes, MainWindow, SettingsState, ThroughputBarView};
+use crate::{
+    api::Api,
+    send::{fmt_ago, fmt_bytes},
+    ActivityView, MainWindow, SettingsState, ThroughputBarView,
+};
+
+/// Rows shown in the Recent activity list.
+const ACTIVITY_ROWS: usize = 8;
 
 #[derive(Deserialize, Default)]
 struct SettingsPayload {
@@ -37,8 +45,6 @@ struct SettingsPayload {
     exe_path: String,
     #[serde(default)]
     version: String,
-    #[serde(default)]
-    theme: String,
     #[serde(default)]
     shelf: Option<ShelfPayload>,
 }
@@ -82,7 +88,17 @@ struct RetentionPayload {
 #[derive(Deserialize, Default)]
 struct StatusPayload {
     #[serde(default)]
+    now: u64,
+    #[serde(default)]
     syncing: bool,
+    #[serde(default)]
+    last_check_at: Option<u64>,
+    #[serde(default)]
+    last_sync_error: Option<String>,
+    #[serde(default)]
+    last_hint_error: Option<String>,
+    #[serde(default)]
+    recent: Vec<ActivityPayload>,
     #[serde(default)]
     cert_fingerprint: String,
     #[serde(default)]
@@ -93,6 +109,16 @@ struct StatusPayload {
     pipeline: Option<PipelinePayload>,
     #[serde(default)]
     throughput: Option<ThroughputPayload>,
+}
+
+#[derive(Deserialize, Default)]
+struct ActivityPayload {
+    #[serde(default)]
+    at: u64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    message: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -242,12 +268,6 @@ pub fn attach(window: &MainWindow, api: Api) {
                 }),
                 "Clipboard retention saved",
             );
-        });
-    }
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_set_theme(move |theme| {
-            patch(weak.clone(), api.clone(), serde_json::json!({ "theme": theme.to_string() }), "Theme updated");
         });
     }
 
@@ -431,6 +451,13 @@ fn post_open(weak: Weak<MainWindow>, api: Api, endpoint: &'static str, body: Opt
     });
 }
 
+/// `https://user@host:port/path` -> `host:port` (just the host for display).
+fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rsplit_once('@').map_or(authority, |(_, h)| h).to_string()
+}
+
 fn middle_elide_path(path: &str, max_chars: usize) -> String {
     let chars: Vec<_> = path.chars().collect();
     if chars.len() <= max_chars {
@@ -451,7 +478,14 @@ fn middle_elide_path(path: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod path_tests {
-    use super::middle_elide_path;
+    use super::{middle_elide_path, url_host};
+
+    #[test]
+    fn worker_url_shows_only_the_host() {
+        assert_eq!(url_host("https://cloudwind.example.workers.dev/v1"), "cloudwind.example.workers.dev");
+        assert_eq!(url_host("https://token@host.example:8443/x?y"), "host.example:8443");
+        assert_eq!(url_host("host-only"), "host-only");
+    }
 
     #[test]
     fn paths_keep_the_root_and_more_of_the_tail() {
@@ -492,7 +526,6 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
         "Install Cloudwind into Windows Start Menu and Installed Apps (no admin required).".into()
     };
     s.set_install_note(install_note.into());
-    s.set_theme(if snap.theme.is_empty() { "black".into() } else { snap.theme.into() });
 
     match snap.shelf {
         Some(shelf) => {
@@ -525,6 +558,33 @@ fn apply_status(w: &MainWindow, st: StatusPayload) {
     let s = w.global::<SettingsState>();
     s.set_backup_syncing(st.syncing);
     s.set_cert_fingerprint(st.cert_fingerprint.into());
+    s.set_backup_worker_host(st.worker_url.as_deref().map(url_host).unwrap_or_default().into());
+    s.set_backup_last_check(
+        match st.last_check_at {
+            Some(at) => fmt_ago(Some(at), st.now),
+            None => "Not yet".to_string(),
+        }
+        .into(),
+    );
+    let problems: Vec<String> = [
+        st.last_sync_error.map(|e| format!("Cloud sync: {e}")),
+        st.last_hint_error.map(|e| format!("LAN address announcement: {e}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    s.set_backup_problem(problems.join(" · ").into());
+    let activity: Vec<ActivityView> = st
+        .recent
+        .iter()
+        .take(ACTIVITY_ROWS)
+        .map(|ev| ActivityView {
+            kind: ev.kind.as_str().into(),
+            message: ev.message.as_str().into(),
+            ago: fmt_ago(Some(ev.at), st.now).into(),
+        })
+        .collect();
+    s.set_activity(ModelRc::new(VecModel::from(activity)));
 
     if let Some(p) = st.pipeline {
         s.set_backup_pc_stored(p.pc_stored.to_string().into());
@@ -553,6 +613,9 @@ fn apply_status(w: &MainWindow, st: StatusPayload) {
     if let Some(h) = st.health {
         s.set_backup_phone_note(h.phone_description.into());
         s.set_backup_phone_stalled(h.phone_stalled);
+    } else if st.worker_url.is_some() {
+        s.set_backup_phone_note("Waiting for the cloud worker to report phone backup status.".into());
+        s.set_backup_phone_stalled(false);
     } else {
         s.set_backup_phone_note("Connect your cloud worker to monitor background phone backup.".into());
         s.set_backup_phone_stalled(false);

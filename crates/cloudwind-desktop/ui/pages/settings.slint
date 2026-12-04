@@ -1,4 +1,5 @@
-// Settings page: Shelf, Clipboard, Folders, Startup, and Phone backup (add-on) (WP-D2).
+// Settings page: Shelf, Clipboard, Folders, Startup, Phone backup (add-on), and Recent activity.
+// The desktop app is the only Cloudwind UI (the web dashboard is retired); it is dark only.
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
 import {
     SectionHeader,
@@ -18,6 +19,13 @@ export struct ThroughputBarView {
     total: int,
 }
 
+export struct ActivityView {
+    // "direct" | "cloud" | "quick" | "saved" | "error" | "info"
+    kind: string,
+    message: string,
+    ago: string,
+}
+
 export global SettingsState {
     // Shelf
     in-out property <bool> shelf-available: true;
@@ -33,8 +41,6 @@ export global SettingsState {
     in-out property <bool> clipboard-capture: false;
     in-out property <string> clipboard-max-items: "500";
     in-out property <string> clipboard-max-days: "15";
-    // "black" | "dark" | "system"
-    in-out property <string> theme: "black";
 
     // Folders & Quick Send
     in-out property <string> receive-dir: "";
@@ -69,6 +75,14 @@ export global SettingsState {
     in-out property <bool> backup-phone-stalled: false;
     in-out property <string> backup-throughput-summary: "No transfers in the last hour";
     in-out property <[ThroughputBarView]> backup-throughput-bars: [];
+    // Cloud worker host, or "" when backup runs over the home network only.
+    in-out property <string> backup-worker-host: "";
+    in-out property <string> backup-last-check: "";
+    // Last cloud sync / LAN-address announcement error, "" when healthy.
+    in-out property <string> backup-problem: "";
+
+    // Recent activity this session (newest first, at most 8).
+    in-out property <[ActivityView]> activity: [];
 
     in-out property <string> feedback: "";
     in-out property <bool> feedback-error: false;
@@ -85,7 +99,6 @@ export global SettingsState {
     callback set-link-previews(bool);
     callback set-clipboard-capture(bool);
     callback save-clipboard-retention(string, string);
-    callback set-theme(string);
 
     callback save-receive-dir(string);
     callback open-receive-dir();
@@ -158,6 +171,48 @@ component PathValue inherits Rectangle {
             text: root.full-path;
             wrap: char-wrap;
             color: Theme.ink;
+            font-size: 12px;
+        }
+    }
+}
+
+component ValueText inherits Text {
+    horizontal-alignment: right;
+    vertical-alignment: center;
+    overflow: elide;
+    min-width: 0px;
+    max-width: 260px;
+    color: Theme.ink-2;
+    font-family: Theme.font-mono;
+    font-size: 11.5px;
+}
+
+// Multi-line error note: sync errors carry URLs and OS messages, so they wrap instead of eliding.
+component ProblemBar inherits Rectangle {
+    in property <string> message;
+    border-radius: 10px;
+    background: Theme.red-tint;
+    border-width: 1px;
+    border-color: #ff453a48;
+    min-width: 0px;
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        spacing: 8px;
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            y: 6px;
+            border-radius: 3.5px;
+            background: Theme.red;
+        }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.message;
+            wrap: char-wrap;
+            color: Theme.red;
+            font-family: Theme.font-sans;
             font-size: 12px;
         }
     }
@@ -440,26 +495,6 @@ export component SettingsPage inherits Rectangle {
                                 }
                             }
                         }
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Theme";
-                            subtitle: "Shelf stays pure black; desktop window follows your preference.";
-                            Rectangle {
-                                height: 30px;
-                                border-radius: 9px;
-                                background: Theme.card-surface-subtle;
-                                border-width: 1px;
-                                border-color: #ffffff10;
-                                HorizontalLayout {
-                                    padding: 2px;
-                                    spacing: 2px;
-                                    SegChoice { label: "Pure Black"; active: SettingsState.theme == "black"; clicked => { SettingsState.set-theme("black"); } }
-                                    SegChoice { label: "Dark"; active: SettingsState.theme == "dark"; clicked => { SettingsState.set-theme("dark"); } }
-                                    SegChoice { label: "System"; active: SettingsState.theme == "system"; clicked => { SettingsState.set-theme("system"); } }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -467,7 +502,7 @@ export component SettingsPage inherits Rectangle {
             // 2. FOLDERS & QUICK SEND
             VerticalLayout {
                 spacing: 10px;
-                SectionHeader { title: "FOLDERS & QUICK SEND"; }
+                SectionHeader { title: "RECEIVED FILES & QUICK SEND"; }
 
                 SurfaceCard {
                     VerticalLayout {
@@ -509,25 +544,6 @@ export component SettingsPage inherits Rectangle {
                                     SegChoice { label: "3d"; active: SettingsState.quick-send-ttl-secs == 259200; clicked => { SettingsState.set-quick-send-ttl(259200); } }
                                     SegChoice { label: "7d"; active: SettingsState.quick-send-ttl-secs == 604800; clicked => { SettingsState.set-quick-send-ttl(604800); } }
                                 }
-                            }
-                        }
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Files folder";
-                            subtitle: "Where backed-up documents, audio, and other non-media files land.";
-                            HorizontalLayout {
-                                spacing: 8px;
-                                DarkInput {
-                                    width: root.width < 740px ? 210px : 260px;
-                                    path: true;
-                                    mono: true;
-                                    text <=> SettingsState.files-dir;
-                                    placeholder: "C:\\Users\\You\\Documents\\Cloudwind";
-                                    accepted(p) => { SettingsState.save-files-dir(p); }
-                                }
-                                PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-files-dir(SettingsState.files-dir); } }
-                                PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-files-dir(); } }
                             }
                         }
                     }
@@ -603,6 +619,11 @@ export component SettingsPage inherits Rectangle {
                                 spacing: 12px;
                                 Text { text: "Agent executable"; color: Theme.ink-3; font-size: 11.5px; }
                                 PathValue { full-path: SettingsState.exe-path; }
+                            }
+                            if SettingsState.cert-fingerprint != "": HorizontalLayout {
+                                spacing: 12px;
+                                Text { text: "LAN certificate"; color: Theme.ink-3; font-size: 11.5px; }
+                                PathValue { full-path: SettingsState.cert-fingerprint; }
                             }
                         }
                     }
@@ -750,6 +771,28 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
+                        if SettingsState.backup-problem != "": VerticalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 12px;
+                            ProblemBar { message: SettingsState.backup-problem; }
+                        }
+
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Cloud inbox";
+                            subtitle: SettingsState.backup-worker-host != ""
+                                ? "Encrypted fallback for photos and files when the phone is away from home."
+                                : "No cloud worker set up: backup runs over the home network only.";
+                            ValueText { text: SettingsState.backup-worker-host != "" ? SettingsState.backup-worker-host : "Not set up"; }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Last cloud check";
+                            ValueText { text: SettingsState.backup-last-check; }
+                        }
                         Hairline { }
 
                         SettingRow {
@@ -767,6 +810,25 @@ export component SettingsPage inherits Rectangle {
                                 }
                                 PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-library-dir(SettingsState.library-dir); } }
                                 PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-library-dir(); } }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Files folder";
+                            subtitle: "Where backed-up documents, audio, and other non-media phone files land.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    width: root.width < 740px ? 210px : 260px;
+                                    path: true;
+                                    mono: true;
+                                    text <=> SettingsState.files-dir;
+                                    placeholder: "C:\\Users\\You\\Documents\\Cloudwind";
+                                    accepted(p) => { SettingsState.save-files-dir(p); }
+                                }
+                                PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-files-dir(SettingsState.files-dir); } }
+                                PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-files-dir(); } }
                             }
                         }
                         Hairline { }
@@ -799,6 +861,66 @@ export component SettingsPage inherits Rectangle {
                                     SegChoice { label: "2m"; active: SettingsState.sync-interval-secs == 120; clicked => { SettingsState.set-sync-interval(120); } }
                                     SegChoice { label: "5m"; active: SettingsState.sync-interval-secs == 300; clicked => { SettingsState.set-sync-interval(300); } }
                                     SegChoice { label: "10m"; active: SettingsState.sync-interval-secs == 600; clicked => { SettingsState.set-sync-interval(600); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. RECENT ACTIVITY (this agent session)
+            VerticalLayout {
+                spacing: 10px;
+                SectionHeader { title: "RECENT ACTIVITY"; }
+
+                SurfaceCard {
+                    VerticalLayout {
+                        if SettingsState.activity.length == 0: HorizontalLayout {
+                            padding: 16px;
+                            Text {
+                                text: "Nothing yet this session. Backups, received files, and errors show up here.";
+                                wrap: word-wrap;
+                                color: Theme.ink-3;
+                                font-family: Theme.font-sans;
+                                font-size: 12px;
+                            }
+                        }
+                        for ev[i] in SettingsState.activity: VerticalLayout {
+                            if i > 0: Hairline { }
+                            HorizontalLayout {
+                                padding-left: 15px;
+                                padding-right: 15px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 3.5px;
+                                    background: ev.kind == "error" ? Theme.orange
+                                        : ev.kind == "direct" ? Theme.green
+                                        : ev.kind == "cloud" ? Theme.accent
+                                        : ev.kind == "quick" || ev.kind == "saved" ? #a78bfa
+                                        : Theme.ink-3;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    text: ev.message;
+                                    wrap: word-wrap;
+                                    color: ev.kind == "error" ? Theme.orange : Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: ev.ago;
+                                    color: Theme.ink-3;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 0;
                                 }
                             }
                         }
