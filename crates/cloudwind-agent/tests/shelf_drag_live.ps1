@@ -147,7 +147,9 @@ public class ShelfDragFixture : Form {
         // the fixture's monitor DPI so the test also works above 100%.
         float scale;
         using (var graphics = CreateGraphics()) { scale = graphics.DpiX / 96; }
-        int targetX = center - (int)(255 * scale);
+        // Drop targets: History, then the seeded Work category, with Quick Send on the right.
+        int targetX = center - (int)((scenario == "history" ? 376 : 255) * scale);
+        if (scenario == "quick-send") targetX = center + (int)(300 * scale);
         int targetY = top + (int)(105 * scale);
         int wideX = center + (int)(405 * scale);
         int wideY = top + (int)(80 * scale);
@@ -273,6 +275,9 @@ db = sqlite3.connect(sys.argv[1])
 if sys.argv[2] == "seed":
     db.execute("INSERT INTO categories VALUES ('work', 'Work', 0)")
     db.commit()
+elif sys.argv[2] == "lane":
+    row = db.execute("SELECT lane, category FROM items WHERE text=?", (sys.argv[4],)).fetchone()
+    assert row == ((sys.argv[3], None) if sys.argv[3] != "none" else None), row
 elif sys.argv[2] == "image":
     assert db.execute("SELECT count(*) FROM items WHERE category='work' AND kind='image'").fetchone() == (1,)
 else:
@@ -308,6 +313,17 @@ else:
     Assert-Live ($LASTEXITCODE -eq 0) 'Text dropped on open browse shelf did not land in Work'
     Close-Browse
 
+    # Quick Send transfers to a device instead of saving. With LocalSend off the drop is accepted,
+    # shows the "Turn on LocalSend" toast and stores nothing.
+    foreach ($target in @(@('history', 'clipboard'), @('quick-send', 'none'))) {
+        $text = 'Cloudwind OLE text fixture (' + $target[0] + ')'
+        Assert-Live ($window.Drag($agent.Id, '', $text, $target[0]) -eq $copied) "$($target[0]) drop did not report Copy"
+        [ShelfDragFixture]::Pump(400)
+        py -3 "$temp/check.py" $db lane $target[1] $text
+        Assert-Live ($LASTEXITCODE -eq 0) "Text dropped on $($target[0]) was stored incorrectly (expected lane $($target[1]))"
+        if ([ShelfDragFixture]::IsWindowVisible([ShelfDragFixture]::Shelf($agent.Id))) { Close-Browse }
+    }
+
     foreach ($scenario in 'escape', 'leave') {
         Assert-Live ($window.Drag($agent.Id, '', "Cancelled ($scenario)", $scenario) -eq $none) "$scenario reported a successful drop"
         [ShelfDragFixture]::Pump(500)
@@ -329,7 +345,7 @@ else:
     Assert-Live ($LASTEXITCODE -eq 0) 'Text dropped from left edge did not land in Work'
     Close-Browse
 
-    'Passed cross-process OLE file, Unicode text and PNG drops, open browse, Escape, drag leave, caption drag, and the left edge.'
+    'Passed cross-process OLE file, Unicode text and PNG drops, History and Quick Send targets, open browse, Escape, drag leave, caption drag, and the left edge.'
 } finally {
     [ShelfDragFixture]::Button($false)
     $window.Close()

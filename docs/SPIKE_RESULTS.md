@@ -396,8 +396,14 @@ the analytic spring using the clock timestamp, then presents the updated snapsho
 The open spring peaks around 2.8% over its target and the close spring is critically
 damped. Content fades inside a moving clip at its destination layout size. The
 fixed-size DIB is reused, and the layered upload includes the union of the current
-and previous notch bounds so shrinking clears the exposed pixels. The winit
-software redraw still runs to maintain Slint's redraw bookkeeping.
+and previous notch bounds so shrinking clears the exposed pixels.
+
+These measurements were first taken on the winit backend. After the WP-S1 merge, the native
+Win32 platform (`cloudwind-shelf-ui/src/windows.rs`) owns the same clock. The
+`shelf-compositor` thread waits on `DCompositionWaitForCompositorClock` only after a window
+needs a frame. On each tick, the message loop advances the spring at the clock timestamp and
+renders and presents each visible window once. Redraw requests between ticks only set a flag.
+The loop has no frame timer, and a settled shelf blocks in `MsgWaitForMultipleObjectsEx`.
 
 ### Windows 11 frame intervals
 
@@ -422,6 +428,15 @@ single refresh.
 | Close | After | 208 | 9.96 ms | 10.39 ms | 10.54 ms | 10.94 ms | 0.00% | 0.00% |
 | All | Before | 1,213 | 10.26 ms | 17.06 ms | 21.66 ms | 39.40 ms | 36.11% | 11.87% |
 | All | After | 1,091 | 10.00 ms | 10.74 ms | 12.53 ms | 20.14 ms | 0.46% | 0.18% |
+| Open | Native platform | 227 | 9.98 ms | 10.54 ms | 11.14 ms | 12.81 ms | 0.00% | 0.88% |
+| Width | Native platform | 773 | 10.02 ms | 11.11 ms | 12.95 ms | 15.39 ms | 0.26% | 0.00% |
+| Close | Native platform | 281 | 9.99 ms | 10.91 ms | 12.79 ms | 12.99 ms | 0.00% | 0.71% |
+| All | Native platform | 1,281 | 10.00 ms | 10.99 ms | 12.81 ms | 15.39 ms | 0.16% | 0.31% |
+
+The native platform rows come from the WP-V5b release build on the same 100 Hz display. That
+run used 33 image cards and 17 text cards, with 3 favorites. It ran 10 hotkey opens and 10 Esc
+closes, then 10 Favorites/All round trips, which gave 20 width changes. Presents were grouped
+into one burst per operation, split at gaps of more than 150 ms.
 
 Intervals above 15 ms exceeded 1.5× the measured refresh period. Intervals below
 5 ms identify submissions closer than half a refresh period. The compositor
@@ -432,11 +447,27 @@ run covered 100 Hz.
 |---|---:|---:|---:|
 | Before | 1.24 MiB | 4.68 MiB | 1.02 MiB |
 | After | 1.29 MiB | 4.52 MiB | 1.23 MiB |
+| Native platform | not measured | 2.80 MiB | 0.35 MiB |
 
 The compositor worker blocks between requests. Whole-process CPU time in the
 three-second after samples was 31.25 ms each while visible and hidden, with the
 agent's background services enabled. The shelf has no repeating animation timer
-after settling.
+after settling. On the native platform, the GetProcessTimes delta over three seconds was
+0 ms both visible and hidden, below its 15.6 ms resolution. The first open, before the working
+set was trimmed, measured 4.50 MiB private. The 16 ms input poll that runs while the shelf is
+visible (Esc and outside clicks) and the 200 ms settings poll are older than WP-V5. Neither
+paces frames.
+
+On the native platform, Slint's `mouse-cursor` and input-method requests reach Win32 through
+i-slint-core's `WindowAdapterInternal`. That crate is pinned to the exact Slint release.
+Cards, pills, buttons and menu items show `IDC_HAND`, and the search field shows `IDC_IBEAM`.
+The search field attaches the IME context only while it has focus. Composition text is drawn
+inline as Slint pre-edit text. The candidate list and the emoji panel (Win+.) open at the caret.
+In a live run, Win+. inserted an emoji into the search field. Home, End, Delete, Backspace,
+arrow keys and Ctrl+A/C/V edited the query. Esc closed the emoji panel, then the shelf, and
+focus returned to the previous window. A Japanese or Chinese IME was not installed for that
+run. The `tests/win32_platform.rs` test covers the cursor kinds, the IME context switching,
+`WM_IME_CHAR` and the editing keys.
 
 Set `CLOUDWIND_SHELF_FRAME_TRACE` to a CSV path to capture submission timestamps
 from a disposable run. Set `CLOUDWIND_SHELF_DRAG_TRACE=1` to log native drag entries
