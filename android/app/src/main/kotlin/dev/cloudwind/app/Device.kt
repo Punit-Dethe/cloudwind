@@ -4,10 +4,17 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.os.Build
 import dev.cloudwind.core.Conditions
 
 /** Reads what the route planner needs to know about the phone right now. */
 object Device {
+    /** Default display name for this phone (sent to the PC as X-Cloudwind-Device-Name). */
+    fun defaultName(): String {
+        val model = try { Build.MODEL?.trim().orEmpty() } catch (_: Throwable) { "" }
+        return model.ifEmpty { "Android Phone" }
+    }
+
     /** Wi-Fi or Ethernet: somewhere the PC could be. Cellular can't be "the same network". */
     fun onLocalNetwork(ctx: Context): Boolean {
         val cm = ctx.getSystemService(ConnectivityManager::class.java)

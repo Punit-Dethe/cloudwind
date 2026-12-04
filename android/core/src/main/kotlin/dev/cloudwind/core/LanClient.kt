@@ -52,11 +52,17 @@ class LanClient(
     pinSha256Hex: String,
     private val token: String,
     private val connectTimeoutMs: Int = 1500,
-    private val readTimeoutMs: Int = 30_000,
+    internal val readTimeoutMs: Int = 30_000,
+    val deviceName: String? = null,
 ) : java.io.Closeable {
     private val json = Json { ignoreUnknownKeys = true }
-    private val http = LanHttp(host, port, pinnedFactory(pinSha256Hex.lowercase()), connectTimeoutMs, readTimeoutMs)
-    private val auth = listOf("Authorization" to "Bearer $token")
+    internal val http = LanHttp(host, port, pinnedFactory(pinSha256Hex.lowercase()), connectTimeoutMs, readTimeoutMs)
+    internal val auth: List<Pair<String, String>> = buildList {
+        add("Authorization" to "Bearer $token")
+        deviceName?.let { ShelfSync.encodeDeviceName(it) }?.takeIf { it.isNotEmpty() }?.let {
+            add(ShelfSync.HEADER_DEVICE_NAME to it)
+        }
+    }
 
     /** Drop idle connections (they also expire on their own). */
     override fun close() = http.close()
@@ -229,11 +235,17 @@ data class LanHint(val addrs: List<String> = emptyList(), val port: Int = 0, val
 }
 
 /** Find the PC: try the last address that worked, then the announced ones. First pinned handshake wins. */
-class LanFinder(private val pin: String, private val token: String, private val port: Int) {
+class LanFinder(
+    private val pin: String,
+    private val token: String,
+    private val port: Int,
+    private val deviceName: String? = null,
+) {
     fun find(candidates: List<String>, hintPort: Int? = null): LanClient? {
         for (host in candidates.distinct()) {
-            val c = LanClient(host, hintPort ?: port, pin, token)
+            val c = LanClient(host, hintPort ?: port, pin, token, deviceName = deviceName)
             if (c.hello()) return c
+            c.close()
         }
         return null
     }

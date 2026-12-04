@@ -9,12 +9,17 @@ import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.cloudwind.core.Pairing
+import dev.cloudwind.core.ShelfCategory
+import dev.cloudwind.core.ShelfItem
+import dev.cloudwind.core.ShelfSync
 import dev.cloudwind.core.WorkerClient
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import dev.cloudwind.core.Outbox
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -92,6 +97,17 @@ data class UiState(
     val fromPc: List<ReceivedEntry> = emptyList(),
     /** Heads-up notifications for them can be shown (permission granted and channel on). */
     val notificationsOn: Boolean = true,
+    // ---- Clipboard-first shelf mirror ----
+    val shelfCategories: List<ShelfCategory> = emptyList(),
+    val shelfItems: List<ShelfItem> = emptyList(),
+    val shelfPendingCount: Int = 0,
+    val shelfLastSyncedAtMs: Long = 0L,
+    val shelfUnsupported: Boolean = false,
+    val shelfThumbPaths: Map<String, String> = emptyMap(),
+    val recentCategoryIds: Map<String, Long> = emptyMap(),
+    val deviceName: String = "",
+    val darkTheme: Boolean = true,
+    val pcHost: String? = null,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -119,6 +135,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var activeBatch: List<Long>? = null
 
     private val outboxStore = OutboxStore(app)
+    private val shelfDb = ShelfDb(app)
+    private val shelfSync = ShelfSyncManager(app)
+    private val replayNudge = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var fromPcStamp = -1L
 
     init { refresh() }
@@ -132,34 +151,221 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(fromPc = list ?: it.fromPc, notificationsOn = notifOn) }
     }
 
-    /**
-     * While the app is on screen: long-poll the PC's outbox so things sent from the shelf arrive almost at once.
-     * Runs until the calling coroutine is cancelled (the UI left the STARTED state). Quiet when the PC isn't
-     * around: it backs off instead of spinning.
-     */
-    suspend fun receiveFromPcWhileVisible() {
+    /** Refreshes the local shelf mirror (with optimistic pending ops overlaid) and cached thumb paths. */
+    fun refreshShelf() {
         val app = getApplication<Application>()
-        val receiver = OutboxReceiver(app)
-        val job = currentCoroutineContext()[Job]
-        var idleMs = 0L
-        while (currentCoroutineContext().isActive) {
-            val started = android.os.SystemClock.elapsedRealtime()
-            // The poll itself is never cancelled half-way: a file being written is finished or left resumable.
-            val r = withContext(Dispatchers.IO + NonCancellable) {
-                receiver.check(Outbox.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
+        val mirror = shelfDb.readEffectiveMirror()
+        val cats = mirror.categories.values.sortedWith(compareBy<ShelfCategory> { it.order }.thenBy { it.name.lowercase() })
+        val items = mirror.items.values.sortedWith(compareByDescending<ShelfItem> { it.created }.thenByDescending { it.updated })
+        val pending = shelfDb.pendingCount()
+        val syncedAt = shelfDb.lastSyncedAtMs
+        val unsupported = shelfDb.pcUnsupported
+        val recents = shelfDb.recentCategoryOrder()
+        val thumbs = HashMap<String, String>()
+        for (item in items) {
+            if (item.has_thumb) {
+                ShelfCache.existingThumbPath(app, item.id)?.let { thumbs[item.id] = it }
             }
-            if (r is OutboxReceiver.Outcome.Checked && r.received > 0) refreshFromPc()
-            if (r == OutboxReceiver.Outcome.Stopped) { OutboxScheduler.checkSoon(app); return }
-            idleMs = OutboxPolling.nextDelayMs(r, idleMs, android.os.SystemClock.elapsedRealtime() - started)
-            if (idleMs > 0) delay(idleMs)
+        }
+        _state.update {
+            it.copy(
+                shelfCategories = cats,
+                shelfItems = items,
+                shelfPendingCount = pending,
+                shelfLastSyncedAtMs = syncedAt,
+                shelfUnsupported = unsupported,
+                shelfThumbPaths = it.shelfThumbPaths + thumbs,
+                recentCategoryIds = recents,
+                deviceName = settings.effectiveDeviceName(),
+                darkTheme = settings.darkTheme,
+                pcHost = settings.lastLanHost,
+                pcOnNetwork = settings.pcOnNetwork,
+            )
         }
     }
 
+    /**
+     * While the app is on screen: shares the single [LanSession] keep-alive client across a bounded
+     * outbox long-poll, a shelf changes long-poll, and an on-demand pending-op replay trigger.
+     */
+    suspend fun syncWhileVisible() = coroutineScope {
+        val app = getApplication<Application>()
+        val receiver = OutboxReceiver(app)
+
+        // 1. Outbox long-poll (PC -> phone quick sends)
+        launch {
+            val job = currentCoroutineContext()[Job]
+            var idleMs = 0L
+            while (currentCoroutineContext().isActive) {
+                val started = android.os.SystemClock.elapsedRealtime()
+                val r = withContext(Dispatchers.IO + NonCancellable) {
+                    receiver.check(Outbox.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
+                }
+                if (r is OutboxReceiver.Outcome.Checked && r.received > 0) refreshFromPc()
+                if (r == OutboxReceiver.Outcome.Stopped) {
+                    OutboxScheduler.checkSoon(app)
+                    return@launch
+                }
+                idleMs = OutboxPolling.nextDelayMs(r, idleMs, android.os.SystemClock.elapsedRealtime() - started)
+                if (idleMs > 0) delay(idleMs)
+            }
+        }
+
+        // 2. Shelf shared-categories long-poll (two-way mirror)
+        launch {
+            val job = currentCoroutineContext()[Job]
+            var idleMs = 0L
+            while (currentCoroutineContext().isActive) {
+                val started = android.os.SystemClock.elapsedRealtime()
+                val r = withContext(Dispatchers.IO + NonCancellable) {
+                    shelfSync.syncOnce(ShelfSync.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
+                }
+                if (r is ShelfSyncManager.Outcome.Synced || r == ShelfSyncManager.Outcome.Unsupported || r == ShelfSyncManager.Outcome.PcNotFound) {
+                    withContext(Dispatchers.IO) { refreshShelf() }
+                }
+                idleMs = ShelfPolling.nextDelayMs(r, idleMs, android.os.SystemClock.elapsedRealtime() - started)
+                if (idleMs > 0) delay(idleMs)
+            }
+        }
+
+        // 3. Immediate pending-op replay when the user makes an edit while the app is open
+        launch {
+            for (unit in replayNudge) {
+                val summary = withContext(Dispatchers.IO) { shelfSync.replayPendingNow() }
+                withContext(Dispatchers.IO) { refreshShelf() }
+                if (summary.remaining > 0) OutboxScheduler.checkSoon(app)
+            }
+        }
+    }
+
+    /** Backwards-compatible alias for tests or callers expecting the old name. */
+    suspend fun receiveFromPcWhileVisible() = syncWhileVisible()
+
     fun copyFromPc(e: ReceivedEntry) { e.text?.let { FromPcIntents.copy(getApplication(), it) } }
+
+    // ---- Two-way shelf actions (optimistic local overlay + queued replay) ----
+
+    fun syncShelfNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfSync.syncOnce(waitSecs = 0)
+            refreshShelf()
+        }
+    }
+
+    fun setDeviceName(name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            settings.deviceName = name
+            LanSession.invalidate()
+            refreshShelf()
+            shelfSync.syncOnce(waitSecs = 0)
+            refreshShelf()
+        }
+    }
+
+    fun setDarkTheme(dark: Boolean) {
+        settings.darkTheme = dark
+        _state.update { it.copy(darkTheme = dark) }
+    }
+
+    fun addTextClip(categoryId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val kind = ShelfSync.classifyTextKind(trimmed)
+            shelfDb.enqueueAddTextItem(categoryId, kind, text)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+            OutboxScheduler.checkSoon(getApplication())
+        }
+    }
+
+    fun toggleFavorite(item: ShelfItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.enqueueUpdateItem(item.id, favorite = !item.favorite)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+        }
+    }
+
+    fun moveItemCategory(item: ShelfItem, newCategoryId: String) {
+        if (item.category == newCategoryId) return
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.enqueueUpdateItem(item.id, categoryId = newCategoryId)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+        }
+    }
+
+    fun deleteItem(item: ShelfItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.enqueueDeleteItem(item.id)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+        }
+    }
+
+    fun createCategory(name: String, color: String?) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.enqueueCreateCategory(clean, color)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+        }
+    }
+
+    fun updateCategory(categoryId: String, name: String?, color: String?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.enqueueUpdateCategory(categoryId, name?.trim()?.takeIf { it.isNotEmpty() }, color)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+        }
+    }
+
+    fun deleteCategory(categoryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            shelfDb.enqueueDeleteCategory(categoryId)
+            refreshShelf()
+            replayNudge.trySend(Unit)
+        }
+    }
+
+    /** Lazily fetches a visible card's thumbnail over LAN and updates UI state when ready. */
+    fun requestThumb(itemId: String) {
+        if (_state.value.shelfThumbPaths.containsKey(itemId)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val path = ShelfCache.fetchThumbIfNeeded(getApplication(), itemId) ?: return@launch
+            _state.update { it.copy(shelfThumbPaths = it.shelfThumbPaths + (itemId to path)) }
+        }
+    }
+
+    /** Downloads full text for a truncated (>64 KiB) clip on demand when opened or copied. */
+    suspend fun loadFullText(item: ShelfItem): String? = withContext(Dispatchers.IO) {
+        if (!item.has_file || PendingShelfOp.isPendingId(item.id)) return@withContext item.text
+        ShelfCache.fetchFullText(getApplication(), item.id, item.size)
+    }
+
+    /** Downloads the full file for a clip on demand (never called in background). */
+    suspend fun downloadClipFile(item: ShelfItem): File? = withContext(Dispatchers.IO) {
+        if (PendingShelfOp.isPendingId(item.id)) return@withContext null
+        ShelfCache.fetchFullFile(getApplication(), item.id, item.name, item.size)
+    }
+
+    /** Fast FTS4 search across synced items plus in-memory matching for pending optimistic items. */
+    suspend fun searchShelfIds(query: String): Set<String>? = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext null
+        val fts = shelfDb.searchItemIds(q).orEmpty()
+        val extra = _state.value.shelfItems
+            .filter { ShelfMirrorEngine.matchesQuery(it, q) }
+            .map { it.id }
+        fts + extra
+    }
 
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             refreshFromPc()
+            refreshShelf()
             val app = getApplication<Application>()
             // Avoid repeating 5 hardware Keystore decrypts every 4s poll; only re-read on first load or pair/unpair.
             val pairing = if (pairingChecked) {
@@ -374,6 +580,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 cachedPairing = p
                 pairingChecked = true
                 db.clear()
+                shelfDb.clearAll()
+                ShelfCache.clearAll(app)
+                LanSession.reset()
                 File(app.filesDir, "staging").deleteRecursively()
                 ThumbCache.clearAll(app)
                 settings.lastLanHost = null
@@ -396,6 +605,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val app = getApplication<Application>()
             Scheduler.cancelAll(app)
             OutboxStore(app).clearAll()
+            shelfDb.clearAll()
+            ShelfCache.clearAll(app)
+            LanSession.reset()
             fromPcStamp = -1L
             store.clear(); settings.clear(); db.clear()
             cachedPairing = null

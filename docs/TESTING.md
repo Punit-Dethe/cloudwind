@@ -193,6 +193,26 @@ config or open the test Shelf with its tray menu.
 Run the PC-only pinned TLS check with `cargo test -p cloudwind-agent --features shelf phone_outbox_over_pinned_tls`.
 On Android, `adb logcat -s CloudwindOutbox` shows counts without item names or text.
 
+### Android clipboard-first shelf sync (WP-A1 + WP-S2)
+
+- [ ] Open the paired Android app on home Wi-Fi → Home shows **All Clips**, **Favorites**, **From your PC**,
+  shared **Collections** with colors and counts, **Types**, the PC connection status row, and **Phone Backup (Add-on)**.
+- [ ] Set a custom **Device Name** in **Settings** → confirm the PC shows the new phone name (`X-Cloudwind-Device-Name`).
+- [ ] Copy text in another app on the phone, return to Cloudwind, and tap **Paste** → pick a collection (or tap Paste
+  inside a collection) → clip appears immediately and shows up on the PC shelf.
+- [ ] Share a photo, file, link, or text via Android's Share sheet → choose **Add to Cloudwind** → pick a collection
+  (recent collections first) → clip appears in the PC shelf; repeat while off Wi-Fi and confirm it queues and replays
+  automatically on reconnect without duplicates.
+- [ ] In Clips Grid, filter by type chips and search; open a clip detail sheet → star, move to another collection,
+  delete, Copy, Open, Share → changes sync both ways with the PC.
+- [ ] Verify an image card loads its thumbnail lazily when visible and a >64 KiB text or file clip downloads its full
+  payload only when opened/copied/shared.
+- [ ] Against an older PC without `/lan/v1/shelf/changes` (404), confirm shelf sync features hide quietly with the
+  **"Update Cloudwind on your PC"** hint while **From your PC** and **Phone Backup (Add-on)** keep working.
+- [ ] Open **Phone Backup (Add-on)** from Home or Settings → confirm existing Sync / Folders / History / Rules tabs
+  continue working normally.
+- [ ] Run `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug` (all tests and APK build pass).
+
 ### Thumbnails
 Copy (or send) each file onto the Shelf and wait a moment.
 - [ ] JPG photo → its thumbnail replaces the placeholder.

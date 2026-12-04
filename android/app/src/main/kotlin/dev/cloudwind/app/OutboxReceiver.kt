@@ -218,64 +218,34 @@ class OutboxReceiver(context: Context) {
         try {
             if (!secure.hasPairing()) return Outcome.Unpaired
             if (!Device.onLocalNetwork(ctx)) return Outcome.OffNetwork
-            var lan = cached
-            var items: List<OutboxItem>? = null
-            if (lan != null) {
-                items = try { lan.outbox(waitSecs) } catch (e: OutboxUnsupported) { throw e } catch (e: IOException) { null }
-            }
-            if (items == null) {
-                cached = null
-                lan = locate() ?: return Outcome.PcNotFound
-                cached = lan
-                items = lan.outbox(waitSecs)
+            if (!LanSession.hasLanPairing(ctx)) return Outcome.Unsupported
+            var lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
+            val items = try {
+                lan.outbox(waitSecs)
+            } catch (e: OutboxUnsupported) {
+                throw e
+            } catch (_: IOException) {
+                LanSession.invalidate(lan)
+                lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
+                lan.outbox(waitSecs)
             }
             dropOrphanPartials(items)
-            return process(lan!!, items, shouldStop, onLargeDownload)
+            return process(lan, items, shouldStop, onLargeDownload)
         } catch (e: OutboxUnsupported) {
             return Outcome.Unsupported
         } catch (e: UploadInterrupted) {
             return Outcome.Stopped
         } catch (e: IOException) {
-            cached = null
+            LanSession.invalidate()
             Log.d(TAG, "outbox check failed: ${e.javaClass.simpleName}")
             return Outcome.PcNotFound
         } catch (e: RuntimeException) {
-            cached = null
+            LanSession.invalidate()
             Log.w(TAG, "outbox check crashed: ${e.javaClass.simpleName}")
             return Outcome.PcNotFound
         } finally {
             lock.unlock()
         }
-    }
-
-    /** Last address that worked first (one handshake); the cloud's encrypted address hint only if that fails. */
-    private fun locate(): LanClient? {
-        val pairing = secure.loadPairing() ?: return null
-        val fp = pairing.lanFingerprint ?: throw OutboxUnsupported()
-        val token = lanAuthToken(pairing.key)
-        val port = store.lastPort.takeIf { it > 0 } ?: pairing.lanPort ?: return null
-        settings.lastLanHost?.let { host ->
-            val c = LanClient(host, port, fp, token)
-            if (c.hello()) return c
-        }
-        val now = System.currentTimeMillis()
-        if (now - lastHintAt < HINT_EVERY_MS || !Device.conditions(ctx, false).internet) return null
-        lastHintAt = now
-        val hint = try {
-            WorkerClient(pairing.url, pairing.token).lanHint()?.let { LanHint.decode(it, pairing.key) }
-        } catch (e: IOException) {
-            null
-        } ?: return null
-        val hintPort = hint.port.takeIf { it > 0 } ?: port
-        for (host in hint.addrs.distinct()) {
-            val c = LanClient(host, hintPort, fp, token)
-            if (c.hello()) {
-                settings.lastLanHost = host
-                store.lastPort = hintPort
-                return c
-            }
-        }
-        return null
     }
 
     /**
@@ -394,13 +364,10 @@ class OutboxReceiver(context: Context) {
         private const val TAG = "CloudwindOutbox"
         private const val LARGE_BYTES = 16L shl 20
         private const val RESERVE_BYTES = 64L shl 20
-        private const val HINT_EVERY_MS = 10 * 60_000L
         private val lock = ReentrantLock()
-        @Volatile private var cached: LanClient? = null
-        @Volatile private var lastHintAt = 0L
 
         /** Forget the remembered PC link (after unpairing). */
-        fun reset() { cached = null; lastHintAt = 0L }
+        fun reset() { LanSession.reset() }
     }
 }
 
@@ -465,6 +432,10 @@ class OutboxWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             )
         } finally {
             if (fgStart != 0L) budget.record(fgStart, System.currentTimeMillis())
+        }
+        // Piggyback a single cheap shelf sync + pending-op replay on Wi-Fi (no thumbnails or files).
+        if (!isStopped && Device.onLocalNetwork(ctx)) {
+            ShelfSyncManager(ctx).syncOnce(waitSecs = 0, shouldStop = { isStopped })
         }
         // Stopped mid-file: try again soon; the partial download resumes where it left off.
         if (outcome == OutboxReceiver.Outcome.Stopped) Result.retry() else Result.success()

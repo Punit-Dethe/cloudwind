@@ -241,5 +241,21 @@ class Settings(context: Context) {
         get() = sp.getLong("last_run", 0)
         set(v) = sp.edit().putLong("last_run", v).apply()
 
+    /** Custom display name for this phone (null = use device model). Sent on every LAN request. */
+    var deviceName: String?
+        get() = sp.getString("device_name", null)?.trim()?.takeIf { it.isNotEmpty() }
+        set(v) {
+            val clean = v?.trim()?.take(80)?.takeIf { it.isNotEmpty() }
+            if (clean == null) sp.edit().remove("device_name").apply()
+            else sp.edit().putString("device_name", clean).apply()
+        }
+
+    fun effectiveDeviceName(): String = deviceName ?: Device.defaultName()
+
+    /** Dark OLED shelf theme by default; user can switch to Light in Settings. */
+    var darkTheme: Boolean
+        get() = sp.getBoolean("dark_theme", true)
+        set(v) = sp.edit().putBoolean("dark_theme", v).apply()
+
     fun clear() = sp.edit().clear().apply()
 }

@@ -1,7 +1,10 @@
 package dev.cloudwind.app
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -26,17 +29,23 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,21 +65,34 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cloudwind.app.ui.CheckSmallIcon
+import dev.cloudwind.app.ui.ChevronIcon
 import dev.cloudwind.app.ui.ClockTabIcon
 import dev.cloudwind.app.ui.CloudwindDesignTheme
+import dev.cloudwind.app.ui.CollectionPalette
 import dev.cloudwind.app.ui.CwTheme
+import dev.cloudwind.app.ui.FolderFilledIcon
+import dev.cloudwind.app.ui.Hairline
+import dev.cloudwind.app.ui.InsetCard
 import dev.cloudwind.app.ui.PillPrimaryButton
 import dev.cloudwind.app.ui.PillSecondaryButton
+import dev.cloudwind.app.ui.PlusIcon
 import dev.cloudwind.app.ui.ReceiveTrayIcon
+import dev.cloudwind.app.ui.parseHexColor
+import dev.cloudwind.core.ShelfCategory
+import dev.cloudwind.core.ShelfSync
+import java.io.File
+import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Calm, centered bottom sheet invoked by Android's Share sheet via:
- *  - `SaveToPcAlias`  ("Save to PC")
- *  - `QuickSendAlias` ("Quick Send")
+ * Calm bottom sheet invoked by Android's Share sheet via:
+ *  - `AddToCloudwindAlias` ("Add to Cloudwind" → collection picker → queued two-way shelf add)
+ *  - `SaveToPcAlias`       ("Save to PC")
+ *  - `QuickSendAlias`      ("Quick Send")
  */
 class SendToPcActivity : ComponentActivity() {
     @Volatile
@@ -81,39 +103,60 @@ class SendToPcActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val isAddToCloudwind = intent?.component?.className?.endsWith("AddToCloudwindAlias") == true
         val delivery = SendDelivery.fromComponentName(intent?.component?.className)
         val uris = intent?.let(SendQueue::extractUris).orEmpty()
         val mimeHint = intent?.type
         val sharedText = if (uris.isEmpty()) intent?.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() } else null
+        val useDark = Settings(applicationContext).darkTheme
 
         setContent {
-            CloudwindDesignTheme(dark = isSystemInDarkTheme()) {
-                SendSheetHost(
-                    delivery = delivery,
-                    uris = uris,
-                    mimeHint = mimeHint,
-                    sharedText = sharedText,
-                    shouldStop = { handOffToBackground },
-                    onSettled = { transferSettled = true },
-                    onBackground = {
-                        handOffToBackground = true
-                        SendScheduler.enqueueBackground(applicationContext)
-                        finish()
-                        @Suppress("DEPRECATION")
-                        overridePendingTransition(0, 0)
-                    },
-                    onOpenApp = {
-                        transferSettled = true
-                        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        finish()
-                    },
-                    onDismiss = {
-                        transferSettled = true
-                        finish()
-                        @Suppress("DEPRECATION")
-                        overridePendingTransition(0, 0)
-                    },
-                )
+            CloudwindDesignTheme(dark = useDark) {
+                if (isAddToCloudwind) {
+                    AddToCloudwindSheetHost(
+                        uris = uris,
+                        mimeHint = mimeHint,
+                        sharedText = sharedText,
+                        onOpenApp = {
+                            transferSettled = true
+                            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            finish()
+                        },
+                        onDismiss = {
+                            transferSettled = true
+                            finish()
+                            @Suppress("DEPRECATION")
+                            overridePendingTransition(0, 0)
+                        },
+                    )
+                } else {
+                    SendSheetHost(
+                        delivery = delivery,
+                        uris = uris,
+                        mimeHint = mimeHint,
+                        sharedText = sharedText,
+                        shouldStop = { handOffToBackground },
+                        onSettled = { transferSettled = true },
+                        onBackground = {
+                            handOffToBackground = true
+                            SendScheduler.enqueueBackground(applicationContext)
+                            finish()
+                            @Suppress("DEPRECATION")
+                            overridePendingTransition(0, 0)
+                        },
+                        onOpenApp = {
+                            transferSettled = true
+                            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            finish()
+                        },
+                        onDismiss = {
+                            transferSettled = true
+                            finish()
+                            @Suppress("DEPRECATION")
+                            overridePendingTransition(0, 0)
+                        },
+                    )
+                }
             }
         }
     }
@@ -539,6 +582,381 @@ private fun SendSheetHost(
                 }
 
                 Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+// ==================== "Add to Cloudwind" Share Sheet Flow ====================
+
+private sealed interface AddPhase {
+    data object Pick : AddPhase
+    data object Creating : AddPhase
+    data class Saving(val categoryName: String) : AddPhase
+    data class Done(val title: String, val caption: String, val syncedNow: Boolean) : AddPhase
+    data object NotPaired : AddPhase
+    data class Error(val message: String) : AddPhase
+}
+
+private data class StagedShelfFile(
+    val name: String,
+    val mime: String,
+    val kind: String,
+    val size: Long,
+    val path: String,
+)
+
+private fun stageUriForShelf(ctx: Context, uri: Uri, mimeHint: String?): StagedShelfFile {
+    val resolver = ctx.contentResolver
+    var displayName: String? = null
+    try {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) displayName = c.getString(idx)
+            }
+        }
+    } catch (_: Exception) {}
+
+    val resolvedMime = resolver.getType(uri) ?: mimeHint ?: "application/octet-stream"
+    val name = SendNaming.resolveName(displayName, uri.lastPathSegment, resolvedMime)
+    val kind = if (resolvedMime.startsWith("image/", ignoreCase = true)) ShelfSync.KIND_IMAGE else ShelfSync.KIND_FILE
+    val dir = ShelfCache.stageDir(ctx)
+    val dest = File(dir, "${UUID.randomUUID()}.bin")
+    val input = resolver.openInputStream(uri) ?: throw IOException("Couldn't read shared file")
+    input.use { src ->
+        dest.outputStream().buffered().use { out -> src.copyTo(out, 64 * 1024) }
+    }
+    return StagedShelfFile(name = name, mime = resolvedMime, kind = kind, size = dest.length(), path = dest.absolutePath)
+}
+
+@Composable
+private fun AddToCloudwindSheetHost(
+    uris: List<Uri>,
+    mimeHint: String?,
+    sharedText: String?,
+    onOpenApp: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val col = CwTheme.colors
+
+    var visible by remember { mutableStateOf(false) }
+    var closing by remember { mutableStateOf(false) }
+    var phase by remember { mutableStateOf<AddPhase>(AddPhase.Pick) }
+    var categories by remember { mutableStateOf<List<ShelfCategory>>(emptyList()) }
+    var itemCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var newName by remember { mutableStateOf("") }
+
+    fun closeSmoothly() {
+        if (closing) return
+        closing = true
+        scope.launch {
+            visible = false
+            delay(180L)
+            onDismiss()
+        }
+    }
+
+    BackHandler { closeSmoothly() }
+
+    LaunchedEffect(Unit) {
+        visible = true
+        if (SecureStore(ctx).loadPairing() == null) {
+            phase = AddPhase.NotPaired
+            return@LaunchedEffect
+        }
+        if (uris.isEmpty() && sharedText.isNullOrBlank()) {
+            phase = AddPhase.Error("Nothing to add")
+            return@LaunchedEffect
+        }
+        withContext(Dispatchers.IO) {
+            val db = ShelfDb(ctx)
+            val mirror = db.readEffectiveMirror()
+            val recents = db.recentCategoryOrder()
+            categories = mirror.categories.values.sortedWith(
+                compareByDescending<ShelfCategory> { recents[it.id] ?: 0L }
+                    .thenBy { it.order }
+                    .thenBy { it.name.lowercase() },
+            )
+            itemCounts = mirror.items.values.groupingBy { it.category }.eachCount()
+        }
+    }
+
+    fun submitToCategory(categoryId: String, categoryName: String) {
+        phase = AddPhase.Saving(categoryName)
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val db = ShelfDb(ctx)
+                    if (uris.isNotEmpty()) {
+                        for (u in uris) {
+                            val staged = stageUriForShelf(ctx, u, mimeHint)
+                            db.enqueueAddFileItem(
+                                categoryId = categoryId,
+                                kind = staged.kind,
+                                name = staged.name,
+                                mime = staged.mime,
+                                size = staged.size,
+                                stagedPath = staged.path,
+                            )
+                        }
+                    } else if (!sharedText.isNullOrBlank()) {
+                        val kind = ShelfSync.classifyTextKind(sharedText)
+                        db.enqueueAddTextItem(categoryId, kind, sharedText)
+                    }
+                    val replay = ShelfSyncManager(ctx).replayPendingNow()
+                    if (replay.remaining > 0) OutboxScheduler.checkSoon(ctx)
+                    Result.success(replay.remaining == 0)
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+            }
+            if (result.isSuccess) {
+                val synced = result.getOrDefault(false)
+                phase = AddPhase.Done(
+                    title = if (synced) "Added to $categoryName" else "Queued for $categoryName",
+                    caption = if (synced) "Synced with your PC" else "Will sync when on home Wi-Fi",
+                    syncedNow = synced,
+                )
+                delay(if (synced) 1000L else 1400L)
+                closeSmoothly()
+            } else {
+                phase = AddPhase.Error(result.exceptionOrNull()?.message ?: "Couldn't add clip")
+            }
+        }
+    }
+
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (visible) 0.44f else 0f,
+        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        label = "addScrim",
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = scrimAlpha))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { closeSmoothly() },
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 360f),
+                initialOffsetY = { it / 2 },
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(
+                animationSpec = tween(180, easing = FastOutSlowInEasing),
+                targetOffsetY = { it / 2 },
+            ) + fadeOut(tween(150)),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                    .background(col.sheetBg)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(34.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(col.hairline),
+                )
+
+                when (val state = phase) {
+                    AddPhase.Pick -> {
+                        Text("Add to Cloudwind", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = col.ink1)
+                        val preview = when {
+                            uris.size > 1 -> "${uris.size} items selected"
+                            uris.size == 1 -> SendNaming.shortDisplayName(uris.first().lastPathSegment ?: "Shared item", 36)
+                            else -> sharedText.orEmpty().trim()
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(col.bgCard)
+                                .padding(12.dp),
+                        ) {
+                            Text(
+                                text = preview,
+                                fontSize = 13.5.sp,
+                                color = col.ink2,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        InsetCard(
+                            modifier = Modifier.heightIn(max = 280.dp),
+                        ) {
+                            Column(Modifier.verticalScroll(rememberScrollState())) {
+                                if (categories.isEmpty()) {
+                                    Text(
+                                        text = "No collections yet — create one below.",
+                                        fontSize = 14.5.sp,
+                                        color = col.ink2,
+                                        modifier = Modifier.padding(16.dp),
+                                    )
+                                } else {
+                                    categories.forEachIndexed { idx, cat ->
+                                        if (idx > 0) Hairline(indent = 50.dp)
+                                        val cnt = itemCounts[cat.id] ?: 0
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(52.dp)
+                                                .clickable { submitToCategory(cat.id, cat.name) }
+                                                .padding(horizontal = 16.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                        ) {
+                                            FolderFilledIcon(parseHexColor(cat.color, col.blue), Modifier.size(20.dp))
+                                            Text(
+                                                text = cat.name,
+                                                fontSize = 16.sp,
+                                                color = col.ink1,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (cnt > 0) {
+                                                Text(cnt.toString(), fontSize = 14.5.sp, color = col.ink2)
+                                            }
+                                            ChevronIcon(col.ink3, Modifier.size(12.dp))
+                                        }
+                                    }
+                                }
+                                Hairline(indent = 50.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp)
+                                        .clickable { phase = AddPhase.Creating }
+                                        .padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    PlusIcon(col.blue, Modifier.size(15.dp))
+                                    Text("New Collection", fontSize = 15.5.sp, fontWeight = FontWeight.Medium, color = col.blue)
+                                }
+                            }
+                        }
+                    }
+
+                    AddPhase.Creating -> {
+                        Text("New Collection", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = col.ink1)
+                        OutlinedTextField(
+                            value = newName,
+                            onValueChange = { newName = it },
+                            singleLine = true,
+                            placeholder = { Text("Collection name", color = col.ink3) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = col.blue,
+                                unfocusedBorderColor = col.hairline,
+                                focusedTextColor = col.ink1,
+                                unfocusedTextColor = col.ink1,
+                            ),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            PillSecondaryButton(
+                                text = "Back",
+                                onClick = { phase = AddPhase.Pick },
+                                modifier = Modifier.weight(1f),
+                            )
+                            PillPrimaryButton(
+                                text = "Create & Add",
+                                enabled = newName.trim().isNotEmpty(),
+                                onClick = {
+                                    val clean = newName.trim()
+                                    scope.launch {
+                                        val tempId = withContext(Dispatchers.IO) {
+                                            ShelfDb(ctx).enqueueCreateCategory(clean, CollectionPalette.first().first)
+                                        }
+                                        submitToCategory(tempId, clean)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    is AddPhase.Saving -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            CircularProgressIndicator(color = col.blue, strokeWidth = 2.5.dp, modifier = Modifier.size(36.dp))
+                            Text("Adding to ${state.categoryName}…", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
+                        }
+                    }
+
+                    is AddPhase.Done -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(if (state.syncedNow) col.greenSolid else col.amberSolid),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CheckSmallIcon(Color.White, Modifier.size(26.dp))
+                            }
+                            Text(state.title, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = col.ink1, textAlign = TextAlign.Center)
+                            Text(state.caption, fontSize = 14.sp, color = col.ink2, textAlign = TextAlign.Center)
+                        }
+                    }
+
+                    AddPhase.NotPaired -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text("Not paired", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
+                            Text("Open Cloudwind to pair your PC first.", fontSize = 14.sp, color = col.ink2)
+                            PillPrimaryButton("Open Cloudwind", onClick = onOpenApp, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+
+                    is AddPhase.Error -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text("Couldn't add clip", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = col.red)
+                            Text(state.message, fontSize = 14.sp, color = col.ink2, textAlign = TextAlign.Center)
+                            PillSecondaryButton("Close", onClick = { closeSmoothly() }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
             }
         }
     }
