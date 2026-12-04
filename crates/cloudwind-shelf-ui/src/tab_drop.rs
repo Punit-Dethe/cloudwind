@@ -1,0 +1,247 @@
+//! Dropping a dragged shelf card onto a tab pill.
+//!
+//! The card drag is a real OLE drag (so it can also leave the shelf). While it is over the
+//! shelf's own window, the shelf drop target asks [`tab_at`] which pill is under the pointer,
+//! using pill geometry the Slint tab row reports, and [`resolve`] turns that pill into the
+//! action the card menu would run.
+
+use cloudwind_shelf_core::{CategoryId, Item};
+
+/// Pseudo-tab id of the Favorites (star) pill.
+pub const FAVORITES_TAB: &str = "favorites";
+
+/// A pill in the tab row, in logical pixels relative to the tab row's origin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PillRect {
+    pub id: String,
+    pub x: f32,
+    pub width: f32,
+}
+
+/// The tab row's on-window geometry in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowGeometry {
+    /// Window position of the row's origin (already includes the row's scroll offset).
+    pub origin_x: f32,
+    pub origin_y: f32,
+    /// Pill height.
+    pub height: f32,
+    /// Visible (clipped) horizontal span of the row in window coordinates.
+    pub clip_left: f32,
+    pub clip_right: f32,
+}
+
+/// Which tabs accept a dropped card. History, All and Quick Send are views, not containers.
+pub fn is_droppable(tab_id: &str, categories: &[CategoryId]) -> bool {
+    tab_id == FAVORITES_TAB || categories.iter().any(|c| c.as_str() == tab_id)
+}
+
+/// The droppable pill under the window point `(x, y)`, if any.
+pub fn tab_at<'a>(
+    row: &RowGeometry,
+    pills: &'a [PillRect],
+    categories: &[CategoryId],
+    x: f32,
+    y: f32,
+) -> Option<&'a str> {
+    if x < row.clip_left
+        || x >= row.clip_right
+        || y < row.origin_y
+        || y >= row.origin_y + row.height
+    {
+        return None;
+    }
+    let local = x - row.origin_x;
+    pills
+        .iter()
+        .filter(|p| p.width > 0.0 && is_droppable(&p.id, categories))
+        .find(|p| local >= p.x && local < p.x + p.width)
+        .map(|p| p.id.as_str())
+}
+
+/// What dropping `item` on `tab_id` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardDrop {
+    /// Star the item (it is not starred yet).
+    Favorite,
+    /// Move the item into this category (it is not in it yet).
+    Category(CategoryId),
+}
+
+/// Resolve a drop to an action, or `None` when the drop is a no-op (the item is already
+/// starred / already in that category, or the tab does not accept drops).
+pub fn resolve(tab_id: &str, item: &Item, categories: &[CategoryId]) -> Option<CardDrop> {
+    if !is_droppable(tab_id, categories) {
+        return None;
+    }
+    if tab_id == FAVORITES_TAB {
+        return (!item.favorite).then_some(CardDrop::Favorite);
+    }
+    if item.category.as_ref().is_some_and(|c| c.as_str() == tab_id) {
+        return None;
+    }
+    Some(CardDrop::Category(CategoryId(tab_id.to_owned())))
+}
+
+/// The pill under `(x, y)` that dropping `item` would change. Pills the item already belongs
+/// to are not targets, so they are neither highlighted nor accepted.
+pub fn drop_target_at<'a>(
+    row: &RowGeometry,
+    pills: &'a [PillRect],
+    categories: &[CategoryId],
+    item: &Item,
+    x: f32,
+    y: f32,
+) -> Option<&'a str> {
+    tab_at(row, pills, categories, x, y).filter(|tab| resolve(tab, item, categories).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloudwind_shelf_core::{ItemId, Lane, NewItem, Origin};
+
+    fn row() -> RowGeometry {
+        RowGeometry {
+            origin_x: 100.0,
+            origin_y: 40.0,
+            height: 26.0,
+            clip_left: 100.0,
+            clip_right: 400.0,
+        }
+    }
+
+    fn pills() -> Vec<PillRect> {
+        let p = |id: &str, x: f32, width: f32| PillRect {
+            id: id.into(),
+            x,
+            width,
+        };
+        vec![
+            p("favorites", 0.0, 40.0),
+            p("all", 46.0, 33.0),
+            p("quick-send", 85.0, 90.0),
+            p("history", 181.0, 70.0),
+            p("cat-a", 257.0, 60.0),
+            p("cat-b", 323.0, 60.0),
+        ]
+    }
+
+    fn cats() -> Vec<CategoryId> {
+        vec![CategoryId("cat-a".into()), CategoryId("cat-b".into())]
+    }
+
+    fn item(favorite: bool, category: Option<&str>) -> Item {
+        let mut item = Item::from_new(
+            ItemId("i1".into()),
+            NewItem::from_text(Lane::Clipboard, "hi", Origin::device("pc"), 0),
+        );
+        item.favorite = favorite;
+        item.category = category.map(|c| CategoryId(c.into()));
+        item
+    }
+
+    #[test]
+    fn hits_favorites_and_categories() {
+        let (row, pills, cats) = (row(), pills(), cats());
+        assert_eq!(tab_at(&row, &pills, &cats, 110.0, 50.0), Some("favorites"));
+        assert_eq!(tab_at(&row, &pills, &cats, 357.0, 40.0), Some("cat-a"));
+        // Right edge of a pill is exclusive.
+        assert_eq!(tab_at(&row, &pills, &cats, 417.0, 50.0), None);
+    }
+
+    #[test]
+    fn views_and_gaps_are_not_targets() {
+        let (row, pills, cats) = (row(), pills(), cats());
+        for x in [150.0, 200.0, 300.0, 143.0] {
+            assert_eq!(tab_at(&row, &pills, &cats, x, 50.0), None, "x={x}");
+        }
+    }
+
+    #[test]
+    fn outside_row_or_clip_misses() {
+        let (row, pills, cats) = (row(), pills(), cats());
+        assert_eq!(tab_at(&row, &pills, &cats, 110.0, 39.0), None);
+        assert_eq!(tab_at(&row, &pills, &cats, 110.0, 66.0), None);
+        // cat-b at 423..483 is scrolled past the clip edge (400).
+        assert_eq!(tab_at(&row, &pills, &cats, 430.0, 50.0), None);
+    }
+
+    #[test]
+    fn honours_scroll_offset() {
+        let (pills, cats) = (pills(), cats());
+        let scrolled = RowGeometry {
+            origin_x: 100.0 - 200.0,
+            ..row()
+        };
+        // cat-b's local 323..383 now sits at window 223..283.
+        assert_eq!(tab_at(&scrolled, &pills, &cats, 230.0, 50.0), Some("cat-b"));
+        // favorites scrolled out to the left of the clip.
+        assert_eq!(tab_at(&scrolled, &pills, &cats, 90.0, 50.0), None);
+    }
+
+    #[test]
+    fn stale_or_deleted_categories_are_ignored() {
+        let (row, pills) = (row(), pills());
+        let only_b = vec![CategoryId("cat-b".into())];
+        assert_eq!(tab_at(&row, &pills, &only_b, 357.0, 50.0), None);
+    }
+
+    #[test]
+    fn zero_width_pills_are_ignored() {
+        let mut pills = pills();
+        pills[0].width = 0.0;
+        assert_eq!(tab_at(&row(), &pills, &cats(), 110.0, 50.0), None);
+    }
+
+    #[test]
+    fn resolves_category_and_favorite() {
+        let cats = cats();
+        assert_eq!(
+            resolve("cat-a", &item(false, None), &cats),
+            Some(CardDrop::Category(CategoryId("cat-a".into())))
+        );
+        assert_eq!(
+            resolve("cat-a", &item(false, Some("cat-b")), &cats),
+            Some(CardDrop::Category(CategoryId("cat-a".into())))
+        );
+        assert_eq!(
+            resolve("favorites", &item(false, None), &cats),
+            Some(CardDrop::Favorite)
+        );
+    }
+
+    #[test]
+    fn current_category_and_starred_pills_are_not_targets() {
+        let (row, pills, cats) = (row(), pills(), cats());
+        let in_a = item(true, Some("cat-a"));
+        assert_eq!(
+            drop_target_at(&row, &pills, &cats, &in_a, 357.0, 50.0),
+            None
+        );
+        assert_eq!(
+            drop_target_at(&row, &pills, &cats, &in_a, 110.0, 50.0),
+            None
+        );
+        let plain = item(false, None);
+        assert_eq!(
+            drop_target_at(&row, &pills, &cats, &plain, 357.0, 50.0),
+            Some("cat-a")
+        );
+        assert_eq!(
+            drop_target_at(&row, &pills, &cats, &plain, 110.0, 50.0),
+            Some("favorites")
+        );
+    }
+
+    #[test]
+    fn redundant_drops_are_noops() {
+        let cats = cats();
+        assert_eq!(resolve("cat-a", &item(false, Some("cat-a")), &cats), None);
+        assert_eq!(resolve("favorites", &item(true, None), &cats), None);
+        assert_eq!(resolve("history", &item(false, Some("cat-a")), &cats), None);
+        assert_eq!(resolve("all", &item(false, None), &cats), None);
+        assert_eq!(resolve("quick-send", &item(false, None), &cats), None);
+        assert_eq!(resolve("gone", &item(false, None), &cats), None);
+    }
+}

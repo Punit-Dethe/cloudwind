@@ -679,6 +679,42 @@ impl DesktopWindow {
         }
     }
 
+    /// Our own card drag is over the shelf: highlight the tab pill under the pointer. OLE runs
+    /// its own message loop during the drag, so the shelf event loop does not render; present
+    /// the frame directly when the highlight changes.
+    fn card_drag_over(&self, point: Point) {
+        let pos = self.logical_point(point);
+        if self.controller.card_drag_over(pos.x, pos.y) {
+            self.present_now();
+        }
+    }
+
+    fn card_drag_leave(&self) {
+        if self.controller.card_drag_leave() {
+            self.present_now();
+        }
+    }
+
+    fn present_now(&self) {
+        if self.shown.get() {
+            if let Err(error) = self.surface.present(self.ui().window()) {
+                with_host(|host| {
+                    host.runtime
+                        .record_error(format!("Shelf rendering failed: {error:#}"))
+                });
+            }
+        }
+    }
+
+    /// The dragged card and the tab pill under `point`, when one of our own cards is dropped
+    /// (or hovering) over a pill that accepts it.
+    fn own_card_drop(&self, point: Point) -> Option<(ItemId, String)> {
+        let item = self.controller.dragged_item()?;
+        let pos = self.logical_point(point);
+        let tab = self.controller.card_drop_tab_at(pos.x, pos.y)?;
+        Some((item, tab))
+    }
+
     fn clear_drop_hover(&self) {
         self.drag_position.set(None);
         self.ui().set_hovered_drop_target("".into());
@@ -799,7 +835,9 @@ impl DropSink for NativeDropTarget {
 
     fn on_over(&self, point: Point) {
         with_window(|window| {
-            if !window.controller.is_dragging() {
+            if window.controller.is_dragging() {
+                window.card_drag_over(point);
+            } else {
                 window.update_drop_hover(point);
             }
         });
@@ -807,7 +845,9 @@ impl DropSink for NativeDropTarget {
 
     fn on_leave(&self) {
         with_window(|window| {
-            if window.ui().get_mode() == UiShelfMode::Drag {
+            if window.controller.is_dragging() {
+                window.card_drag_leave();
+            } else if window.ui().get_mode() == UiShelfMode::Drag {
                 window.clear_drop_hover();
             }
         });
@@ -815,7 +855,12 @@ impl DropSink for NativeDropTarget {
 
     fn on_drop(&self, incoming: IncomingDrag, point: Point) {
         // Finish OLE dispatch before starting work or changing the window layout.
-        if with_window(|window| window.controller.is_dragging()) == Some(false) {
+        if let Some((item, tab)) = with_window(|window| window.own_card_drop(point)).flatten() {
+            // One of our own cards, dropped on a tab pill. Runs after DoDragDrop returns.
+            queue(move |_| {
+                with_window(|window| window.controller.drop_card_on_tab(&item, &tab));
+            });
+        } else if with_window(|window| window.controller.is_dragging()) == Some(false) {
             queue(move |_| {
                 with_window(|window| window.accept_drop(incoming, point));
             });
@@ -824,9 +869,11 @@ impl DropSink for NativeDropTarget {
 
     fn accepts_drop_at(&self, point: Point) -> bool {
         with_window(|window| {
+            if window.controller.is_dragging() {
+                return window.shown.get() && window.own_card_drop(point).is_some();
+            }
             let pos = window.logical_point(point);
             window.shown.get()
-                && !window.controller.is_dragging()
                 && !window.drop_pending.get()
                 && !window.ui().invoke_drop_target_at(pos.x, pos.y).is_empty()
         }) == Some(true)
