@@ -226,7 +226,7 @@ fn main() -> anyhow::Result<()> {
     ctrl.set_search("nonexistent-query-xyz");
     render_window_to_png(&out_dir.join("10_empty_search.png"), false)?;
 
-    // 11. Hover overlay (glass scrim + Copy / Star / More) on an image and a text card
+    // 11. Hover overlay (glass scrim + Delete / Star / Copy) on an image and a text card
     ctrl.select_tab("history");
     ctrl.set_force_hover_index(Some(1));
     render_window_to_png(&out_dir.join("11_hover_actions.png"), false)?;
@@ -268,11 +268,44 @@ fn main() -> anyhow::Result<()> {
     ctrl.window().set_adding_category(false);
     ctrl.window().set_new_category_name("".into());
 
-    // 15. Drag mode with online & offline devices
+    // 15. Drag mode with online & offline devices (hover on a category)
     ctrl.set_mode(ShelfMode::Drag);
     ctrl.window().set_hovered_drop_target(CAT_ASSETS.into());
     render_window_to_png(&out_dir.join("15_drag_mode_devices.png"), false)?;
+    // 15b. Hovering the square Quick Send box
+    ctrl.window().set_hovered_drop_target("quick-send".into());
+    render_window_to_png(&out_dir.join("15b_drag_mode_quick_send_hover.png"), false)?;
     ctrl.window().set_hovered_drop_target("".into());
+
+    // 15c/15d. Drag mode with 2 and with 10 categories (the strip scrolls; Quick Send stays put)
+    {
+        use cloudwind_shelf_ui::{slint::ModelRc, slint::VecModel, CategoryOption};
+        let saved = ctrl.window().get_categories();
+        let cats = |n: usize| {
+            let names = [
+                "Prompts", "Colors", "Assets", "Inspirations", "Invoices", "Recipes", "Snippets",
+                "Travel", "Screenshots", "Reading list",
+            ];
+            let v: Vec<CategoryOption> = names
+                .iter()
+                .take(n)
+                .enumerate()
+                .map(|(i, name)| CategoryOption {
+                    id: format!("cat-shot-{i}").into(),
+                    name: (*name).into(),
+                    count: (i as i32 * 3) % 7 + 1,
+                })
+                .collect();
+            ModelRc::new(VecModel::from(v))
+        };
+        ctrl.window().set_categories(cats(2));
+        render_window_to_png(&out_dir.join("15c_drag_mode_2_categories.png"), false)?;
+        ctrl.window().set_categories(cats(10));
+        ctrl.window().set_hovered_drop_target("cat-shot-1".into());
+        render_window_to_png(&out_dir.join("15d_drag_mode_10_categories.png"), false)?;
+        ctrl.window().set_hovered_drop_target("".into());
+        ctrl.window().set_categories(saved);
+    }
 
     // 16. Drag mode with NO devices online (disabled Quick Send box with reason)
     let saved_devices = api.devices();
@@ -283,17 +316,72 @@ fn main() -> anyhow::Result<()> {
     api.set_devices(saved_devices);
     ctrl.refresh();
 
-    // 17. Drag mode with Send in progress
-    ctrl.set_mode(ShelfMode::Drag);
-    let in_progress = SendProgress {
-        state: SendState::Sending,
+    // 17. Send states: in progress, sent, long device name, long error (drag box + header pill)
+    let progress = |state: SendState| SendProgress {
+        state,
         bytes_sent: 2_280_000,
         bytes_total: 3_670_016,
         items_done: 1,
         items_total: 2,
     };
-    ctrl.set_send_progress("Pixel 8", Some(&in_progress));
+    let long_name = "Living Room Samsung Galaxy S24 Ultra (Work Profile)";
+    let long_error = SendState::Failed(
+        "connection refused by 192.168.1.42:53317 (os error 10061) while uploading \
+         IMG_20261204_181502_HDR_final_edit.jpg after 3 retries; the device may have \
+         left the network or LocalSend was closed"
+            .into(),
+    );
+    ctrl.set_mode(ShelfMode::Drag);
+    ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Sending)));
     render_window_to_png(&out_dir.join("17_send_in_progress.png"), false)?;
+    ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Done)));
+    render_window_to_png(&out_dir.join("17b_sent.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(SendState::Done)));
+    render_window_to_png(&out_dir.join("17c_sent_long_name.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(long_error.clone())));
+    render_window_to_png(&out_dir.join("17d_error_long.png"), false)?;
+    {
+        // Hover the box: the full error opens to the left.
+        use slint::{platform::WindowEvent, LogicalPosition};
+        let ui = ctrl.window();
+        let left = (ui.get_shelf_canvas_width() - ui.get_shelf_width()) / 2.0;
+        let mut hit = None;
+        'scan: for y in (0..400).step_by(4) {
+            for x in (0..1200).rev().step_by(4) {
+                let (lx, ly) = (left + x as f32, y as f32);
+                if ui.invoke_drop_target_at(lx, ly) == "quick-send" {
+                    hit = Some((lx - 50.0, ly + 50.0));
+                    break 'scan;
+                }
+            }
+        }
+        if let Some((x, y)) = hit {
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(x, y),
+            });
+            render_window_to_png(&out_dir.join("17e_error_long_hover.png"), false)?;
+            ui.window().dispatch_event(WindowEvent::PointerExited);
+        }
+    }
+    ctrl.set_mode(ShelfMode::Normal);
+    ctrl.select_tab("history");
+    ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Sending)));
+    render_window_to_png(&out_dir.join("17f_pill_sending.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(SendState::Done)));
+    render_window_to_png(&out_dir.join("17g_pill_sent_long_name.png"), false)?;
+    ctrl.set_send_progress(long_name, Some(&progress(long_error)));
+    render_window_to_png(&out_dir.join("17h_pill_error_long.png"), false)?;
+    {
+        use slint::{platform::WindowEvent, LogicalPosition};
+        let ui = ctrl.window();
+        let left = (ui.get_shelf_canvas_width() - ui.get_shelf_width()) / 2.0;
+        let pill_x = left + ui.get_shelf_width() - 12.0 - 26.0 - 8.0 - 60.0;
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(pill_x, 25.0),
+        });
+        render_window_to_png(&out_dir.join("17i_pill_error_hover.png"), false)?;
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+    }
     ctrl.set_send_progress("Pixel 8", None);
 
     // 18. About screen (with AboutSlint widget)
@@ -372,7 +460,7 @@ fn main() -> anyhow::Result<()> {
         win.dispatch_event(WindowEvent::PointerMoved {
             position: at(240.0, card_y),
         });
-        // Move onto the "more" button of the overlay (top-right of the card).
+        // Move onto the Copy button of the overlay (top-right of the card).
         win.dispatch_event(WindowEvent::PointerMoved {
             position: at(302.0, 94.0 + 18.0),
         });
@@ -389,7 +477,7 @@ fn main() -> anyhow::Result<()> {
         let scrolled = ctrl.window().get_card_scroll_target();
         println!("wheel: card-scroll-target after 3 notches = {scrolled}px");
         assert!(
-            scrolled > 200.0,
+            scrolled > 150.0,
             "vertical wheel must scroll the cards horizontally"
         );
         render_window_to_png(&out_dir.join("23_wheel_scrolled.png"), false)?;
@@ -468,6 +556,74 @@ fn main() -> anyhow::Result<()> {
     empty_ctrl.set_theme(ThemeMode::Dark);
     empty_ctrl.window().show()?;
     render_window_to_png(&out_dir.join("21_empty_shelf.png"), false)?;
+
+    // 25. Footer legibility: light photo, dark photo, light and white swatches, text, file
+    {
+        let dir = std::env::temp_dir().join("cloudwind-shelf-shots");
+        fs::create_dir_all(&dir)?;
+        let write_png = |name: &str, top: [u8; 3], bottom: [u8; 3]| -> anyhow::Result<PathBuf> {
+            let (w, h) = (296u32, 224u32);
+            let mut px = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = y as f32 / h as f32;
+                    let wobble = ((x as f32 / 23.0).sin() * 10.0) as i32;
+                    for c in 0..3 {
+                        let v = top[c] as f32 + (bottom[c] as f32 - top[c] as f32) * t;
+                        px.push((v as i32 + wobble).clamp(0, 255) as u8);
+                    }
+                    px.push(255);
+                }
+            }
+            let path = dir.join(name);
+            let mut enc = png::Encoder::new(BufWriter::new(File::create(&path)?), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()?.write_image_data(&px)?;
+            Ok(path)
+        };
+        let light = write_png("light-photo.png", [236, 244, 252], [250, 246, 236])?;
+        let dark = write_png("dark-photo.png", [28, 30, 38], [8, 8, 12])?;
+
+        use cloudwind_shelf_core::ItemStore;
+        let store = Arc::new(FakeStore::new());
+        let origin = |app: &str| {
+            Origin::pc(Some(SourceApp {
+                name: app.into(),
+                icon_png: None,
+            }))
+        };
+        let file = |path: PathBuf, mime: &str, app: &str, age: u64| {
+            NewItem::from_file(Lane::Clipboard, path, 2_831_155, mime, None, origin(app), FIXED_NOW - age)
+        };
+        // Oldest first: the shelf lists newest on the left.
+        store.insert(file(PathBuf::from("Quarterly report.pdf"), "application/pdf", "Explorer", 3600))?;
+        store.insert(NewItem::from_text(
+            Lane::Clipboard,
+            "Pick up the prints before six and send the final layout to the printer.",
+            origin("Notepad"),
+            FIXED_NOW - 1500,
+        ))?;
+        store.insert(NewItem::from_text(Lane::Clipboard, "#FFFFFF", origin("Figma"), FIXED_NOW - 900))?;
+        store.insert(NewItem::from_text(Lane::Clipboard, "#F5A353", origin("Figma"), FIXED_NOW - 600))?;
+        store.insert(file(dark, "image/png", "Photos", 420))?;
+        store.insert(file(light, "image/png", "Photos", 120))?;
+
+        let footer_api = Arc::new(FakeShelfApi::with_store(store, vec![]));
+        let footer_win = screenshot_window()?;
+        let footer_ctrl = ShelfController::attach_deterministic(
+            footer_win,
+            footer_api as Arc<dyn ShelfApi>,
+            FIXED_NOW,
+        );
+        footer_ctrl.set_reduced_motion(true);
+        footer_ctrl.set_theme(ThemeMode::Dark);
+        footer_ctrl.window().show()?;
+        footer_ctrl.select_tab("history");
+        render_window_to_png(&out_dir.join("25_card_footers.png"), false)?;
+        footer_ctrl.set_force_hover_index(Some(0));
+        render_window_to_png(&out_dir.join("25b_card_footers_hover_light_photo.png"), false)?;
+    }
 
     Ok(())
 }

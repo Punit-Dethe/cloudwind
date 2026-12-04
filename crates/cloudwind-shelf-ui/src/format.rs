@@ -328,3 +328,53 @@ pub fn item_primary_text(item: &Item) -> String {
         Payload::Hex(h) => h.clone(),
     }
 }
+
+/// Collapse whitespace (including newlines) to single spaces and cut `text` to at most
+/// `max_chars` characters, ending in `…` when anything was dropped. Status lines use this as a
+/// hard cap; Slint's pixel-based `overflow: elide` then trims further to the actual width.
+pub fn elide_one_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let kept: String = collapsed.chars().take(max_chars - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
+#[cfg(test)]
+mod elide_tests {
+    use super::elide_one_line;
+
+    #[test]
+    fn short_text_is_unchanged() {
+        assert_eq!(elide_one_line("Pixel 8", 24), "Pixel 8");
+        assert_eq!(elide_one_line("", 24), "");
+    }
+
+    #[test]
+    fn long_text_is_cut_with_ellipsis_within_the_cap() {
+        let out = elide_one_line("A really very long device name from LocalSend", 20);
+        assert_eq!(out, "A really very long…");
+        assert!(out.chars().count() <= 20);
+    }
+
+    #[test]
+    fn newlines_and_runs_of_space_collapse_to_one_line() {
+        assert_eq!(
+            elide_one_line("  connection\nrefused \t (os error 10061) ", 80),
+            "connection refused (os error 10061)"
+        );
+    }
+
+    #[test]
+    fn multibyte_text_is_cut_on_char_boundaries() {
+        let out = elide_one_line("Téléphone de Zoë 📱📱📱📱", 12);
+        assert_eq!(out.chars().count(), 12);
+        assert!(out.ends_with('…'));
+        assert_eq!(elide_one_line("anything", 0), "");
+        assert_eq!(elide_one_line("ab", 1), "…");
+    }
+}

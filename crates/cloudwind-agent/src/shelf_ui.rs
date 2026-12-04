@@ -343,6 +343,18 @@ impl DesktopWindow {
             drop_pending: Cell::new(false),
         });
 
+        // A Quick Send dropped in drag mode shows its result in the drag view; once the status
+        // clears (success after a moment, or a dismissed error) go back to the normal shelf.
+        window.controller.on_send_cleared(|| {
+            queue(|_| {
+                with_window(|window| {
+                    if window.ui().get_mode() == UiShelfMode::Drag && !window.drop_pending.get() {
+                        window.set_mode(ShelfMode::Normal);
+                    }
+                });
+            });
+        });
+
         let ui = window.ui();
         ui.on_request_close(|| queue(Host::hide));
         ui.on_item_picked(|| queue(Host::hide));
