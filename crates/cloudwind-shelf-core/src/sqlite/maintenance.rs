@@ -3,10 +3,56 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rusqlite::params;
+use rusqlite::{params, Connection};
 
-use super::{read_eviction, DbResult, SqliteStore, GC_GRACE, RETENTION_BATCH};
+use super::{read_eviction, schema, DbResult, SqliteStore, GC_GRACE, RETENTION_BATCH};
 use crate::{error::Result, model::ItemId, store::ShelfEvent};
+
+const RECLAIM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const LEGACY_REBUILD_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
+const LEGACY_REBUILD_RETRY_SECS: u64 = 7 * 24 * 3600;
+const LEGACY_REBUILD_ATTEMPT: &str = "shelf.last_auto_vacuum_upgrade";
+
+fn reclaim_free_pages(conn: &Connection) -> Result<()> {
+    let free: u64 = conn
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .db()?;
+    let page_size: u64 = conn
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .db()?;
+    if free.saturating_mul(page_size) < RECLAIM_THRESHOLD_BYTES {
+        return Ok(());
+    }
+
+    let mode: i64 = conn
+        .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+        .db()?;
+    if mode == 2 {
+        conn.execute_batch("PRAGMA incremental_vacuum(64)").db()?;
+    } else if mode == 0 {
+        // Enabling incremental reclaim on a pre-existing database requires a one-time
+        // rebuild. Only do it on idle, with substantial free pages and bounded DB size.
+        let pages: u64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .db()?;
+        if pages.saturating_mul(page_size) > LEGACY_REBUILD_LIMIT_BYTES || free < pages.div_ceil(4)
+        {
+            return Ok(());
+        }
+        let now = crate::now_secs();
+        let last = schema::get_meta(conn, LEGACY_REBUILD_ATTEMPT)
+            .db()?
+            .and_then(|value| value.parse::<u64>().ok());
+        if last.is_some_and(|last| now.saturating_sub(last) < LEGACY_REBUILD_RETRY_SECS) {
+            return Ok(());
+        }
+        schema::set_meta(conn, LEGACY_REBUILD_ATTEMPT, &now.to_string()).db()?;
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .db()?;
+        conn.execute_batch("VACUUM").db()?;
+    }
+    Ok(())
+}
 
 impl SqliteStore {
     pub(super) fn preview_size(&self, path: Option<&Path>) -> Option<i64> {
@@ -61,16 +107,7 @@ impl SqliteStore {
         let conn = self.lock();
         conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
             .db()?;
-        let free: u64 = conn
-            .pragma_query_value(None, "freelist_count", |row| row.get(0))
-            .db()?;
-        let page_size: u64 = conn
-            .pragma_query_value(None, "page_size", |row| row.get(0))
-            .db()?;
-        if free.saturating_mul(page_size) >= 16 * 1024 * 1024 {
-            conn.execute_batch("PRAGMA incremental_vacuum(64)").db()?;
-        }
-        Ok(())
+        reclaim_free_pages(&conn)
     }
 
     fn backfill_preview_sizes(&self) -> Result<()> {
@@ -263,6 +300,59 @@ mod tests {
                 .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
                 .unwrap(),
             2
+        );
+    }
+
+    #[test]
+    fn idle_reclaim_upgrades_a_legacy_db_once_it_has_substantial_free_pages() {
+        use super::super::DB_FILE_NAME;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        {
+            let mut old = Connection::open(&path).unwrap();
+            schema::migrate_to(&mut old, 4).unwrap();
+        }
+        let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+        store.maintain_idle(u64::MAX).unwrap();
+        assert_eq!(
+            store
+                .lock()
+                .pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        let item = store
+            .insert(NewItem::from_text(
+                Lane::Clipboard,
+                "retained",
+                Origin::pc(None),
+                1,
+            ))
+            .unwrap();
+        store
+            .lock()
+            .execute_batch(
+                "CREATE TABLE scratch (data BLOB);
+             INSERT INTO scratch VALUES (zeroblob(17825792));
+             DROP TABLE scratch;",
+            )
+            .unwrap();
+        store.maintain_idle(u64::MAX).unwrap();
+        drop(store);
+
+        let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+        assert_eq!(store.get(&item.id), Some(item));
+        let db = store.lock();
+        assert_eq!(
+            db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 
