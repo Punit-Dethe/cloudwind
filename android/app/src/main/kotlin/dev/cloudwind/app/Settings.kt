@@ -8,7 +8,21 @@ import android.content.Context
 
 /** Non-secret preferences. Defaults are conservative: Wi-Fi only, new photos only. */
 class Settings(context: Context) {
+    private companion object { const val INSTANT_RECEIVE = "instant_receive" }
     private val sp = context.applicationContext.getSharedPreferences("cloudwind_settings", Context.MODE_PRIVATE)
+
+    var instantReceive: Boolean
+        get() = sp.getBoolean(INSTANT_RECEIVE, false)
+        set(v) = sp.edit().putBoolean(INSTANT_RECEIVE, v).apply()
+
+    fun observeInstantReceive(onChanged: (Boolean) -> Unit): AutoCloseable {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == INSTANT_RECEIVE || key == null) onChanged(instantReceive)
+        }
+        sp.registerOnSharedPreferenceChangeListener(listener)
+        onChanged(instantReceive)
+        return AutoCloseable { sp.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     /** Whether direct home Wi-Fi transfers to the PC are enabled (default on). */
     var directEnabled: Boolean

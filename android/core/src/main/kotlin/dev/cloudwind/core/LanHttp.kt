@@ -30,6 +30,7 @@ internal class LanHttp(
     private val factory: SSLSocketFactory,
     private val connectTimeoutMs: Int,
     private val readTimeoutMs: Int,
+    private val openSocket: () -> Socket = { Socket() },
 ) : Closeable {
     private val idle = ArrayDeque<Conn>()
 
@@ -60,7 +61,7 @@ internal class LanHttp(
     }
 
     private fun connect(): Conn {
-        val raw = Socket()
+        val raw = openSocket()
         try {
             raw.tcpNoDelay = true
             raw.connect(InetSocketAddress(host, port), connectTimeoutMs)

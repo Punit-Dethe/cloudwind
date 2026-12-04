@@ -5,6 +5,7 @@ import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Pairing
 import java.io.IOException
+import java.net.Socket
 
 /**
  * Shared PC-finding logic and single cached keep-alive [LanClient] for the whole process.
@@ -64,16 +65,16 @@ object LanSession {
      * Throws [LanRevoked] if the pinned PC explicitly reports that this phone was unpaired.
      */
     @Synchronized // Prevent two callers from redeeming the same single-use offer.
-    fun obtain(ctx: Context): LanClient? {
+    fun obtain(ctx: Context, openSocket: (() -> Socket)? = null): LanClient? {
         val app = ctx.applicationContext
         val secure = SecureStore(app)
         if (!secure.hasPairing()) return null
-        if (!Device.onLocalNetwork(app)) return null
+        if (openSocket == null && !Device.onLocalNetwork(app)) return null
 
         val settings = Settings(app)
         val wantedName = settings.effectiveDeviceName()
 
-        synchronized(lock) {
+        if (openSocket == null) synchronized(lock) {
             val existing = cached
             if (existing != null && cachedDeviceName == wantedName) {
                 return existing
@@ -94,11 +95,11 @@ object LanSession {
             pairing.lanAddrs.forEach { add(it to qrPort) }
         }
         for ((host, port) in candidates) {
-            connectOrEnroll(host, port, fp, pairing, wantedName, secure, settings, outboxStore)?.let { c ->
+            connectOrEnroll(host, port, fp, pairing, wantedName, secure, settings, outboxStore, openSocket ?: { Socket() })?.let { c ->
                 settings.lastLanHost = host
                 outboxStore.lastPort = port
                 settings.pcOnNetwork = true
-                return cache(c, wantedName)
+                return if (openSocket == null) cache(c, wantedName) else c
             }
         }
         settings.pcOnNetwork = false
@@ -119,11 +120,12 @@ object LanSession {
         secure: SecureStore,
         settings: Settings,
         outboxStore: OutboxStore,
+        openSocket: () -> Socket,
     ): LanClient? {
         val onPcName: (String) -> Unit = { name -> settings.pcName = name }
         val pendingOffer = pairing.pairToken?.takeIf { pairing.lanToken.isNullOrEmpty() }
         if (pendingOffer != null) {
-            val probe = LanClient(host, port, fp, "", deviceName = deviceName, onPcName = onPcName)
+            val probe = LanClient(host, port, fp, "", deviceName = deviceName, onPcName = onPcName, openSocket = openSocket)
             try {
                 val reply = probe.pair(pendingOffer, deviceName)
                 probe.close()
@@ -136,7 +138,7 @@ object LanSession {
                 secure.savePairing(updated)
                 updated.pcName?.let { settings.pcName = it }
                 outboxStore.lastPort = port
-                return LanClient(host, port, fp, reply.lan_token, deviceName = deviceName, onPcName = onPcName)
+                return LanClient(host, port, fp, reply.lan_token, deviceName = deviceName, onPcName = onPcName, openSocket = openSocket)
             } catch (e: LanRevoked) {
                 probe.close()
                 throw e
@@ -147,7 +149,7 @@ object LanSession {
         }
 
         val token = pairing.effectiveLanToken() ?: return null
-        val c = LanClient(host, port, fp, token, deviceName = deviceName, onPcName = onPcName)
+        val c = LanClient(host, port, fp, token, deviceName = deviceName, onPcName = onPcName, openSocket = openSocket)
         return try {
             if (c.hello()) {
                 c

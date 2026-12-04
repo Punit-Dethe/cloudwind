@@ -84,6 +84,26 @@ shelf runtime 2/s, services and tray ~0. While the user works, the main thread r
 
 ---
 
+### Instant receive listener (2026-12-04)
+
+Release Shelf agent on Windows 11 x64 (Core i5-14600KF), with a scratch config on loopback ports
+`48615` (LAN) and `48616` (dashboard). Tray, hot zone, hover, LocalSend, clipboard capture and link previews
+were off. A Java 17 client pinned the agent certificate and authenticated with the scratch library's legacy
+LAN token. Each of three agent runs first fetched a cursor and closed that warm-up connection. Five samples
+per state used Windows `PrivateMemorySize64` and process thread count, with the active samples taken during
+one held event request on a reused TLS socket. The table reports sample medians.
+
+| Idle event listeners | Private bytes | Threads |
+| ---: | ---: | ---: |
+| 0 | 2,703,360 (2.58 MiB) | 11 |
+| 1 | 2,760,704 (2.63 MiB) | 12 |
+| Delta | +57,344 (+56 KiB) | +1 |
+
+The delta was identical in all three runs. The event request sleeps on the outbox condition variable. It uses
+the existing connection worker with a 256 KiB stack reservation. Private bytes measure committed memory.
+This is a PC loopback measurement. Phone RAM, battery use, and delivery latency need device measurements.
+
+
 ## 3. Native Desktop App (`cloudwind-desktop.exe`) Memory & Exit Check
 
 Measured against the 500-item scratch agent (`http://127.0.0.1:48116`, 100 interleaved images with real 256×256 PNG thumbnails so the initial Library viewport decodes and caches real thumbnails). Pages switched via single-instance activation (`cloudwind-desktop --api ... --page <page>`).

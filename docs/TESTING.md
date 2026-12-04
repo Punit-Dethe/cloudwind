@@ -190,8 +190,9 @@ config or open the test Shelf with its tray menu.
   a numbered suffix such as `name (1).ext` if a name is taken. **View** opens the file or the Downloads screen.
 - [ ] Drop non-ASCII text and a link. Confirm **Copy** preserves the exact text and **Open** launches the link. Send
   more than 64 KiB of UTF-8 text and confirm it arrives in **Downloads** as `message.txt`.
-- [ ] Take the phone off Wi-Fi for 90 seconds. Confirm the chip is still selectable and shows **Delivers when your phone
-  checks in**. Queue an item, dismiss the Shelf's waiting status, queue another, then restart the PC test agent.
+- [ ] With Instant receive off, take the phone off Wi-Fi for 90 seconds. Confirm the chip is still selectable and
+  shows **Delivers when your phone checks in**. Queue an item, dismiss the Shelf's waiting status, queue another,
+  then restart the PC test agent.
   Reconnect the phone on home Wi-Fi with the app in the background and confirm pickup at its next background check
   (typically around 15 minutes, subject to Android scheduling). Sharing something to the PC from the phone can also
   trigger a check.
@@ -210,6 +211,28 @@ config or open the test Shelf with its tray menu.
 
 Run the PC-only pinned TLS check with `cargo test -p cloudwind-agent --features shelf phone_outbox_over_pinned_tls`.
 On Android, `adb logcat -s CloudwindOutbox` shows counts without item names or text.
+
+### Instant receive on a real phone
+
+Use an agent with the outbox events endpoint. Run these checks on a Pixel and an OEM phone with aggressive
+battery management. Record enqueue-to-notification latency and missed deliveries separately.
+
+- [ ] Start with Instant receive off. Confirm there is no ongoing receive notification and the open app and
+  periodic check both receive items. Enable the switch from Settings and allow notifications.
+- [ ] Verify the ongoing notification is silent, stays collapsed, opens Cloudwind when tapped, and has **Turn off**.
+  Check the status bar behavior on each OS. Deny notification permission and verify receipt in the app.
+- [ ] Send a file, text, and a link after the app is backgrounded and the screen has been off for 10+ minutes.
+  Verify Downloads and the **View**, **Copy**, and **Open** notification actions. Repeat after swiping away the app.
+- [ ] Force deep Doze with `adb shell dumpsys deviceidle force-idle`. Repeat delivery with and without Cloudwind
+  exempted in Android battery settings. Record delivery while idle and catch-up after
+  `adb shell dumpsys deviceidle unforce`.
+- [ ] Disable Wi-Fi, switch to another Wi-Fi network, then return to the paired PC's Wi-Fi. Confirm the phone
+  connects again and picks up queued items once. Repeat on Wi-Fi without internet and during a large file download.
+- [ ] Restart the PC agent while the phone is idle. Queue an item and verify the phone reconnects and receives it.
+- [ ] Reboot and unlock the phone without opening Cloudwind. Verify the enabled service restarts and receives an
+  item. Repeat after an app update. If Android defers the start, verify periodic receipt and recovery on app open.
+- [ ] Turn the feature off from Settings and from the notification in separate runs. Confirm the notification
+  clears and periodic receipt still works. Re-enable and repeat with local unpair and PC revocation.
 
 ### Shared categories ([SHELF_SYNC.md](SHELF_SYNC.md))
 

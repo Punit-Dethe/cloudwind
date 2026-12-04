@@ -119,6 +119,24 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
 
+    private fun requestReceiveNotifications() {
+        val permission = android.Manifest.permission.POST_NOTIFICATIONS
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(permission), RECEIVE_NOTIFICATION_PERMISSION)
+        }
+    }
+
+    private companion object {
+        const val RECEIVE_NOTIFICATION_PERMISSION = 42
+    }
+
+    override fun onResume() {
+        super.onResume()
+        InstantReceiveService.startIfEnabled(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -152,7 +170,7 @@ class MainActivity : ComponentActivity() {
 
             CloudwindTheme(dark = isDark, dynamic = false) {
                 Surface(Modifier.fillMaxSize(), color = CwTheme.colors.bgApp) {
-                    Root(vm, onToggleTheme = { vm.setDarkTheme(!isDark) })
+                    Root(vm, onToggleTheme = { vm.setDarkTheme(!isDark) }, onReceiveNotifications = ::requestReceiveNotifications)
                 }
             }
         }
@@ -175,7 +193,7 @@ fun formatBytes(b: Long): String = when {
 }
 
 @Composable
-fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}) {
+fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}, onReceiveNotifications: () -> Unit = {}) {
     val ui by vm.state.collectAsState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     // Keep status fresh while the screen is visible.
@@ -193,7 +211,7 @@ fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}) {
     }
     when {
         !ui.loaded -> Box(Modifier.fillMaxSize().background(CwTheme.colors.bgApp))
-        ui.paired -> ClipboardFirstHost(vm, ui, onToggleTheme)
+        ui.paired -> ClipboardFirstHost(vm, ui, onToggleTheme, onReceiveNotifications)
         else -> Pairing(vm, ui, onToggleTheme)
     }
 }
@@ -409,7 +427,12 @@ private fun fileUriFor(ctx: Context, file: java.io.File): Uri =
     FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
 
 @Composable
-fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
+fun ClipboardFirstHost(
+    vm: MainViewModel,
+    ui: UiState,
+    onToggleTheme: () -> Unit = {},
+    onReceiveNotifications: () -> Unit = {},
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val col = CwTheme.colors
@@ -474,6 +497,7 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                 onOpenHomePc = { homePcSheetOpen = true },
                 onOpenNotifications = homeActions.notificationSettings,
                 onToggleDarkTheme = vm::setDarkTheme,
+                onReceiveNotifications = onReceiveNotifications,
                 onOpenBackup = { route = MainRoute.Backup },
             )
 

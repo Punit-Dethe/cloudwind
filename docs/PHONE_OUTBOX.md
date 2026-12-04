@@ -3,8 +3,42 @@
 PC-to-phone Quick Send uses the existing LAN server in the PC's Shelf build. The Android app initiates the requests on
 home Wi-Fi, using its paired TLS certificate pin and `Authorization: Bearer <per-device LAN token>` (or legacy
 library-key token before re-pairing), as for `/lan/v1/hello`. Requests without valid authorization receive `401`
-(`{"error":"device_revoked"}` after unpair). The app can long-poll while open and check the queue during its periodic
-background work. Payloads, listings, and acknowledgements all transfer over LAN. Pending deliveries stay in the PC queue.
+(`{"error":"device_revoked"}` after unpair). The app checks the queue while open and during its periodic background work. The optional Instant receive
+mode also checks it when the PC signals an enqueue. Payloads, listings, and acknowledgements all transfer over LAN. Pending deliveries stay in the PC queue.
+
+## Instant receive
+
+In Android Settings, turn on **Instant receive** to receive on Wi-Fi while the app is in the background. The switch
+defaults to off. Both modes keep the 15-minute WorkManager check (actual timing depends on Android). Opening the app
+also checks for queued items. Older PC agents continue to work with the app-open and scheduled checks.
+
+Android runs a `connectedDevice` foreground service with a separate silent notification. Tap the notification to open
+Cloudwind or use **Turn off** to stop the service. Android controls icon visibility. On Android 13 and later, the
+switch requests notification permission for incoming items. If denied, the service can still run and received items
+appear in the app. Unpairing on either device disables the service once the phone learns of the revocation.
+
+The service closes its socket when Wi-Fi is lost or changes and reconnects using the remembered and QR-advertised
+PC addresses. It binds the socket to Wi-Fi, including Wi-Fi without internet. It starts again after reboot or an app
+update where Android allows it, and retries when the app opens. Deep Doze and OEM battery settings can suspend Wi-Fi
+or Cloudwind. The Android battery settings can exempt Cloudwind from battery optimization. No continuous wake or
+multicast lock is held. [Android foreground-service start rules](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start)
+? [Doze and App Standby](https://developer.android.com/training/monitoring-device-state/doze-standby)
+
+### Event subscription
+
+`GET /lan/v1/outbox/events` uses the same pinned TLS and bearer authorization as the other outbox routes. It returns
+a snapshot such as `{"v":1,"generation":"123"}`. Treat the generation as an opaque decimal string. Start each new
+session by taking a snapshot, then drain the queue. Subsequent requests pass `?after=123` with the last cursor.
+A different generation means an enqueue committed since the previous cursor. A matching generation is a heartbeat.
+The default wait is 60 seconds. The optional `wait` parameter clamps to 0?60 seconds. An enqueue during a drain
+makes the next wait return immediately, even if the queue state has since changed. Item data travels on the normal
+outbox routes.
+
+One held wait is allowed per authenticated device and four total. Excess requests receive `409`. At idle, the phone
+reuses one TLS connection and the PC reuses its existing LAN connection thread (256 KiB stack reservation, 64 KiB
+reader buffer). The thread sleeps on the outbox condition variable and counts toward the 32-connection LAN cap.
+Ordinary routes keep their usual timeouts. A silent disconnect can occupy its slot until the heartbeat, so a quick
+Wi-Fi reconnect may have to retry. The agent rechecks authorization before replying to a held request.
 
 ## List or wait
 

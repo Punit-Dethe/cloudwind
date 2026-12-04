@@ -107,6 +107,7 @@ fn phone_outbox_over_pinned_tls() {
 
     for (method, path) in [
         ("GET", "/outbox?wait=25"),
+        ("GET", "/outbox/events"),
         ("GET", "/outbox/unknown"),
         ("POST", "/outbox/unknown/ack"),
     ] {
@@ -185,6 +186,23 @@ fn phone_outbox_over_pinned_tls() {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    let snapshot: Value = request("GET", "/outbox/events").call().unwrap().into_json().unwrap();
+    let generation = snapshot["generation"].as_str().unwrap();
+    let event_path = format!("/outbox/events?after={generation}");
+    let heartbeat_start = Instant::now();
+    let heartbeat: Value = request("GET", &format!("{event_path}&wait=1"))
+        .call().unwrap().into_json().unwrap();
+    assert_eq!(heartbeat, snapshot);
+    assert!(heartbeat_start.elapsed() >= Duration::from_secs(1));
+    let event_req = request("GET", &event_path);
+    let event = thread::spawn(move || event_req.call().unwrap().into_json::<Value>().unwrap());
+    let start = Instant::now();
+    while outbox.event_waiters() != 1 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(request("GET", &event_path).call(), Err(ureq::Error::Status(409, _))));
+
     // While the two polls are held, the third responds promptly and both backup routes work.
     let start = Instant::now();
     assert_eq!(
@@ -217,9 +235,16 @@ fn phone_outbox_over_pinned_tls() {
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(outbox.waiters(), 2);
 
+    let wake_start = Instant::now();
     let batch = api
         .send_to_device(&phone, &[file.id, text.id.clone()])
         .unwrap();
+    let changed = event.join().unwrap();
+    assert_eq!(changed["v"], 1);
+    assert_ne!(changed["generation"], snapshot["generation"]);
+    assert_eq!(changed.as_object().unwrap().len(), 2);
+    assert!(wake_start.elapsed() < Duration::from_secs(3));
+    assert_eq!(outbox.event_waiters(), 0);
     fs::remove_file(source).unwrap();
     let mut results = polls.into_iter().map(|poll| poll.join().unwrap());
     let list = results.next().unwrap();
@@ -601,6 +626,10 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
             .set("Authorization", &auth_a)
             .send_bytes(b"blocked"),
         "PUT /file",
+    );
+    assert_revoked(
+        lan_client.get(&format!("{lan_base}/outbox/events")).set("Authorization", &auth_a).call(),
+        "GET /outbox/events",
     );
     assert_revoked(
         lan_client.get(&format!("{lan_base}/outbox?wait=0")).set("Authorization", &auth_a).call(),

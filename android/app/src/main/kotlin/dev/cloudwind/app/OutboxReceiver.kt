@@ -211,28 +211,36 @@ class OutboxReceiver(context: Context) {
         data object Busy : Outcome
         /** Asked to stop mid-download; the partial is kept for next time. */
         data object Stopped : Outcome
-        /** [offered] items were listed; [received] are now on the phone; the rest wait for a later try. */
-        data class Checked(val offered: Int, val received: Int) : Outcome
+        /** [received] items were saved this pass. [acknowledged] includes retries for items already saved. */
+        data class Checked(val offered: Int, val received: Int, val acknowledged: Int = received) : Outcome
     }
 
-    fun check(waitSecs: Int, shouldStop: () -> Boolean = { false }, onLargeDownload: () -> Unit = {}): Outcome {
+    fun check(
+        waitSecs: Int,
+        shouldStop: () -> Boolean = { false },
+        onLargeDownload: () -> Unit = {},
+        connection: LanClient? = null,
+    ): Outcome {
         if (!lock.tryLock()) return Outcome.Busy
         try {
+            if (shouldStop()) return Outcome.Stopped
             if (!secure.hasPairing()) return Outcome.Unpaired
-            if (!Device.onLocalNetwork(ctx)) return Outcome.OffNetwork
+            if (connection == null && !Device.onLocalNetwork(ctx)) return Outcome.OffNetwork
             if (!LanSession.hasLanPairing(ctx)) return Outcome.Unsupported
-            var lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
+            var lan = connection ?: LanSession.obtain(ctx) ?: return Outcome.PcNotFound
             val items = try {
                 lan.outbox(waitSecs)
             } catch (e: OutboxUnsupported) {
                 throw e
             } catch (e: LanRevoked) {
                 throw e
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                if (connection != null) throw e
                 LanSession.invalidate(lan)
                 lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
                 lan.outbox(waitSecs)
             }
+            if (shouldStop()) return Outcome.Stopped
             dropOrphanPartials(items)
             return process(lan, items, shouldStop, onLargeDownload)
         } catch (_: LanRevoked) {
@@ -243,11 +251,11 @@ class OutboxReceiver(context: Context) {
         } catch (e: UploadInterrupted) {
             return Outcome.Stopped
         } catch (e: IOException) {
-            LanSession.invalidate()
+            if (connection == null) LanSession.invalidate()
             Log.d(TAG, "outbox check failed: ${e.javaClass.simpleName}")
             return Outcome.PcNotFound
         } catch (e: RuntimeException) {
-            LanSession.invalidate()
+            if (connection == null) LanSession.invalidate()
             Log.w(TAG, "outbox check crashed: ${e.javaClass.simpleName}")
             return Outcome.PcNotFound
         } finally {
@@ -271,11 +279,15 @@ class OutboxReceiver(context: Context) {
 
     private fun process(lan: LanClient, items: List<OutboxItem>, shouldStop: () -> Boolean, onLargeDownload: () -> Unit): Outcome {
         var received = 0
+        var acknowledged = 0
         val shown = mutableListOf<ReceivedEntry>()
         try {
             for (item in items) {
                 if (shouldStop()) throw UploadInterrupted()
-                if (store.isDelivered(item.id)) { ack(lan, item.id); continue } // our earlier ack was lost
+                if (store.isDelivered(item.id)) {
+                    if (ack(lan, item.id)) acknowledged++
+                    continue
+                }
                 val entry = try {
                     when (item.kind) {
                         Outbox.TEXT, Outbox.LINK -> receiveText(item)
@@ -296,17 +308,22 @@ class OutboxReceiver(context: Context) {
                 received++
                 FromPcNotifications.show(ctx, entry, alert = shown.isEmpty())
                 shown += entry
-                ack(lan, item.id)
+                if (ack(lan, item.id)) acknowledged++
             }
         } finally {
             if (shown.isNotEmpty()) FromPcNotifications.updateSummary(ctx)
         }
         if (received > 0) Log.d(TAG, "received $received item(s) from the PC")
-        return Outcome.Checked(items.size, received)
+        return Outcome.Checked(items.size, received, acknowledged)
     }
 
-    private fun ack(lan: LanClient, id: String) {
-        try { lan.ackOutbox(id) } catch (e: IOException) { /* re-offered next time; we ack again then */ }
+    private fun ack(lan: LanClient, id: String): Boolean = try {
+        lan.ackOutbox(id)
+        true
+    } catch (e: LanRevoked) {
+        throw e
+    } catch (_: IOException) {
+        false // Re-offered next time. The delivered marker prevents saving a second copy.
     }
 
     private fun receiveText(item: OutboxItem): ReceivedEntry {

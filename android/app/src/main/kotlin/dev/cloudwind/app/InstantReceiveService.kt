@@ -1,0 +1,244 @@
+package dev.cloudwind.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import dev.cloudwind.core.LanClient
+import dev.cloudwind.core.LanRevoked
+import dev.cloudwind.core.Outbox
+import dev.cloudwind.core.OutboxUnsupported
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.net.Socket
+
+class InstantReceiveService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val networks = linkedSetOf<Network>()
+    private val connection = MutableStateFlow<WifiConnection?>(null)
+    private var registered = false
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            networks.add(network)
+            followWifi()
+        }
+
+        override fun onLost(network: Network) {
+            networks.remove(network)
+            followWifi()
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == TURN_OFF || !Settings(this).instantReceive) {
+            disable(this)
+            return START_NOT_STICKY
+        }
+        startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        if (!registered) {
+            val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            connectivity.registerNetworkCallback(request, callback, Handler(Looper.getMainLooper()))
+            registered = true
+            scope.launch {
+                connection.collectLatest { wifi ->
+                    if (wifi != null) withContext(Dispatchers.IO) { receive(wifi) }
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun followWifi() {
+        val network = networks.lastOrNull()
+        if (connection.value?.network == network) return
+        connection.value?.close()
+        connection.value = network?.let(::WifiConnection)
+    }
+
+    private suspend fun receive(wifi: WifiConnection) {
+        val backoff = InstantReceiveBackoff()
+        val receiver = OutboxReceiver(this)
+        val job = currentCoroutineContext()
+        while (job.isActive && Settings(this).instantReceive) {
+            var unsupported = false
+            try {
+                if (!LanSession.hasLanPairing(this)) {
+                    disable(this)
+                    return
+                }
+                val lan = LanSession.obtain(this, wifi::openSocket) ?: throw IOException("PC unavailable")
+                lan.use {
+                    receiveOutboxEvents(
+                        poll = { cursor ->
+                            lan.outboxEvent(cursor).also {
+                                job.ensureActive()
+                                if (cursor != null) backoff.connected()
+                                receiving.value = true
+                            }
+                        },
+                        drain = {
+                            drain(receiver, lan).also { backoff.connected() }
+                        },
+                    )
+                }
+            } catch (_: LanRevoked) {
+                if (job.isActive) RevocationHandler.handleRevoked(this)
+                return
+            } catch (_: OutboxUnsupported) {
+                unsupported = true
+            } catch (e: IOException) {
+                Log.d(TAG, "Waiting for PC: ${e.javaClass.simpleName}")
+            } finally {
+                receiving.value = false
+            }
+            delay(if (unsupported) 60_000L else backoff.failed())
+        }
+    }
+
+    private suspend fun drain(receiver: OutboxReceiver, lan: LanClient): Boolean {
+        val job = currentCoroutineContext()
+        while (true) {
+            job.ensureActive()
+            val outcome = receiver.check(
+                0,
+                shouldStop = { !job.isActive || !Settings(this).instantReceive },
+                connection = lan,
+            )
+            when (outcome) {
+                OutboxReceiver.Outcome.Busy -> delay(250)
+                is OutboxReceiver.Outcome.Checked -> {
+                    if (outcome.offered < Outbox.MAX_LISTED || outcome.acknowledged == 0) {
+                        return outcome.offered == outcome.acknowledged
+                    }
+                }
+                OutboxReceiver.Outcome.Revoked, OutboxReceiver.Outcome.Unpaired -> {
+                    disable(this)
+                    throw CancellationException("PC unpaired")
+                }
+                OutboxReceiver.Outcome.Stopped -> throw CancellationException("Receive stopped")
+                else -> throw IOException("Outbox check interrupted")
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (registered) connectivity.unregisterNetworkCallback(callback)
+        connection.value?.close()
+        scope.cancel()
+        receiving.value = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
+    private fun notification(): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        // Android requires LOW or higher for foreground services. Use a silent, separate channel.
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Instant receive", NotificationManager.IMPORTANCE_LOW).apply {
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        })
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), flags,
+        )
+        val off = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(TURN_OFF), flags)
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Ready to receive from ${Settings(this).pcName ?: "your PC"}")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setSilent(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, "Turn off", off)
+            .build()
+    }
+
+    /** Own the raw socket so Wi-Fi changes and service stops can interrupt a blocked TLS read. */
+    private class WifiConnection(val network: Network) {
+        private var socket: Socket? = null
+        private var closed = false
+
+        @Synchronized
+        fun openSocket(): Socket {
+            if (closed) throw IOException("Wi-Fi listener closed")
+            socket?.close()
+            return network.socketFactory.createSocket().also { socket = it }
+        }
+
+        @Synchronized
+        fun close() {
+            closed = true
+            runCatching { socket?.close() }
+            socket = null
+        }
+    }
+
+    companion object {
+        private const val TAG = "CloudwindReceive"
+        private const val CHANNEL = "instant_receive"
+        private const val NOTIFICATION = 7
+        private const val TURN_OFF = "dev.cloudwind.app.TURN_OFF_INSTANT_RECEIVE"
+        private val receiving = MutableStateFlow(false)
+        internal val listening = receiving.asStateFlow()
+
+        fun startIfEnabled(context: Context): Boolean {
+            if (!Settings(context).instantReceive) return false
+            return try {
+                ContextCompat.startForegroundService(context, Intent(context, InstantReceiveService::class.java))
+                true
+            } catch (e: IllegalStateException) {
+                Log.d(TAG, "Android deferred Instant receive startup", e)
+                false
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Android rejected Instant receive startup", e)
+                false
+            }
+        }
+
+        fun disable(context: Context) {
+            Settings(context).instantReceive = false
+            context.stopService(Intent(context, InstantReceiveService::class.java))
+        }
+    }
+}
+
+class InstantReceiveRestart : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            InstantReceiveService.startIfEnabled(context)
+        }
+    }
+}
