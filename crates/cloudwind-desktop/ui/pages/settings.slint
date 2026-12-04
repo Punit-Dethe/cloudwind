@@ -29,6 +29,8 @@ export struct ActivityView {
 export global SettingsState {
     // Shelf
     in-out property <bool> shelf-available: true;
+    in-out property <string> shelf-health-banner: "";
+    in-out property <bool> shelf-health-error: false;
     in-out property <bool> shelf-enabled: true;
     in-out property <string> hotkey: "Ctrl+Shift+V";
     in-out property <bool> hot-zone-enabled: true;
@@ -187,13 +189,14 @@ component ValueText inherits Text {
     font-size: 11.5px;
 }
 
-// Multi-line error note: sync errors carry URLs and OS messages, so they wrap instead of eliding.
+// Multi-line error/warning note: errors carry paths and OS messages, so they wrap instead of eliding.
 component ProblemBar inherits Rectangle {
     in property <string> message;
+    in property <bool> is-warning: false;
     border-radius: 10px;
-    background: Theme.red-tint;
+    background: root.is-warning ? Theme.orange-tint : Theme.red-tint;
     border-width: 1px;
-    border-color: #ff453a48;
+    border-color: root.is-warning ? #ff9f0a48 : #ff453a48;
     min-width: 0px;
     HorizontalLayout {
         padding: 10px;
@@ -204,14 +207,14 @@ component ProblemBar inherits Rectangle {
             height: 7px;
             y: 6px;
             border-radius: 3.5px;
-            background: Theme.red;
+            background: root.is-warning ? Theme.orange : Theme.red;
         }
         Text {
             horizontal-stretch: 1;
             min-width: 0px;
             text: root.message;
-            wrap: char-wrap;
-            color: Theme.red;
+            wrap: word-wrap;
+            color: root.is-warning ? Theme.orange : Theme.red;
             font-family: Theme.font-sans;
             font-size: 12px;
         }
@@ -313,6 +316,11 @@ export component SettingsPage inherits Rectangle {
             VerticalLayout {
                 spacing: 10px;
                 SectionHeader { title: "SHELF & CLIPBOARD"; }
+
+                if SettingsState.shelf-health-banner != "" : ProblemBar {
+                    message: SettingsState.shelf-health-banner;
+                    is-warning: !SettingsState.shelf-health-error;
+                }
 
                 if !SettingsState.shelf-available: SurfaceCard {
                     HorizontalLayout {

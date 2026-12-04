@@ -171,9 +171,70 @@ fn yes() -> bool {
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
+pub struct StorageHealthDto {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub recovered_backup: Option<String>,
+    #[serde(default)]
+    pub wal_warning: Option<String>,
+}
+
+impl StorageHealthDto {
+    pub fn is_ok(&self) -> bool {
+        self.kind.is_empty() || self.kind == "ok"
+    }
+
+    pub fn banner_text(&self) -> Option<String> {
+        if !self.is_ok() {
+            return Some(
+                self.message
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| match self.kind.as_str() {
+                        "read_only_or_locked" => "Shelf storage is locked or read-only. Close other apps using shelf.db or check folder permissions; existing items were not deleted.".to_owned(),
+                        "disk_full" => "Disk is full — Shelf cannot save new items or run cleanup. Free up space to resume.".to_owned(),
+                        "corrupt" => "Shelf database is damaged and unreadable. Your files on disk were left untouched.".to_owned(),
+                        "newer_schema" => "Shelf database was created by a newer version of Cloudwind. Update Cloudwind to read it.".to_owned(),
+                        _ => "Shelf storage is unavailable.".to_owned(),
+                    }),
+            );
+        }
+        if let Some(backup) = &self.recovered_backup {
+            return Some(self.message.clone().unwrap_or_else(|| {
+                format!(
+                    "Shelf database was corrupted and reset. Previous copy saved as {backup}; your files on disk were left untouched."
+                )
+            }));
+        }
+        if let Some(wal) = &self.wal_warning {
+            return Some(format!("Shelf WAL warning: {wal}"));
+        }
+        None
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
 pub struct Overview {
+    #[serde(default = "yes")]
+    pub available: bool,
     pub counts: Counts,
     pub categories: Vec<CategoryDto>,
+    #[serde(default)]
+    pub storage_health: Option<StorageHealthDto>,
+}
+
+impl Default for Overview {
+    fn default() -> Self {
+        Self {
+            available: true,
+            counts: Counts::default(),
+            categories: Vec::new(),
+            storage_health: None,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -197,8 +258,38 @@ pub struct DeviceDto {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn encodes_query() {
         assert_eq!(super::encode("a b/ü"), "a%20b%2F%C3%BC");
+    }
+
+    #[test]
+    fn storage_health_dto_formats_banners() {
+        let ok = StorageHealthDto {
+            kind: "ok".into(),
+            ..Default::default()
+        };
+        assert!(ok.is_ok());
+        assert!(ok.banner_text().is_none());
+
+        let locked = StorageHealthDto {
+            kind: "read_only_or_locked".into(),
+            ..Default::default()
+        };
+        assert!(!locked.is_ok());
+        assert!(locked.banner_text().unwrap().contains("locked"));
+
+        let recovered = StorageHealthDto {
+            kind: "ok".into(),
+            recovered_backup: Some("shelf.corrupt-123.db".into()),
+            ..Default::default()
+        };
+        assert!(recovered.is_ok());
+        assert!(recovered
+            .banner_text()
+            .unwrap()
+            .contains("shelf.corrupt-123.db"));
     }
 }
