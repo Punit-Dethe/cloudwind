@@ -189,6 +189,8 @@ impl ShelfRuntime {
         let worker_rt = runtime.clone();
         let worker_ui = ui.clone();
         let worker_api = api.clone();
+        let worker_bridge = bridge.clone();
+        let worker_drops = drops.clone();
         drops.set_observer(bridge.clone());
         // WP-M2b: clipboard capture, thumbnails, link previews; stopped with this worker.
         let services =
@@ -244,6 +246,17 @@ impl ShelfRuntime {
                     {
                         store.sweep(cloudwind_shelf_core::now_secs(), &policy);
                         if idle_due {
+                            let recovery =
+                                worker_drops.retry_pending_move().and_then(|recovered| {
+                                    if recovered {
+                                        worker_bridge.reconcile(&worker_drops)
+                                    } else {
+                                        worker_bridge.retry_observer(&worker_drops)
+                                    }
+                                });
+                            if let Err(err) = recovery {
+                                eprintln!("warning: shelf drop reconciliation deferred: {err}");
+                            }
                             if let Err(err) = store.maintain_idle(policy.preview_max_bytes) {
                                 eprintln!("warning: shelf idle maintenance deferred: {err}");
                             }

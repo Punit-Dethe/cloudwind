@@ -47,11 +47,7 @@ impl AgentShelfApi {
             .retain(|tx| !matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_))));
     }
 
-    pub(crate) fn send_items(
-        &self,
-        dev: &DeviceId,
-        items: Vec<Outgoing>,
-    ) -> Result<SendHandle> {
+    pub(crate) fn send_items(&self, dev: &DeviceId, items: Vec<Outgoing>) -> Result<SendHandle> {
         if items.is_empty() {
             return Err(ShelfError::InvalidInput("Nothing to send".into()));
         }
@@ -86,11 +82,24 @@ impl AgentShelfApi {
             None => Some(path),
         }
     }
+    /// Commit payload protection before changing the corresponding Shelf flags.
+    fn protect_received(&self, drop_id: &str, favorite: bool) -> Result<()> {
+        if self.drops.retry_pending_move()? {
+            self.bridge.reconcile(&self.drops)?;
+        }
+        let receive_dir = self.runtime.receive_dir();
+        let saved = if favorite {
+            self.drops.promote_for_favorite(drop_id, &receive_dir)?
+        } else {
+            self.drops.promote(drop_id, &receive_dir)?
+        };
+        self.bridge.upsert(&saved)?;
+        Ok(())
+    }
+
     fn promote_quick_send(&self, id: &ItemId) -> Result<()> {
         if let Some(drop_id) = self.bridge.drop_id_for(id) {
-            let saved = self.drops.promote(&drop_id, &self.runtime.receive_dir())?;
-            self.bridge.upsert(&saved)?;
-            return Ok(());
+            return self.protect_received(&drop_id, false);
         }
         let store = self.bridge.store();
         let item = store
@@ -107,22 +116,15 @@ impl AgentShelfApi {
         Ok(())
     }
 
-    /// Protect a received payload before changing its Shelf flags.
-    fn protect_received(&self, id: &ItemId) -> Result<bool> {
-        if self.bridge.drop_id_for(id).is_some() {
-            self.promote_quick_send(id)?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     fn categorize(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
         let store = self.bridge.store();
         if let Some(category) = &category {
             if !store.categories().iter().any(|entry| &entry.id == category) {
                 return Err(ShelfError::CategoryNotFound(category.0.clone()));
             }
-            if !self.protect_received(id)? && store
+            if let Some(drop_id) = self.bridge.drop_id_for(id) {
+                self.protect_received(&drop_id, false)?;
+            } else if store
                 .get(id)
                 .is_some_and(|item| item.lane == Lane::QuickSend && item.expires_at.is_some())
             {
@@ -195,10 +197,15 @@ impl ShelfApi for AgentShelfApi {
 
     fn set_favorite(&self, id: &ItemId, favorite: bool) -> Result<()> {
         let _settings = self.runtime.lock_settings();
-        if favorite {
-            self.protect_received(id)?;
+        let drop_id = self.bridge.drop_id_for(id);
+        if let Some(drop_id) = drop_id.as_deref().filter(|_| favorite) {
+            self.protect_received(drop_id, true)?;
         }
-        self.bridge.store().set_favorite(id, favorite)
+        self.bridge.store().set_favorite(id, favorite)?;
+        if let Some(drop_id) = drop_id.as_deref().filter(|_| !favorite) {
+            self.drops.release_favorite(drop_id)?;
+        }
+        Ok(())
     }
 
     fn set_category(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
@@ -229,7 +236,11 @@ impl ShelfApi for AgentShelfApi {
                 .runtime
                 .paired_devices()
                 .and_then(|pd| pd.primary_name())
-                .or_else(|| self.bridge.store().meta(crate::shelf_sync::DEVICE_NAME_META))
+                .or_else(|| {
+                    self.bridge
+                        .store()
+                        .meta(crate::shelf_sync::DEVICE_NAME_META)
+                })
                 .unwrap_or_else(|| "Your phone (Cloudwind)".into());
             devices.push(Device {
                 id: DeviceId(PHONE_ID.into()),
@@ -279,7 +290,12 @@ impl ShelfApi for AgentShelfApi {
 
     fn send_progress(&self, handle: &SendHandle) -> SendProgress {
         if let Some(id) = handle.0.strip_prefix(OUTBOX_HANDLE) {
-            if let Some(progress) = self.runtime.outbox.get().and_then(|outbox| outbox.progress(id)) {
+            if let Some(progress) = self
+                .runtime
+                .outbox
+                .get()
+                .and_then(|outbox| outbox.progress(id))
+            {
                 return progress;
             }
         }
@@ -408,8 +424,19 @@ mod tests {
 
         let source = dir.path().join("star-source");
         std::fs::write(&source, b"starred").unwrap();
-        let starred = drops.place_at(&recv, &source, "star.txt", DropMode::Quick, "direct",
-            None, "", None, 10).unwrap();
+        let starred = drops
+            .place_at(
+                &recv,
+                &source,
+                "star.txt",
+                DropMode::Quick,
+                "direct",
+                None,
+                "",
+                None,
+                10,
+            )
+            .unwrap();
         let id = bridge.item_for_drop(&starred.id).unwrap().id;
         api.set_favorite(&id, true).unwrap();
         assert_eq!(drops.sweep_expired(3600, 4000), 0);
@@ -421,12 +448,48 @@ mod tests {
         assert!(!api.store().get(&id).unwrap().favorite);
 
         std::fs::write(&source, b"gone").unwrap();
-        let gone = drops.place(&recv, &source, "gone.txt", DropMode::Quick, "direct",
-            None, "").unwrap();
+        let gone = drops
+            .place(
+                &recv,
+                &source,
+                "gone.txt",
+                DropMode::Quick,
+                "direct",
+                None,
+                "",
+            )
+            .unwrap();
         let gone_id = bridge.item_for_drop(&gone.id).unwrap().id;
         std::fs::remove_file(&gone.path).unwrap();
         assert!(api.set_favorite(&gone_id, true).is_err());
-        assert!(!api.store().get(&gone_id).unwrap().favorite);
+        assert!(api.store().get(&gone_id).is_none());
+
+        std::fs::write(&source, b"race").unwrap();
+        let raced = drops
+            .place_at(
+                &recv,
+                &source,
+                "race.txt",
+                DropMode::Quick,
+                "direct",
+                None,
+                "",
+                None,
+                10,
+            )
+            .unwrap();
+        let raced_id = bridge.item_for_drop(&raced.id).unwrap().id;
+        let favorite_result = std::thread::scope(|scope| {
+            let star = scope.spawn(|| api.set_favorite(&raced_id, true));
+            drops.sweep_expired(3600, 4000);
+            star.join().unwrap()
+        });
+        if favorite_result.is_ok() {
+            assert!(api.store().get(&raced_id).unwrap().favorite);
+            assert_eq!(std::fs::read(recv.join("race.txt")).unwrap(), b"race");
+        } else {
+            assert!(api.store().get(&raced_id).is_none());
+        }
 
         let now = now_secs();
         let text = api

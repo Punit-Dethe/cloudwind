@@ -529,9 +529,26 @@ impl SqliteStore {
 
     /// The item linked to `external_id`, if any.
     pub fn find_external(&self, external_id: &str) -> Option<Item> {
+        self.try_find_external(external_id).ok().flatten()
+    }
+
+    pub fn try_find_external(&self, external_id: &str) -> Result<Option<Item>> {
         query_one(&self.lock(), "WHERE external_id = ?1", &[&external_id])
-            .ok()
-            .flatten()
+    }
+
+    /// External identities only, with read errors surfaced to reconcilers.
+    pub fn external_ids(&self, prefix: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT external_id FROM items WHERE external_id IS NOT NULL
+             AND substr(external_id, 1, ?1) = ?2",
+            )
+            .db()?;
+        let rows = stmt
+            .query_map(params![prefix.chars().count(), prefix], |row| row.get(0))
+            .db()?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 
     /// The external id linked to an item, if any.
@@ -568,7 +585,7 @@ impl SqliteStore {
     /// Delete the item linked to `external_id` (same file rules as `delete`). Returns whether an
     /// item was removed.
     pub fn delete_external(&self, external_id: &str) -> Result<bool> {
-        let Some(item) = self.find_external(external_id) else {
+        let Some(item) = self.try_find_external(external_id)? else {
             return Ok(false);
         };
         match self.delete(&item.id) {

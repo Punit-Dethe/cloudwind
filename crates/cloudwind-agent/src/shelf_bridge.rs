@@ -14,8 +14,7 @@
 //! items skip content de-duplication: one DropStore file is always exactly one item. The shelf
 //! store never deletes these files (they live in `<receive_dir>`, outside the shelf folder); the
 //! file side stays DropStore's job. WP-M: a UI delete of a bridged item should therefore go
-//! through `DropStore::delete_quick(drop_id_for(..))`, which then removes the item via the
-//! observer.
+//! through `DropStore::delete_from_shelf`, which removes the mirror via the observer.
 //!
 //! Startup (WP-M wiring): open the store, `import_drops_json(state_dir)` (one time, marker in the
 //! DB), `reconcile(&drops)` (repairs anything missed by a crash between the two indexes), then
@@ -24,7 +23,10 @@
 use std::{
     collections::HashSet,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use anyhow::{Context, Result};
@@ -44,6 +46,7 @@ pub const IMPORT_MARKER: &str = "agent.drops_json_imported_at";
 pub struct ShelfBridge {
     store: Arc<SqliteStore>,
     quick_ttl_secs: Mutex<u64>,
+    observer_failed: AtomicBool,
 }
 
 fn external_id(drop_id: &str) -> String {
@@ -94,6 +97,7 @@ impl ShelfBridge {
         Self {
             store,
             quick_ttl_secs: Mutex::new(quick_ttl_secs),
+            observer_failed: AtomicBool::new(false),
         }
     }
 
@@ -139,7 +143,10 @@ impl ShelfBridge {
     /// Insert or update the item for a drop. Updates keep the user's favorite / category /
     /// thumbnail / link data and only emit an event when something changed.
     pub fn upsert(&self, d: &DropItem) -> Result<Item> {
-        let ttl = self.quick_ttl_secs.lock().unwrap_or_else(|e| e.into_inner());
+        let ttl = self
+            .quick_ttl_secs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ext = external_id(&d.id);
         let n = Self::new_item_for(d, *ttl);
         Ok(self.store.upsert_external(&ext, n)?)
@@ -147,7 +154,10 @@ impl ShelfBridge {
 
     /// Remove the item for a drop. Returns whether one existed.
     pub fn remove(&self, drop_id: &str) -> Result<bool> {
-        let _ttl = self.quick_ttl_secs.lock().unwrap_or_else(|e| e.into_inner());
+        let _ttl = self
+            .quick_ttl_secs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         Ok(self.store.delete_external(&external_id(drop_id))?)
     }
 
@@ -167,7 +177,10 @@ impl ShelfBridge {
     /// Apply a new TTL to unsaved Quick Send items. DropStore reads the current TTL when it
     /// sweeps files, so the Shelf's absolute expiry must follow the same setting.
     pub fn set_quick_ttl(&self, ttl_secs: u64) -> Result<usize> {
-        let mut ttl = self.quick_ttl_secs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ttl = self
+            .quick_ttl_secs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *ttl = ttl_secs;
         let policy = RetentionPolicy {
             quick_send_ttl_secs: ttl_secs,
@@ -190,7 +203,7 @@ impl ShelfBridge {
         let drops: Vec<DropItem> = read_json(&path)?.unwrap_or_default();
         let mut added = 0;
         for d in drops.iter().filter(|d| d.path.exists()) {
-            if self.item_for_drop(&d.id).is_none() {
+            if self.store.try_find_external(&external_id(&d.id))?.is_none() {
                 self.upsert(d)
                     .with_context(|| format!("importing drop {}", d.id))?;
                 added += 1;
@@ -204,16 +217,52 @@ impl ShelfBridge {
     /// Make the shelf match `drops` exactly: add/update every tracked drop, remove bridged items
     /// whose drop is gone. Safe to run on every startup.
     pub fn reconcile(&self, drops: &DropStore) -> Result<()> {
-        let current = drops.items();
-        let ids: HashSet<&str> = current.iter().map(|d| d.id.as_str()).collect();
-        for (ext, _) in self.store.external_items(DROP_PREFIX) {
-            let drop_id = &ext[DROP_PREFIX.len()..];
-            if !ids.contains(drop_id) {
-                self.remove(drop_id)?;
-            }
+        drops
+            .with_verified_items(|current| {
+                let ids: HashSet<&str> = current.iter().map(|d| d.id.as_str()).collect();
+                for ext in self.store.external_ids(DROP_PREFIX)? {
+                    let drop_id = &ext[DROP_PREFIX.len()..];
+                    if !ids.contains(drop_id) {
+                        self.remove(drop_id)?;
+                    }
+                }
+                for d in current {
+                    self.upsert(d)?;
+                }
+                self.observer_failed.store(false, Ordering::Release);
+                Ok(())
+            })
+            .inspect_err(|_| self.observer_failed.store(true, Ordering::Release))
+    }
+
+    pub fn retry_observer(&self, drops: &DropStore) -> Result<()> {
+        if self.observer_failed.load(Ordering::Acquire) {
+            self.reconcile(drops)?;
         }
-        for d in &current {
-            self.upsert(d)?;
+        Ok(())
+    }
+
+    /// Older agents only set the Shelf flag when favoriting a received file.
+    pub fn recover_protected_drops(&self, drops: &DropStore, receive_dir: &Path) -> Result<()> {
+        for drop in drops
+            .items()
+            .into_iter()
+            .filter(|drop| drop.mode == DropMode::Quick)
+        {
+            let Some(item) = self.store.try_find_external(&external_id(&drop.id))? else {
+                continue;
+            };
+            if !drop.path.try_exists()? {
+                continue;
+            }
+            let saved = if item.category.is_some() {
+                drops.promote(&drop.id, receive_dir)?
+            } else if item.favorite {
+                drops.promote_for_favorite(&drop.id, receive_dir)?
+            } else {
+                continue;
+            };
+            self.upsert(&saved)?;
         }
         Ok(())
     }
@@ -222,18 +271,21 @@ impl ShelfBridge {
 impl DropObserver for ShelfBridge {
     fn placed(&self, item: &DropItem) {
         if let Err(e) = self.upsert(item) {
+            self.observer_failed.store(true, Ordering::Release);
             eprintln!("warning: shelf could not index {}: {e:#}", item.name);
         }
     }
 
     fn promoted(&self, item: &DropItem) {
         if let Err(e) = self.upsert(item) {
+            self.observer_failed.store(true, Ordering::Release);
             eprintln!("warning: shelf could not update {}: {e:#}", item.name);
         }
     }
 
     fn removed(&self, id: &str) {
         if let Err(e) = self.remove(id) {
+            self.observer_failed.store(true, Ordering::Release);
             eprintln!("warning: shelf could not remove drop {id}: {e:#}");
         }
     }
@@ -491,6 +543,32 @@ mod tests {
         let b2 = e2.bridge();
         assert_eq!(b2.import_drops_json(&e2.state).unwrap(), 0);
         assert!(b2.store().meta(IMPORT_MARKER).is_some());
+    }
+
+    #[test]
+    fn corrupt_manifest_never_removes_existing_mirrors() {
+        let e = env();
+        let drops = DropStore::load(&e.state).unwrap();
+        let bridge = e.bridge();
+        let item = drops
+            .place(
+                &e.recv,
+                &e.tmp("q", b"quick"),
+                "q.txt",
+                DropMode::Quick,
+                "direct",
+                None,
+                "",
+            )
+            .unwrap();
+        let mirror = bridge.upsert(&item).unwrap();
+        let manifest = e.state.join("drops.json");
+        fs::write(&manifest, b"broken").unwrap();
+        assert!(DropStore::load(&e.state).is_err());
+        assert!(bridge.import_drops_json(&e.state).is_err());
+        assert!(bridge.store().get(&mirror.id).is_some());
+        assert_eq!(fs::read(&item.path).unwrap(), b"quick");
+        assert_eq!(fs::read(&manifest).unwrap(), b"broken");
     }
 
     #[test]

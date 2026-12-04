@@ -7,7 +7,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -65,7 +65,9 @@ pub struct DropItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_at: Option<u64>,
     #[serde(default)]
-    kept: bool,
+    kept: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    favorite_keep: bool,
     /// Cloud inbox object ID when pulled from the cloud (prevents duplicates if receipt write retries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_id: Option<String>,
@@ -124,8 +126,8 @@ fn is_inside_temp_dir(path: &Path) -> bool {
 /// (`shelf_bridge.rs`, `shelf` feature) implements this to mirror drops into `shelf.db`.
 ///
 /// Calls happen **after** the store's lock is released and only after the change was applied, so
-/// an observer may call back into the `DropStore`. Observers must not panic; errors are theirs to
-/// log.
+/// observers can read the index. Mutations and notifications are serialized; observers
+/// must not mutate the DropStore during a callback.
 pub trait DropObserver: Send + Sync {
     /// A new file was placed (Save or Quick).
     fn placed(&self, item: &DropItem);
@@ -146,6 +148,7 @@ enum DropEvent {
 pub struct DropStore {
     manifest_path: PathBuf,
     items: Mutex<Vec<DropItem>>,
+    mutation: Mutex<()>,
     observer: RwLock<Option<Arc<dyn DropObserver>>>,
 }
 
@@ -155,16 +158,11 @@ impl DropStore {
         let manifest_path = state_dir.join("drops.json");
         let mut items: Vec<DropItem> = read_json(&manifest_path)?.unwrap_or_default();
         let pending_path = manifest_path.with_extension("pending");
-        if let Some(entry) = read_json::<DropItem>(&pending_path)? {
-            if entry.path.try_exists()? {
-                Self::apply_move(&mut items, entry);
-                Self::persist(&manifest_path, &items)?;
-            }
-            fs::remove_file(&pending_path)?;
-        }
+        Self::recover_move(&manifest_path, &pending_path, &mut items)?;
         Ok(Self {
             manifest_path,
             items: Mutex::new(items),
+            mutation: Mutex::new(()),
             observer: RwLock::new(None),
         })
     }
@@ -213,6 +211,38 @@ impl DropStore {
         write_json(manifest_path, items)
     }
 
+    fn recover_move(manifest: &Path, pending: &Path, items: &mut Vec<DropItem>) -> Result<bool> {
+        let Some(entry) = read_json::<DropItem>(pending)? else {
+            return Ok(false);
+        };
+        if entry.path.try_exists()? {
+            let mut next = items.clone();
+            Self::apply_move(&mut next, entry);
+            Self::persist(manifest, &next)?;
+            *items = next;
+        } else {
+            let staging = entry
+                .path
+                .with_file_name(format!(".cloudwind-incoming-{}.tmp", entry.id));
+            if staging.try_exists()? {
+                fs::remove_file(staging)?;
+            }
+        }
+        fs::remove_file(pending)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "shelf")]
+    pub fn retry_pending_move(&self) -> Result<bool> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        Self::recover_move(
+            &self.manifest_path,
+            &self.manifest_path.with_extension("pending"),
+            &mut items,
+        )
+    }
+
     fn require_no_pending(&self) -> Result<()> {
         if self.manifest_path.with_extension("pending").try_exists()? {
             bail!("a drop move needs recovery before further changes");
@@ -236,8 +266,9 @@ impl DropStore {
         let pending_path = self.manifest_path.with_extension("pending");
         write_json(&pending_path, entry)?;
         if let Err(err) = move_file(source, &entry.path, &entry.id) {
+            // Keep the intent if staging cleanup or the state read fails.
             if !entry.path.try_exists()? {
-                let _ = fs::remove_file(&pending_path);
+                Self::recover_move(&self.manifest_path, &pending_path, items)?;
             }
             return Err(err);
         }
@@ -268,7 +299,17 @@ impl DropStore {
         modified: Option<u64>,
         sha256: &str,
     ) -> Result<DropItem> {
-        self.place_at(receive_dir, tmp, name, mode, source, modified, sha256, None, now_secs())
+        self.place_at(
+            receive_dir,
+            tmp,
+            name,
+            mode,
+            source,
+            modified,
+            sha256,
+            None,
+            now_secs(),
+        )
     }
 
     pub fn place_at(
@@ -283,9 +324,19 @@ impl DropStore {
         cloud_id: Option<&str>,
         at: u64,
     ) -> Result<DropItem> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
         let mut events = Vec::new();
         let r = self.place_locked(
-            receive_dir, tmp, name, mode, source, modified, sha256, cloud_id, at, &mut events,
+            receive_dir,
+            tmp,
+            name,
+            mode,
+            source,
+            modified,
+            sha256,
+            cloud_id,
+            at,
+            &mut events,
         );
         self.notify(events);
         r
@@ -336,9 +387,14 @@ impl DropStore {
             mode,
             source: source.to_string(),
             received_at: at,
-            saved_at: if mode == DropMode::Save { Some(at) } else { None },
+            saved_at: if mode == DropMode::Save {
+                Some(at)
+            } else {
+                None
+            },
             cloud_id: cloud_id.map(str::to_string),
-            kept: false,
+            kept: Some(false),
+            favorite_keep: false,
         };
         let pruned = self.commit_move(&mut items, tmp, &entry, modified)?;
         events.push(DropEvent::Placed(entry.clone()));
@@ -352,8 +408,24 @@ impl DropStore {
     }
 
     pub fn promote_at(&self, id: &str, receive_dir: &Path, at: u64) -> Result<DropItem> {
+        self.promote_with_reason(id, receive_dir, at, false)
+    }
+
+    #[cfg(feature = "shelf")]
+    pub fn promote_for_favorite(&self, id: &str, receive_dir: &Path) -> Result<DropItem> {
+        self.promote_with_reason(id, receive_dir, now_secs(), true)
+    }
+
+    fn promote_with_reason(
+        &self,
+        id: &str,
+        receive_dir: &Path,
+        at: u64,
+        favorite: bool,
+    ) -> Result<DropItem> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
         let mut events = Vec::new();
-        let r = self.promote_locked(id, receive_dir, at, &mut events);
+        let r = self.promote_locked(id, receive_dir, at, favorite, &mut events);
         self.notify(events);
         r
     }
@@ -363,6 +435,7 @@ impl DropStore {
         id: &str,
         receive_dir: &Path,
         at: u64,
+        favorite: bool,
         events: &mut Vec<DropEvent>,
     ) -> Result<DropItem> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
@@ -372,13 +445,25 @@ impl DropStore {
             .context("file not found")?;
         self.require_no_pending()?;
         let src = items[idx].path.clone();
-        if !src.is_file() {
+        if !src.try_exists()? {
+            let mut next = items.clone();
+            next.remove(idx);
+            Self::persist(&self.manifest_path, &next)?;
+            *items = next;
+            events.push(DropEvent::Removed(id.to_owned()));
             bail!("received file no longer exists on disk");
         }
+        if !src.is_file() {
+            bail!("received payload is not a file");
+        }
         if items[idx].mode == DropMode::Save {
-            if !items[idx].kept {
-                let mut next = items.clone();
-                next[idx].kept = true;
+            let mut next = items.clone();
+            if favorite {
+                next[idx].favorite_keep = true;
+            } else {
+                next[idx].kept = Some(true);
+            }
+            if next[idx] != items[idx] {
                 Self::persist(&self.manifest_path, &next)?;
                 *items = next;
             }
@@ -395,7 +480,8 @@ impl DropStore {
         promoted.path = dest;
         promoted.name = final_name;
         promoted.saved_at = Some(at);
-        promoted.kept = true;
+        promoted.kept = Some(!favorite);
+        promoted.favorite_keep = favorite;
 
         let pruned = self.commit_move(&mut items, &src, &promoted, None)?;
         events.push(DropEvent::Promoted(promoted.clone()));
@@ -403,8 +489,39 @@ impl DropStore {
         Ok(promoted)
     }
 
+    /// Unstarring returns a favorite-only save to the receive-activity limit.
+    /// The file remains in the user's receive folder.
+    #[cfg(feature = "shelf")]
+    pub fn release_favorite(&self, id: &str) -> Result<()> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        self.require_no_pending()?;
+        let Some(idx) = items.iter().position(|it| it.id == id && it.favorite_keep) else {
+            return Ok(());
+        };
+        let mut next = items.clone();
+        next[idx].favorite_keep = false;
+        let pruned = prune_saved_history(&mut next);
+        Self::persist(&self.manifest_path, &next)?;
+        *items = next;
+        drop(items);
+        self.notify(pruned.into_iter().map(DropEvent::Removed).collect());
+        Ok(())
+    }
+
+    #[cfg(feature = "shelf")]
+    pub fn with_verified_items<T>(
+        &self,
+        reconcile: impl FnOnce(&[DropItem]) -> Result<T>,
+    ) -> Result<T> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        self.require_no_pending()?;
+        reconcile(&self.items.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Immediately delete a Quick Send file from `Temp` and remove its tracking record.
     pub fn delete_quick(&self, id: &str) -> Result<bool> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
         let mut events = Vec::new();
         let r = self.delete_locked(id, false, &mut events);
         self.notify(events);
@@ -414,13 +531,19 @@ impl DropStore {
     /// Remove any drop from the Shelf, retaining the user's saved copy.
     #[cfg(feature = "shelf")]
     pub fn delete_from_shelf(&self, id: &str) -> Result<bool> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
         let mut events = Vec::new();
         let result = self.delete_locked(id, true, &mut events);
         self.notify(events);
         result
     }
 
-    fn delete_locked(&self, id: &str, allow_saved: bool, events: &mut Vec<DropEvent>) -> Result<bool> {
+    fn delete_locked(
+        &self,
+        id: &str,
+        allow_saved: bool,
+        events: &mut Vec<DropEvent>,
+    ) -> Result<bool> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         self.require_no_pending()?;
         let Some(idx) = items.iter().position(|it| it.id == id) else {
@@ -443,6 +566,7 @@ impl DropStore {
 
     /// Look up the verified on-disk path for a tracked item (for Open / Show in Folder).
     pub fn existing_path(&self, id: &str) -> Result<PathBuf> {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
         let mut events = Vec::new();
         let r = self.existing_path_locked(id, &mut events);
         self.notify(events);
@@ -471,6 +595,7 @@ impl DropStore {
     /// Delete expired Quick Send files still inside `Temp` and reconcile missing files from disk.
     /// Returns the number of expired files deleted from disk.
     pub fn sweep_expired(&self, ttl_secs: u64, now: u64) -> usize {
+        let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed: Vec<String> = Vec::new();
         let deleted = {
             let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
@@ -523,9 +648,9 @@ impl DropStore {
         let now = now_secs();
         let needs_sweep = {
             let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-            items
-                .iter()
-                .any(|it| it.mode == DropMode::Quick && now >= it.received_at.saturating_add(ttl_secs))
+            items.iter().any(|it| {
+                it.mode == DropMode::Quick && now >= it.received_at.saturating_add(ttl_secs)
+            })
         };
         if needs_sweep {
             self.sweep_expired(ttl_secs, now);
@@ -604,11 +729,11 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<O
 
 fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", random_id()));
-    let mut file = File::options().create_new(true).write(true).open(&tmp)?;
+    let mut file = BufWriter::new(File::options().create_new(true).write(true).open(&tmp)?);
     let result = (|| {
-        serde_json::to_writer(&mut file, value)?;
+        serde_json::to_writer_pretty(&mut file, value)?;
         file.flush()?;
-        file.sync_all()?;
+        file.get_ref().sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
         Ok(())
@@ -624,7 +749,8 @@ fn prune_saved_history(items: &mut Vec<DropItem>) -> Vec<String> {
     let mut saved_seen = 0usize;
     let mut pruned = Vec::new();
     items.retain(|it| {
-        if it.mode == DropMode::Save && !it.kept && it.saved_at == Some(it.received_at) {
+        let kept = it.kept.unwrap_or(it.saved_at != Some(it.received_at));
+        if it.mode == DropMode::Save && !kept && !it.favorite_keep {
             saved_seen += 1;
             let keep = saved_seen <= MAX_SAVED_HISTORY;
             if !keep {
@@ -682,9 +808,55 @@ mod tests {
         let saved = &recovered.items()[0];
         assert_eq!(saved.id, item.id);
         assert_eq!(saved.mode, DropMode::Save);
-        assert!(saved.kept);
+        assert_eq!(saved.kept, Some(true));
         assert_eq!(fs::read(&saved.path).unwrap(), b"payload");
         assert!(!state.join("drops.pending").exists());
+    }
+
+    #[cfg(feature = "shelf")]
+    #[test]
+    fn kept_mirrors_survive_activity_pruning_and_unstar_releases_only_favorite_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let recv = dir.path().join("recv");
+        let store = DropStore::load(&state).unwrap();
+        let place = |name: &str| {
+            let tmp = write_tmp(dir.path(), "part", name.as_bytes());
+            store
+                .place_at(
+                    &recv,
+                    &tmp,
+                    name,
+                    DropMode::Quick,
+                    "direct",
+                    None,
+                    "",
+                    None,
+                    10,
+                )
+                .unwrap()
+        };
+        let explicit = store.promote_at(&place("explicit").id, &recv, 10).unwrap();
+        let starred = store
+            .promote_for_favorite(&place("starred").id, &recv)
+            .unwrap();
+        {
+            let mut items = store.items.lock().unwrap();
+            let mut ordinary = explicit.clone();
+            ordinary.kept = Some(false);
+            for i in 0..=MAX_SAVED_HISTORY {
+                ordinary.id = format!("ordinary-{i}");
+                items.insert(0, ordinary.clone());
+            }
+            let pruned = prune_saved_history(&mut items);
+            assert_eq!(pruned, ["ordinary-0"]);
+            assert!(items.iter().any(|item| item.id == explicit.id));
+            assert!(items.iter().any(|item| item.id == starred.id));
+        }
+        store.release_favorite(&starred.id).unwrap();
+        assert!(!store.items().iter().any(|item| item.id == starred.id));
+        assert!(store.items().iter().any(|item| item.id == explicit.id));
+        assert!(starred.path.is_file());
     }
 
     #[test]

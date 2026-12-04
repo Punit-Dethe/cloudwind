@@ -455,9 +455,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let files_dir = cfg.files_dir.clone().unwrap_or_else(sync::default_files_dir);
     let receive_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
     let quick_ttl = cfg.quick_send_ttl_secs.unwrap_or(drops::DEFAULT_QUICK_TTL_SECS);
-    // Clean up any expired Quick Send files on startup.
-    let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = drop_store.sweep_expired(quick_ttl, now_s);
     let identity = lan::load_or_create_identity(&state_dir)?;
     let remote: Option<Arc<RemoteInbox>> = cfg.worker.as_ref().map(|w| Arc::new(RemoteInbox::new(&w.url, &w.agent_token)));
     let link: Option<Arc<dyn lan::CloudLink>> = remote.clone().map(|r| r as Arc<dyn lan::CloudLink>);
@@ -533,6 +530,9 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             }
         }
     };
+    // Clean up any expired Quick Send files on startup.
+    let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = drop_store.sweep_expired(quick_ttl, now_s);
     #[cfg(all(windows, feature = "shelf"))]
     let desktop_shelf = shelf.as_ref().filter(|_| use_shelf_ui).map(|shelf| {
         shelf_ui::DesktopShelf::install(rt.clone(), shelf.api())
