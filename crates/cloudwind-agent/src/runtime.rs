@@ -23,7 +23,9 @@ use crate::{
 #[cfg(feature = "shelf")]
 use {
     crate::shelf_bridge::ShelfBridge,
-    cloudwind_shelf_core::{clamp_hover_open_delay_ms, ShelfEdge, ShelfSettings},
+    cloudwind_shelf_core::{
+        clamp_hover_open_delay_ms, ShelfEdge, ShelfSettings, StorageHealth,
+    },
     std::sync::MutexGuard,
 };
 
@@ -90,6 +92,8 @@ pub struct StatusSnapshot {
     pub session_direct: u64,
     pub session_cloud: u64,
     pub health: Option<HealthSnapshot>,
+    #[cfg(feature = "shelf")]
+    pub shelf_health: StorageHealth,
     pub recent: Vec<ActivityEvent>,
 }
 
@@ -216,6 +220,8 @@ struct Live {
     theme: String,
     #[cfg(feature = "shelf")]
     shelf: ShelfSettings,
+    #[cfg(feature = "shelf")]
+    shelf_health: StorageHealth,
 }
 
 #[derive(Clone)]
@@ -365,6 +371,8 @@ impl Runtime {
                 theme: "black".to_string(),
                 #[cfg(feature = "shelf")]
                 shelf: ShelfSettings::default(),
+                #[cfg(feature = "shelf")]
+                shelf_health: StorageHealth::ok(),
             }),
             tray_thread_id: AtomicU32::new(0),
             tray_autostart_dirty: AtomicBool::new(false),
@@ -600,8 +608,34 @@ impl Runtime {
             session_direct: g.session_direct,
             session_cloud: g.session_cloud,
             health: g.health.clone(),
+            #[cfg(feature = "shelf")]
+            shelf_health: self
+                .shelf_bridge
+                .get()
+                .map(|b| b.store().health())
+                .unwrap_or_else(|| g.shelf_health.clone()),
             recent: g.recent.iter().cloned().collect(),
         }
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn set_shelf_health(&self, health: StorageHealth) {
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shelf_health = health;
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn shelf_health(&self) -> StorageHealth {
+        if let Some(bridge) = self.shelf_bridge.get() {
+            return bridge.store().health();
+        }
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shelf_health
+            .clone()
     }
 
     pub fn settings_snapshot(&self) -> SettingsSnapshot {

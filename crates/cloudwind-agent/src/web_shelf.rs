@@ -259,9 +259,12 @@ fn send_error(stream: &mut TcpStream, status: &str, message: &str) {
 }
 
 fn send_shelf_error(stream: &mut TcpStream, err: ShelfError) {
-    let status = match err {
-        ShelfError::ItemNotFound(_) | ShelfError::CategoryNotFound(_) | ShelfError::DeviceNotFound(_) => "404 Not Found",
+    let status = match &err {
+        ShelfError::ItemNotFound(_)
+        | ShelfError::CategoryNotFound(_)
+        | ShelfError::DeviceNotFound(_) => "404 Not Found",
         ShelfError::InvalidInput(_) | ShelfError::Unsupported(_) => "400 Bad Request",
+        ShelfError::Storage { .. } => "503 Service Unavailable",
         _ => "500 Internal Server Error",
     };
     // Shelf errors name ids and settings, never clipboard contents.
@@ -300,14 +303,28 @@ pub(crate) fn handle(
 ) {
     let api = runtime.shelf_api();
     let store = runtime.shelf_bridge.get().map(|b| b.store().clone());
-    let (Some(api), Some(store)) = (api, store) else {
-        send_error(&mut stream, "503 Service Unavailable", "shelf_unavailable");
-        return;
-    };
     let rest = &path[PREFIX.len()..];
     let segments: Vec<&str> = rest.split('/').collect();
+    if matches!((method, segments.as_slice()), ("GET", ["overview"])) {
+        overview(&mut stream, runtime, store.as_ref());
+        return;
+    }
+    let (Some(api), Some(store)) = (api, store) else {
+        let health = runtime.shelf_health();
+        let message = health
+            .banner_text()
+            .unwrap_or_else(|| "shelf_unavailable".to_owned());
+        write_response(
+            &mut stream,
+            "503 Service Unavailable",
+            JSON,
+            json!({ "error": message, "storage_health": health })
+                .to_string()
+                .as_bytes(),
+        );
+        return;
+    };
     match (method, segments.as_slice()) {
-        ("GET", ["overview"]) => overview(&mut stream, &store),
         ("GET", ["items"]) => list(&mut stream, &store, query),
         ("GET", ["events"]) => events(stream, &store, query),
         ("GET", ["devices"]) => {
@@ -335,7 +352,13 @@ pub(crate) fn handle(
                 send_error(&mut stream, "400 Bad Request", "Category names are 1 to 40 characters");
                 return;
             }
-            let existing = store.categories();
+            let existing = match store.try_categories_list() {
+                Ok(existing) => existing,
+                Err(e) => {
+                    send_shelf_error(&mut stream, e);
+                    return;
+                }
+            };
             let id = CategoryId(format!("cat-{:016x}", rand::random::<u64>()));
             let position = existing.iter().map(|c| c.position + 1).max().unwrap_or(0);
             match store.upsert_category(Category { id: id.clone(), name: name.to_owned(), position }) {
@@ -367,9 +390,16 @@ pub(crate) fn handle(
         }
         (_, ["items", id, rest @ ..]) => {
             let id = ItemId((*id).to_owned());
-            let Some(item) = store.get(&id) else {
-                send_error(&mut stream, "404 Not Found", "not_found");
-                return;
+            let item = match store.try_get_item(&id) {
+                Ok(Some(item)) => item,
+                Ok(None) => {
+                    send_error(&mut stream, "404 Not Found", "not_found");
+                    return;
+                }
+                Err(e) => {
+                    send_shelf_error(&mut stream, e);
+                    return;
+                }
             };
             item_route(&mut stream, &api, &store, item, method, rest, body);
         }
@@ -504,29 +534,51 @@ fn truncate_bytes(s: &str, max: usize) -> (String, bool) {
     (s[..end].to_owned(), true)
 }
 
-fn overview(stream: &mut TcpStream, store: &Arc<SqliteStore>) {
+fn overview(stream: &mut TcpStream, runtime: &Runtime, store: Option<&Arc<SqliteStore>>) {
+    let Some(store) = store else {
+        let health = runtime.shelf_health();
+        send_json(
+            stream,
+            &json!({
+                "rev": 0,
+                "available": false,
+                "counts": { "history": 0, "favorites": 0, "all": 0, "quick_send": 0 },
+                "categories": [],
+                "storage_health": health,
+            }),
+        );
+        return;
+    };
     let rev = revision(store).get();
-    let counts = store.counts();
-    let categories: Vec<CategoryView> = store
-        .sync_categories()
-        .into_iter()
-        .map(|c| CategoryView {
-            count: counts.category(&c.id),
-            id: c.id.0,
-            name: c.name,
-            shared: c.shared,
-            color: c.color,
-        })
-        .collect();
+    let (available, counts, categories) =
+        match (store.try_counts_snapshot(), store.try_sync_categories()) {
+            (Ok(counts), Ok(cats)) => {
+                let categories: Vec<CategoryView> = cats
+                    .into_iter()
+                    .map(|c| CategoryView {
+                        count: counts.category(&c.id),
+                        id: c.id.0,
+                        name: c.name,
+                        shared: c.shared,
+                        color: c.color,
+                    })
+                    .collect();
+                (store.health().is_ok(), counts, categories)
+            }
+            _ => (false, cloudwind_shelf_core::Counts::default(), Vec::new()),
+        };
+    let health = store.health();
     send_json(
         stream,
         &json!({
             "rev": rev,
+            "available": available,
             "counts": {
                 "history": counts.clipboard, "favorites": counts.favorites,
                 "all": counts.all, "quick_send": counts.quick_send,
             },
             "categories": categories,
+            "storage_health": health,
         }),
     );
 }
@@ -716,5 +768,134 @@ mod tests {
         assert_eq!(percent_decode("%E2%9C%93"), "✓");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn overview_and_status_expose_storage_health_on_open_failure_and_recovery() {
+        use crate::shelf_runtime::{LogShelfUi, ShelfRuntime};
+
+        // 1. Open failure (newer schema) surfaces typed health in /api/shelf/overview and /api/status,
+        //    while /api/shelf/items returns 503 rather than an empty 200.
+        let d = tempfile::tempdir().unwrap();
+        let db_path = d.path().join(cloudwind_shelf_core::sqlite::DB_FILE_NAME);
+        {
+            let store = SqliteStore::open_in_state_dir(d.path()).unwrap();
+            drop(store);
+            // Bump user_version past SCHEMA_VERSION via a raw file edit isn't needed — open with
+            // SqliteStore's schema version constant using another temp db? Use rusqlite via file?
+            // Instead write a valid SQLite header with user_version = 99 at offset 60..64.
+            let mut bytes = std::fs::read(&db_path).unwrap();
+            bytes[60..64].copy_from_slice(&99i32.to_be_bytes());
+            std::fs::write(&db_path, &bytes).unwrap();
+        }
+        let runtime = Arc::new(Runtime::new(
+            None,
+            d.path().join("photos"),
+            d.path().join("files"),
+            d.path().join("received"),
+            3600,
+            0,
+            0,
+            60,
+            true,
+            String::new(),
+            None,
+            None,
+            String::new(),
+        ));
+        let drops = Arc::new(DropStore::load(d.path()).unwrap());
+        let ui = Arc::new(LogShelfUi::new(&runtime));
+        assert!(ShelfRuntime::start(d.path(), runtime.clone(), drops.clone(), ui).is_err());
+
+        let state = Arc::new(State::load(d.path()).unwrap());
+        let server = crate::web::start(0).unwrap();
+        let root = format!("http://{}", server.addr());
+        let (rt2, srv2) = (runtime.clone(), server.clone());
+        let worker = std::thread::spawn(move || crate::web::serve(rt2, state, drops, srv2));
+
+        let ov: Value = ureq::get(&format!("{root}/api/shelf/overview"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(ov["available"], false);
+        assert_eq!(ov["storage_health"]["kind"], "newer_schema");
+        assert!(ov["storage_health"]["message"].as_str().unwrap().contains("newer"));
+
+        let st: Value = ureq::get(&format!("{root}/api/status"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(st["shelf_health"]["kind"], "newer_schema");
+
+        let items_res = ureq::get(&format!("{root}/api/shelf/items?tab=history")).call();
+        assert!(matches!(items_res, Err(ureq::Error::Status(503, _))));
+
+        runtime.request_shutdown();
+        server.unblock();
+        worker.join().unwrap();
+
+        // 2. Corrupt DB at open is moved aside, fresh DB starts, and recovery is surfaced.
+        let d2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d2.path().join(cloudwind_shelf_core::sqlite::DB_FILE_NAME),
+            b"corrupted-shelf-db",
+        )
+        .unwrap();
+        let runtime2 = Arc::new(Runtime::new(
+            None,
+            d2.path().join("photos"),
+            d2.path().join("files"),
+            d2.path().join("received"),
+            3600,
+            0,
+            0,
+            60,
+            true,
+            String::new(),
+            None,
+            None,
+            String::new(),
+        ));
+        let drops2 = Arc::new(DropStore::load(d2.path()).unwrap());
+        let ui2 = Arc::new(LogShelfUi::new(&runtime2));
+        let _shelf = ShelfRuntime::start(d2.path(), runtime2.clone(), drops2.clone(), ui2).unwrap();
+
+        let state2 = Arc::new(State::load(d2.path()).unwrap());
+        let server2 = crate::web::start(0).unwrap();
+        let root2 = format!("http://{}", server2.addr());
+        let (rt3, srv3) = (runtime2.clone(), server2.clone());
+        let worker2 = std::thread::spawn(move || crate::web::serve(rt3, state2, drops2, srv3));
+
+        let ov2: Value = ureq::get(&format!("{root2}/api/shelf/overview"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(ov2["available"], true);
+        assert_eq!(ov2["storage_health"]["kind"], "ok");
+        assert!(ov2["storage_health"]["recovered_backup"]
+            .as_str()
+            .unwrap()
+            .starts_with("shelf.corrupt-"));
+
+        let st2: Value = ureq::get(&format!("{root2}/api/status"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(st2["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["kind"] == "error"
+                && ev["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("corrupted and reset"))));
+
+        runtime2.request_shutdown();
+        server2.unblock();
+        worker2.join().unwrap();
     }
 }
