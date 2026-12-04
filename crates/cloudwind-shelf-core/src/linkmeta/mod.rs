@@ -27,11 +27,10 @@ pub mod net;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::{ItemId, LinkMeta};
@@ -161,18 +160,42 @@ struct Job {
     generation: u64,
 }
 
+struct State {
+    enabled: bool,
+    generation: u64,
+    /// Items queued or in flight for the current generation.
+    fetching: HashSet<ItemId>,
+    /// Jobs waiting for the worker.
+    queue: VecDeque<Job>,
+    /// Queue slots reserved by `request()` while delivering `LinkEvent::Fetching` before enqueueing.
+    reserved: usize,
+    closed: bool,
+}
+
 struct Shared {
+    /// Lock-free mirrors of `State::enabled` / `State::generation` (updated under `state`).
     enabled: AtomicBool,
-    /// Bumped by the kill switch; jobs from an older generation are dropped.
     generation: AtomicU64,
-    /// Items queued or in flight, with the generation that owns them.
-    fetching: Mutex<HashSet<ItemId>>,
+    capacity: usize,
+    state: Mutex<State>,
+    cv: Condvar,
     on_event: EventFn,
 }
 
 impl Shared {
-    fn fetching(&self) -> MutexGuard<'_, HashSet<ItemId>> {
-        self.fetching.lock().unwrap_or_else(|p| p.into_inner())
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+struct ReserveGuard<'a>(&'a Shared, bool);
+
+impl Drop for ReserveGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            let mut st = self.0.state();
+            st.reserved = st.reserved.saturating_sub(1);
+        }
     }
 }
 
@@ -180,7 +203,6 @@ impl Shared {
 /// state, de-duplication and a kill switch.
 pub struct LinkPreviewer {
     shared: Arc<Shared>,
-    tx: SyncSender<Job>,
     cfg: LinkPreviewConfig,
 }
 
@@ -204,56 +226,74 @@ impl LinkPreviewer {
         writer: ImageWriter,
         on_event: EventFn,
     ) -> Self {
-        let (tx, rx) = mpsc::sync_channel(cfg.queue_capacity.max(1));
+        let capacity = cfg.queue_capacity.max(1);
         let shared = Arc::new(Shared {
             enabled: AtomicBool::new(enabled),
             generation: AtomicU64::new(0),
-            fetching: Mutex::new(HashSet::new()),
+            capacity,
+            state: Mutex::new(State {
+                enabled,
+                generation: 0,
+                fetching: HashSet::new(),
+                queue: VecDeque::with_capacity(capacity),
+                reserved: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
             on_event,
         });
         let worker_shared = Arc::clone(&shared);
         let worker_cfg = cfg.clone();
         std::thread::Builder::new()
             .name("cloudwind-linkmeta".into())
-            .spawn(move || worker(rx, worker_shared, worker_cfg, client, writer))
+            .spawn(move || worker(worker_shared, worker_cfg, client, writer))
             .expect("spawn link preview worker");
-        Self { shared, tx, cfg }
+        Self { shared, cfg }
     }
 
     /// Queue a preview fetch for `item`. Returns `true` if it was queued; `false` if previews
     /// are disabled, the URL is not an acceptable `http(s)` link, the item is already queued or
     /// in flight (de-duplication), or the queue is full. Emits [`LinkEvent::Fetching`] when
-    /// queued.
+    /// queued (guaranteed to be delivered before [`LinkEvent::Done`] for this request).
     pub fn request(&self, item: ItemId, url: &str) -> bool {
         if !self.is_enabled() || check_url(url, &self.cfg).is_err() {
             return false;
         }
-        let generation = self.shared.generation.load(Ordering::SeqCst);
-        {
-            let mut set = self.shared.fetching();
-            if !set.insert(item.clone()) {
+        let generation = {
+            let mut st = self.shared.state();
+            if !st.enabled
+                || st.closed
+                || st.queue.len() + st.reserved >= self.shared.capacity
+                || !st.fetching.insert(item.clone())
+            {
                 return false;
             }
-            let job = Job {
-                item: item.clone(),
-                url: url.to_owned(),
-                generation,
-            };
-            match self.tx.try_send(job) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                    set.remove(&item);
-                    return false;
-                }
+            st.reserved += 1;
+            st.generation
+        };
+        let mut guard = ReserveGuard(&self.shared, true);
+        // Deliver `Fetching` before making the job visible to the worker, so a fast worker can
+        // never emit `Done` ahead of `Fetching`.
+        (self.shared.on_event)(LinkEvent::Fetching(item.clone()));
+        {
+            let mut st = self.shared.state();
+            st.reserved -= 1;
+            guard.1 = false;
+            if st.generation == generation && !st.closed {
+                st.queue.push_back(Job {
+                    item,
+                    url: url.to_owned(),
+                    generation,
+                });
+                self.shared.cv.notify_one();
             }
         }
-        (self.shared.on_event)(LinkEvent::Fetching(item));
         true
     }
 
     /// Whether `item` is queued or being fetched (for a per-card spinner).
     pub fn is_fetching(&self, item: &ItemId) -> bool {
-        self.shared.fetching().contains(item)
+        self.shared.state().fetching.contains(item)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -265,14 +305,19 @@ impl LinkPreviewer {
     /// no-op. `true` re-enables new requests.
     pub fn set_enabled(&self, enabled: bool) {
         if enabled {
+            let mut st = self.shared.state();
+            st.enabled = true;
             self.shared.enabled.store(true, Ordering::SeqCst);
             return;
         }
         let dropped: Vec<ItemId> = {
-            let mut set = self.shared.fetching();
+            let mut st = self.shared.state();
+            st.enabled = false;
+            st.generation += 1;
             self.shared.enabled.store(false, Ordering::SeqCst);
-            self.shared.generation.fetch_add(1, Ordering::SeqCst);
-            set.drain().collect()
+            self.shared.generation.store(st.generation, Ordering::SeqCst);
+            st.queue.clear();
+            st.fetching.drain().collect()
         };
         for item in dropped {
             (self.shared.on_event)(LinkEvent::Cancelled(item));
@@ -282,9 +327,15 @@ impl LinkPreviewer {
 
 impl Drop for LinkPreviewer {
     fn drop(&mut self) {
-        // Silently abandon pending work; the worker exits once the channel is drained.
+        // Silently abandon pending work; the worker exits as soon as it wakes.
+        let mut st = self.shared.state();
+        st.enabled = false;
+        st.generation += 1;
         self.shared.enabled.store(false, Ordering::SeqCst);
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.generation.store(st.generation, Ordering::SeqCst);
+        st.queue.clear();
+        st.closed = true;
+        self.shared.cv.notify_all();
     }
 }
 
@@ -300,13 +351,24 @@ fn image_stem(item: &ItemId) -> String {
 }
 
 fn worker(
-    rx: Receiver<Job>,
     shared: Arc<Shared>,
     cfg: LinkPreviewConfig,
     client: Arc<dyn HttpClient>,
     writer: ImageWriter,
 ) {
-    while let Ok(job) = rx.recv() {
+    loop {
+        let job = {
+            let mut st = shared.state();
+            loop {
+                if let Some(job) = st.queue.pop_front() {
+                    break job;
+                }
+                if st.closed {
+                    return;
+                }
+                st = shared.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+        };
         let current = || shared.generation.load(Ordering::SeqCst) == job.generation;
         if !current() {
             continue; // cancelled while queued; already reported
@@ -322,11 +384,11 @@ fn worker(
         );
         // Only the generation that queued the job may finish it.
         {
-            let mut set = shared.fetching();
-            if !current() {
+            let mut st = shared.state();
+            if st.generation != job.generation {
                 continue;
             }
-            set.remove(&job.item);
+            st.fetching.remove(&job.item);
         }
         let (result, image_error) = match res {
             Ok(f) => (

@@ -483,3 +483,265 @@ fn shelf_events_fire_for_sync_writes() {
     s.sync_create_category("k", "K", None).unwrap();
     assert_eq!(rx.try_iter().count(), 3);
 }
+
+#[test]
+fn hidden_then_deleted_items_still_emit_tombstones() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("a", "A", 0)).unwrap();
+    s.upsert_category(cat("c", "C", 1)).unwrap();
+    s.upsert_category(cat("d", "D", 2)).unwrap();
+    s.upsert_category(cat("p", "P", 3)).unwrap();
+    s.set_category_shared(&"p".into(), false).unwrap();
+
+    let in_c = s.insert(text_in("in c", Some("c"))).unwrap();
+    let to_history = s.insert(text_in("to history", Some("a"))).unwrap();
+    let to_private = s.insert(text_in("to private", Some("a"))).unwrap();
+    let in_deleted_cat = s.insert(text_in("in d", Some("d"))).unwrap();
+
+    let mut m = Mirror::default();
+    m.pull(&s, 500);
+    assert_eq!(m.items.len(), 4);
+
+    // Hide each item in a different way, then delete it BEFORE the reader pulls.
+    s.set_category_shared(&"c".into(), false).unwrap();
+    s.delete(&in_c.id).unwrap();
+
+    s.set_category(&to_history.id, None).unwrap();
+    s.delete(&to_history.id).unwrap();
+
+    s.set_category(&to_private.id, Some("p".into())).unwrap();
+    s.delete(&to_private.id).unwrap();
+
+    s.delete_category(&"d".into()).unwrap();
+    s.delete(&in_deleted_cat.id).unwrap();
+
+    m.pull(&s, 500);
+    assert!(m.same(&Mirror::truth(&s)), "mirror diverged:\n{m:?}\nvs\n{:?}", Mirror::truth(&s));
+    assert!(m.items.is_empty(), "all hidden-then-deleted items must be removed: {:?}", m.items);
+
+    // Pure History and pure private items that were never shared must still stay silent on delete.
+    let pure_hist = s.insert(text_in("never shared hist", None)).unwrap();
+    let pure_priv = s.insert(text_in("never shared priv", Some("p"))).unwrap();
+    s.delete(&pure_hist.id).unwrap();
+    s.delete(&pure_priv.id).unwrap();
+    let q = s.sync_changes(m.cursor.as_deref(), 500).unwrap();
+    assert!(q.is_empty(), "never-visible deletes must stay silent: {q:?}");
+}
+
+#[test]
+fn privatized_then_deleted_category_still_emits_tombstone() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("a", "A", 0)).unwrap();
+    s.upsert_category(cat("c", "C", 1)).unwrap();
+    let mut m = Mirror::default();
+    m.pull(&s, 500);
+    assert!(m.cats.contains_key("c"));
+
+    // Make `c` private, then delete `c` before the reader catches up.
+    s.set_category_shared(&"c".into(), false).unwrap();
+    s.delete_category(&"c".into()).unwrap();
+
+    m.pull(&s, 500);
+    assert!(m.same(&Mirror::truth(&s)), "mirror diverged:\n{m:?}\nvs\n{:?}", Mirror::truth(&s));
+    assert!(!m.cats.contains_key("c"));
+}
+
+#[test]
+fn category_edited_after_its_items_still_arrives_before_them() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("a", "A", 0)).unwrap();
+    let mut m = Mirror::default();
+    m.pull(&s, 500);
+
+    // New shared category, items added, then category renamed (pushing category.rev past items).
+    s.upsert_category(cat("n", "New", 1)).unwrap();
+    for i in 0..5 {
+        s.insert(text_in(&format!("n-{i}"), Some("n"))).unwrap();
+    }
+    s.update_category(&"n".into(), Some("Renamed"), None).unwrap();
+
+    // Small pages: page 1 carries items of `n`, so `n` must arrive on page 1 too.
+    m.pull(&s, 2);
+    assert!(m.same(&Mirror::truth(&s)));
+    assert_eq!(m.cats["n"], "Renamed");
+
+    // Same when transitioning private -> shared -> renamed before reader pulls.
+    s.set_category_shared(&"n".into(), false).unwrap();
+    m.pull(&s, 500);
+    assert!(!m.cats.contains_key("n"));
+
+    s.set_category_shared(&"n".into(), true).unwrap();
+    s.update_category(&"n".into(), Some("Renamed 2"), None).unwrap();
+    m.pull(&s, 2);
+    assert!(m.same(&Mirror::truth(&s)));
+    assert_eq!(m.cats["n"], "Renamed 2");
+}
+
+#[test]
+fn multi_page_full_snapshot_converges_after_tombstone_pruning() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("a", "A", 0)).unwrap();
+    for i in 0..15 {
+        s.insert(text_in(&format!("keep-{i}"), Some("a"))).unwrap();
+    }
+    // Create and delete an item at a higher rev, then prune so floor > rev of earlier items.
+    let doomed = s.insert(text_in("doomed", Some("a"))).unwrap();
+    s.delete(&doomed.id).unwrap();
+    assert_eq!(s.sync_prune_tombstones(u64::MAX / 2).unwrap(), 1);
+
+    let mut m = Mirror::default();
+    let mut pages = 0;
+    loop {
+        let p = s.sync_changes(m.cursor.as_deref(), 5).unwrap();
+        if pages == 0 {
+            assert!(p.full);
+        } else {
+            assert!(!p.full, "page {} restarted full snapshot (infinite loop)", pages + 1);
+        }
+        m.apply(&p);
+        pages += 1;
+        assert!(pages < 20, "multi-page full snapshot did not terminate");
+        if !p.more {
+            break;
+        }
+    }
+    assert!(m.same(&Mirror::truth(&s)));
+    assert_eq!(m.items.len(), 15);
+}
+
+#[test]
+fn concurrent_writers_and_a_pulling_reader_stress() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Arc::new(mem(d.path()));
+    for (i, c) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        s.upsert_category(cat(c, c, i as u32)).unwrap();
+    }
+    let writers: Vec<_> = (0..4)
+        .map(|w| {
+            let s = s.clone();
+            thread::spawn(move || {
+                let mut mine = Vec::new();
+                for i in 0..120 {
+                    let c = ["a", "b", "c", "d"][(w + i) % 4];
+                    let it = s
+                        .insert(text_in(&format!("sw{w}-{i}"), Some(c)))
+                        .unwrap();
+                    mine.push(it.id.clone());
+                    match i % 6 {
+                        1 => s.set_favorite(&it.id, true).unwrap(),
+                        2 => s.set_category(&it.id, Some("b".into())).unwrap(),
+                        3 => s.delete(&mine.remove(0)).unwrap(),
+                        4 => s.set_category(&it.id, None).unwrap(),
+                        5 => s.set_category(&it.id, Some("d".into())).unwrap(),
+                        _ => {}
+                    }
+                    if w == 0 && i % 5 == 0 {
+                        let shared = (i / 5) % 2 == 1;
+                        s.set_category_shared(&"c".into(), shared).unwrap();
+                    }
+                    if w == 1 && i % 7 == 0 {
+                        let shared = (i / 7) % 2 == 1;
+                        s.set_category_shared(&"d".into(), shared).unwrap();
+                    }
+                    if w == 2 && i % 9 == 0 {
+                        s.update_category(&"b".into(), Some(&format!("b-{i}")), None)
+                            .unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut m = Mirror::default();
+    let mut rounds = 0;
+    while writers.iter().any(|w| !w.is_finished()) {
+        m.pull(&s, 3);
+        rounds += 1;
+    }
+    for w in writers {
+        w.join().unwrap();
+    }
+    m.pull(&s, 3);
+    assert!(rounds > 0);
+    let truth = Mirror::truth(&s);
+    assert!(m.same(&truth), "mirror diverged:\n{m:?}\nvs\n{truth:?}");
+}
+
+#[test]
+fn multi_page_full_snapshot_absorbs_concurrent_writes_mid_snapshot() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("a", "A", 0)).unwrap();
+    s.upsert_category(cat("c", "C", 1)).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        ids.push(s.insert(text_in(&format!("i-{i}"), Some(if i % 2 == 0 { "a" } else { "c" }))).unwrap().id);
+    }
+
+    // Pull page 1 of full snapshot (limit 3).
+    let mut m = Mirror::default();
+    let p1 = s.sync_changes(None, 3).unwrap();
+    assert!(p1.full && p1.more);
+    m.apply(&p1);
+
+    // Mutate while snapshot is mid-flight: delete an already-sent item, delete a not-yet-sent item,
+    // privatize `c`, add a new item in `a`.
+    s.delete(&ids[0]).unwrap();
+    s.delete(&ids[8]).unwrap();
+    s.set_category_shared(&"c".into(), false).unwrap();
+    s.insert(text_in("brand new", Some("a"))).unwrap();
+
+    // Finish pulling: must converge to exact current truth.
+    m.pull(&s, 3);
+    let truth = Mirror::truth(&s);
+    assert!(m.same(&truth), "mirror diverged:\n{m:?}\nvs\n{truth:?}");
+}
+
+#[test]
+fn existing_v3_database_with_old_triggers_is_upgraded_on_open() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join(DB_FILE_NAME);
+    let shelf = d.path().join(SHELF_DIR_NAME);
+    {
+        let s = SqliteStore::open(&db, &shelf).unwrap();
+        // Simulate an older v3 database whose delete triggers only checked current visibility.
+        s.lock()
+            .execute_batch(
+                "DROP TRIGGER sync_items_ad;
+                 DROP TRIGGER sync_categories_ad;
+                 CREATE TRIGGER sync_items_ad AFTER DELETE ON items
+                 WHEN old.category IN (SELECT id FROM categories WHERE shared = 1)
+                 BEGIN
+                     UPDATE sync_state SET rev = rev + 1 WHERE k = 1;
+                     INSERT INTO sync_tombstones (rev, kind, id, deleted_ms)
+                         VALUES ((SELECT rev FROM sync_state WHERE k = 1), 'item', old.id, 0);
+                 END;
+                 CREATE TRIGGER sync_categories_ad AFTER DELETE ON categories
+                 WHEN old.shared = 1
+                 BEGIN
+                     UPDATE sync_state SET rev = rev + 1 WHERE k = 1;
+                     INSERT INTO sync_tombstones (rev, kind, id, deleted_ms)
+                         VALUES ((SELECT rev FROM sync_state WHERE k = 1), 'category', old.id, 0);
+                 END;",
+            )
+            .unwrap();
+    }
+    // Reopening upgrades the triggers in place without bumping schema version.
+    let s = SqliteStore::open(&db, &shelf).unwrap();
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), 3);
+    s.upsert_category(cat("c", "C", 0)).unwrap();
+    let it = s.insert(text_in("x", Some("c"))).unwrap();
+    let mut m = Mirror::default();
+    m.pull(&s, 500);
+
+    s.set_category_shared(&"c".into(), false).unwrap();
+    s.delete(&it.id).unwrap();
+    s.delete_category(&"c".into()).unwrap();
+
+    m.pull(&s, 500);
+    assert!(m.same(&Mirror::truth(&s)));
+    assert!(m.cats.is_empty() && m.items.is_empty());
+}

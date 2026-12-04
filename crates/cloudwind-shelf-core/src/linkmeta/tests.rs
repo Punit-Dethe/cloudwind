@@ -996,6 +996,76 @@ fn kill_switch_cancels_queued_and_in_flight_work() {
     ));
 }
 
+#[test]
+fn fetching_event_always_precedes_done_when_worker_is_fast() {
+    let client = Arc::new(FakeClient::new(&[("https://b.test/", page("<title>B</title>"))]));
+    let (ev_tx, events) = mpsc::channel();
+    let ev_tx = Mutex::new(ev_tx);
+    let on_event: EventFn = Arc::new(move |e| {
+        let _ = ev_tx.lock().unwrap().send(e);
+    });
+    let (writer, _written) = memory_writer();
+    let previewer = LinkPreviewer::with_client(
+        true,
+        LinkPreviewConfig::default(),
+        client,
+        writer,
+        on_event,
+    );
+    for i in 0..200 {
+        let item = id(&format!("fast-{i}"));
+        assert!(previewer.request(item.clone(), "https://b.test/"));
+        assert_eq!(
+            events.recv_timeout(WAIT).unwrap(),
+            LinkEvent::Fetching(item.clone()),
+            "Fetching must arrive before Done (iteration {i})"
+        );
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            LinkEvent::Done { item: done, result: Ok(_), .. } if done == item
+        ));
+    }
+}
+
+#[test]
+fn concurrent_request_and_kill_switch_never_leaves_stuck_fetching_state() {
+    let client = Arc::new(FakeClient::new(&[("https://b.test/", page("<title>B</title>"))]));
+    let (ev_tx, _events) = mpsc::channel();
+    let ev_tx = Mutex::new(ev_tx);
+    let on_event: EventFn = Arc::new(move |e| {
+        let _ = ev_tx.lock().unwrap().send(e);
+    });
+    let (writer, _written) = memory_writer();
+    let previewer = Arc::new(LinkPreviewer::with_client(
+        true,
+        LinkPreviewConfig::default(),
+        client,
+        writer,
+        on_event,
+    ));
+    let p1 = Arc::clone(&previewer);
+    let requester = std::thread::spawn(move || {
+        for i in 0..500 {
+            let _ = p1.request(id(&format!("race-{}", i % 16)), "https://b.test/");
+        }
+    });
+    let p2 = Arc::clone(&previewer);
+    let toggler = std::thread::spawn(move || {
+        for i in 0..500 {
+            p2.set_enabled(i % 2 == 0);
+        }
+    });
+    requester.join().unwrap();
+    toggler.join().unwrap();
+    previewer.set_enabled(false);
+    for i in 0..16 {
+        assert!(
+            !previewer.is_fetching(&id(&format!("race-{i}"))),
+            "item race-{i} stuck in fetching set after kill switch"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- loopback end-to-end
 
 struct Server {

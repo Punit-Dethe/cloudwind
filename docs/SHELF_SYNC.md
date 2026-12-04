@@ -149,10 +149,11 @@ had no way to delete a category.
   its local copy then and resync.
 - **Offline edits on the phone**: queue them and send them in order once the PC is reachable, then pull `changes`.
 - **Revisions and cursor**: every write the phone can see bumps one database-wide counter and stamps the row with it
-  (SQLite triggers on `items` and `categories`, so every PC write path is covered). The cursor is
-  `<random database epoch>.<revision>`; writes and reads share one connection lock, so pages are consistent and nothing
-  is missed or repeated.
-- **Deletes and tombstones**: deleting a visible item or shared category leaves a tombstone. Tombstones are kept for
+  (SQLite triggers on `items` and `categories`, so every PC write path is covered). The cursor is opaque to the phone
+  (`<random database epoch>.<revision>`, or an internal paging token while a multi-page full snapshot is in progress);
+  writes and reads share one connection lock, so pages are consistent and nothing is missed or repeated.
+- **Deletes and tombstones**: deleting a visible item or shared category — or one that was previously visible before
+  being hidden (moved to History/private or its category made private) — leaves a tombstone. Tombstones are kept for
   **30 days**; a phone whose cursor is older than the newest pruned tombstone gets `full: true`. A category recreated
   with the same id is sent as a live category, not as deleted.
 - **Private categories**: `shared = false` keeps a category and its items on the PC. Making a category private reports

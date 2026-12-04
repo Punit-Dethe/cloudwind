@@ -48,10 +48,36 @@ const NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 /// Visible-category predicate used by the triggers.
 const SHARED: &str = "(SELECT id FROM categories WHERE shared = 1)";
 
+/// Tombstones trigger DDL shared between fresh v3 migrations and in-place upgrades of
+/// existing v3 databases created before hidden-then-deleted rows emitted tombstones.
+fn delete_triggers_sql() -> String {
+    let bump = "UPDATE sync_state SET rev = rev + 1 WHERE k = 1;";
+    let cur = "(SELECT rev FROM sync_state WHERE k = 1)";
+    format!(
+        "
+CREATE TRIGGER sync_items_ad AFTER DELETE ON items
+WHEN old.rev > 0
+BEGIN
+    {bump}
+    INSERT INTO sync_tombstones (rev, kind, id, deleted_ms) VALUES ({cur}, 'item', old.id, {NOW_MS});
+END;
+
+CREATE TRIGGER sync_categories_ad AFTER DELETE ON categories
+WHEN old.rev > 0
+BEGIN
+    {bump}
+    INSERT INTO sync_tombstones (rev, kind, id, deleted_ms)
+        VALUES ({cur}, 'category', old.id, {NOW_MS});
+END;
+"
+    )
+}
+
 /// v3 DDL: sync columns, change counter, tombstones and the triggers that maintain them.
 fn v3_sql() -> String {
     let bump = "UPDATE sync_state SET rev = rev + 1 WHERE k = 1;";
     let cur = "(SELECT rev FROM sync_state WHERE k = 1)";
+    let del_triggers = delete_triggers_sql();
     format!(
         "
 ALTER TABLE categories ADD COLUMN shared     INTEGER NOT NULL DEFAULT 1;
@@ -103,13 +129,6 @@ BEGIN
     UPDATE items SET rev = {cur}, updated_ms = {NOW_MS} WHERE seq = new.seq;
 END;
 
-CREATE TRIGGER sync_items_ad AFTER DELETE ON items
-WHEN old.category IN {SHARED}
-BEGIN
-    {bump}
-    INSERT INTO sync_tombstones (rev, kind, id, deleted_ms) VALUES ({cur}, 'item', old.id, {NOW_MS});
-END;
-
 CREATE TRIGGER sync_categories_ai AFTER INSERT ON categories
 WHEN new.shared = 1
 BEGIN
@@ -130,16 +149,35 @@ BEGIN
     UPDATE items SET sync_touch = sync_touch + 1
         WHERE category = new.id AND old.shared IS NOT new.shared;
 END;
-
-CREATE TRIGGER sync_categories_ad AFTER DELETE ON categories
-WHEN old.shared = 1
-BEGIN
-    {bump}
-    INSERT INTO sync_tombstones (rev, kind, id, deleted_ms)
-        VALUES ({cur}, 'category', old.id, {NOW_MS});
-END;
+{del_triggers}
 "
     )
+}
+
+/// Ensure existing v3 databases have the current delete triggers (`WHEN old.rev > 0`) so rows
+/// hidden (moved to History/private or category privatized) and then deleted before a reader
+/// catches up still leave a tombstone. No-op when triggers are already up to date.
+pub(super) fn ensure_triggers(conn: &mut Connection) -> rusqlite::Result<()> {
+    let trigger_sql = |name: &str| -> rusqlite::Result<Option<String>> {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()
+    };
+    let ok = |sql: Option<String>| sql.is_some_and(|s| s.contains("old.rev > 0"));
+    if ok(trigger_sql("sync_items_ad")?) && ok(trigger_sql("sync_categories_ad")?) {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS sync_items_ad;
+         DROP TRIGGER IF EXISTS sync_categories_ad;
+         {}",
+        delete_triggers_sql()
+    ))?;
+    tx.commit()
 }
 
 /// Schema step 3: add the sync columns and triggers, then give every existing category and every
@@ -209,6 +247,7 @@ impl SyncChanges {
     /// Nothing to report (the cursor may still have moved).
     pub fn is_empty(&self) -> bool {
         !self.full
+            && !self.more
             && self.categories.is_empty()
             && self.items.is_empty()
             && self.deleted_categories.is_empty()
@@ -248,11 +287,30 @@ fn cursor(epoch: &str, rev: u64) -> String {
     format!("{epoch}.{rev}")
 }
 
-/// The revision in `cursor` if it belongs to this database and is still answerable.
-fn parse_cursor(cursor: &str, st: &SyncState) -> Option<u64> {
-    let (epoch, rev) = cursor.split_once('.')?;
-    let rev: u64 = rev.parse().ok()?;
-    (epoch == st.epoch && rev >= st.floor && rev <= st.rev).then_some(rev)
+fn snapshot_cursor(epoch: &str, last: u64, snap_rev: u64) -> String {
+    format!("{epoch}.f.{last}.{snap_rev}")
+}
+
+enum ParsedCursor {
+    Delta(u64),
+    Snapshot { last: u64, snap_rev: u64 },
+}
+
+/// The cursor if it belongs to this database and is still answerable.
+fn parse_cursor(cursor: &str, st: &SyncState) -> Option<ParsedCursor> {
+    let (epoch, rest) = cursor.split_once('.')?;
+    if epoch != st.epoch {
+        return None;
+    }
+    if let Some(snap) = rest.strip_prefix("f.") {
+        let (last, snap_rev) = snap.split_once('.')?;
+        let last: u64 = last.parse().ok()?;
+        let snap_rev: u64 = snap_rev.parse().ok()?;
+        return (snap_rev >= st.floor && snap_rev <= st.rev && last < snap_rev)
+            .then_some(ParsedCursor::Snapshot { last, snap_rev });
+    }
+    let rev: u64 = rest.parse().ok()?;
+    (rev >= st.floor && rev <= st.rev).then_some(ParsedCursor::Delta(rev))
 }
 
 const CAT_COLS: &str = "id, name, color, position, shared, updated_ms";
@@ -272,6 +330,19 @@ fn category_row(conn: &Connection, id: &str) -> rusqlite::Result<Option<SyncCate
     conn.query_row(
         &format!("SELECT {CAT_COLS} FROM categories WHERE id = ?1"),
         [id],
+        row_to_category,
+    )
+    .optional()
+}
+
+fn category_row_after(
+    conn: &Connection,
+    id: &str,
+    after_rev: u64,
+) -> rusqlite::Result<Option<SyncCategory>> {
+    conn.query_row(
+        &format!("SELECT {CAT_COLS} FROM categories WHERE id = ?1 AND rev > ?2"),
+        params![id, after_rev as i64],
         row_to_category,
     )
     .optional()
@@ -342,7 +413,10 @@ impl SqliteStore {
         let st = read_state(&conn).db()?;
         match since.and_then(|c| parse_cursor(c, &st)) {
             None => full_page(&conn, &st, limit),
-            Some(rev) => delta_page(&conn, &st, rev, limit),
+            Some(ParsedCursor::Snapshot { last, snap_rev }) => {
+                snapshot_page(&conn, &st, last, snap_rev, limit)
+            }
+            Some(ParsedCursor::Delta(rev)) => delta_page(&conn, &st, rev, limit),
         }
         .db()
     }
@@ -656,16 +730,50 @@ fn full_page(conn: &Connection, st: &SyncState, limit: usize) -> rusqlite::Resul
     let mut rows = items_in_range(conn, 0, st.rev, true, limit + 1)?;
     let more = rows.len() > limit;
     rows.truncate(limit);
-    let end = if more {
-        rows.last().map_or(st.rev, |r| r.3)
+    let next_cursor = if more {
+        let last = rows.last().map_or(st.rev, |r| r.3);
+        snapshot_cursor(&st.epoch, last, st.rev)
     } else {
-        st.rev
+        cursor(&st.epoch, st.rev)
     };
     Ok(SyncChanges {
-        cursor: cursor(&st.epoch, end),
+        cursor: next_cursor,
         full: true,
         more,
         categories,
+        items: rows
+            .into_iter()
+            .map(|(item, updated_ms, _, _)| SyncItem { item, updated_ms })
+            .collect(),
+        deleted_categories: Vec::new(),
+        deleted_items: Vec::new(),
+    })
+}
+
+fn snapshot_page(
+    conn: &Connection,
+    st: &SyncState,
+    last: u64,
+    snap_rev: u64,
+    limit: usize,
+) -> rusqlite::Result<SyncChanges> {
+    let mut rows = items_in_range(conn, last, snap_rev, true, limit + 1)?;
+    if rows.is_empty() && st.rev > snap_rev {
+        return delta_page(conn, st, snap_rev, limit);
+    }
+    let more_items = rows.len() > limit;
+    rows.truncate(limit);
+    let (next_cursor, more) = if more_items {
+        let new_last = rows.last().map_or(snap_rev, |r| r.3);
+        (snapshot_cursor(&st.epoch, new_last, snap_rev), true)
+    } else {
+        (cursor(&st.epoch, snap_rev), st.rev > snap_rev)
+    };
+    Ok(SyncChanges {
+        cursor: next_cursor,
+        full: false,
+        more,
+        categories: Vec::new(),
         items: rows
             .into_iter()
             .map(|(item, updated_ms, _, _)| SyncItem { item, updated_ms })
@@ -722,6 +830,24 @@ fn delta_page(
             out.deleted_items.push(item.id);
         }
     }
+    // Guarantee the contract invariant: within a sync, a category never arrives on a later page
+    // than its items. A category created or re-shared before its items can have its `rev` pushed
+    // past `end` by a later rename/recolor/reorder; pull it forward onto this page.
+    let mut needed_cats: Vec<CategoryId> = Vec::new();
+    for si in &out.items {
+        if let Some(cid) = &si.item.category {
+            if !out.categories.iter().any(|c| &c.id == cid) && !needed_cats.contains(cid) {
+                needed_cats.push(cid.clone());
+            }
+        }
+    }
+    for cid in needed_cats {
+        if let Some(c) = category_row_after(conn, &cid.0, end)? {
+            if c.shared {
+                out.categories.push(c);
+            }
+        }
+    }
     {
         let mut q = conn.prepare(
             "SELECT kind, id FROM sync_tombstones WHERE rev > ?1 AND rev <= ?2 ORDER BY rev",
@@ -740,7 +866,8 @@ fn delta_page(
                 }
             } else {
                 let id = ItemId(id);
-                if !out.deleted_items.contains(&id) {
+                let live = out.items.iter().any(|i| i.item.id == id);
+                if !live && !out.deleted_items.contains(&id) {
                     out.deleted_items.push(id);
                 }
             }
