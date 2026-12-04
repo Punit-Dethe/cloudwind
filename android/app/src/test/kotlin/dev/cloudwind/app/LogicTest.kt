@@ -274,8 +274,13 @@ class LogicTest {
             assertEquals(textSha, loaded[0].sha256)
             assertEquals(null, loaded[1].sha256)
             val oldRow = "abc\tx.bin\tabc.bin\t3\tsave\tobj\t1700000000"
-            assertEquals(null, SendNaming.decodeManifest(oldRow).single().sha256)
-            assertEquals(textSha, SendNaming.decodeManifest(SendNaming.encodeManifest(listOf(loaded[0]))).single().sha256)
+            val decodedOld = SendNaming.decodeManifest(oldRow).single()
+            assertEquals(null, decodedOld.sha256)
+            assertEquals("abc", decodedOld.clientId)
+            val roundTripped = SendNaming.decodeManifest(SendNaming.encodeManifest(listOf(loaded[0]))).single()
+            assertEquals(textSha, roundTripped.sha256)
+            assertEquals(j1.clientId, roundTripped.clientId)
+            assertTrue(dev.cloudwind.core.LanClient.isValidClientId(j1.clientId))
 
             q.remove(j1.id)
             val remaining = SendQueue(dir).list()
@@ -376,6 +381,161 @@ class LogicTest {
             assertTrue("Exceeding 100 items must throw SendQueueLimitException", itemCapHit)
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test fun quick_send_retry_after_post_commit_disconnect_reuses_client_id_and_does_not_duplicate() {
+        val dir = java.nio.file.Files.createTempDirectory("cw-qs-idem").toFile()
+        val ksDir = java.nio.file.Files.createTempDirectory("cw-qs-ks").toFile()
+        var serverSock: javax.net.ssl.SSLServerSocket? = null
+        var acceptThread: Thread? = null
+        try {
+            val ks = java.io.File(ksDir, "k.p12")
+            val keytool = java.io.File(
+                System.getProperty("java.home"),
+                "bin/keytool" + if (System.getProperty("os.name").orEmpty().startsWith("Windows")) ".exe" else "",
+            )
+            val proc = ProcessBuilder(
+                keytool.path, "-genkeypair", "-alias", "pc", "-keyalg", "EC", "-groupname", "secp256r1",
+                "-dname", "CN=cloudwind-app-qs-test", "-validity", "2", "-storetype", "PKCS12",
+                "-keystore", ks.path, "-storepass", "changeit", "-keypass", "changeit",
+            ).redirectErrorStream(true).start()
+            check(proc.waitFor() == 0) { proc.inputStream.bufferedReader().readText() }
+            val store = java.security.KeyStore.getInstance("PKCS12").apply { ks.inputStream().use { load(it, "changeit".toCharArray()) } }
+            val pin = dev.cloudwind.core.Crypto.hex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(store.getCertificate("pc").encoded),
+            )
+            val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(store, "changeit".toCharArray())
+            }
+            val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, null) }
+
+            val committedDrops = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val receipts = java.util.concurrent.ConcurrentHashMap<String, String>()
+            val seenClientIds = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val dropFirstResponse = java.util.concurrent.atomic.AtomicBoolean(true)
+            val omitPlanHaveOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            val ss = sslCtx.serverSocketFactory.createServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1")) as javax.net.ssl.SSLServerSocket
+            serverSock = ss
+            val port = ss.localPort
+
+            fun readLine(input: java.io.InputStream): String? {
+                val b = java.io.ByteArrayOutputStream()
+                while (true) {
+                    val x = input.read()
+                    if (x < 0) return if (b.size() == 0) null else b.toString(Charsets.ISO_8859_1.name()).removeSuffix("\r")
+                    if (x == '\n'.code) return b.toString(Charsets.ISO_8859_1.name()).removeSuffix("\r")
+                    b.write(x)
+                }
+            }
+
+            fun writeJson(out: java.io.OutputStream, code: Int, jsonBody: String) {
+                val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+                val head = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                out.write(bytes)
+                out.flush()
+            }
+
+            acceptThread = Thread {
+                while (!ss.isClosed) {
+                    val sock = try { ss.accept() } catch (_: Exception) { break }
+                    Thread {
+                        sock.use { s ->
+                            val input = s.inputStream.buffered()
+                            val out = s.outputStream
+                            val reqLine = readLine(input) ?: return@use
+                            var contentLen = 0
+                            while (true) {
+                                val h = readLine(input) ?: return@use
+                                if (h.isEmpty()) break
+                                if (h.lowercase().startsWith("content-length:")) {
+                                    contentLen = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                                }
+                            }
+                            val body = ByteArray(contentLen)
+                            var off = 0
+                            while (off < contentLen) {
+                                val n = input.read(body, off, contentLen - off)
+                                if (n < 0) break
+                                off += n
+                            }
+                            val target = reqLine.split(' ')[1]
+                            val path = target.substringBefore('?')
+                            val query = target.substringAfter('?', "")
+                            when {
+                                path == "/lan/v1/plan" -> {
+                                    val raw = body.toString(Charsets.UTF_8)
+                                    val id = Regex("\"id\":\"([^\"]+)\"").find(raw)!!.groupValues[1]
+                                    val cid = Regex("\"client_id\":\"([^\"]+)\"").find(raw)?.groupValues?.get(1)
+                                    if (cid != null) seenClientIds += cid
+                                    val reply = if (cid != null && receipts.containsKey(cid) && !omitPlanHaveOnce.getAndSet(false)) {
+                                        """{"have":["$id"],"cloud":[],"want":[]}"""
+                                    } else {
+                                        """{"have":[],"cloud":[],"want":[{"id":"$id","offset":0}]}"""
+                                    }
+                                    writeJson(out, 200, reply)
+                                }
+                                path.startsWith("/lan/v1/file/") -> {
+                                    val cid = Regex("(?:^|&)client_id=([^&]+)").find(query)?.groupValues?.get(1)
+                                        ?: error("missing client_id")
+                                    seenClientIds += cid
+                                    val existing = receipts[cid]
+                                    if (existing != null) {
+                                        writeJson(out, 200, """{"stored":true,"duplicate":true,"drop_id":"$existing"}""")
+                                    } else {
+                                        val dropId = "drop-${committedDrops.size + 1}"
+                                        committedDrops += dropId
+                                        receipts[cid] = dropId
+                                        if (dropFirstResponse.getAndSet(false)) {
+                                            // Simulate Wi-Fi drop AFTER PC committed the drop and saved receipt, BEFORE 200 OK reaches phone.
+                                            return@use
+                                        }
+                                        writeJson(out, 200, """{"stored":true,"drop_id":"$dropId"}""")
+                                    }
+                                }
+                                else -> writeJson(out, 404, """{"error":"not_found"}""")
+                            }
+                        }
+                    }.start()
+                }
+            }.apply { isDaemon = true; start() }
+
+            // 1. Stage a Quick Send job, simulate app restart (fresh SendQueue), and run SendRunner:
+            //    PUT commits on PC, connection drops before 200 OK -> retry checks /plan with same client_id,
+            //    gets `have`, finishes with 0 duplicates!
+            val q1 = SendQueue(dir)
+            val job1 = q1.stageText("Hello post-commit drop", SendDelivery.QUICK)
+            val restartedQueue = SendQueue(dir)
+            assertEquals(job1.clientId, restartedQueue.list().single().clientId)
+            dev.cloudwind.core.LanClient("127.0.0.1", port, pin, "tok").use { lan ->
+                val outcome = SendRunner(restartedQueue) { lan }.sendJobs { false }
+                assertEquals(SendRunner.Outcome(sent = 1, retry = false), outcome)
+            }
+            assertEquals(1, committedDrops.size)
+            assertTrue(restartedQueue.list().isEmpty())
+            assertEquals(setOf(job1.clientId), seenClientIds.toSet())
+
+            // 2. Verify direct PUT replay (when /plan omits `have`) treats `duplicate:true` as success.
+            committedDrops.clear()
+            receipts.clear()
+            seenClientIds.clear()
+            dropFirstResponse.set(true)
+            omitPlanHaveOnce.set(true)
+            val job2 = restartedQueue.stageText("Save to PC replay", SendDelivery.SAVE)
+            dev.cloudwind.core.LanClient("127.0.0.1", port, pin, "tok").use { lan ->
+                val outcome = SendRunner(SendQueue(dir)) { lan }.sendJobs { false }
+                assertEquals(SendRunner.Outcome(sent = 1, retry = false), outcome)
+            }
+            assertEquals(1, committedDrops.size)
+            assertTrue(SendQueue(dir).list().isEmpty())
+            assertEquals(setOf(job2.clientId), seenClientIds.toSet())
+        } finally {
+            try { serverSock?.close() } catch (_: Exception) {}
+            acceptThread?.join(1000)
+            dir.deleteRecursively()
+            ksDir.deleteRecursively()
         }
     }
 }

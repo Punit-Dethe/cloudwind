@@ -25,16 +25,40 @@ fun lanAuthToken(key: ByteArray): String {
     return Crypto.hex(mac.doFinal("cloudwind/lan-auth/v1".toByteArray()))
 }
 
-@Serializable data class LanPlanItem(val id: String, val sha256: String, val size: Long, val object_id: String? = null, val delivery: String? = null)
+@Serializable data class LanPlanItem(
+    val id: String,
+    val sha256: String,
+    val size: Long,
+    val object_id: String? = null,
+    val delivery: String? = null,
+    val client_id: String? = null,
+)
 @Serializable data class LanWant(val id: String, val offset: Long = 0)
 @Serializable data class LanPlan(val have: List<String> = emptyList(), val cloud: List<String> = emptyList(), val want: List<LanWant> = emptyList())
 @Serializable data class LanHelloInfo(val v: Int = 1, val pc_name: String? = null, val device_id: String? = null)
 @Serializable data class LanPairReply(val v: Int = 1, val device_id: String, val lan_token: String, val pc_name: String? = null)
 @Serializable private data class LanPairRequest(val pair_token: String, val device_name: String? = null)
-@Serializable private data class OutboxEvent(val v: Int, val generation: String)
+@Serializable data class LanEvent(
+    val v: Int = 1,
+    val generation: String,
+    val kind: String? = null,
+    val kinds: List<String> = emptyList(),
+    val outbox_generation: String? = null,
+    val shelf_cursor: String? = null,
+) {
+    /** True when the PC replied with the legacy outbox-only schema (no `outbox_generation` and no `kind`). */
+    val isLegacy: Boolean get() = outbox_generation == null && kind == null && kinds.isEmpty()
+
+    /** True when this event signals an outbox change. */
+    val hasOutbox: Boolean get() = "outbox" in kinds || kind == "outbox" || kind == "both"
+
+    /** True when this event signals a shared-category shelf change. */
+    val hasShelf: Boolean get() = "shelf" in kinds || kind == "shelf" || kind == "both"
+}
 @Serializable private data class LanErrorBody(val error: String? = null)
 @Serializable private data class LanPlanRequest(val items: List<LanPlanItem>)
 @Serializable private data class HaveBody(val have: Long = 0)
+@Serializable private data class PutStoredBody(val stored: Boolean = true, val duplicate: Boolean = false, val drop_id: String? = null)
 
 sealed interface LanSend {
     /** Verified and stored on the PC. `duplicate` means it already had these bytes. */
@@ -46,10 +70,25 @@ sealed interface LanSend {
 }
 
 /** The PC can't be reached or authenticated on this network. */
-class LanUnavailable(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class LanUnavailable(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-/** The paired PC explicitly revoked this phone's credential (HTTP 401 `device_revoked`). */
+/** The PC rejected this request with HTTP 401/403 (e.g. `unauthorized`), distinct from explicit revocation. */
+class LanUnauthorized(
+    val errorCode: String = "unauthorized",
+    message: String = "PC rejected this phone ($errorCode)",
+) : LanUnavailable(message)
+
+/** `POST /lan/v1/pair` rejected an expired or already-used pairing token (`401 {"error":"invalid_pair_token"}`). */
+class LanInvalidPairToken(message: String = "Pairing code expired or already used") : IOException(message)
+
+/** The paired PC explicitly revoked this phone's credential (`401 {"error":"device_revoked"}`). */
 class LanRevoked(message: String = "This phone was unpaired from the PC") : IOException(message)
+
+/** Another event listener is already parked for this phone or the PC hit its 4-listener cap (`409 {"error":"event_listener_busy"}`). */
+class LanEventListenerBusy(message: String = "Another event listener is already active on the PC") : IOException(message)
+
+/** The PC's outbox could not serve the request right now (`500 {"error":"outbox_unavailable"}`). */
+class OutboxUnavailable(message: String = "PC outbox is temporarily unavailable") : IOException(message)
 
 /**
  * Talks to the PC over HTTPS, trusting exactly one certificate: the one whose SHA-256 fingerprint was in the
@@ -80,6 +119,9 @@ class LanClient(
     var lastPcName: String? = null
         private set
 
+    @Volatile
+    private var useLegacyEventsPath: Boolean = false
+
     internal fun recordPcName(raw: String?) {
         val clean = raw?.trim()?.take(64)?.takeIf { it.isNotEmpty() } ?: return
         if (clean != lastPcName) {
@@ -94,15 +136,17 @@ class LanClient(
         recordPcName(decoded)
     }
 
-    internal fun isRevokedBody(code: Int, body: String): Boolean {
-        if (code != 401) return false
-        val err = try { json.decodeFromString(LanErrorBody.serializer(), body).error } catch (_: Exception) { null }
-        return err == "device_revoked"
-    }
+    internal fun parseErrorCode(body: String): String? =
+        try { json.decodeFromString(LanErrorBody.serializer(), body).error?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Exception) { null }
+
+    internal fun isRevokedBody(code: Int, body: String): Boolean =
+        code == 401 && parseErrorCode(body) == "device_revoked"
 
     internal fun throwAuthError(code: Int, body: String): Nothing {
-        if (isRevokedBody(code, body)) throw LanRevoked()
-        throw LanUnavailable("PC rejected this phone")
+        val err = parseErrorCode(body)
+        if (code == 401 && err == "device_revoked") throw LanRevoked()
+        if (code == 401 && err == "invalid_pair_token") throw LanInvalidPairToken()
+        throw LanUnauthorized(err ?: "unauthorized")
     }
 
     /** Drop idle connections (they also expire on their own). */
@@ -162,8 +206,14 @@ class LanClient(
                 recordPcName(reply.pc_name)
                 reply
             }
-            401 -> throw LanRevoked("Pairing code expired or already used")
-            else -> throw IOException("PC refused pairing: HTTP ${r.code}")
+            401 -> {
+                if (isRevokedBody(r.code, text)) throw LanRevoked()
+                throw LanInvalidPairToken()
+            }
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC refused pairing: HTTP ${r.code}${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 
@@ -172,7 +222,10 @@ class LanClient(
         val r = http.exchange("POST", "/lan/v1/plan", auth + ("Content-Type" to "application/json"), body.size.toLong()) { it.write(body) }
         val text = r.text()
         if (r.code == 401 || r.code == 403) throwAuthError(r.code, text)
-        if (r.code != 200) throw LanUnavailable("PC refused the plan: HTTP ${r.code}")
+        if (r.code != 200) {
+            val err = parseErrorCode(text)
+            throw LanUnavailable("PC refused the plan: HTTP ${r.code}${err?.let { " ($it)" } ?: ""}")
+        }
         observePcNameHeader(r)
         return json.decodeFromString(LanPlan.serializer(), text)
     }
@@ -184,18 +237,20 @@ class LanClient(
     fun send(
         sha256: String, size: Long, offset: Long, name: String, modified: Long?, objectId: String?,
         open: () -> InputStream, shouldStop: () -> Boolean = { false }, folder: String? = null,
-        delivery: String? = null,
+        delivery: String? = null, clientId: String? = null,
     ): LanSend {
         val cleanFolder = folder?.trim()?.ifEmpty { null }
         val cleanDelivery = delivery?.trim()?.ifEmpty { null }
+        val cleanClientId = clientId?.trim()?.ifEmpty { null }
         val q = buildString {
-            append("?size=$size&offset=$offset&name=${URLEncoder.encode(name, "UTF-8")}")
-            if (cleanFolder != null) append("&folder=${URLEncoder.encode(cleanFolder, "UTF-8")}")
-            if (cleanDelivery != null) append("&delivery=${URLEncoder.encode(cleanDelivery, "UTF-8")}")
+            append("?size=$size&offset=$offset&name=${ShelfSync.urlEncode(name)}")
+            if (cleanFolder != null) append("&folder=${ShelfSync.urlEncode(cleanFolder)}")
+            if (cleanDelivery != null) append("&delivery=${ShelfSync.urlEncode(cleanDelivery)}")
+            if (cleanClientId != null) append("&client_id=${ShelfSync.urlEncode(cleanClientId)}")
             if (modified != null) append("&modified=$modified")
-            if (objectId != null) append("&object=${URLEncoder.encode(objectId, "UTF-8")}")
+            if (objectId != null) append("&object=${ShelfSync.urlEncode(objectId)}")
         }
-        val r = http.exchange("PUT", "/lan/v1/file/$sha256$q", auth, size - offset) { out ->
+        val r = http.exchange("PUT", "/lan/v1/file/${sha256.lowercase()}$q", auth, size - offset) { out ->
             open().use { input ->
                 var skipped = 0L
                 while (skipped < offset) { val n = input.skip(offset - skipped); if (n <= 0) throw IOException("file shorter than expected"); skipped += n }
@@ -214,36 +269,100 @@ class LanClient(
         if (code in 200..299) observePcNameHeader(r)
         fun have() = try { json.decodeFromString(HaveBody.serializer(), text).have } catch (e: Exception) { 0L }
         return when (code) {
-            200 -> LanSend.Stored(duplicate = text.contains("\"stored\":false"))
+            200 -> {
+                val parsed = try { json.decodeFromString(PutStoredBody.serializer(), text) } catch (_: Exception) { null }
+                val duplicate = parsed?.let { it.duplicate || !it.stored } ?: text.contains("\"stored\":false")
+                LanSend.Stored(duplicate = duplicate)
+            }
             202 -> LanSend.Progress(have())
             409 -> LanSend.Conflict(have())
             422 -> LanSend.BadHash
             423 -> LanSend.Busy
             401, 403 -> throwAuthError(code, text)
-            else -> throw IOException("PC replied HTTP $code")
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 
-    /** Snapshot the event cursor, or wait for it to change (60-second heartbeat). */
+    /**
+     * Combined Instant Receive long-poll (`GET /lan/v1/events`, with cached fallback to
+     * `GET /lan/v1/outbox/events` on older PCs). Omit all cursors for an immediate snapshot.
+     * [waitSecs] is clamped to `0..60`.
+     */
+    fun events(
+        afterOutbox: String? = null,
+        sinceShelf: String? = null,
+        after: String? = null,
+        waitSecs: Int = DEFAULT_EVENT_WAIT_SECS,
+    ): LanEvent {
+        val w = waitSecs.coerceIn(0, MAX_EVENT_WAIT_SECS)
+        val params = buildList {
+            if (!afterOutbox.isNullOrBlank()) {
+                add("after_outbox=${ShelfSync.urlEncode(afterOutbox)}")
+            } else if (!after.isNullOrBlank()) {
+                add("after=${ShelfSync.urlEncode(after)}")
+            }
+            if (!sinceShelf.isNullOrBlank()) {
+                add("since_shelf=${ShelfSync.urlEncode(sinceShelf)}")
+            }
+            add("wait=$w")
+        }
+        val query = "?" + params.joinToString("&")
+        val timeoutMs = maxOf(readTimeoutMs, (w + 15) * 1000)
+
+        if (!useLegacyEventsPath) {
+            val r = http.exchange("GET", "/lan/v1/events$query", auth, readTimeoutMs = timeoutMs)
+            val body = r.text()
+            if (r.code != 404) return parseEventResponse(r, body)
+            if (parseErrorCode(body) == "outbox_unavailable") throw OutboxUnsupported()
+            useLegacyEventsPath = true
+        }
+
+        // Fallback for older PCs that only expose `/lan/v1/outbox/events?after=<gen>`.
+        val legacyAfter = after?.takeIf { it.isNotBlank() } ?: afterOutbox?.takeIf { it.isNotBlank() }
+        val legacyQuery = legacyAfter?.let { "?after=${ShelfSync.urlEncode(it)}" }.orEmpty()
+        val r = http.exchange("GET", "/lan/v1/outbox/events$legacyQuery", auth, readTimeoutMs = maxOf(timeoutMs, 75_000))
+        val body = r.text()
+        return parseEventResponse(r, body)
+    }
+
+    private fun parseEventResponse(r: LanHttp.Response, body: String): LanEvent = when (val code = r.code) {
+        200 -> {
+            observePcNameHeader(r)
+            val event = try {
+                json.decodeFromString(LanEvent.serializer(), body)
+            } catch (e: kotlinx.serialization.SerializationException) {
+                throw IOException("Invalid outbox event", e)
+            }
+            if (event.v != 1 || event.generation.isBlank()) throw IOException("Invalid outbox event cursor")
+            event
+        }
+        404 -> throw OutboxUnsupported()
+        401, 403 -> throwAuthError(code, body)
+        409 -> {
+            val err = parseErrorCode(body)
+            if (err == "event_listener_busy") throw LanEventListenerBusy()
+            throw IOException("Event endpoint replied HTTP 409${err?.let { " ($it)" } ?: ""}")
+        }
+        400 -> {
+            val err = parseErrorCode(body)
+            throw IOException("Event endpoint replied HTTP 400${err?.let { " ($it)" } ?: ""}")
+        }
+        else -> {
+            val err = parseErrorCode(body)
+            throw IOException("Event endpoint replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+        }
+    }
+
+    /** Legacy snapshot/poll helper kept for compatibility with callers expecting a numeric outbox generation. */
     fun outboxEvent(after: ULong?): ULong {
         val query = after?.let { "?after=$it" }.orEmpty()
         val r = http.exchange("GET", "/lan/v1/outbox/events$query", auth, readTimeoutMs = 75_000)
         val body = r.text()
-        return when (r.code) {
-            200 -> {
-                observePcNameHeader(r)
-                val event = try {
-                    json.decodeFromString<OutboxEvent>(body)
-                } catch (e: kotlinx.serialization.SerializationException) {
-                    throw IOException("Invalid outbox event", e)
-                }
-                event.generation.toULongOrNull()?.takeIf { event.v == 1 }
-                    ?: throw IOException("Invalid outbox event cursor")
-            }
-            404 -> throw OutboxUnsupported()
-            401, 403 -> throwAuthError(r.code, body)
-            else -> throw IOException("Event endpoint replied HTTP ${r.code}")
-        }
+        val event = parseEventResponse(r, body)
+        return event.generation.toULongOrNull() ?: throw IOException("Invalid outbox event cursor")
     }
 
     /**
@@ -258,7 +377,11 @@ class LanClient(
             200 -> { observePcNameHeader(r); Outbox.parse(text) }
             404 -> throw OutboxUnsupported()
             401, 403 -> throwAuthError(code, text)
-            else -> throw IOException("PC replied HTTP $code")
+            500 -> if (parseErrorCode(text) == "outbox_unavailable") throw OutboxUnavailable() else throw IOException("PC replied HTTP 500")
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 
@@ -274,26 +397,46 @@ class LanClient(
         sink: (append: Boolean) -> OutputStream,
         shouldStop: () -> Boolean = { false },
         onBytes: (total: Long) -> Unit = {},
+        ifRange: String? = null,
+        onEtag: (String) -> Unit = {},
     ): OutboxFetch {
         require(Outbox.isValidId(id)) { "bad outbox id" }
+        val formattedIfRange = if (offset > 0) Outbox.formatIfRangeEtag(ifRange) else null
         val headers = auth + ("Accept-Encoding" to "identity") + // byte offsets must mean file offsets
-            listOfNotNull(Outbox.rangeHeader(offset)?.let { "Range" to it })
+            listOfNotNull(
+                Outbox.rangeHeader(offset)?.let { "Range" to it },
+                formattedIfRange?.let { "If-Range" to it },
+            )
         val r = http.exchange("GET", "/lan/v1/outbox/$id", headers)
         r.use {
+            val responseEtag = r.header("etag")?.trim()?.takeIf { it.isNotEmpty() }
+            val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
+                ?: Outbox.normalizeSha256(responseEtag)
             val append = when (val code = r.code) {
                 206 -> {
                     observePcNameHeader(r)
                     if (Outbox.contentRangeStart(r.header("content-range")) != offset) return OutboxFetch.RangeRejected
+                    if (ifRange != null) {
+                        if (responseEtag != null && !Outbox.etagsMatch(ifRange, responseEtag)) return OutboxFetch.RangeRejected
+                        if (headerSha != null && !Outbox.etagsMatch(ifRange, headerSha)) return OutboxFetch.RangeRejected
+                    }
                     true
                 }
                 200 -> { observePcNameHeader(r); false }
                 404, 410 -> return OutboxFetch.Gone
                 416 -> return OutboxFetch.RangeRejected
                 401, 403 -> throwAuthError(code, r.text())
-                else -> throw IOException("PC replied HTTP $code")
+                500 -> {
+                    val text = r.text()
+                    if (parseErrorCode(text) == "outbox_unavailable") throw OutboxUnavailable()
+                    throw IOException("PC replied HTTP 500")
+                }
+                else -> {
+                    val err = parseErrorCode(r.text())
+                    throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+                }
             }
-            val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
-                ?: Outbox.normalizeSha256(r.header("etag"))
+            (responseEtag ?: headerSha?.let { "\"$it\"" })?.let(onEtag)
             val rangeTotal = if (append) Outbox.contentRangeTotal(r.header("content-range")) else null
             var total = if (append) offset else 0L
             sink(append).use { out ->
@@ -319,11 +462,15 @@ class LanClient(
         require(Outbox.isValidId(id)) { "bad outbox id" }
         val r = http.exchange("POST", "/lan/v1/outbox/$id/ack", auth, 0)
         val code = r.code
-        val text = if (code == 401 || code == 403) r.text() else { r.close(); "" }
+        val text = if (code == 401 || code == 403 || code >= 400) r.text() else { r.close(); "" }
         return when (code) {
             200, 204, 404 -> { observePcNameHeader(r); true }
             401, 403 -> throwAuthError(code, text)
-            else -> throw IOException("PC replied HTTP $code")
+            500 -> if (parseErrorCode(text) == "outbox_unavailable") throw OutboxUnavailable() else throw IOException("PC replied HTTP 500")
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 
@@ -343,7 +490,13 @@ class LanClient(
 
     companion object {
         const val HEADER_PC_NAME = "x-cloudwind-pc-name"
+        const val DEFAULT_EVENT_WAIT_SECS = 45
+        const val MAX_EVENT_WAIT_SECS = 60
         private const val BUF = 256 * 1024
+
+        /** Matches LAN_PROTOCOL.md: 1–128 printable ASCII bytes (`0x21..=0x7E`, no whitespace). */
+        fun isValidClientId(raw: String): Boolean =
+            raw.length in 1..128 && raw.all { it.code in 0x21..0x7E }
     }
 }
 

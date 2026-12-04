@@ -144,6 +144,7 @@ class ShelfSyncClientTest {
         val deviceNameHeader: String?,
         val contentType: String?,
         val range: String?,
+        val ifRange: String?,
         val body: ByteArray,
     )
 
@@ -185,6 +186,7 @@ class ShelfSyncClientTest {
                     deviceNameHeader = ex.requestHeaders.getFirst(ShelfSync.HEADER_DEVICE_NAME),
                     contentType = ex.requestHeaders.getFirst("Content-Type"),
                     range = ex.requestHeaders.getFirst("Range"),
+                    ifRange = ex.requestHeaders.getFirst("If-Range"),
                     body = reqBody,
                 )
                 if (checkAuth && ex.requestHeaders.getFirst("Authorization") != "Bearer $token") {
@@ -393,9 +395,18 @@ class ShelfSyncClientTest {
         assertEquals("Studio PC", pairReply.pc_name)
         assertEquals(listOf("Studio PC"), observedNames)
 
-        // Expired / reused offer throws LanRevoked
+        // Expired / reused offer throws LanInvalidPairToken (distinct from LanRevoked)
         LanClient("127.0.0.1", pc.port, pc.pin, "").use { probe ->
-            assertFailsWith<LanRevoked> { probe.pair("bad-offer", "Pixel 9") }
+            assertFailsWith<LanInvalidPairToken> { probe.pair("bad-offer", "Pixel 9") }
+        }
+
+        // Wrong bearer token returns 401 unauthorized -> LanUnauthorized (NOT LanRevoked)
+        LanClient("127.0.0.1", pc.port, pc.pin, "wrong-token").use { bad ->
+            assertFalse(bad.hello())
+            val err = assertFailsWith<LanUnauthorized> { bad.shelfChanges(null, 0) }
+            assertEquals("unauthorized", err.errorCode)
+            assertFailsWith<LanUnauthorized> { bad.outbox(0) }
+            assertFailsWith<LanUnauthorized> { bad.plan(listOf(LanPlanItem("1", "a".repeat(64), 3))) }
         }
 
         // 2. Authenticated requests pick up renamed PC name via X-Cloudwind-Pc-Name header
@@ -426,6 +437,47 @@ class ShelfSyncClientTest {
             assertFailsWith<LanRevoked> { lan.createShelfCategory("c2", "New") }
             assertFailsWith<LanRevoked> { lan.updateShelfCategory("cat1", name = "Renamed") }
             assertFailsWith<LanRevoked> { lan.deleteShelfCategory("cat1") }
+            assertFailsWith<LanRevoked> { lan.outboxEvent(null) }
+        }
+    }
+
+    @Test
+    fun mid_stream_revocation_on_upload_and_outbox_unavailable_error_code() {
+        val id = "1".repeat(32)
+        val sha = "a".repeat(64)
+        var outboxDown = true
+        val pc = startPc(checkAuth = false) { ex, _ ->
+            val path = ex.requestURI.path
+            when {
+                path == "/lan/v1/outbox" && outboxDown -> {
+                    ex.reply(500, """{"error":"outbox_unavailable"}""".toByteArray())
+                }
+                path == "/lan/v1/outbox/$id" && outboxDown -> {
+                    ex.reply(500, """{"error":"outbox_unavailable"}""".toByteArray())
+                }
+                path == "/lan/v1/outbox/$id/ack" && outboxDown -> {
+                    ex.reply(500, """{"error":"outbox_unavailable"}""".toByteArray())
+                }
+                path == "/lan/v1/file/$sha" || path == "/lan/v1/shelf/items" -> {
+                    ex.responseHeaders.add("Connection", "close")
+                    ex.reply(401, """{"error":"device_revoked"}""".toByteArray())
+                }
+                else -> ex.reply(404)
+            }
+        }
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            assertFailsWith<OutboxUnavailable> { lan.outbox(0) }
+            assertFailsWith<OutboxUnavailable> { lan.fetchOutbox(id, 0, { ByteArrayOutputStream() }) }
+            assertFailsWith<OutboxUnavailable> { lan.ackOutbox(id) }
+
+            outboxDown = false
+            val payload = ByteArray(128 * 1024) { it.toByte() }
+            assertFailsWith<LanRevoked> {
+                lan.send(sha, payload.size.toLong(), 0, "big.bin", null, null, { ByteArrayInputStream(payload) }, delivery = "quick", clientId = "cid-rev")
+            }
+            assertFailsWith<LanRevoked> {
+                lan.addShelfFileItem("cid-srev", "cat1", "file", "big.bin", "application/octet-stream", payload.size.toLong(), { ByteArrayInputStream(payload) })
+            }
         }
     }
 
@@ -504,5 +556,52 @@ class ShelfSyncClientTest {
         }
         val elapsedMs = (System.nanoTime() - started) / 1_000_000L
         assertTrue(elapsedMs < 3_000L, "Long-poll interrupt must unblock immediately (took ${elapsedMs}ms)")
+    }
+
+    @Test
+    fun fetch_shelf_file_sends_if_range_and_rejects_mismatched_etag_on_206() {
+        val data = ByteArray(10_000) { (it * 3 % 251).toByte() }
+        val shaOld = "1".repeat(64)
+        val shaNew = Crypto.hex(MessageDigest.getInstance("SHA-256").digest(data))
+        val pc = startPc { ex, _ ->
+            if (ex.requestURI.path == "/lan/v1/shelf/items/it1/file") {
+                val range = ex.requestHeaders.getFirst("Range")
+                val headers = mapOf("ETag" to "\"$shaNew\"")
+                if (range == null) {
+                    ex.reply(200, data, headers)
+                } else {
+                    val start = range.removePrefix("bytes=").removeSuffix("-").toInt()
+                    ex.reply(
+                        206,
+                        data.copyOfRange(start, data.size),
+                        headers + ("Content-Range" to "bytes $start-${data.size - 1}/${data.size}"),
+                    )
+                }
+            } else {
+                ex.reply(404)
+            }
+        }
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val sink = ByteArrayOutputStream()
+            val rej = lan.fetchShelfFile(
+                id = "it1",
+                offset = 2000,
+                sink = { append -> if (!append) sink.reset(); sink },
+                ifRange = shaOld,
+            )
+            assertEquals(ShelfFileFetch.RangeRejected, rej)
+            assertEquals("\"$shaOld\"", requests.last().ifRange)
+
+            var observedEtag: String? = null
+            val ok = lan.fetchShelfFile(
+                id = "it1",
+                offset = 0,
+                sink = { append -> if (!append) sink.reset(); sink },
+                onEtag = { observedEtag = it },
+            )
+            assertEquals(ShelfFileFetch.Done(data.size.toLong(), shaNew), ok)
+            assertEquals("\"$shaNew\"", observedEtag)
+            assertContentEquals(data, sink.toByteArray())
+        }
     }
 }

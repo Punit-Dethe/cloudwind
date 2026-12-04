@@ -437,13 +437,21 @@ class SyncRunner(private val context: Context) {
                 }
             } catch (e: UploadInterrupted) {
                 throw e
+            } catch (e: LanRevoked) {
+                throw e
             } catch (e: LanUnavailable) {
                 throw e
             } catch (e: IOException) {
                 last = e
                 Thread.sleep(1500L * (attempt + 1))
                 // Ask the PC how much it has, since our idea of the offset may be stale.
-                offset = try { lan.plan(listOf(LanPlanItem("x", sha, size, delivery = delivery))).want.firstOrNull()?.offset ?: return true } catch (e2: IOException) { throw LanUnavailable("PC unreachable", e2) }
+                offset = try {
+                    lan.plan(listOf(LanPlanItem("x", sha, size, delivery = delivery))).want.firstOrNull()?.offset ?: return true
+                } catch (revoked: LanRevoked) {
+                    throw revoked
+                } catch (e2: IOException) {
+                    throw LanUnavailable("PC unreachable", e2)
+                }
             }
         }
         throw LanUnavailable("direct send kept failing", last)

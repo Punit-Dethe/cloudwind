@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cloudwind.core.LanInvalidPairToken
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Pairing
 import dev.cloudwind.core.ShelfCategory
@@ -97,6 +98,8 @@ data class UiState(
     val batteryUnrestricted: Boolean = false,
     /** Recent things sent from the PC's shelf, newest first. */
     val fromPc: List<ReceivedEntry> = emptyList(),
+    /** >100 MB PC -> phone files waiting for an explicit Download tap. */
+    val pendingFromPc: List<PendingOutboxDownload> = emptyList(),
     /** Heads-up notifications for them can be shown (permission granted and channel on). */
     val notificationsOn: Boolean = true,
     // ---- Clipboard-first shelf mirror ----
@@ -149,6 +152,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val replayNudge = Channel<Unit>(Channel.CONFLATED)
     private val manualSyncRunning = AtomicBoolean(false)
     @Volatile private var fromPcStamp = -1L
+    @Volatile private var observedOutboxVersion = -1L
     @Volatile private var observedShelfVersion = -1L
 
     /**
@@ -198,13 +202,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Cheap: re-reads the received list only when its file changed. */
+    /** Cheap: re-reads the received and pending-download lists only when changed. */
     private fun refreshFromPc() {
         val app = getApplication<Application>()
+        val curOutboxVersion = DataChangeBus.outboxVersion.value
         val stamp = outboxStore.receivedStamp()
-        val list = if (stamp != fromPcStamp) outboxStore.received().also { fromPcStamp = stamp } else null
+        val outboxChanged = curOutboxVersion != observedOutboxVersion
+        val list = if (stamp != fromPcStamp || outboxChanged) outboxStore.received().also { fromPcStamp = stamp } else null
+        val pending = if (outboxChanged || observedOutboxVersion == -1L) outboxStore.pendingDownloads() else null
+        observedOutboxVersion = curOutboxVersion
         val notifOn = FromPcNotifications.enabled(app)
-        _state.update { it.copy(fromPc = list ?: it.fromPc, notificationsOn = notifOn) }
+        _state.update {
+            it.copy(
+                fromPc = list ?: it.fromPc,
+                pendingFromPc = pending ?: it.pendingFromPc,
+                notificationsOn = notifOn,
+            )
+        }
     }
 
     /** Triggered by [DataChangeBus.outboxVersion] when a background worker or Instant Receive saves an item. */
@@ -311,11 +325,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // 2. Shelf shared-categories long-poll (two-way mirror)
+        // 2. Shelf shared-categories long-poll (two-way mirror); paused when Instant Receive already watches shelf events.
         launch {
             val job = currentCoroutineContext()[Job]
             var idleMs = 0L
             while (currentCoroutineContext().isActive) {
+                if (InstantReceiveService.listeningShelf.value) {
+                    InstantReceiveService.listeningShelf.first { !it }
+                    continue
+                }
                 val started = android.os.SystemClock.elapsedRealtime()
                 val r = withContext(Dispatchers.IO + NonCancellable) {
                     shelfSync.syncOnce(ShelfSync.MAX_WAIT_SECS, shouldStop = { job?.isActive == false })
@@ -360,6 +378,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun receiveFromPcWhileVisible() = syncWhileVisible()
 
     fun copyFromPc(e: ReceivedEntry) { e.text?.let { FromPcIntents.copy(getApplication(), it) } }
+
+    /** Approves a >100 MB pending outbox file from the in-app list and starts downloading it. */
+    fun downloadPendingFromPc(item: PendingOutboxDownload, onStatus: (String) -> Unit = {}) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val onWifi = withContext(Dispatchers.IO) {
+                outboxStore.approveDownload(item.id)
+                FromPcNotifications.dismiss(app, OutboxActions.notificationId(item.id))
+                refreshFromPc()
+                OutboxScheduler.checkSoon(app)
+                Device.onLocalNetwork(app)
+            }
+            onStatus(if (onWifi) "Downloading ${item.name}…" else "Will download when on Wi-Fi")
+            if (onWifi) {
+                withContext(Dispatchers.IO) {
+                    val outcome = OutboxReceiver(app).check(waitSecs = 0)
+                    if (outcome == OutboxReceiver.Outcome.Revoked) onRevokedInUi()
+                    refreshFromPc()
+                }
+            }
+        }
+    }
 
     // ---- Two-way shelf actions (optimistic local overlay + queued replay) ----
 
@@ -783,6 +823,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     LanSession.tryEnrollAtPair(app, p, settings.effectiveDeviceName())
                 }
+            } catch (_: LanInvalidPairToken) {
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        message = "That pairing code has already been used or expired. Open a new QR code on your PC and try again.",
+                    )
+                }
+                return@launch
             } catch (_: LanRevoked) {
                 _state.update {
                     it.copy(

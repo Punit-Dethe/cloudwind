@@ -20,6 +20,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.cloudwind.core.LanClient
+import dev.cloudwind.core.LanEventListenerBusy
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Outbox
 import dev.cloudwind.core.OutboxUnsupported
@@ -90,9 +91,12 @@ class InstantReceiveService : Service() {
     private suspend fun receive(wifi: WifiConnection) {
         val backoff = InstantReceiveBackoff()
         val receiver = OutboxReceiver(this)
+        val shelfSync = ShelfSyncManager(this)
+        val shelfDb = ShelfDb(this)
         val job = currentCoroutineContext()
         while (job.isActive && Settings(this).instantReceive) {
             var unsupported = false
+            var listenerBusy = false
             try {
                 if (!LanSession.hasLanPairing(this)) {
                     disable(this)
@@ -100,17 +104,24 @@ class InstantReceiveService : Service() {
                 }
                 val lan = LanSession.obtain(this, wifi::openSocket) ?: throw IOException("PC unavailable")
                 lan.use {
-                    receiveOutboxEvents(
-                        poll = { cursor ->
-                            lan.outboxEvent(cursor).also {
+                    receiveLanEvents(
+                        poll = { args ->
+                            lan.events(
+                                afterOutbox = args.afterOutbox,
+                                sinceShelf = args.sinceShelf,
+                                after = args.afterLegacy,
+                                waitSecs = LanClient.DEFAULT_EVENT_WAIT_SECS,
+                            ).also {
                                 job.ensureActive()
-                                if (cursor != null) backoff.connected()
                                 receiving.value = true
                             }
                         },
-                        drain = {
-                            drain(receiver, lan).also { backoff.connected() }
-                        },
+                        drainOutbox = { drain(receiver, lan) },
+                        syncShelf = { syncShelf(shelfSync, lan) },
+                        currentShelfCursor = { shelfDb.cursor },
+                        hasPendingShelfOps = { shelfDb.pendingCount() > 0 },
+                        onShelfWatchingChanged = { watching -> receivingShelf.value = watching },
+                        onParkedPollOk = { backoff.connected() },
                     )
                 }
             } catch (_: LanRevoked) {
@@ -118,12 +129,44 @@ class InstantReceiveService : Service() {
                 return
             } catch (_: OutboxUnsupported) {
                 unsupported = true
+            } catch (_: LanEventListenerBusy) {
+                listenerBusy = true
+                Log.d(TAG, "PC event listener busy (409); backing off")
             } catch (e: IOException) {
                 Log.d(TAG, "Waiting for PC: ${e.javaClass.simpleName}")
             } finally {
                 receiving.value = false
+                receivingShelf.value = false
             }
-            delay(if (unsupported) 60_000L else backoff.failed())
+            val waitMs = when {
+                unsupported -> 60_000L
+                listenerBusy -> backoff.failed(minMs = 5_000L)
+                else -> backoff.failed()
+            }
+            delay(waitMs)
+        }
+    }
+
+    private suspend fun syncShelf(shelfSync: ShelfSyncManager, lan: LanClient): ShelfSyncStepResult {
+        val job = currentCoroutineContext()
+        job.ensureActive()
+        return when (
+            shelfSync.syncOnce(
+                waitSecs = 0,
+                shouldStop = { !job.isActive || !Settings(this).instantReceive },
+                connection = lan,
+            )
+        ) {
+            is ShelfSyncManager.Outcome.Synced -> ShelfSyncStepResult.SYNCED
+            ShelfSyncManager.Outcome.Busy -> ShelfSyncStepResult.INCOMPLETE
+            ShelfSyncManager.Outcome.Unsupported -> ShelfSyncStepResult.UNSUPPORTED
+            ShelfSyncManager.Outcome.Revoked, ShelfSyncManager.Outcome.Unpaired -> {
+                disable(this)
+                throw CancellationException("PC unpaired")
+            }
+            ShelfSyncManager.Outcome.OffNetwork, ShelfSyncManager.Outcome.PcNotFound -> {
+                throw IOException("Shelf sync interrupted")
+            }
         }
     }
 
@@ -158,6 +201,7 @@ class InstantReceiveService : Service() {
         connection.value?.close()
         scope.cancel()
         receiving.value = false
+        receivingShelf.value = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -213,6 +257,8 @@ class InstantReceiveService : Service() {
         private const val TURN_OFF = "dev.cloudwind.app.TURN_OFF_INSTANT_RECEIVE"
         private val receiving = MutableStateFlow(false)
         internal val listening = receiving.asStateFlow()
+        private val receivingShelf = MutableStateFlow(false)
+        internal val listeningShelf = receivingShelf.asStateFlow()
 
         fun startIfEnabled(context: Context): Boolean {
             if (!Settings(context).instantReceive) return false

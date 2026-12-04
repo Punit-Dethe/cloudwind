@@ -60,6 +60,26 @@ object Outbox {
         return if (SHA256.matches(clean)) clean.lowercase() else null
     }
 
+    /** Formats a strong quoted ETag suitable for HTTP `If-Range`, or null if absent/weak/invalid. */
+    fun formatIfRangeEtag(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (trimmed.startsWith("W/", ignoreCase = true) || trimmed.any { it == '\r' || it == '\n' }) return null
+        normalizeSha256(trimmed)?.let { return "\"$it\"" }
+        val inner = trimmed.trim('"').trim()
+        if (inner.isEmpty() || inner.contains('"')) return null
+        return "\"$inner\""
+    }
+
+    /** Compares two ETags or SHA-256 digests. Returns true when either side is absent (legacy PC) or they match. */
+    fun etagsMatch(expected: String?, actual: String?): Boolean {
+        val e = expected?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val a = actual?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val eSha = normalizeSha256(e)
+        val aSha = normalizeSha256(a)
+        if (eSha != null && aSha != null) return eSha == aSha
+        return e.removePrefix("W/").trim().trim('"') == a.removePrefix("W/").trim().trim('"')
+    }
+
     fun clampWait(secs: Int) = secs.coerceIn(0, MAX_WAIT_SECS)
 
     /**

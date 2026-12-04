@@ -17,12 +17,13 @@ import androidx.compose.ui.unit.sp
 import dev.cloudwind.app.BackupHealth
 import dev.cloudwind.app.FromPcAction
 import dev.cloudwind.app.HomeActions
+import dev.cloudwind.app.PendingOutboxDownload
 import dev.cloudwind.app.ReceivedEntry
 import dev.cloudwind.app.UiState
 import dev.cloudwind.app.formatBytes
 import dev.cloudwind.core.Outbox
 
-/** Compact "From your PC" list: the last few things sent from the PC's shelf, with Copy / Open / View. */
+/** Compact "From your PC" list: pending >100 MB downloads and recent received items, with Download / Copy / Open / View. */
 @Composable
 fun FromPcCard(ui: UiState, a: HomeActions, maxRows: Int = 5) {
     val col = CwTheme.colors
@@ -32,8 +33,9 @@ fun FromPcCard(ui: UiState, a: HomeActions, maxRows: Int = 5) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(fromTitle)
         InsetCard {
-            val rows = ui.fromPc.take(maxRows)
-            if (rows.isEmpty()) {
+            val pending = ui.pendingFromPc.take(maxRows)
+            val rows = ui.fromPc.take((maxRows - pending.size).coerceAtLeast(0))
+            if (pending.isEmpty() && rows.isEmpty()) {
                 Text(
                     text = "Nothing yet",
                     fontSize = 16.sp,
@@ -41,8 +43,12 @@ fun FromPcCard(ui: UiState, a: HomeActions, maxRows: Int = 5) {
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
                 )
             }
-            rows.forEachIndexed { idx, e ->
+            pending.forEachIndexed { idx, p ->
                 if (idx > 0) Hairline()
+                PendingDownloadRow(p, now, a)
+            }
+            rows.forEachIndexed { idx, e ->
+                if (pending.isNotEmpty() || idx > 0) Hairline()
                 FromPcRow(e, now, a)
             }
             if (!ui.notificationsOn) {
@@ -105,5 +111,46 @@ private fun FromPcRow(e: ReceivedEntry, now: Long, a: HomeActions) {
                 onClick = { if (action == FromPcAction.COPY) a.copyFromPc(e) else a.openFromPc(e) },
             )
         }
+    }
+}
+
+@Composable
+private fun PendingDownloadRow(p: PendingOutboxDownload, now: Long, a: HomeActions) {
+    val col = CwTheme.colors
+    val status = if (p.approved) "Downloading…" else "Tap to download"
+    val meta = buildString {
+        if (p.size > 0) append(formatBytes(p.size)).append(" · ")
+        append(status)
+        if (p.created > 0) append(" · ").append(BackupHealth.ago((now - p.created).coerceAtLeast(0)))
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = p.name.ifBlank { "From PC" },
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Normal,
+                color = col.ink1,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = meta,
+                fontSize = 13.sp,
+                color = col.ink2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        TintedBluePill(
+            text = if (p.approved) "Retry" else "Download",
+            onClick = { a.downloadFromPc(p) },
+        )
     }
 }

@@ -189,6 +189,77 @@ data class ReceivedEntry(
     }
 }
 
+/** A >100 MB PC -> phone outbox file waiting for the user's explicit Download tap (reachable even if the notification was swiped). */
+data class PendingOutboxDownload(
+    val id: String,
+    val name: String,
+    val size: Long,
+    val mime: String? = null,
+    val created: Long = 0,
+    val approved: Boolean = false,
+) {
+    companion object {
+        private fun enc(s: String?) = if (s == null) "~" else URLEncoder.encode(s, "UTF-8")
+        private fun dec(s: String) = if (s == "~") null else URLDecoder.decode(s, "UTF-8")
+
+        fun encode(list: List<PendingOutboxDownload>): String = list.joinToString("\n") { e ->
+            listOf(
+                e.id,
+                enc(e.name),
+                e.size.toString(),
+                enc(e.mime),
+                e.created.toString(),
+                if (e.approved) "1" else "0",
+            ).joinToString("\t")
+        }
+
+        fun decode(raw: String?): List<PendingOutboxDownload> = raw.orEmpty().lineSequence().mapNotNull { line ->
+            val p = line.split('\t')
+            if (p.size < 5) return@mapNotNull null
+            try {
+                val id = p[0]
+                if (!Outbox.isValidId(id)) return@mapNotNull null
+                PendingOutboxDownload(
+                    id = id,
+                    name = dec(p[1]).orEmpty().ifBlank { "From PC" },
+                    size = p[2].toLong().coerceAtLeast(0L),
+                    mime = dec(p[3]),
+                    created = p[4].toLong(),
+                    approved = p.getOrNull(5) == "1",
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }.toList()
+
+        /**
+         * Merges newly seen >100 MB deferred items with previously persisted pending downloads.
+         * Drops items in [deliveredOrGoneIds], and when [listingComplete] is true, drops items
+         * that are no longer listed on the PC.
+         */
+        fun reconcile(
+            existing: List<PendingOutboxDownload>,
+            deferred: List<PendingOutboxDownload>,
+            listedIds: Set<String>,
+            listingComplete: Boolean,
+            deliveredOrGoneIds: Set<String> = emptySet(),
+        ): List<PendingOutboxDownload> {
+            val byId = LinkedHashMap<String, PendingOutboxDownload>()
+            for (item in existing) {
+                if (item.id in deliveredOrGoneIds) continue
+                if (listingComplete && item.id !in listedIds) continue
+                byId[item.id] = item
+            }
+            for (item in deferred) {
+                if (item.id in deliveredOrGoneIds) continue
+                val prev = byId[item.id]
+                byId[item.id] = item.copy(approved = prev?.approved == true || item.approved)
+            }
+            return byId.values.sortedByDescending { it.created }
+        }
+    }
+}
+
 /** How long the visible-app loop rests before the next outbox check. Pure, so the "no busy loop" rule is tested. */
 object OutboxPolling {
     private const val SEC = 1000L

@@ -47,6 +47,7 @@ class OutboxStore(context: Context) {
     private val dir = File(context.applicationContext.filesDir, "outbox").apply { mkdirs() }
     private val deliveredFile = File(dir, "delivered.tsv")
     private val receivedFile = File(dir, "received.tsv")
+    private val pendingDownloadsFile = File(dir, "pending_downloads.tsv")
     private val sp = context.applicationContext.getSharedPreferences("cloudwind_outbox", Context.MODE_PRIVATE)
 
     private fun read(f: File) = if (f.exists()) f.readText() else ""
@@ -77,18 +78,60 @@ class OutboxStore(context: Context) {
 
     fun partialUri(id: String): String? = sp.getString("partial_$id", null)
     fun setPartialUri(id: String, uri: String) = sp.edit().putString("partial_$id", uri).apply()
+    fun partialEtag(id: String): String? = sp.getString("partial_etag_$id", null)
+    fun setPartialEtag(id: String, etag: String) = sp.edit().putString("partial_etag_$id", etag).apply()
 
     /** Ids with an in-flight download row. */
-    fun partialIds(): List<String> = sp.all.keys.filter { it.startsWith("partial_") }.map { it.removePrefix("partial_") }
+    fun partialIds(): List<String> = sp.all.keys.filter { it.startsWith("partial_") && !it.startsWith("partial_etag_") }.map { it.removePrefix("partial_") }
 
-    fun clearPartial(id: String) = sp.edit().remove("partial_$id").apply()
+    fun clearPartial(id: String) = sp.edit().remove("partial_$id").remove("partial_etag_$id").apply()
 
-    /** Large (>100 MB) outbox files wait for explicit user tap on the Download notification action. */
+    /** Large (>100 MB) outbox files wait for explicit user tap on the Download notification or in-app list. */
     fun isDownloadApproved(id: String): Boolean = sp.getBoolean("approved_$id", false)
-    fun approveDownload(id: String) = sp.edit().putBoolean("approved_$id", true).apply()
+    fun approveDownload(id: String) {
+        sp.edit().putBoolean("approved_$id", true).apply()
+        synchronized(LOCK) {
+            val existing = PendingOutboxDownload.decode(read(pendingDownloadsFile))
+            if (existing.any { it.id == id && !it.approved }) {
+                write(pendingDownloadsFile, PendingOutboxDownload.encode(existing.map { if (it.id == id) it.copy(approved = true) else it }))
+            }
+        }
+        DataChangeBus.notifyOutboxChanged()
+    }
     fun isLargePrompted(id: String): Boolean = sp.getBoolean("prompted_$id", false)
     fun markLargePrompted(id: String) = sp.edit().putBoolean("prompted_$id", true).apply()
     fun promptedIds(): List<String> = sp.all.keys.filter { it.startsWith("prompted_") }.map { it.removePrefix("prompted_") }
+
+    fun pendingDownloads(): List<PendingOutboxDownload> = synchronized(LOCK) {
+        PendingOutboxDownload.decode(read(pendingDownloadsFile)).map { item ->
+            item.copy(approved = item.approved || isDownloadApproved(item.id))
+        }
+    }
+
+    fun savePendingDownloads(list: List<PendingOutboxDownload>) {
+        var changed = false
+        synchronized(LOCK) {
+            val encoded = PendingOutboxDownload.encode(list)
+            if (encoded != read(pendingDownloadsFile)) {
+                if (encoded.isEmpty()) pendingDownloadsFile.delete() else write(pendingDownloadsFile, encoded)
+                changed = true
+            }
+        }
+        if (changed) DataChangeBus.notifyOutboxChanged()
+    }
+
+    fun removePendingDownload(id: String) {
+        var changed = false
+        synchronized(LOCK) {
+            val current = PendingOutboxDownload.decode(read(pendingDownloadsFile))
+            val next = current.filterNot { it.id == id }
+            if (next.size != current.size) {
+                if (next.isEmpty()) pendingDownloadsFile.delete() else write(pendingDownloadsFile, PendingOutboxDownload.encode(next))
+                changed = true
+            }
+        }
+        if (changed) DataChangeBus.notifyOutboxChanged()
+    }
 
     fun noteFailure(id: String): Int {
         val n = sp.getInt("fail_$id", 0) + 1
@@ -104,13 +147,17 @@ class OutboxStore(context: Context) {
     }
 
     /** Forget in-flight state for an item (done, or gone from the PC). */
-    fun clearWork(id: String) = sp.edit()
-        .remove("partial_$id")
-        .remove("fail_$id")
-        .remove("failnote_$id")
-        .remove("approved_$id")
-        .remove("prompted_$id")
-        .apply()
+    fun clearWork(id: String) {
+        sp.edit()
+            .remove("partial_$id")
+            .remove("partial_etag_$id")
+            .remove("fail_$id")
+            .remove("failnote_$id")
+            .remove("approved_$id")
+            .remove("prompted_$id")
+            .apply()
+        removePendingDownload(id)
+    }
 
     /** Port the PC was last reached on (the cloud hint can move it away from the pairing port). */
     var lastPort: Int
@@ -134,12 +181,14 @@ class OutboxStore(context: Context) {
             }
         }
         editor.apply()
+        synchronized(LOCK) { pendingDownloadsFile.delete() }
+        DataChangeBus.notifyOutboxChanged()
     }
 
     fun clearAll(context: Context? = null) {
         if (context != null) clearPendingDownloads(context)
         sp.edit().clear().apply()
-        synchronized(LOCK) { deliveredFile.delete(); receivedFile.delete() }
+        synchronized(LOCK) { deliveredFile.delete(); receivedFile.delete(); pendingDownloadsFile.delete() }
         DataChangeBus.notifyOutboxChanged()
     }
 
@@ -333,10 +382,13 @@ class OutboxReceiver(context: Context) {
         var acknowledged = 0
         var deferred = 0
         val shown = mutableListOf<ReceivedEntry>()
+        val deferredEntries = mutableListOf<PendingOutboxDownload>()
+        val doneOrGoneIds = HashSet<String>()
         try {
             for (item in items) {
                 if (shouldStop()) throw UploadInterrupted()
                 if (store.isDelivered(item.id)) {
+                    doneOrGoneIds += item.id
                     if (ack(lan, item.id)) acknowledged++
                     continue
                 }
@@ -345,6 +397,14 @@ class OutboxReceiver(context: Context) {
                     !store.isDownloadApproved(item.id)
                 ) {
                     deferred++
+                    deferredEntries += PendingOutboxDownload(
+                        id = item.id,
+                        name = ReceivedNaming.sanitize(item.name),
+                        size = item.size,
+                        mime = item.mime,
+                        created = item.created,
+                        approved = false,
+                    )
                     if (!store.isLargePrompted(item.id) && FromPcNotifications.showLargeFilePrompt(ctx, item)) {
                         store.markLargePrompted(item.id)
                     }
@@ -374,12 +434,21 @@ class OutboxReceiver(context: Context) {
                     Log.d(TAG, "outbox item failed: ${e.javaClass.simpleName}")
                     null
                 } ?: continue
+                doneOrGoneIds += item.id
                 received++
                 FromPcNotifications.show(ctx, entry, alert = shown.isEmpty())
                 shown += entry
                 if (ack(lan, item.id)) acknowledged++
             }
         } finally {
+            val reconciled = PendingOutboxDownload.reconcile(
+                existing = store.pendingDownloads(),
+                deferred = deferredEntries,
+                listedIds = items.mapTo(HashSet()) { it.id },
+                listingComplete = items.size < Outbox.MAX_LISTED,
+                deliveredOrGoneIds = doneOrGoneIds,
+            )
+            store.savePendingDownloads(reconciled)
             if (shown.isNotEmpty()) FromPcNotifications.updateSummary(ctx)
         }
         if (received > 0) Log.d(TAG, "received $received item(s) from the PC")
@@ -423,8 +492,11 @@ class OutboxReceiver(context: Context) {
         } else {
             ensureSpace(item.size - have)
         }
-        if (item.size > 0 && have > item.size) {
-            // Stale oversized partial: delete and start clean.
+        val storedEtag = store.partialEtag(item.id)
+        val manifestSha = Outbox.normalizeSha256(item.sha256)
+        val staleEtag = have > 0 && storedEtag != null && manifestSha != null && !Outbox.etagsMatch(storedEtag, manifestSha)
+        if ((item.size > 0 && have > item.size) || staleEtag) {
+            // Stale oversized or changed partial: delete and start clean.
             downloads.delete(uri)
             store.clearPartial(item.id)
             ensureSpace(item.size)
@@ -436,10 +508,14 @@ class OutboxReceiver(context: Context) {
         val complete = item.size > 0 && have == item.size
         if (!complete) {
             if (item.size - have > LARGE_BYTES) onLargeDownload()
-            var r = fetch(lan, item.id, uri, have, shouldStop)
+            val ifRange = if (have > 0) Outbox.formatIfRangeEtag(store.partialEtag(item.id) ?: manifestSha) else null
+            var r = fetch(lan, item.id, uri, have, ifRange, shouldStop)
             if (r == OutboxFetch.RangeRejected) {
+                // File changed or offset rejected: reset partial metadata and restart cleanly from byte 0.
+                store.clearPartial(item.id)
+                store.setPartialUri(item.id, uri.toString())
                 ensureSpace(item.size)
-                r = fetch(lan, item.id, uri, 0, shouldStop)
+                r = fetch(lan, item.id, uri, 0, null, shouldStop)
             }
             when (r) {
                 OutboxFetch.Gone -> {
@@ -451,6 +527,10 @@ class OutboxReceiver(context: Context) {
                 }
                 is OutboxFetch.Done -> {
                     headerSha = r.sha256
+                    if (manifestSha != null && headerSha != null && manifestSha != headerSha) {
+                        downloads.delete(uri); store.clearPartial(item.id)
+                        throw DownloadIntegrityException("ETag/manifest SHA-256 mismatch")
+                    }
                     if (item.size > 0 && r.total != item.size) {
                         downloads.delete(uri); store.clearPartial(item.id)
                         throw DownloadIntegrityException("size mismatch (${r.total} != ${item.size})")
@@ -464,7 +544,7 @@ class OutboxReceiver(context: Context) {
             downloads.delete(uri); store.clearPartial(item.id)
             throw DownloadIntegrityException("disk size mismatch ($actualLen != ${item.size})")
         }
-        val expectedSha = Outbox.normalizeSha256(item.sha256) ?: Outbox.normalizeSha256(headerSha)
+        val expectedSha = manifestSha ?: Outbox.normalizeSha256(headerSha)
         if (expectedSha != null) {
             val check = downloads.openRead(uri).buffered().use {
                 DownloadIntegrity.verifyStream(it, item.size, expectedSha)
@@ -485,8 +565,34 @@ class OutboxReceiver(context: Context) {
         return entry
     }
 
-    private fun fetch(lan: LanClient, id: String, uri: Uri, offset: Long, shouldStop: () -> Boolean) =
-        lan.fetchOutbox(id, offset, { append -> downloads.open(uri, append, offset) }, shouldStop)
+    private fun fetch(
+        lan: LanClient,
+        id: String,
+        uri: Uri,
+        offset: Long,
+        ifRange: String?,
+        shouldStop: () -> Boolean,
+    ) = try {
+        lan.fetchOutbox(
+            id = id,
+            offset = offset,
+            sink = { append -> downloads.open(uri, append, offset) },
+            shouldStop = shouldStop,
+            ifRange = ifRange,
+            onEtag = { tag -> store.setPartialEtag(id, tag) },
+        )
+    } catch (e: UploadInterrupted) {
+        throw e
+    } catch (e: LanRevoked) {
+        throw e
+    } catch (e: IOException) {
+        // Per LAN_PROTOCOL.md, mid-stream revocation closes a streaming download and returns 401 device_revoked
+        // on the next request. Probe once so revocation triggers RevocationHandler immediately instead of waiting.
+        if (!shouldStop()) {
+            try { lan.helloInfo() } catch (revoked: LanRevoked) { throw revoked } catch (_: IOException) {}
+        }
+        throw e
+    }
 
     private fun ensureSpace(needed: Long) {
         if (!DownloadIntegrity.hasEnoughSpace(downloads.freeBytes(), needed, RESERVE_BYTES)) throw NoSpace()

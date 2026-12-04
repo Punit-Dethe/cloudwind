@@ -3,6 +3,7 @@ package dev.cloudwind.app
 import android.content.Context
 import android.net.Network
 import dev.cloudwind.core.LanClient
+import dev.cloudwind.core.LanInvalidPairToken
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Pairing
 import java.io.IOException
@@ -52,6 +53,9 @@ object LanSession {
                     lanToken = reply.lan_token,
                     pcName = resolvedPcName,
                 )
+            } catch (e: LanInvalidPairToken) {
+                probe.close()
+                throw e
             } catch (e: LanRevoked) {
                 probe.close()
                 throw e
@@ -143,6 +147,9 @@ object LanSession {
                 updated.pcName?.let { settings.pcName = it }
                 outboxStore.lastPort = port
                 return LanClient(host, port, fp, reply.lan_token, deviceName = deviceName, onPcName = onPcName, openSocket = openSocket)
+            } catch (_: LanInvalidPairToken) {
+                probe.close()
+                return null
             } catch (e: LanRevoked) {
                 probe.close()
                 throw e
