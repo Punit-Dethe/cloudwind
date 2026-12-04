@@ -228,10 +228,38 @@ struct Live {
 #[derive(Clone)]
 pub struct PairingSource {
     pub key_b64: String,
-    pub worker_url: String,
-    pub phone_token: String,
+    pub backup: Option<(String, String)>,
     pub lan_port: u16,
-    pub cert_fingerprint: String,
+    pub fingerprint: [u8; 32],
+}
+
+impl PairingSource {
+    pub fn encode(&self, pair_token: &str, pc_name: &str, addrs: &[String]) -> String {
+        use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use serde_json::json;
+
+        let address_bytes: Vec<u8> = addrs.iter()
+            .filter_map(|addr| addr.parse::<std::net::Ipv4Addr>().ok())
+            .flat_map(|addr| addr.octets())
+            .collect();
+        let mut payload = json!({
+            "v": 2,
+            "f": URL_SAFE_NO_PAD.encode(self.fingerprint),
+            "t": pair_token,
+            "n": pc_name,
+            "a": URL_SAFE_NO_PAD.encode(address_bytes),
+        });
+        if self.lan_port != crate::lan::DEFAULT_PORT {
+            payload["p"] = json!(self.lan_port);
+        }
+        if let Some((url, token)) = &self.backup {
+            payload["k"] = json!(self.key_b64);
+            payload["u"] = json!(url);
+            payload["b"] = json!(token);
+        }
+
+        format!("cloudwind://pair/{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
+    }
 }
 
 pub struct Runtime {
@@ -388,18 +416,10 @@ impl Runtime {
         if let Some(src) = self.pairing_source.get() {
             let pair_token = self
                 .paired_devices
-                .get()
-                .and_then(|pd| pd.create_offer(crate::paired_devices::now_secs()).ok());
-            return Some(crate::encode_pairing_code(
-                &src.key_b64,
-                &src.cert_fingerprint,
-                src.lan_port,
-                &src.worker_url,
-                &src.phone_token,
-                pair_token.as_deref(),
-                Some(&self.device_name()),
-                &crate::local_addrs(),
-            ));
+                .get()?
+                .create_offer(crate::paired_devices::now_secs())
+                .ok()?;
+            return Some(src.encode(&pair_token, &self.device_name(), &crate::local_addrs()));
         }
         self.pairing_code.clone()
     }

@@ -538,7 +538,7 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         var lan: LanClient? = null
         try {
             val runner = SendRunner(SendQueue(ctx)) {
-                LanSession.obtain(ctx, allowHint = false).also { lan = it }
+                LanSession.obtain(ctx).also { lan = it }
             }
             val outcome = runner.sendJobs(shouldStop = { isStopped })
             if (outcome.sent > 0) OutboxScheduler.checkSoon(ctx)

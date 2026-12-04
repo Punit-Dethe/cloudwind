@@ -58,7 +58,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a library key and config.
+    /// Create a library key and config for LAN pairing and optional backup.
     Init {
         /// Folder where decrypted photos are written (your photo app watches this).
         #[arg(long)]
@@ -66,13 +66,13 @@ enum Cmd {
         /// Use a local folder as the inbox (for testing).
         #[arg(long, conflicts_with = "worker_url")]
         inbox: Option<PathBuf>,
-        /// Cloudwind Worker URL, e.g. https://cloudwind.you.workers.dev
+        /// Optional cloud backup Worker URL, e.g. https://cloudwind.you.workers.dev.
         #[arg(long, requires = "agent_token")]
         worker_url: Option<String>,
         /// Token this agent uses with the Worker.
         #[arg(long, env = "CLOUDWIND_AGENT_TOKEN", hide_env_values = true)]
         agent_token: Option<String>,
-        /// Token the phone uses (goes into the pairing code).
+        /// Phone token for cloud backup (included in the QR when set with a Worker URL).
         #[arg(long, env = "CLOUDWIND_PHONE_TOKEN", hide_env_values = true)]
         phone_token: Option<String>,
     },
@@ -113,8 +113,11 @@ enum Cmd {
     Uninstall,
     /// Show what is waiting in the inbox and whether the phone is still backing up.
     Status,
-    /// Show the pairing QR code for the phone.
+    /// Show a single-use LAN pairing QR code for the phone.
     Pair {
+        /// LAN port to advertise if the agent runs with a port override.
+        #[arg(long)]
+        port: Option<u16>,
         /// Your terminal has a light background (the default assumes a dark one).
         #[arg(long)]
         light: bool,
@@ -303,45 +306,27 @@ fn lan_hint(key: &LibraryKey, port: u16) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(ct))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_pairing_code(
-    key_b64: &str,
-    fingerprint: &str,
-    port: u16,
-    worker_url: &str,
-    phone_token: &str,
-    pair_token: Option<&str>,
-    pc_name: Option<&str>,
-    addrs: &[String],
-) -> String {
-    let mut payload = serde_json::json!({
-        "v": 1,
-        "key": key_b64,
-        "fp": fingerprint,
-        "port": port,
-        "url": worker_url,
-        "token": phone_token,
-    });
-    if let Some(pt) = pair_token.filter(|s| !s.is_empty()) {
-        payload["pair_token"] = serde_json::Value::String(pt.to_string());
+impl Config {
+    fn pairing_source(&self, identity: &lan::Identity, port: u16) -> runtime::PairingSource {
+        runtime::PairingSource {
+            key_b64: self.key.clone(),
+            backup: self.worker.as_ref().and_then(|worker| {
+                let token = worker.phone_token.as_ref().filter(|token| !token.trim().is_empty())?;
+                Some((worker.url.clone(), token.clone()))
+            }),
+            lan_port: port,
+            fingerprint: identity.fingerprint_bytes,
+        }
     }
-    if let Some(name) = pc_name.map(str::trim).filter(|s| !s.is_empty()) {
-        payload["pc_name"] = serde_json::Value::String(name.to_string());
-    }
-    if !addrs.is_empty() {
-        payload["addrs"] = serde_json::json!(addrs);
-    }
-    use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    format!("cloudwind://pair/{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
 }
 
 fn pairing_code_for_cli(
     cfg: &Config,
     identity: &lan::Identity,
-    pair_token: Option<&str>,
-) -> Option<String> {
-    let w = cfg.worker.as_ref()?;
-    let token = w.phone_token.as_ref()?;
+    port: Option<u16>,
+    pair_token: &str,
+) -> String {
+    let source = cfg.pairing_source(identity, port.or(cfg.lan_port).unwrap_or(lan::DEFAULT_PORT));
     let pc_name = cfg
         .device_name
         .as_deref()
@@ -349,16 +334,7 @@ fn pairing_code_for_cli(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(runtime::default_device_name);
-    Some(encode_pairing_code(
-        &cfg.key,
-        &identity.fingerprint,
-        cfg.lan_port.unwrap_or(lan::DEFAULT_PORT),
-        &w.url,
-        token,
-        pair_token,
-        Some(&pc_name),
-        &local_addrs(),
-    ))
+    source.encode(pair_token, &pc_name, &local_addrs())
 }
 
 /// Holds a named Windows mutex so double-clicking the app while it's already running
@@ -483,17 +459,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         ui_url.clone(),
     ));
     rt.load_identity_prefs(cfg.device_name.clone(), cfg.theme.clone());
-    if let Some(w) = &cfg.worker {
-        if let Some(phone_token) = &w.phone_token {
-            rt.set_pairing_source(runtime::PairingSource {
-                key_b64: cfg.key.clone(),
-                worker_url: w.url.clone(),
-                phone_token: phone_token.clone(),
-                lan_port: cfg.lan_port.unwrap_or(lan::DEFAULT_PORT),
-                cert_fingerprint: identity.fingerprint.clone(),
-            });
-        }
-    }
+    rt.set_pairing_source(cfg.pairing_source(&identity, addr.port()));
     rt.record_info(format!("Listening on port {}", addr.port()));
 
     #[cfg(feature = "shelf")]
@@ -571,10 +537,10 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     }
 
     // Reuse the single RemoteInbox/ureq::Agent instead of building a second TLS root store + pool.
-    let inbox: Box<dyn Inbox> = match (&remote, &cfg.inbox) {
-        (Some(r), _) => Box::new(r.clone()),
-        (None, Some(d)) => Box::new(DirInbox { root: d.clone() }),
-        _ => bail!("config has no inbox"),
+    let inbox: Option<Box<dyn Inbox>> = match (&remote, &cfg.inbox) {
+        (Some(r), _) => Some(Box::new(r.clone())),
+        (None, Some(d)) => Some(Box::new(DirInbox { root: d.clone() })),
+        _ => None,
     };
     let rt_sync = rt.clone();
     let st_sync = state.clone();
@@ -587,10 +553,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         .stack_size(256 * 1024)
         .spawn(move || {
             loop {
-                rt_sync.set_syncing(true);
-                let lib = rt_sync.library_path();
-                let files_root = rt_sync.files_dir();
-                let organize = rt_sync.organize_by_folder();
                 let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 #[cfg(feature = "shelf")]
                 if let Some(outbox) = rt_sync.outbox.get() {
@@ -610,52 +572,10 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                 if swept > 0 {
                     rt_sync.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));
                 }
-                match sync::run_with_routes(
-                    inbox.as_ref(),
-                    &key,
-                    &lib,
-                    Some(&files_root),
-                    &st_sync,
-                    organize,
-                ) {
-                    Ok(r) => {
-                        rt_sync.set_sync_error(None);
-                        for p in &r.synced {
-                            println!("synced {}", p.display());
-                            let label = p
-                                .strip_prefix(&lib)
-                                .ok()
-                                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|| {
-                                    p.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| p.display().to_string())
-                                });
-                            rt_sync.record_cloud(&label);
-                        }
-                        for p in &r.synced_files {
-                            println!("synced file {}", p.display());
-                            let label = p
-                                .strip_prefix(&files_root)
-                                .ok()
-                                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|| {
-                                    p.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| p.display().to_string())
-                                });
-                            rt_sync.record_cloud(&label);
-                        }
-                        for (id, e) in &r.failed {
-                            eprintln!("FAILED {id}: {e}");
-                            rt_sync.record_error(format!("{id}: {e}"));
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        eprintln!("cloud check failed: {msg}");
-                        rt_sync.set_sync_error(Some(msg));
-                    }
+                if let Some(inbox) = &inbox {
+                    rt_sync.set_syncing(true);
+                    sync_inbox_once(inbox.as_ref(), &key, &st_sync, &rt_sync);
+                    rt_sync.set_syncing(false);
                 }
                 if let Some(r) = &remote {
                     if let Ok(h) = r.health() {
@@ -670,7 +590,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                         }
                     }
                 }
-                rt_sync.set_syncing(false);
                 runtime::trim_memory();
                 let wait = Duration::from_secs(rt_sync.interval_secs());
                 if !rt_sync.wait_or_shutdown(wait) {
@@ -695,6 +614,63 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         let _ = sync_handle.join();
     }
     Ok(())
+}
+
+fn sync_inbox_once(
+    inbox: &dyn Inbox,
+    key: &LibraryKey,
+    state: &state::State,
+    rt: &runtime::Runtime,
+) {
+    let library = rt.library_path();
+    let files_root = rt.files_dir();
+    match sync::run_with_routes(
+        inbox,
+        key,
+        &library,
+        Some(&files_root),
+        state,
+        rt.organize_by_folder(),
+    ) {
+        Ok(r) => {
+            rt.set_sync_error(None);
+            for p in &r.synced {
+                println!("synced {}", p.display());
+                let label = p
+                    .strip_prefix(&library)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    });
+                rt.record_cloud(&label);
+            }
+            for p in &r.synced_files {
+                println!("synced file {}", p.display());
+                let label = p
+                    .strip_prefix(&files_root)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    });
+                rt.record_cloud(&label);
+            }
+            for (id, e) in &r.failed {
+                eprintln!("FAILED {id}: {e}");
+                rt.record_error(format!("{id}: {e}"));
+            }
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            eprintln!("cloud check failed: {msg}");
+            rt.set_sync_error(Some(msg));
+        }
+    }
 }
 
 /// Entry point for the windowless desktop launcher (`cloudwind-app.exe`).
@@ -758,9 +734,6 @@ pub fn run_cli() -> Result<()> {
                 }),
                 _ => None,
             };
-            if worker.is_none() && inbox.is_none() {
-                bail!("give --worker-url (with an agent token) or --inbox");
-            }
             let cfg = Config {
                 key: key.to_base64(),
                 library,
@@ -787,14 +760,13 @@ pub fn run_cli() -> Result<()> {
         Cmd::Uninstall => {
             install::uninstall()?;
         }
-        Cmd::Pair { light, svg } => {
+        Cmd::Pair { port, light, svg } => {
             let (cfg, _) = load(&path)?;
             let st_dir = state_dir(&path)?;
             let identity = lan::load_or_create_identity(&st_dir)?;
             let paired = paired_devices::PairedDevices::load(&st_dir, None)?;
             let offer = paired.create_offer(paired_devices::now_secs())?;
-            let code = pairing_code_for_cli(&cfg, &identity, Some(&offer))
-                .context("no phone token in config: re-run init with --phone-token (or CLOUDWIND_PHONE_TOKEN)")?;
+            let code = pairing_code_for_cli(&cfg, &identity, port, &offer);
             use qrcode::render::unicode::Dense1x2;
             let (dark, bg) = if light { (Dense1x2::Dark, Dense1x2::Light) } else { (Dense1x2::Light, Dense1x2::Dark) };
             let qr = qrcode::QrCode::new(code.as_bytes())?
@@ -809,9 +781,9 @@ pub fn run_cli() -> Result<()> {
                     .min_dimensions(400, 400)
                     .build();
                 fs::write(&svg_path, image)?;
-                eprintln!("Wrote {} (it contains your key: delete it after pairing).", svg_path.display());
+                eprintln!("Wrote {} (delete it after pairing).", svg_path.display());
             }
-            println!("{qr}\nScan this with the Cloudwind app (if it won't scan, try `cloudwind pair --light`). It contains your encryption key: don't share a screenshot.\n\nOr paste this code into the app:\n{code}");
+            println!("{qr}\nScan this with the Cloudwind app (if it won't scan, try `cloudwind pair --light`). Keep this pairing code private.\n\nOr paste this code into the app:\n{code}");
         }
         Cmd::Sync => {
             let (cfg, key) = load(&path)?;
@@ -984,5 +956,70 @@ mod tests {
         assert!(describe_phone(&health(None, 5)).0.contains("not contacted"));
         let stalled = describe_phone(&health(Some(0), 3 * 86_400));
         assert!(stalled.1 && stalled.0.contains("3 days ago") && stalled.0.contains("battery"));
+    }
+}
+
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn lan_only_qr_fits_under_200_characters_with_two_addresses() {
+        let source = runtime::PairingSource {
+            key_b64: LibraryKey::generate().to_base64(),
+            backup: None,
+            lan_port: lan::DEFAULT_PORT,
+            fingerprint: [0xab; 32],
+        };
+        let offer = URL_SAFE_NO_PAD.encode([0xcd; 16]);
+        let code = source.encode(&offer, "Studio PC", &["192.168.1.5".into(), "10.0.0.2".into()]);
+        assert!(code.len() < 200, "LAN-only QR length: {}", code.len());
+
+        let encoded = code.strip_prefix("cloudwind://pair/").unwrap();
+        let payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
+        assert!(payload.get("p").is_none());
+        assert_eq!(payload["a"], URL_SAFE_NO_PAD.encode([192, 168, 1, 5, 10, 0, 0, 2]));
+    }
+
+    #[test]
+    fn cli_pairing_code_includes_backup_credentials_only_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = lan::load_or_create_identity(dir.path()).unwrap();
+        let key = LibraryKey::generate().to_base64();
+        let mut config: Config = serde_json::from_value(json!({
+            "key": key, "library": dir.path().join("photos"), "device_name": "Studio PC"
+        })).unwrap();
+        let paired = paired_devices::PairedDevices::load(dir.path(), None).unwrap();
+        let offer = paired.create_offer(paired_devices::now_secs()).unwrap();
+        for backup in [false, true] {
+            if backup {
+                config.worker = Some(WorkerCfg {
+                    url: "https://cloudwind.example".into(),
+                    agent_token: "agent-only".into(),
+                    phone_token: Some("phone-token".into()),
+                });
+            }
+            let code = pairing_code_for_cli(&config, &identity, Some(48415), &offer);
+            let encoded = code.strip_prefix("cloudwind://pair/").unwrap();
+            let payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
+            assert_eq!(payload["v"], 2);
+            assert_eq!(payload["f"], URL_SAFE_NO_PAD.encode(identity.fingerprint_bytes));
+            assert_eq!(payload["p"], 48415);
+            assert_eq!(payload["t"], offer);
+            assert_eq!(payload["n"], "Studio PC");
+            assert!(payload["a"].is_string());
+            if backup {
+                assert_eq!(payload["k"], key);
+                assert_eq!(payload["u"], "https://cloudwind.example");
+                assert_eq!(payload["b"], "phone-token");
+            } else {
+                assert!(payload.get("k").is_none());
+                assert!(payload.get("u").is_none());
+                assert!(payload.get("b").is_none());
+            }
+        }
     }
 }

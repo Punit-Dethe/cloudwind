@@ -613,7 +613,7 @@ fn fetch_pair_qr(weak: Weak<MainWindow>, api: Api) {
                 Err(_) => {
                     s.set_pair_available(false);
                     s.set_pair_error(
-                        "No pairing code is configured on this agent. Run `cloudwind init` with a Worker URL and phone token to generate one."
+                        "Could not generate a pairing code. Make sure the Cloudwind agent is running, then try again."
                             .into(),
                     );
                 }

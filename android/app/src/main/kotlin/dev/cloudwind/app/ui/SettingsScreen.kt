@@ -252,7 +252,7 @@ fun SettingsScreen(
                         Column {
                             Text("Backup (add-on)", fontSize = 16.sp, color = col.ink1)
                             Text(
-                                text = "Photos, folders, rules & history",
+                                text = ui.backupSetupMessage ?: "Photos, folders, rules & history",
                                 fontSize = 12.5.sp,
                                 color = col.ink2,
                             )

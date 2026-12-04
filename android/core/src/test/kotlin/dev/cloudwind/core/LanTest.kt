@@ -52,6 +52,33 @@ class LanBasicsTest {
     }
 
     @Test
+    fun pairing_accepts_lan_only_offers_and_legacy_cloud_codes() {
+        val k = Base64.getUrlEncoder().withoutPadding().encodeToString(key)
+        fun code(fields: String) = "cloudwind://pair/" + Base64.getUrlEncoder().withoutPadding().encodeToString(
+            """{"v":1,"key":"$k"$fields}""".toByteArray(),
+        )
+        val fp = "ab".repeat(32)
+        val lan = ""","fp":"$fp","port":48415,"pair_token":"offer","pc_name":"Studio PC","addrs":["192.168.1.5"]"""
+        val local = assertNotNull(Pairing.parse(code(lan)))
+        assertContentEquals(key, local.key)
+        assertEquals("offer", local.pairToken)
+        assertEquals(fp, local.lanFingerprint)
+        assertEquals(48415, local.lanPort)
+        assertEquals("Studio PC", local.pcName)
+        assertEquals(listOf("192.168.1.5"), local.lanAddrs)
+        assertNull(local.url)
+        assertNull(local.token)
+        assertFalse(local.backupConfigured)
+
+        val legacy = assertNotNull(Pairing.parse(code(""","url":"https://x.example/","token":"t"""")))
+        assertEquals("https://x.example", legacy.url)
+        assertEquals("t", legacy.token)
+        assertTrue(legacy.backupConfigured)
+        assertNull(Pairing.parse(code(""","fp":"$fp","port":48415""")))
+        assertNull(Pairing.parse(code(lan + ""","url":"https://x.example"""")))
+    }
+
+    @Test
     fun hint_roundtrips_and_garbage_is_ignored() {
         val json = """{"addrs":["192.168.1.20","10.0.0.7"],"port":47615,"at":1700000000}"""
         val ct = ByteArrayOutputStream()

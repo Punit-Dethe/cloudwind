@@ -777,6 +777,23 @@ fun HomeScreen(
     onBack: (() -> Unit)? = null,
 ) {
     val col = CwTheme.colors
+    val backupSetupMessage = ui.backupSetupMessage
+    if (backupSetupMessage != null) {
+        Column(
+            Modifier.fillMaxSize().background(col.bgApp).statusBarsPadding().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text("Phone Backup", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
+            InsetCard {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(backupSetupMessage, fontWeight = FontWeight.SemiBold, color = col.ink1)
+                    Text("After enabling backup, pair again with a new QR code from your PC.", color = col.ink2)
+                }
+            }
+            if (onBack != null) PillPrimaryButton(text = "Back", onClick = onBack)
+        }
+        return
+    }
     var activeTab by remember { mutableStateOf(initialTab) }
     var activeSheet by remember { mutableStateOf<ActiveSheet?>(null) }
     var historyFilter by remember { mutableStateOf(HistoryFilter.ALL) }

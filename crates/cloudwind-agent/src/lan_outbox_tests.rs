@@ -4,6 +4,7 @@ use crate::{
     shelf_runtime::{LogShelfUi, ShelfRuntime},
     web,
 };
+use cloudwind_core::hash_reader;
 use cloudwind_shelf_core::{DeviceId, Lane, NewItem, Origin, SendState, ShelfApi, ShelfError};
 use serde_json::{json, Value};
 use std::thread;
@@ -358,7 +359,6 @@ fn phone_outbox_over_pinned_tls() {
 #[test]
 fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     use crate::paired_devices::PairedDevices;
-    use crate::runtime::PairingSource;
 
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
@@ -369,12 +369,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         json!({
             "key": key.to_base64(),
             "library": library,
-            "device_name": "Studio PC",
-            "worker": {
-                "url": "https://cloudwind.example.workers.dev",
-                "agent_token": "agent-tok",
-                "phone_token": "phone-tok"
-            }
+            "device_name": "Studio PC"
         })
         .to_string(),
     )
@@ -398,18 +393,12 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         60,
         true,
         identity.fingerprint.clone(),
-        Some("https://cloudwind.example.workers.dev".into()),
+        None,
         None,
         dashboard.clone(),
     ));
     runtime.load_identity_prefs(cfg.device_name.clone(), None);
-    runtime.set_pairing_source(PairingSource {
-        key_b64: cfg.key.clone(),
-        worker_url: "https://cloudwind.example.workers.dev".into(),
-        phone_token: "phone-tok".into(),
-        lan_port: addr.port(),
-        cert_fingerprint: identity.fingerprint.clone(),
-    });
+    runtime.set_pairing_source(cfg.pairing_source(&identity, addr.port()));
     let paired_devices = Arc::new(PairedDevices::load(&state_dir, None).unwrap());
     runtime.set_paired_devices(paired_devices.clone());
 
@@ -470,8 +459,16 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let payload: Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(b64).unwrap()).unwrap();
-        assert_eq!(payload["pc_name"], "Studio PC");
-        let pair_token = payload["pair_token"].as_str().unwrap().to_string();
+        assert_eq!(payload["v"], 2);
+        assert_eq!(payload["n"], "Studio PC");
+        assert_eq!(payload["f"], URL_SAFE_NO_PAD.encode(identity.fingerprint_bytes));
+        assert_eq!(payload["p"], addr.port());
+        assert!(payload["a"].is_string());
+        assert!(payload.get("k").is_none());
+        assert!(payload.get("u").is_none());
+        assert!(payload.get("b").is_none());
+        let pair_token = payload["t"].as_str().unwrap().to_string();
+        assert_eq!(pair_token.len(), 22);
 
         let enrolled: Value = lan_client
             .post(&format!("{lan_base}/pair"))

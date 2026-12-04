@@ -2,10 +2,8 @@ package dev.cloudwind.app
 
 import android.content.Context
 import dev.cloudwind.core.LanClient
-import dev.cloudwind.core.LanHint
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Pairing
-import dev.cloudwind.core.WorkerClient
 import java.io.IOException
 
 /**
@@ -15,12 +13,10 @@ import java.io.IOException
  * `Settings.pcName` from `hello` / `X-Cloudwind-Pc-Name`.
  */
 object LanSession {
-    private const val HINT_EVERY_MS = 10 * 60_000L
     private val lock = Any()
 
     @Volatile private var cached: LanClient? = null
     @Volatile private var cachedDeviceName: String? = null
-    @Volatile private var lastHintAt = 0L
 
     /**
      * Best-effort immediate per-device enrollment right when a QR code is scanned on home Wi-Fi.
@@ -37,29 +33,14 @@ object LanSession {
 
         val settings = Settings(app)
         val outboxStore = OutboxStore(app)
-        val candidates = LinkedHashSet<String>().apply {
-            addAll(pairing.lanAddrs)
-        }
-        var hintPort: Int? = null
-        if (candidates.isEmpty() && Device.conditions(app, false).internet) {
-            try {
-                WorkerClient(pairing.url, pairing.token).lanHint()
-                    ?.let { LanHint.decode(it, pairing.key) }
-                    ?.let { h ->
-                        candidates.addAll(h.addrs)
-                        hintPort = h.port.takeIf { it > 0 }
-                    }
-            } catch (_: IOException) {}
-        }
-        val usePort = hintPort ?: port
-        for (host in candidates) {
-            val probe = LanClient(host, usePort, fp, "", deviceName = deviceName, onPcName = { settings.pcName = it })
+        for (host in pairing.lanAddrs) {
+            val probe = LanClient(host, port, fp, "", deviceName = deviceName, onPcName = { settings.pcName = it })
             try {
                 val reply = probe.pair(pairToken, deviceName)
                 probe.close()
                 val resolvedPcName = reply.pc_name?.trim()?.takeIf { it.isNotEmpty() } ?: pairing.pcName
                 settings.lastLanHost = host
-                outboxStore.lastPort = usePort
+                outboxStore.lastPort = port
                 settings.pcOnNetwork = true
                 if (resolvedPcName != null) settings.pcName = resolvedPcName
                 return pairing.copy(
@@ -79,10 +60,11 @@ object LanSession {
     }
 
     /**
-     * Returns the cached [LanClient], or locates the PC over LAN (with throttled cloud hint fallback).
+     * Returns the cached [LanClient], or locates the PC using cached or QR-advertised LAN addresses.
      * Throws [LanRevoked] if the pinned PC explicitly reports that this phone was unpaired.
      */
-    fun obtain(ctx: Context, allowHint: Boolean = true): LanClient? {
+    @Synchronized // Prevent two callers from redeeming the same single-use offer.
+    fun obtain(ctx: Context): LanClient? {
         val app = ctx.applicationContext
         val secure = SecureStore(app)
         if (!secure.hasPairing()) return null
@@ -105,44 +87,16 @@ object LanSession {
         val pairing = secure.loadPairing() ?: return null
         val fp = pairing.lanFingerprint ?: return null
         val outboxStore = OutboxStore(app)
-        val port = outboxStore.lastPort.takeIf { it > 0 } ?: pairing.lanPort ?: return null
+        val qrPort = pairing.lanPort ?: return null
 
-        // 1. Try last known LAN host (and any QR-advertised LAN addresses) first.
-        val directHosts = LinkedHashSet<String>().apply {
-            settings.lastLanHost?.let { add(it) }
-            addAll(pairing.lanAddrs)
+        val candidates = buildSet {
+            settings.lastLanHost?.let { add(it to (outboxStore.lastPort.takeIf { port -> port > 0 } ?: qrPort)) }
+            pairing.lanAddrs.forEach { add(it to qrPort) }
         }
-        for (host in directHosts) {
+        for ((host, port) in candidates) {
             connectOrEnroll(host, port, fp, pairing, wantedName, secure, settings, outboxStore)?.let { c ->
                 settings.lastLanHost = host
-                settings.pcOnNetwork = true
-                return cache(c, wantedName)
-            }
-        }
-
-        // 2. Ask the cloud Worker for the encrypted LAN hint (throttled to once every 10 minutes).
-        if (!allowHint || !Device.conditions(app, false).internet) return null
-        val now = System.currentTimeMillis()
-        val shouldHint = synchronized(lock) {
-            if (now - lastHintAt < HINT_EVERY_MS) false
-            else {
-                lastHintAt = now
-                true
-            }
-        }
-        if (!shouldHint) return null
-
-        val hint = try {
-            WorkerClient(pairing.url, pairing.token).lanHint()?.let { LanHint.decode(it, pairing.key) }
-        } catch (_: IOException) {
-            null
-        } ?: return null
-
-        val hintPort = hint.port.takeIf { it > 0 } ?: port
-        for (host in hint.addrs.distinct()) {
-            connectOrEnroll(host, hintPort, fp, pairing, wantedName, secure, settings, outboxStore)?.let { c ->
-                settings.lastLanHost = host
-                outboxStore.lastPort = hintPort
+                outboxStore.lastPort = port
                 settings.pcOnNetwork = true
                 return cache(c, wantedName)
             }
@@ -192,7 +146,8 @@ object LanSession {
             }
         }
 
-        val c = LanClient(host, port, fp, pairing.effectiveLanToken(), deviceName = deviceName, onPcName = onPcName)
+        val token = pairing.effectiveLanToken() ?: return null
+        val c = LanClient(host, port, fp, token, deviceName = deviceName, onPcName = onPcName)
         return try {
             if (c.hello()) {
                 c
@@ -212,7 +167,7 @@ object LanSession {
         return p.lanFingerprint != null
     }
 
-    /** Drops the cached client (after an IO error or device-name change) without resetting hint throttle. */
+    /** Drops the cached client after an IO error or device-name change. */
     fun invalidate(expected: LanClient? = null) {
         synchronized(lock) {
             if (expected == null || cached === expected) {
@@ -229,7 +184,6 @@ object LanSession {
             cached?.close()
             cached = null
             cachedDeviceName = null
-            lastHintAt = 0L
         }
     }
 

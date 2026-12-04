@@ -48,6 +48,11 @@ object Scheduler {
 
     /** (Re)arm the periodic safety net and the "new photo appeared" trigger. Safe to call often. */
     fun schedule(context: Context) {
+        OutboxScheduler.schedule(context) // receiving from the PC runs independently of backup
+        if (!SecureStore(context).hasBackup()) {
+            cancelBackup(context)
+            return
+        }
         val s = Settings(context)
         val wm = WorkManager.getInstance(context)
         wm.enqueueUniquePeriodicWork(
@@ -58,7 +63,6 @@ object Scheduler {
                 .build(),
         )
         armTrigger(context)
-        OutboxScheduler.schedule(context) // receiving from the PC runs on its own tiny job, outside backup rules
     }
 
     /**
@@ -67,6 +71,7 @@ object Scheduler {
      * outside would grow a chain of waiting trigger jobs by one every time.
      */
     fun armTrigger(context: Context, fromTriggerJob: Boolean = false, replace: Boolean = false) {
+        if (!SecureStore(context).hasBackup()) return
         val s = Settings(context)
         val policy = when {
             replace -> ExistingWorkPolicy.REPLACE
@@ -85,6 +90,7 @@ object Scheduler {
 
     /** "Back up now": runs immediately on any connection, bypassing the new-photo grace period. */
     fun backUpNow(context: Context) {
+        if (!SecureStore(context).hasBackup()) return
         WorkManager.getInstance(context).enqueueUniqueWork(
             NOW, ExistingWorkPolicy.REPLACE,
             OneTimeWorkRequestBuilder<SyncWorker>()
@@ -97,6 +103,7 @@ object Scheduler {
 
     /** Wake right after the earliest new-photo grace period expires so items never wait 15 minutes. */
     fun scheduleAfterDelay(context: Context, delaySecs: Long) {
+        if (!SecureStore(context).hasBackup()) return
         val secs = (delaySecs + 2L).coerceIn(3L, 3600L)
         WorkManager.getInstance(context).enqueueUniqueWork(
             SETTLE, ExistingWorkPolicy.REPLACE,
@@ -109,6 +116,7 @@ object Scheduler {
 
     /** A pass ran out of time with uploads left: queue another right behind it (same Wi-Fi/charging rules). */
     fun continueSoon(context: Context) {
+        if (!SecureStore(context).hasBackup()) return
         WorkManager.getInstance(context).enqueueUniqueWork(
             CONTINUE, ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<SyncWorker>()
@@ -117,9 +125,13 @@ object Scheduler {
         )
     }
 
-    fun cancelAll(context: Context) {
+    private fun cancelBackup(context: Context) {
         val wm = WorkManager.getInstance(context)
         wm.cancelUniqueWork(PERIODIC); wm.cancelUniqueWork(ON_CHANGE); wm.cancelUniqueWork(NOW); wm.cancelUniqueWork(CONTINUE); wm.cancelUniqueWork(SETTLE)
+    }
+
+    fun cancelAll(context: Context) {
+        cancelBackup(context)
         OutboxScheduler.cancel(context)
         OutboxReceiver.reset()
     }
@@ -130,6 +142,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val ctx = applicationContext
+        if (!SecureStore(ctx).hasBackup()) return@withContext Result.success()
         val fromTrigger = tags.contains(Scheduler.TAG_TRIGGER)
         try {
             // One pass at a time. Periodic, new-photo, "back up now" and continuation jobs can all fire
@@ -151,9 +164,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             Settings(ctx).lastError = "Unexpected error: ${e.javaClass.simpleName}${e.message?.let { ": $it" } ?: ""}"
             Result.retry()
         } finally {
-            if (SecureStore(ctx).hasPairing()) {
-                Scheduler.armTrigger(ctx, fromTriggerJob = fromTrigger)
-            }
+            Scheduler.armTrigger(ctx, fromTriggerJob = fromTrigger)
         }
     }
 
