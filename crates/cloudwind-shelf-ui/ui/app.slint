@@ -1,6 +1,5 @@
 // Cloudwind Shelf main window (WP-E, black notch restyle WP-V2).
 
-import { Button, LineEdit, Palette } from "std-widgets.slint";
 import { Notch } from "notch.slint";
 import {
     ShelfTheme,
@@ -359,7 +358,7 @@ export component ShelfWindow inherits Window {
     callback store-refresh();
 
     public function sync-palette() {
-        Palette.color-scheme = Theme.is-light ? ColorScheme.light : ColorScheme.dark;
+        // Every theme renders the black notch palette; kept for API compatibility.
     }
 
     public function focus-search() {
@@ -1133,12 +1132,42 @@ export component ShelfWindow inherits Window {
                     }
                     Rectangle {
                         height: 32px;
-                        pin := LineEdit {
+                        border-radius: Theme.radius-input;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: pin.has-focus ? Theme.accent : Theme.card-border;
+                        clip: true;
+
+                        if pin.text == "" : Text {
+                            x: 10px;
+                            width: parent.width - 20px;
                             height: 100%;
-                            placeholder-text: "Receiver PIN";
-                            input-type: password;
-                            accepted => { root.submit-pin(self.text); self.text = ""; }
+                            text: "Receiver PIN";
+                            color: Theme.ink-3;
+                            font-family: Theme.font-sans;
+                            font-size: 12px;
+                            vertical-alignment: center;
                         }
+
+                        pin := TextInput {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: 100%;
+                            color: Theme.ink;
+                            selection-background-color: Theme.accent-tint;
+                            font-family: Theme.font-sans;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            single-line: true;
+                            input-type: password;
+                            accepted => {
+                                if self.text != "" {
+                                    root.submit-pin(self.text);
+                                    self.text = "";
+                                }
+                            }
+                        }
+
                         if root.native-host && !root.keyboard-active : TouchArea {
                             mouse-cursor: text;
                             clicked => { root.request-text-focus(); pin.focus(); }
@@ -1147,14 +1176,64 @@ export component ShelfWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
-                        Button {
-                            text: "Cancel transfer";
-                            clicked => { root.dismiss-send-status(); }
+
+                        Rectangle {
+                            height: 28px;
+                            width: cancel-pin-row.preferred-width;
+                            border-radius: 14px;
+                            background: cancel-pin-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            cancel-pin-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss-send-status(); }
+                            }
+
+                            cancel-pin-row := HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                alignment: center;
+                                Text {
+                                    text: "Cancel transfer";
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
-                        Button {
-                            text: "Send PIN";
-                            enabled: pin.text != "";
-                            clicked => { root.submit-pin(pin.text); pin.text = ""; }
+
+                        Rectangle {
+                            height: 28px;
+                            width: send-pin-row.preferred-width;
+                            border-radius: 14px;
+                            opacity: pin.text != "" ? 1.0 : 0.45;
+                            background: pin.text != "" && send-pin-ta.has-hover ? #2b94ff : Theme.accent;
+
+                            send-pin-ta := TouchArea {
+                                enabled: pin.text != "";
+                                mouse-cursor: pin.text != "" ? pointer : default;
+                                clicked => {
+                                    root.submit-pin(pin.text);
+                                    pin.text = "";
+                                }
+                            }
+
+                            send-pin-row := HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                alignment: center;
+                                Text {
+                                    text: "Send PIN";
+                                    color: #ffffff;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
                     }
                 }
