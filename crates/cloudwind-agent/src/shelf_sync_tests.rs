@@ -496,3 +496,108 @@ fn wire_helpers() {
     assert_eq!(truncate_utf8("aé", 2), "a");
     assert_eq!(wire_kind(Kind::Video), "file");
 }
+
+/// Regression (audit P0): moving a Quick Send drop into a shared category promotes it to
+/// `DropMode::Save` (`shelf_api.rs:280`), after which deleting it via
+/// `POST /lan/v1/shelf/items/{id}/delete` fails with `500 {"error":"internal"}` because
+/// `AgentShelfApi::delete` still routes through `drops.delete_quick()` (`drops.rs:385`),
+/// which permanently wedges Android's `ShelfOpReplayer` FIFO queue.
+#[test]
+#[ignore = "AUDIT P0: deleting a promoted Quick Send item moved into a shared category returns 500 instead of 204"]
+fn audit_deleting_promoted_quick_send_in_shared_category_returns_204() {
+    use cloudwind_shelf_core::Query;
+    use sha2::{Digest, Sha256};
+
+    let e = env();
+    let store = e.store();
+    let (_, cat) = e.json("POST", "/shelf/categories", json!({"client_id": "c-qs", "name": "Shared"}));
+    let cid = cat["id"].as_str().unwrap().to_owned();
+
+    // 1. Phone sends a Quick Send file.
+    let qs = b"promoted quick send payload".to_vec();
+    let sha: String = Sha256::digest(&qs).iter().map(|b| format!("{b:02x}")).collect();
+    let r = e
+        .req("PUT", &format!("/file/{sha}?size={}&offset=0&name=doc.txt&delivery=quick", qs.len()))
+        .send_bytes(&qs)
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let item_id = loop {
+        let q = store.list(&Query::Lane(Lane::QuickSend), 50, 0);
+        if let Some(first) = q.first() {
+            break first.id.clone();
+        }
+        assert!(Instant::now() < deadline, "Quick Send item never appeared in shelf");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    // 2. PC user moves the Quick Send item into a shared category (promotes it to DropMode::Save).
+    e.runtime
+        .shelf_api()
+        .unwrap()
+        .set_category(&item_id, Some(CategoryId(cid)))
+        .unwrap();
+
+    // 3. Phone deletes that item from the shared category. Expected: 204; actual bug: 500 internal.
+    let status = e.status(e.req("POST", &format!("/shelf/items/{}/delete", item_id.0)).call());
+    assert_eq!(status, 204, "deleting a promoted Quick Send item from a shared category must return 204");
+}
+
+/// Regression (audit P0): when an authenticated request is rejected without reading its body
+/// (e.g., `413 too_large` on a >50 MiB upload to `/lan/v1/shelf/items`), `lan_http.rs:140`
+/// skips the `DRAIN_LIMIT` guard because `req.trust()` was already called, causing the server
+/// thread to block in `drain(&mut conn, left)` for up to 120s (or until the client finishes
+/// uploading gigabytes) instead of closing the connection promptly.
+#[test]
+#[ignore = "AUDIT P0: lan_http drains unbounded rejected body for authenticated 413 instead of closing"]
+fn audit_trusted_413_closes_connection_instead_of_draining_oversized_body() {
+    use std::io::{Read, Write};
+
+    let e = env();
+    let (_, cat) = e.json("POST", "/shelf/categories", json!({"client_id": "c-413", "name": "Big"}));
+    let cid = cat["id"].as_str().unwrap().to_owned();
+
+    // Build a raw TLS client against the test server so we can send headers with a 100 MiB
+    // Content-Length without writing the body and observe whether the server closes after 413.
+    let pem = fs::read_to_string(e.dir().join("state").join("lan-cert.pem")).unwrap();
+    let der = rustls::pki_types::CertificateDer::from(pem_der(&pem));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der).unwrap();
+    let cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let port = e.runtime.lan_port;
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("cloudwind.local").unwrap();
+    let mut tls = rustls::StreamOwned::new(rustls::ClientConnection::new(cfg, name).unwrap(), sock);
+
+    let req = format!(
+        "POST /lan/v1/shelf/items?client_id=huge-1&category={cid}&kind=file&name=huge.bin HTTP/1.1\r\n\
+         Host: cloudwind.local\r\n\
+         Authorization: {}\r\n\
+         Content-Length: 104857600\r\n\
+         \r\n",
+        e.auth
+    );
+    tls.write_all(req.as_bytes()).unwrap();
+    tls.flush().unwrap();
+
+    // Read the 413 response headers + body.
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 1024];
+    let n = tls.read(&mut buf).unwrap();
+    resp.extend_from_slice(&buf[..n]);
+    let head = String::from_utf8_lossy(&resp);
+    assert!(head.starts_with("HTTP/1.1 413"), "expected 413 response, got: {head}");
+
+    // Server should close promptly (EOF or close_notify) rather than blocking in drain() for 100 MiB.
+    let next = tls.read(&mut buf);
+    assert!(
+        matches!(next, Ok(0)),
+        "expected server to close connection immediately after rejecting >DRAIN_LIMIT body, got: {next:?}"
+    );
+}
