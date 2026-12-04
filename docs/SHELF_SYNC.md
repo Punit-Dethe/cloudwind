@@ -173,7 +173,7 @@ had no way to delete a category.
 - `ShelfApi::category_shared(id)`, `ShelfApi::set_category_shared(id, shared)`, `ShelfApi::delete_category(id)`
   (default methods; the agent implements them). The desktop app should show a "Private (don't sync to phone)" toggle in
   the category menu.
-- Dashboard API (same local-origin check as the other shelf endpoints):
+- Local API (same loopback Host / no-Origin check as every local API endpoint):
   - `GET /api/shelf/categories` → `{"categories":[{"id","name","color","order","shared"}]}`
   - `POST /api/shelf/categories/{id}/shared` with `{"shared":false}` → `{"id","shared"}` (404 unknown, 400 bad body).
 

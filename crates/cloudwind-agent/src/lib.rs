@@ -81,7 +81,7 @@ enum Cmd {
     /// Pull new photos from the inbox into the library.
     Sync,
     /// Run continuously: receive directly from the phone on the home network, pull from the cloud,
-    /// serve the local web dashboard, and show a system tray icon.
+    /// serve the local API for the desktop app, and show a system tray icon.
     Run {
         /// Address to listen on for the phone.
         #[arg(long, default_value = "0.0.0.0")]
@@ -92,16 +92,16 @@ enum Cmd {
         /// Seconds between cloud checks and address announcements (default: from config or 60).
         #[arg(long)]
         interval: Option<u64>,
-        /// Port for the local web dashboard (127.0.0.1).
+        /// Port for the local API the desktop app talks to (127.0.0.1).
         #[arg(long)]
         ui_port: Option<u16>,
-        /// Do not start the local web dashboard.
+        /// Do not start the local API (the desktop app will not be able to connect).
         #[arg(long)]
         no_ui: bool,
         /// Do not show the system tray icon (run in terminal only).
         #[arg(long)]
         no_tray: bool,
-        /// Open the web dashboard in your browser on startup.
+        /// Open the Cloudwind desktop app on startup.
         #[arg(long)]
         open: bool,
     },
@@ -146,7 +146,7 @@ struct Config {
     /// Seconds between cloud checks (defaults to 60).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync_interval_secs: Option<u64>,
-    /// Local web dashboard port on 127.0.0.1 (defaults to 47616).
+    /// Local API port on 127.0.0.1 for the desktop app (defaults to 47616).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_port: Option<u16>,
     /// Place incoming photos into 1-level subfolders (Camera, WhatsApp, etc.). Defaults to true.
@@ -340,7 +340,7 @@ fn pairing_code_for_cli(
 }
 
 /// Holds a named Windows mutex so double-clicking the app while it's already running
-/// simply opens the existing dashboard instead of starting a duplicate instance.
+/// simply opens the desktop app instead of starting a duplicate instance.
 struct SingleInstanceGuard {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -403,7 +403,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             Some(g) => Some(g),
             None => {
                 if opts.open && !opts.no_ui {
-                    desktop_launch::open_desktop_or_browser(&format!("http://127.0.0.1:{ui_port}"), None);
+                    desktop_launch::open_desktop(&format!("http://127.0.0.1:{ui_port}"), None);
                 }
                 return Ok(());
             }
@@ -434,7 +434,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         match web::start(ui_port) {
             Ok(srv) => {
                 let url = format!("http://{}", srv.addr());
-                println!("dashboard at {url}");
+                println!("local API at {url}");
                 (Some(srv), url)
             }
             Err(e) => {
@@ -536,7 +536,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     }
 
     if opts.open && !ui_url.is_empty() {
-        desktop_launch::open_desktop_or_browser(&ui_url, None);
+        desktop_launch::open_desktop(&ui_url, None);
     }
 
     // Reuse the single RemoteInbox/ureq::Agent instead of building a second TLS root store + pool.

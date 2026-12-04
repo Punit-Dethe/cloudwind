@@ -19,7 +19,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
         },
     };
 
-    use crate::desktop_launch::open_desktop_or_browser;
+    use crate::desktop_launch::open_desktop;
 
     let menu = Menu::new();
     let item_open = MenuItem::new("Open Cloudwind", has_ui, None);
@@ -68,11 +68,11 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
         }
         if ev.id == id_open {
             if has_ui {
-                open_desktop_or_browser(&rt_menu.ui_url, Some("library"));
+                open_desktop(&rt_menu.ui_url, Some("library"));
             }
         } else if ev.id == id_send {
             if has_ui {
-                open_desktop_or_browser(&rt_menu.ui_url, Some("send"));
+                open_desktop(&rt_menu.ui_url, Some("send"));
             }
         } else if ev.id == id_quit {
             rt_menu.request_shutdown();
@@ -94,7 +94,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
         } = ev
         {
             if has_ui {
-                open_desktop_or_browser(&rt_click.ui_url, Some("library"));
+                open_desktop(&rt_click.ui_url, Some("library"));
             }
         }
     }));

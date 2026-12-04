@@ -98,5 +98,5 @@ offline. The existing LAN protocol does not provide a phone name.
 Pending metadata and file copies live in `state/outbox/` beside `shelf.db`. Copying the bytes keeps a queued send
 available after a Shelf temporary file expires or a source is moved. The queue survives PC agent restarts. Displayed
 progress is session-local and counts bytes served, including the offset in a resumed download. The item remains
-pending until acknowledged. Pending items expire seven days after queueing. Cancel from the dashboard to remove a
+pending until acknowledged. Pending items expire seven days after queueing. Cancel from the desktop app's **Send** page to remove a
 pending item and stop any further reads of its copy. Bytes already sent over the network may still reach the phone.

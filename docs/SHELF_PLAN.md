@@ -48,7 +48,7 @@ crates/cloudwind-agent/          the PC agent (Rust, std threads, no async runti
                                  (default 24h, min 5 min, max 30 days). Save files are permanent in <receive_dir>.
   src/web.rs                     local dashboard HTTP API on 127.0.0.1:47616 (GET /, /api/status, /api/drops, POST
                                  /api/drops/{save,delete,open,reveal}, /api/settings, /api/pair, /api/sync, ...)
-  src/ui.html                    the dashboard (single 2.2k-line HTML file, embedded in the binary)
+  src/ui.html                    (retired 2026-12: the desktop app replaced the browser dashboard; see DASHBOARD_RETIREMENT.md)
   src/runtime.rs                 shared live state: Runtime (recent activity, settings, shutdown, trim_memory(),
                                  open_target(), reveal_in_folder())
   src/tray.rs                    Windows-only system tray (tray-icon + windows-sys Win32 message loop)
@@ -62,7 +62,7 @@ Facts that matter:
 - Dependencies are deliberately light (`tiny_http`, `ureq`, `serde`, `rcgen`, `if-addrs`; `tray-icon` + `windows-sys` on
   Windows). **There is no tokio.** New code should follow that style (blocking I/O on threads) unless a WP justifies
   otherwise.
-- Existing ports: 47615 (direct receiver, pinned cert), 47616 (local dashboard, loopback only).
+- Existing ports: 47615 (direct receiver, pinned cert), 47616 (local JSON API for the desktop app, loopback only; the browser dashboard is retired).
 - Windows is the only platform with prebuilt releases. Linux and macOS build from source.
 
 ---
@@ -141,7 +141,7 @@ LocalSend's protocol allows.
 | Shelf UI toolkit | **Slint** (1.19.x; latest checked 1.19.1, 2026-11-24). GPUI rejected (no RAM benefit, pre-1.0). Tauri/webview rejected (RAM). Qt/QML rejected (size). Rune rejected (pre-release). Native-twice rejected for now; the Rust core must stay UI-agnostic so a native macOS shell can replace Slint later. |
 | Slint license | Use the **Royalty-Free** option: show the `AboutSlint` widget in an About screen **or** the Slint badge on the download page. Our own source stays MIT/Apache-2.0. |
 | Process model | The shelf runs **inside the agent process** (no localhost HTTP between them). |
-| Dashboard | Stays **web** (`ui.html`), opened on demand (browser or short-lived window), so it costs no resident memory. It gets a redesign (WP-K). |
+| Dashboard | ~~Stays **web** (`ui.html`)~~ Retired 2026-12: the on-demand desktop app (`cloudwind-desktop`) is the only UI; see [DASHBOARD_RETIREMENT.md](DASHBOARD_RETIREMENT.md). |
 | First platform | **Windows only** for the first milestones. macOS later. |
 | LAN protocol | Implement the **LocalSend protocol natively in Rust** in a new crate. No fork of the LocalSend app. LocalSend is used for Quick Send and the shelf only. Backup keeps its existing pinned-cert protocol and must not be routed through LocalSend. |
 | Item kinds | image, video, file, text, link, color. Build order: image, file, video, text, color, link. |

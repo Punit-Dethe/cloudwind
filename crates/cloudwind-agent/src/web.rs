@@ -1,4 +1,5 @@
-//! Minimal 1-thread local-only HTTP/1.1 dashboard server on 127.0.0.1.
+//! Minimal 1-thread local-only HTTP/1.1 API server on 127.0.0.1 for the desktop app
+//! (`cloudwind-desktop`). It serves JSON only; there is no browser dashboard.
 //!
 //! Uses a plain `TcpListener` instead of `tiny_http` to avoid spawning 5 permanent
 //! background threads and their stacks/channels for a low-traffic local UI.
@@ -19,7 +20,6 @@ use crate::{
 };
 
 pub const DEFAULT_UI_PORT: u16 = 47616;
-const INDEX_HTML: &str = include_str!("ui.html");
 const MAX_HEADER_LINES: usize = 64;
 const MAX_POST_BODY: usize = 16 * 1024;
 #[cfg(feature = "shelf")]
@@ -49,7 +49,7 @@ impl WebServer {
 
 pub fn start(port: u16) -> Result<Arc<WebServer>> {
     let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| anyhow!("cannot start web dashboard on 127.0.0.1:{port}: {e}"))?;
+        .map_err(|e| anyhow!("cannot start the local API on 127.0.0.1:{port}: {e}"))?;
     let addr = listener.local_addr()?;
     Ok(Arc::new(WebServer { listener, addr }))
 }
@@ -65,25 +65,16 @@ pub fn serve(runtime: Arc<Runtime>, state: Arc<State>, drops: Arc<DropStore>, se
     }
 }
 
-fn is_local_origin(origin: Option<&str>) -> bool {
-    match origin {
-        None => true,
-        Some(o) => {
-            o.starts_with("http://127.0.0.1:")
-                || o.starts_with("http://localhost:")
-                || o == "http://127.0.0.1"
-                || o == "http://localhost"
-        }
-    }
-}
-
-#[cfg(feature = "shelf")]
-fn is_shelf_dashboard_request(host: Option<&str>, origin: Option<&str>, port: u16) -> bool {
+/// The only clients are the native desktop app and local scripts: they send a loopback `Host`
+/// header and no `Origin`. Browsers attach `Origin` to every cross-origin request and every POST,
+/// so refusing any `Origin` keeps web pages (including ones on other localhost ports) out, and the
+/// `Host` check blocks DNS rebinding. Nothing here depends on a page or token served to a browser.
+fn is_local_app_request(host: Option<&str>, origin: Option<&str>, port: u16) -> bool {
     let Some(host) = host else { return false };
     let local_host = ["127.0.0.1", "localhost"].iter().any(|name| {
-        host.eq_ignore_ascii_case(&format!("{name}:{port}")) || (port == 80 && host == *name)
+        host.eq_ignore_ascii_case(&format!("{name}:{port}")) || (port == 80 && host.eq_ignore_ascii_case(name))
     });
-    local_host && origin.is_none_or(|origin| origin == format!("http://{host}"))
+    local_host && origin.is_none()
 }
 
 #[cfg(feature = "shelf")]
@@ -626,7 +617,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut origin: Option<String> = None;
-    #[cfg(feature = "shelf")]
     let mut host = None;
     let mut content_len: usize = 0;
     let mut line = String::new();
@@ -642,7 +632,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             } else if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
             }
-            #[cfg(feature = "shelf")]
             if k.eq_ignore_ascii_case("host") {
                 host = Some(v.trim().to_owned());
             }
@@ -671,41 +660,28 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
     };
     drop(reader);
 
-    #[cfg(feature = "shelf")]
-    let shelf_dashboard_allowed = || {
-        stream.local_addr().is_ok_and(|addr| {
-            is_shelf_dashboard_request(host.as_deref(), origin.as_deref(), addr.port())
-        })
-    };
+    let local_app = stream
+        .local_addr()
+        .is_ok_and(|addr| is_local_app_request(host.as_deref(), origin.as_deref(), addr.port()));
+    if !local_app {
+        write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+        return;
+    }
     #[cfg(feature = "shelf")]
     if crate::web_shelf::owns(method, path) {
-        // The Library API exposes clipboard history: local Host header and no foreign Origin.
-        if !shelf_dashboard_allowed() {
-            write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-            return;
-        }
         let query = raw_target.split_once('?').map_or("", |(_, q)| q);
         crate::web_shelf::handle(stream, runtime, method, path, query, &body);
         return;
     }
-    #[cfg(feature = "shelf")]
-    if (path == LOCALSEND_PROMPTS
-        || path.starts_with("/api/localsend/prompts/")
-        || path == PHONE_OUTBOX
-        || path.starts_with("/api/outbox/")
-        || path == "/api/send"
-        || path.starts_with("/api/send/")
-        || path == "/api/devices/scan"
-        || path.starts_with(SHELF_CATEGORIES))
-        && !shelf_dashboard_allowed()
-    {
-        write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-        return;
-    }
 
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            write_response(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes());
+        ("GET", "/") => {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                b"Cloudwind local API (JSON only). Open the Cloudwind desktop app to use Cloudwind.\n",
+            );
         }
         ("GET", "/api/status") => {
             let quick_n = drops.quick_count(runtime.quick_send_ttl_secs());
@@ -720,10 +696,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
         }
         ("POST", "/api/drops/save") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
@@ -743,10 +715,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             }
         }
         ("POST", "/api/drops/delete") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
@@ -764,10 +732,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             }
         }
         ("POST", "/api/drops/open") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
@@ -784,10 +748,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             }
         }
         ("POST", "/api/drops/reveal") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
                 write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
                 return;
@@ -804,10 +764,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             }
         }
         ("POST", "/api/open-received") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let req: OpenReceivedReq = serde_json::from_slice(&body).unwrap_or_default();
             let dir = if req.temp {
                 temp_dir_for(&runtime.receive_dir())
@@ -824,10 +780,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
         }
         ("POST", "/api/settings") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let patch: SettingsPatch = match serde_json::from_slice(&body) {
                 Ok(p) => p,
                 Err(_) => {
@@ -835,11 +787,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                     return;
                 }
             };
-            #[cfg(feature = "shelf")]
-            if patch.shelf.is_some() && !shelf_dashboard_allowed() {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             match runtime.update_settings(patch) {
                 Ok(snap) => {
                     let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
@@ -902,19 +849,11 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             );
         }
         ("GET", "/api/devices") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let resp = build_devices_response(runtime);
             let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
         }
         ("POST", p) if p.starts_with("/api/devices/phones/") && p.ends_with("/rename") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let Some(id) = p
                 .strip_prefix("/api/devices/phones/")
                 .and_then(|s| s.strip_suffix("/rename"))
@@ -951,10 +890,6 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             }
         }
         ("POST", p) if p.starts_with("/api/devices/phones/") && p.ends_with("/unpair") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let Some(id) = p
                 .strip_prefix("/api/devices/phones/")
                 .and_then(|s| s.strip_suffix("/unpair"))
@@ -1133,48 +1068,24 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"no_pairing_code"}"#);
                 return;
             };
-            let svg = qrcode::QrCode::new(code.as_bytes())
-                .map(|q| {
-                    q.render::<qrcode::render::svg::Color>()
-                        .min_dimensions(280, 280)
-                        .quiet_zone(true)
-                        .build()
-                })
-                .unwrap_or_default();
-            let body = serde_json::json!({ "code": code, "svg": svg }).to_string();
+            let body = serde_json::json!({ "code": code }).to_string();
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
         }
         ("POST", "/api/sync") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             runtime.trigger_sync();
             write_response(&mut stream, "202 Accepted", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("POST", "/api/open-library") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             open_target(&runtime.library_path().display().to_string());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("POST", "/api/open-files") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             let dir = runtime.files_dir();
             let _ = std::fs::create_dir_all(&dir);
             open_target(&dir.display().to_string());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("POST", "/api/install") => {
-            if !is_local_origin(origin.as_deref()) {
-                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
-                return;
-            }
             match crate::install::install(false) {
                 Ok(()) => {
                     let snap = runtime.settings_snapshot();
@@ -1384,8 +1295,13 @@ mod tests {
         std::thread::spawn(move || serve(rt2, st2, dr2, srv2));
 
         let base = format!("http://{addr}");
-        let html = ureq::get(&format!("{base}/")).call().unwrap().into_string().unwrap();
-        assert!(html.contains("Cloudwind"));
+        let root = ureq::get(&format!("{base}/")).call().unwrap();
+        assert_eq!(root.content_type(), "text/plain");
+        assert!(root.into_string().unwrap().contains("desktop app"));
+        assert!(matches!(
+            ureq::get(&format!("{base}/index.html")).call(),
+            Err(ureq::Error::Status(404, _))
+        ));
 
         let status: serde_json::Value = ureq::get(&format!("{base}/api/status")).call().unwrap().into_json().unwrap();
         assert_eq!(status["total_stored"], 1);
@@ -1424,13 +1340,18 @@ mod tests {
 
         let pair: serde_json::Value = ureq::get(&format!("{base}/api/pair")).call().unwrap().into_json().unwrap();
         assert_eq!(pair["code"], "cloudwind://pair/testpayload");
-        assert!(pair["svg"].as_str().unwrap().contains("<svg"));
+        assert!(pair.get("svg").is_none());
 
         let sync_resp = ureq::post(&format!("{base}/api/sync")).call().unwrap();
         assert_eq!(sync_resp.status(), 202);
 
         let bad_origin = ureq::post(&format!("{base}/api/sync")).set("Origin", "https://evil.example").call();
         assert!(matches!(bad_origin, Err(ureq::Error::Status(403, _))));
+        // With no browser page left, even a localhost Origin (another local web app) is refused.
+        let local_page = ureq::get(&format!("{base}/api/settings")).set("Origin", &base).call();
+        assert!(matches!(local_page, Err(ureq::Error::Status(403, _))));
+        let rebinding = ureq::get(&format!("{base}/api/status")).set("Host", "attacker.example").call();
+        assert!(matches!(rebinding, Err(ureq::Error::Status(403, _))));
 
         rt.request_shutdown();
         server.unblock();

@@ -1,6 +1,6 @@
 //! Shared live state for the running daemon: recent transfers, cloud health,
 //! live settings, sync triggers, and shutdown coordination between the LAN server,
-//! cloud loop, local web dashboard, and system tray.
+//! cloud loop, local API for the desktop app, and system tray.
 
 use std::{
     collections::VecDeque,
@@ -807,7 +807,7 @@ impl Runtime {
 
         if let Some(port) = patch.ui_port {
             if port < 1024 {
-                bail!("dashboard port must be between 1024 and 65535");
+                bail!("local API port must be between 1024 and 65535");
             }
             new_ui_port = Some(port);
             persist_cfg = true;

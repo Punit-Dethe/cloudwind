@@ -1,5 +1,5 @@
-//! Launching the on-demand native desktop UI (`cloudwind-desktop.exe`) from the agent,
-//! with clean fallback to the built-in browser dashboard when the desktop binary is absent.
+//! Launching the on-demand native desktop UI (`cloudwind-desktop.exe`) from the agent.
+//! The desktop app is the only UI: the agent itself shows none and its local API serves JSON only.
 
 use std::{
     path::{Path, PathBuf},
@@ -46,20 +46,43 @@ pub fn desktop_exe_near_current() -> Option<PathBuf> {
     desktop_exe_in_dir(cur.parent()?)
 }
 
-/// Open the native desktop app pointing at `api_url` on `page`, or fall back to opening
-/// `api_url` in the default browser if `cloudwind-desktop(.exe)` is missing or fails to start.
-pub fn open_desktop_or_browser(api_url: &str, page: Option<&str>) {
+/// Open the native desktop app pointing at `api_url` on `page`. If `cloudwind-desktop(.exe)` is
+/// missing or fails to start, tell the user (a message box on Windows) instead of silently doing
+/// nothing.
+pub fn open_desktop(api_url: &str, page: Option<&str>) {
     if api_url.trim().is_empty() {
         return;
     }
-    if let Some(exe) = desktop_exe_near_current() {
-        let args = build_launch_args(api_url, page);
-        if Command::new(&exe).args(&args).spawn().is_ok() {
-            return;
-        }
-    }
-    crate::runtime::open_target(api_url);
+    let problem = match desktop_exe_near_current() {
+        Some(exe) => match Command::new(&exe).args(build_launch_args(api_url, page)).spawn() {
+            Ok(_) => return,
+            Err(e) => format!("Could not start the Cloudwind desktop app ({}): {e}", exe.display()),
+        },
+        None => format!(
+            "The Cloudwind desktop app ({DESKTOP_EXE_NAME}) was not found next to the Cloudwind agent. \
+             Reinstall Cloudwind to restore it."
+        ),
+    };
+    eprintln!("warning: {problem}");
+    show_launch_problem(problem);
 }
+
+#[cfg(windows)]
+fn show_launch_problem(message: String) {
+    // On its own short-lived thread so the tray / caller never blocks on the dialog.
+    let _ = std::thread::Builder::new()
+        .name("desktop-launch-msg".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+            let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+            let title: Vec<u16> = "Cloudwind".encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+        });
+}
+
+#[cfg(not(windows))]
+fn show_launch_problem(_message: String) {}
 
 #[cfg(test)]
 mod tests {
