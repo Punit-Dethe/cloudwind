@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::Result,
+    health::StorageHealth,
     model::{Category, CategoryId, Item, ItemId, Lane, NewItem, Payload},
     retention::RetentionPolicy,
 };
@@ -155,6 +156,28 @@ pub trait ItemStore: Send + Sync {
     fn upsert_category(&self, c: Category) -> Result<()>;
     fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize;
     fn subscribe(&self) -> Receiver<ShelfEvent>;
+
+    /// Current typed storage health of this store.
+    fn health(&self) -> StorageHealth {
+        StorageHealth::ok()
+    }
+
+    /// Fallible reads so callers can distinguish storage failures from an empty shelf.
+    fn try_list(&self, q: &Query, limit: usize, offset: usize) -> Result<Vec<Item>> {
+        Ok(self.list(q, limit, offset))
+    }
+
+    fn try_counts(&self) -> Result<Counts> {
+        Ok(self.counts())
+    }
+
+    fn try_get(&self, id: &ItemId) -> Result<Option<Item>> {
+        Ok(self.get(id))
+    }
+
+    fn try_categories(&self) -> Result<Vec<Category>> {
+        Ok(self.categories())
+    }
 }
 
 #[cfg(test)]

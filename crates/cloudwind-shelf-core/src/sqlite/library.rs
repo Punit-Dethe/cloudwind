@@ -3,7 +3,10 @@
 
 use rusqlite::{params, params_from_iter, types::Value};
 
-use super::{fts_phrase, row_to_item, DbResult, SqliteStore, COLS, FTS_MIN_CHARS, ORDER_NEWEST};
+use super::{
+    collect_decoded, fts_phrase, row_to_item, DbResult, SqliteStore, COLS, FTS_MIN_CHARS,
+    ORDER_NEWEST,
+};
 use crate::{
     error::Result,
     library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter},
@@ -73,7 +76,7 @@ impl SqliteStore {
             clauses.push(format!("kind IN ({})", marks.join(",")));
         }
         if filter.kind == Some(TypeFilter::Code) {
-            self.backfill_code()?;
+            self.observe(self.backfill_code(), true)?;
             clauses.push("is_code = 1".into());
         }
         let needle = filter.search.trim().to_lowercase();
@@ -94,30 +97,35 @@ impl SqliteStore {
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let conn = self.lock();
+        let res = (|| -> Result<LibraryPage> {
+            let conn = self.lock();
 
-        let total: i64 = conn
-            .query_row(
-                &format!("SELECT COUNT(*) FROM items {filter_sql}"),
-                params_from_iter(args.iter()),
-                |r| r.get(0),
-            )
-            .db()?;
-        let n = args.len();
-        args.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-        args.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
-        let sql = format!(
-            "SELECT {COLS} FROM items {filter_sql} {ORDER_NEWEST} LIMIT ?{} OFFSET ?{}",
-            n + 1,
-            n + 2
-        );
-        let mut st = conn.prepare(&sql).db()?;
-        let items = st
-            .query_map(params_from_iter(args.iter()), row_to_item)
-            .db()?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(LibraryPage { total: total.max(0) as usize, items })
+            let total: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM items {filter_sql}"),
+                    params_from_iter(args.iter()),
+                    |r| r.get(0),
+                )
+                .db()?;
+            let n = args.len();
+            args.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+            args.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+            let sql = format!(
+                "SELECT {COLS} FROM items {filter_sql} {ORDER_NEWEST} LIMIT ?{} OFFSET ?{}",
+                n + 1,
+                n + 2
+            );
+            let mut st = conn.prepare(&sql).db()?;
+            let rows = st
+                .query_map(params_from_iter(args.iter()), row_to_item)
+                .db()?;
+            let items = collect_decoded(rows).db()?;
+            Ok(LibraryPage {
+                total: total.max(0) as usize,
+                items,
+            })
+        })();
+        self.observe(res, false)
     }
 }
 

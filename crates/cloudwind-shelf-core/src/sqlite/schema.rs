@@ -4,6 +4,12 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
+use super::DbResult;
+use crate::{
+    error::{Result, ShelfError},
+    health::StorageHealthKind,
+};
+
 /// The schema version this build writes. Databases with a higher version are refused (a newer
 /// Cloudwind created them), lower versions are migrated step by step.
 pub const SCHEMA_VERSION: i32 = 6;
@@ -13,6 +19,9 @@ pub const SCHEMA_VERSION: i32 = 6;
 pub(crate) const META_FTS: &str = "fts5";
 /// `meta` key: next item sequence number (ids are never reused).
 pub(crate) const META_NEXT_SEQ: &str = "next_seq";
+/// `meta` key: Unix timestamp when the database was reset after corruption (orphan GC never
+/// deletes owned payload files older than this timestamp).
+pub(crate) const META_RECOVERED_AT: &str = "shelf.recovered_at";
 
 /// v1: items, categories, meta. Timestamps are Unix seconds stored as the bit pattern of the
 /// `u64` (`as i64`), so every `u64` round-trips; ordering in SQL is only meaningful below 2^63.
@@ -131,50 +140,57 @@ pub(crate) fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
 }
 
 /// Migrate to [`SCHEMA_VERSION`]. Returns whether the FTS5 index is available.
-pub(crate) fn migrate(conn: &mut Connection) -> anyhow::Result<bool> {
+pub(crate) fn migrate(conn: &mut Connection) -> Result<bool> {
     migrate_to(conn, SCHEMA_VERSION)?;
-    Ok(fts_enabled(conn)?)
+    fts_enabled(conn).db()
 }
 
 /// Migrate up to `target` (tests use this to build old-version databases).
-pub(crate) fn migrate_to(conn: &mut Connection, target: i32) -> anyhow::Result<()> {
-    let current = user_version(conn)?;
+pub(crate) fn migrate_to(conn: &mut Connection, target: i32) -> Result<()> {
+    let current = user_version(conn).db()?;
     if current > SCHEMA_VERSION {
-        anyhow::bail!(
-            "shelf database schema version {current} is newer than this Cloudwind supports \
-             ({SCHEMA_VERSION}); update Cloudwind"
-        );
+        return Err(ShelfError::storage(
+            StorageHealthKind::NewerSchema,
+            format!(
+                "shelf database schema version {current} is newer than this Cloudwind supports \
+                 ({SCHEMA_VERSION}); update Cloudwind"
+            ),
+        ));
     }
     for step in (current + 1)..=target {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction().db()?;
         apply(step, &tx)?;
-        tx.pragma_update(None, "user_version", step)?;
-        tx.commit()?;
+        tx.pragma_update(None, "user_version", step).db()?;
+        tx.commit().db()?;
     }
     Ok(())
 }
 
-fn apply(step: i32, tx: &Transaction<'_>) -> anyhow::Result<()> {
+fn apply(step: i32, tx: &Transaction<'_>) -> Result<()> {
     match step {
-        1 => tx.execute_batch(V1)?,
+        1 => tx.execute_batch(V1).db()?,
         2 => {
-            tx.execute_batch(V2)?;
+            tx.execute_batch(V2).db()?;
             // FTS5 is optional: if this SQLite was built without it, fall back to instr().
-            tx.execute_batch("SAVEPOINT shelf_fts")?;
+            tx.execute_batch("SAVEPOINT shelf_fts").db()?;
             let fts = tx.execute_batch(V2_FTS).is_ok();
             if !fts {
-                tx.execute_batch("ROLLBACK TO shelf_fts")?;
+                tx.execute_batch("ROLLBACK TO shelf_fts").db()?;
             }
-            tx.execute_batch("RELEASE shelf_fts")?;
-            set_meta(tx, META_FTS, if fts { "1" } else { "0" })?;
+            tx.execute_batch("RELEASE shelf_fts").db()?;
+            set_meta(tx, META_FTS, if fts { "1" } else { "0" }).db()?;
         }
         // v3: shared-category sync (rev counter, tombstones, triggers); see `super::sync`.
-        3 => super::sync::migrate_v3(tx)?,
-        4 => tx.execute_batch(V4)?,
-        5 => tx.execute_batch(V5)?,
+        3 => super::sync::migrate_v3(tx).db()?,
+        4 => tx.execute_batch(V4).db()?,
+        5 => tx.execute_batch(V5).db()?,
         // v6: capture refresh ordering, lane/collection-scoped dedupe, thumbnail sources (WP-C2).
-        6 => tx.execute_batch(V6)?,
-        _ => anyhow::bail!("unknown shelf schema step {step}"),
+        6 => tx.execute_batch(V6).db()?,
+        _ => {
+            return Err(ShelfError::Other(anyhow::anyhow!(
+                "unknown shelf schema step {step}"
+            )))
+        }
     }
     Ok(())
 }

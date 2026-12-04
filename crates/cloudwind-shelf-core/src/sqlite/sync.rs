@@ -28,7 +28,7 @@ use std::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
-use super::{row_to_item_at, DbResult, SqliteStore, COLS};
+use super::{collect_decoded, row_to_item_at, DbResult, SqliteStore, COLS};
 use crate::{
     error::{Result, ShelfError},
     model::{CategoryId, Item, ItemId},
@@ -376,7 +376,7 @@ fn items_in_range(
             ))
         },
     )?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    collect_decoded(rows)
 }
 
 fn random_hex(conn: &Connection, bytes: u32) -> rusqlite::Result<String> {
@@ -426,15 +426,21 @@ impl SqliteStore {
 
     /// Every category with its sync fields (sorted like [`crate::ItemStore::categories`]).
     pub fn sync_categories(&self) -> Vec<SyncCategory> {
-        let conn = self.lock();
-        let run = || -> rusqlite::Result<Vec<SyncCategory>> {
+        self.try_sync_categories().unwrap_or_default()
+    }
+
+    /// Fallible version of [`Self::sync_categories`] that surfaces and records storage errors.
+    pub fn try_sync_categories(&self) -> Result<Vec<SyncCategory>> {
+        let res = (|| -> rusqlite::Result<Vec<SyncCategory>> {
+            let conn = self.lock();
             let mut st = conn.prepare(&format!(
                 "SELECT {CAT_COLS} FROM categories ORDER BY position, name"
             ))?;
             let rows = st.query_map([], row_to_category)?;
             rows.collect()
-        };
-        run().unwrap_or_default()
+        })()
+        .db();
+        self.observe(res, false)
     }
 
     /// One category with its sync fields.
