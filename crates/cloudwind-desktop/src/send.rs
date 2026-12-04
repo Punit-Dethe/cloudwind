@@ -2,6 +2,8 @@
 //! OLE drag-and-drop, native file picker, and Paste & send).
 
 use std::{
+    collections::HashSet,
+    time::Duration,
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -227,7 +229,6 @@ pub fn attach(window: &MainWindow, api: Api) {
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect();
-                let count = paths.len();
                 let body = serde_json::json!({
                     "device_id": target_id,
                     "files": paths,
@@ -235,8 +236,7 @@ pub fn attach(window: &MainWindow, api: Api) {
                 let res: anyhow::Result<serde_json::Value> = api2.post("/api/send", &body);
                 let _ = slint::invoke_from_event_loop(move || match res {
                     Ok(_) => {
-                        let noun = if count == 1 { "file" } else { "files" };
-                        set_feedback(&weak2, &format!("Sending {count} {noun} to {target_name}"), false);
+                        set_feedback(&weak2, &format!("Sending to {target_name}…"), false);
                         refresh_with_cache(weak2.clone(), api2.clone(), drops_cache_ref);
                     }
                     Err(err) => set_feedback(&weak2, &format!("Send failed: {err}"), true),
@@ -274,7 +274,6 @@ pub fn attach(window: &MainWindow, api: Api) {
                 target_name,
                 Vec::new(),
                 Some(text),
-                "Sent clipboard text",
             );
         });
     }
@@ -305,7 +304,6 @@ pub fn attach(window: &MainWindow, api: Api) {
                 target_name,
                 Vec::new(),
                 Some(text_str),
-                "Sent message",
             );
         });
     }
@@ -603,15 +601,7 @@ impl cloudwind_platform::DropSink for DesktopDropSink {
                 return;
             }
 
-            let summary = if !files.is_empty() {
-                format!(
-                    "Sending {} item{} to {target_name}",
-                    files.len(),
-                    if files.len() == 1 { "" } else { "s" }
-                )
-            } else {
-                format!("Sent dropped text to {target_name}")
-            };
+            let summary = format!("Sending to {target_name}…");
 
             let weak2 = weak.clone();
             let api2 = api.clone();
@@ -679,7 +669,6 @@ fn send_payload_async(
     target_name: String,
     files: Vec<String>,
     text: Option<String>,
-    ok_prefix: &'static str,
 ) {
     thread::spawn(move || {
         let body = serde_json::json!({
@@ -690,7 +679,7 @@ fn send_payload_async(
         let res: anyhow::Result<serde_json::Value> = api.post("/api/send", &body);
         let _ = slint::invoke_from_event_loop(move || match res {
             Ok(_) => {
-                set_feedback(&weak, &format!("{ok_prefix} to {target_name}"), false);
+                set_feedback(&weak, &format!("Sending to {target_name}…"), false);
                 refresh_with_cache(weak.clone(), api.clone(), drops_cache);
             }
             Err(err) => set_feedback(&weak, &format!("Send failed: {err}"), true),
@@ -728,6 +717,11 @@ fn refresh_with_cache(weak: Weak<MainWindow>, api: Api, drops_cache: Arc<Mutex<C
         let transfers: Vec<TransferSnapshot> = api.get("/api/send/transfers").unwrap_or_default();
         let drops: DropsPayload = api.get("/api/drops").unwrap_or_default();
         let prompts: Vec<PromptEntry> = api.get("/api/localsend/prompts").unwrap_or_default();
+        let auto_dismiss: Vec<String> = transfers
+            .iter()
+            .filter(|t| clears_itself(&t.progress.state))
+            .map(|t| t.handle.clone())
+            .collect();
         let snap = SendSnapshot {
             devices,
             outbox,
@@ -739,8 +733,48 @@ fn refresh_with_cache(weak: Weak<MainWindow>, api: Api, drops_cache: Arc<Mutex<C
             if let Some(w) = weak.upgrade() {
                 apply_snapshot(&w, snap, &drops_cache);
             }
+            schedule_auto_dismiss(&weak, &api, &drops_cache, auto_dismiss);
         });
     });
+}
+
+/// Successful (and cancelled) transfers leave the queue on their own shortly after they
+/// finish; only errors keep a Dismiss button.
+fn clears_itself(state: &TransferState) -> bool {
+    matches!(state, TransferState::Done | TransferState::Cancelled)
+}
+
+/// How long a finished-successfully row stays visible.
+const SUCCESS_LINGER: Duration = Duration::from_millis(1600);
+
+thread_local! {
+    static AUTO_DISMISSED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::default();
+}
+
+fn schedule_auto_dismiss(
+    weak: &Weak<MainWindow>,
+    api: &Api,
+    drops_cache: &Arc<Mutex<CachedDrops>>,
+    handles: Vec<String>,
+) {
+    for handle in handles {
+        let fresh = AUTO_DISMISSED.with(|set| set.borrow_mut().insert(handle.clone()));
+        if !fresh {
+            continue;
+        }
+        let (weak, api, drops_cache) = (weak.clone(), api.clone(), drops_cache.clone());
+        slint::Timer::single_shot(SUCCESS_LINGER, move || {
+            thread::spawn(move || {
+                let _ = api.post::<_, serde_json::Value>(
+                    "/api/send/dismiss",
+                    &serde_json::json!({ "handle": handle }),
+                );
+                let _ = slint::invoke_from_event_loop(move || {
+                    refresh_with_cache(weak, api, drops_cache);
+                });
+            });
+        });
+    }
 }
 
 fn apply_snapshot(
@@ -874,9 +908,19 @@ fn apply_snapshot(
                 false,
                 false,
             ),
-            TransferState::Done => ("Delivered".into(), "done", false, false, true),
+            TransferState::Done => (
+                if tr.device_alias.trim().is_empty() {
+                    "Sent".to_string()
+                } else {
+                    format!("Sent to {}", tr.device_alias.trim())
+                },
+                "done",
+                false,
+                false,
+                true,
+            ),
             TransferState::Rejected => ("Rejected by receiver".into(), "error", false, false, true),
-            TransferState::Cancelled => ("Cancelled".into(), "error", false, false, true),
+            TransferState::Cancelled => ("Cancelled".into(), "cancelled", false, false, true),
             TransferState::Expired => ("Expired".into(), "error", false, false, true),
             TransferState::Failed(msg) => (format!("Failed: {msg}"), "error", false, false, true),
         };
@@ -1010,13 +1054,29 @@ fn drop_to_row(item: &DropEntry, is_quick: bool, now: u64) -> ReceivedItemView {
     }
 }
 
+/// Show a one-line status above the page. Confirmations fade out on their own after a short
+/// moment; errors stay until the next action replaces them.
 fn set_feedback(weak: &Weak<MainWindow>, msg: &str, is_error: bool) {
     if let Some(w) = weak.upgrade() {
         let s = w.global::<SendState>();
-        s.set_feedback(msg.into());
+        let msg: SharedString = msg.into();
+        s.set_feedback(msg.clone());
         s.set_feedback_error(is_error);
+        if !is_error && !msg.is_empty() {
+            let weak = weak.clone();
+            slint::Timer::single_shot(FEEDBACK_LINGER, move || {
+                if let Some(w) = weak.upgrade() {
+                    let s = w.global::<SendState>();
+                    if s.get_feedback() == msg && !s.get_feedback_error() {
+                        s.set_feedback(SharedString::new());
+                    }
+                }
+            });
+        }
     }
 }
+
+const FEEDBACK_LINGER: Duration = Duration::from_millis(2500);
 
 pub fn fmt_bytes(b: u64) -> String {
     if b < 1024 {
