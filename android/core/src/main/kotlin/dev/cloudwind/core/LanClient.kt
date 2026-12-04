@@ -1,6 +1,5 @@
 package dev.cloudwind.core
 
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -12,7 +11,6 @@ import java.security.cert.X509Certificate
 import java.util.Base64
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
@@ -55,41 +53,27 @@ class LanClient(
     private val token: String,
     private val connectTimeoutMs: Int = 1500,
     private val readTimeoutMs: Int = 30_000,
-) {
+) : java.io.Closeable {
     private val json = Json { ignoreUnknownKeys = true }
-    private val factory: SSLSocketFactory = pinnedFactory(pinSha256Hex.lowercase())
+    private val http = LanHttp(host, port, pinnedFactory(pinSha256Hex.lowercase()), connectTimeoutMs, readTimeoutMs)
+    private val auth = listOf("Authorization" to "Bearer $token")
 
-    private fun open(method: String, path: String): HttpsURLConnection {
-        val c = java.net.URL("https://$host:$port$path").openConnection() as HttpsURLConnection
-        c.sslSocketFactory = factory
-        c.setHostnameVerifier { _, _ -> true } // we connect by IP and pin the certificate instead
-        c.requestMethod = method
-        c.connectTimeout = connectTimeoutMs
-        c.readTimeout = readTimeoutMs
-        c.setRequestProperty("authorization", "Bearer $token")
-        return c
-    }
+    /** Drop idle connections (they also expire on their own). */
+    override fun close() = http.close()
 
     /** True if the PC at this address presents the pinned certificate and accepts our token. */
     fun hello(): Boolean = try {
-        open("GET", "/lan/v1/hello").responseCode == 200
+        http.exchange("GET", "/lan/v1/hello", auth).use { it.code == 200 }
     } catch (e: IOException) {
         false
     }
 
     fun plan(items: List<LanPlanItem>): LanPlan {
         val body = json.encodeToString(LanPlanRequest.serializer(), LanPlanRequest(items)).toByteArray()
-        val c = open("POST", "/lan/v1/plan")
-        c.doOutput = true
-        c.setRequestProperty("content-type", "application/json")
-        c.setFixedLengthStreamingMode(body.size)
-        try {
-            c.outputStream.use { it.write(body) }
-            if (c.responseCode != 200) throw LanUnavailable("PC refused the plan: HTTP ${c.responseCode}")
-            return json.decodeFromString(LanPlan.serializer(), c.inputStream.bufferedReader().use { it.readText() })
-        } catch (e: javax.net.ssl.SSLException) {
-            throw LanUnavailable("not the paired PC", e)
-        }
+        val r = http.exchange("POST", "/lan/v1/plan", auth + ("Content-Type" to "application/json"), body.size.toLong()) { it.write(body) }
+        val text = r.text()
+        if (r.code != 200) throw LanUnavailable("PC refused the plan: HTTP ${r.code}")
+        return json.decodeFromString(LanPlan.serializer(), text)
     }
 
     /**
@@ -110,38 +94,31 @@ class LanClient(
             if (modified != null) append("&modified=$modified")
             if (objectId != null) append("&object=${URLEncoder.encode(objectId, "UTF-8")}")
         }
-        val c = open("PUT", "/lan/v1/file/$sha256$q")
-        c.doOutput = true
-        c.setFixedLengthStreamingMode(size - offset)
-        try {
+        val r = http.exchange("PUT", "/lan/v1/file/$sha256$q", auth, size - offset) { out ->
             open().use { input ->
                 var skipped = 0L
                 while (skipped < offset) { val n = input.skip(offset - skipped); if (n <= 0) throw IOException("file shorter than expected"); skipped += n }
-                c.outputStream.use { out ->
-                    val buf = ByteArray(256 * 1024)
-                    var left = size - offset
-                    while (left > 0) {
-                        if (shouldStop()) { c.disconnect(); throw UploadInterrupted() }
-                        val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-                        if (n < 0) throw IOException("file shorter than expected")
-                        out.write(buf, 0, n); left -= n
-                    }
+                val buf = ByteArray(BUF)
+                var left = size - offset
+                while (left > 0) {
+                    if (shouldStop()) throw UploadInterrupted()
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                    if (n < 0) throw IOException("file shorter than expected")
+                    out.write(buf, 0, n); left -= n
                 }
             }
-            val code = c.responseCode
-            val text = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
-            fun have() = try { json.decodeFromString(HaveBody.serializer(), text).have } catch (e: Exception) { 0L }
-            return when (code) {
-                200 -> LanSend.Stored(duplicate = text.contains("\"stored\":false"))
-                202 -> LanSend.Progress(have())
-                409 -> LanSend.Conflict(have())
-                422 -> LanSend.BadHash
-                423 -> LanSend.Busy
-                401, 403 -> throw LanUnavailable("PC rejected this phone")
-                else -> throw IOException("PC replied HTTP $code")
-            }
-        } catch (e: javax.net.ssl.SSLException) {
-            throw LanUnavailable("not the paired PC", e)
+        }
+        val code = r.code
+        val text = r.text()
+        fun have() = try { json.decodeFromString(HaveBody.serializer(), text).have } catch (e: Exception) { 0L }
+        return when (code) {
+            200 -> LanSend.Stored(duplicate = text.contains("\"stored\":false"))
+            202 -> LanSend.Progress(have())
+            409 -> LanSend.Conflict(have())
+            422 -> LanSend.BadHash
+            423 -> LanSend.Busy
+            401, 403 -> throw LanUnavailable("PC rejected this phone")
+            else -> throw IOException("PC replied HTTP $code")
         }
     }
 
@@ -151,17 +128,13 @@ class LanClient(
      */
     fun outbox(waitSecs: Int): List<OutboxItem> {
         val w = Outbox.clampWait(waitSecs)
-        val c = open("GET", "/lan/v1/outbox?wait=$w")
-        c.readTimeout = maxOf(readTimeoutMs, (w + 15) * 1000)
-        try {
-            return when (val code = c.responseCode) {
-                200 -> Outbox.parse(c.inputStream.bufferedReader().use { it.readText() })
-                404 -> throw OutboxUnsupported()
-                401, 403 -> throw LanUnavailable("PC rejected this phone")
-                else -> throw IOException("PC replied HTTP $code")
-            }
-        } catch (e: javax.net.ssl.SSLException) {
-            throw LanUnavailable("not the paired PC", e)
+        val r = http.exchange("GET", "/lan/v1/outbox?wait=$w", auth, readTimeoutMs = maxOf(readTimeoutMs, (w + 15) * 1000))
+        val text = r.text()
+        return when (val code = r.code) {
+            200 -> Outbox.parse(text)
+            404 -> throw OutboxUnsupported()
+            401, 403 -> throw LanUnavailable("PC rejected this phone")
+            else -> throw IOException("PC replied HTTP $code")
         }
     }
 
@@ -179,15 +152,13 @@ class LanClient(
         onBytes: (total: Long) -> Unit = {},
     ): OutboxFetch {
         require(Outbox.isValidId(id)) { "bad outbox id" }
-        val c = open("GET", "/lan/v1/outbox/$id")
-        c.setRequestProperty("accept-encoding", "identity") // byte offsets must mean file offsets
-        Outbox.rangeHeader(offset)?.let { c.setRequestProperty("range", it) }
-        try {
-            val append = when (val code = c.responseCode) {
+        val headers = auth + ("Accept-Encoding" to "identity") + // byte offsets must mean file offsets
+            listOfNotNull(Outbox.rangeHeader(offset)?.let { "Range" to it })
+        val r = http.exchange("GET", "/lan/v1/outbox/$id", headers)
+        r.use {
+            val append = when (val code = r.code) {
                 206 -> {
-                    if (Outbox.contentRangeStart(c.getHeaderField("content-range")) != offset) {
-                        c.disconnect(); return OutboxFetch.RangeRejected
-                    }
+                    if (Outbox.contentRangeStart(r.header("content-range")) != offset) return OutboxFetch.RangeRejected
                     true
                 }
                 200 -> false
@@ -197,40 +168,30 @@ class LanClient(
                 else -> throw IOException("PC replied HTTP $code")
             }
             var total = if (append) offset else 0L
-            c.inputStream.use { input ->
-                sink(append).use { out ->
-                    val buf = ByteArray(256 * 1024)
-                    while (true) {
-                        if (shouldStop()) { c.disconnect(); throw UploadInterrupted() }
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        total += n
-                        onBytes(total)
-                    }
+            sink(append).use { out ->
+                val buf = ByteArray(BUF)
+                while (true) {
+                    if (shouldStop()) throw UploadInterrupted()
+                    val n = r.body.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                    onBytes(total)
                 }
             }
             return OutboxFetch.Done(total)
-        } catch (e: javax.net.ssl.SSLException) {
-            throw LanUnavailable("not the paired PC", e)
         }
     }
 
     /** Tell the PC this item is safely on the phone. Idempotent; true once the PC has let go of it (204, or 404 = already gone). */
     fun ackOutbox(id: String): Boolean {
         require(Outbox.isValidId(id)) { "bad outbox id" }
-        val c = open("POST", "/lan/v1/outbox/$id/ack")
-        c.doOutput = true
-        c.setFixedLengthStreamingMode(0)
-        try {
-            c.outputStream.close()
-            return when (val code = c.responseCode) {
-                200, 204, 404 -> true
-                401, 403 -> throw LanUnavailable("PC rejected this phone")
-                else -> throw IOException("PC replied HTTP $code")
-            }
-        } catch (e: javax.net.ssl.SSLException) {
-            throw LanUnavailable("not the paired PC", e)
+        val r = http.exchange("POST", "/lan/v1/outbox/$id/ack", auth, 0)
+        r.close()
+        return when (val code = r.code) {
+            200, 204, 404 -> true
+            401, 403 -> throw LanUnavailable("PC rejected this phone")
+            else -> throw IOException("PC replied HTTP $code")
         }
     }
 
@@ -246,6 +207,10 @@ class LanClient(
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(tm), SecureRandom())
         return ctx.socketFactory
+    }
+
+    private companion object {
+        const val BUF = 256 * 1024
     }
 }
 
@@ -273,3 +238,4 @@ class LanFinder(private val pin: String, private val token: String, private val 
         return null
     }
 }
+
