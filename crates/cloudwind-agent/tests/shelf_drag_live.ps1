@@ -270,22 +270,24 @@ try {
 
     $db = "$temp/state/shelf.db"
     @'
-import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-if sys.argv[2] == "seed":
-    db.execute("INSERT INTO categories VALUES ('work', 'Work', 0)")
-    db.commit()
-elif sys.argv[2] == "lane":
+import os, sqlite3, sys
+# Read-only checks: writes go through the agent, since the schema's sync triggers need a newer
+# SQLite (unixepoch('subsec')) than some Python builds bundle.
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+work = os.environ["CW_WORK_CATEGORY"]
+if sys.argv[2] == "lane":
     row = db.execute("SELECT lane, category FROM items WHERE text=?", (sys.argv[4],)).fetchone()
     assert row == ((sys.argv[3], None) if sys.argv[3] != "none" else None), row
 elif sys.argv[2] == "image":
-    assert db.execute("SELECT count(*) FROM items WHERE category='work' AND kind='image'").fetchone() == (1,)
+    assert db.execute("SELECT count(*) FROM items WHERE category=? AND kind='image'", (work,)).fetchone() == (1,)
 else:
     column = "file_name" if sys.argv[2] == "file" else "text"
-    assert db.execute(f"SELECT category FROM items WHERE {column}=?", (sys.argv[3],)).fetchone() == ("work",)
+    assert db.execute(f"SELECT category FROM items WHERE {column}=?", (sys.argv[3],)).fetchone() == (work,)
 '@ | Set-Content "$temp/check.py" -Encoding Ascii
-    py -3 "$temp/check.py" $db seed
-    Assert-Live ($LASTEXITCODE -eq 0) 'Could not seed Work category'
+    # Seed the Work category through the Library API (local Host, no Origin), which returns its id.
+    $seeded = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$DashboardPort/api/shelf/categories" -ContentType 'application/json' -Body '{"name":"Work"}'
+    Assert-Live ($null -ne $seeded.id) 'Could not seed Work category'
+    $env:CW_WORK_CATEGORY = $seeded.id
 
     $file = "$temp/probe.txt"
     [IO.File]::WriteAllText($file, 'Cloudwind OLE file fixture')
