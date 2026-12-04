@@ -1,4 +1,4 @@
-//! In-process Shelf actions and LocalSend transfer adapter.
+//! In-process Shelf actions and Quick Send transfer routing.
 
 use std::{
     path::PathBuf,
@@ -13,9 +13,12 @@ use cloudwind_shelf_core::{
 
 use crate::{
     drops::DropStore,
+    outbox::{self, Outgoing, PHONE_ID},
     runtime::{open_target, reveal_in_folder, Runtime},
     shelf_bridge::ShelfBridge,
 };
+
+const OUTBOX_HANDLE: &str = "outbox:";
 
 pub(crate) struct AgentShelfApi {
     runtime: Arc<Runtime>,
@@ -81,10 +84,17 @@ impl AgentShelfApi {
     pub(crate) fn send_items(
         &self,
         dev: &DeviceId,
-        items: Vec<OutgoingItem>,
+        items: Vec<Outgoing>,
     ) -> Result<SendHandle> {
         if items.is_empty() {
             return Err(ShelfError::InvalidInput("Nothing to send".into()));
+        }
+        if dev.0 == PHONE_ID {
+            let outbox = self.runtime.outbox.get()
+                .filter(|outbox| outbox.phone_at(outbox::now_secs()).is_some())
+                .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
+            let id = outbox.enqueue(items)?;
+            return Ok(SendHandle(format!("{OUTBOX_HANDLE}{id}")));
         }
         let _settings = self.runtime.lock_settings();
         if !self.runtime.localsend_enabled() {
@@ -102,12 +112,20 @@ impl AgentShelfApi {
             .into_iter()
             .find(|peer| peer.online && peer.fingerprint == dev.0)
             .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
+        let items = items.into_iter().map(|item| match item {
+            Outgoing::File { path, name, mime } => OutgoingItem::File { path, name, mime },
+            Outgoing::Link(text) | Outgoing::Text(text) => OutgoingItem::Text(text),
+        }).collect();
         let id = sender.send(&peer, items);
         sending
             .active
             .retain(|id| sender.progress(*id).is_some_and(|p| !p.state.is_finished()));
         sending.active.push(id);
         Ok(SendHandle(format!("{}:{id}", sending.generation)))
+    }
+
+    pub(crate) fn phone_online(&self) -> Option<bool> {
+        self.runtime.outbox.get()?.phone_at(outbox::now_secs())
     }
 
     fn with_transfer<T>(
@@ -230,13 +248,25 @@ impl ShelfApi for AgentShelfApi {
 
     fn devices(&self) -> Vec<Device> {
         let settings = self.settings();
+        let mut devices = Vec::new();
+        if let Some(online) = self.phone_online() {
+            devices.push(Device {
+                id: DeviceId(PHONE_ID.into()),
+                alias: "Your phone (Cloudwind)".into(),
+                device_type: DeviceType::Mobile,
+                model: None,
+                online,
+                queues_offline: true,
+                trusted: true,
+            });
+        }
         if !settings.localsend_enabled {
-            return Vec::new();
+            return devices;
         }
         let Some(sender) = self.sending().sender.clone() else {
-            return Vec::new();
+            return devices;
         };
-        sender
+        devices.extend(sender
             .peers()
             .into_iter()
             .map(|peer| {
@@ -262,10 +292,11 @@ impl ShelfApi for AgentShelfApi {
                     },
                     model: peer.device_model,
                     online: peer.online,
+                    queues_offline: false,
                     trusted,
                 }
-            })
-            .collect()
+            }));
+        devices
     }
 
     fn subscribe_devices(&self) -> mpsc::Receiver<()> {
@@ -285,16 +316,15 @@ impl ShelfApi for AgentShelfApi {
                 Ok(match item.payload {
                     Payload::File {
                         path, name, mime, ..
-                    } => OutgoingItem::File {
+                    } => Outgoing::File {
                         path: self
                             .file_path(id, path)
                             .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?,
                         name,
                         mime,
                     },
-                    Payload::Text(text) | Payload::Url(text) | Payload::Hex(text) => {
-                        OutgoingItem::Text(text)
-                    }
+                    Payload::Url(url) => Outgoing::Link(url),
+                    Payload::Text(text) | Payload::Hex(text) => Outgoing::Text(text),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -302,6 +332,11 @@ impl ShelfApi for AgentShelfApi {
     }
 
     fn send_progress(&self, handle: &SendHandle) -> SendProgress {
+        if let Some(id) = handle.0.strip_prefix(OUTBOX_HANDLE) {
+            if let Some(progress) = self.runtime.outbox.get().and_then(|outbox| outbox.progress(id)) {
+                return progress;
+            }
+        }
         let Some(progress) = self.with_transfer(handle, Sender::progress).flatten() else {
             return SendProgress {
                 state: SendState::Failed("The transfer is no longer available".into()),
@@ -330,6 +365,14 @@ impl ShelfApi for AgentShelfApi {
     }
 
     fn cancel_send(&self, handle: &SendHandle) -> Result<()> {
+        if let Some(id) = handle.0.strip_prefix(OUTBOX_HANDLE) {
+            if let Some(outbox) = self.runtime.outbox.get() {
+                if outbox.cancel_batch(id)? {
+                    return Ok(());
+                }
+            }
+            return Err(ShelfError::InvalidInput("No active transfer".into()));
+        }
         self.with_transfer(handle, Sender::cancel)
             .filter(|cancelled| *cancelled)
             .map(|_| ())
@@ -466,7 +509,7 @@ mod tests {
         assert!(matches!(
             api.send_items(
                 &DeviceId("test".into()),
-                vec![OutgoingItem::Text("hello".into())]
+                vec![Outgoing::Text("hello".into())]
             ),
             Err(ShelfError::Unsupported(_))
         ));

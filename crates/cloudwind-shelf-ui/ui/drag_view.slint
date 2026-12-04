@@ -137,20 +137,20 @@ component DeviceChip inherits Rectangle {
 
     height: 24px;
     border-radius: 12px;
-    opacity: device.online ? 1.0 : 0.48;
+    opacity: device.sendable ? 1.0 : 0.48;
     background:
-        device.selected && device.online ? Theme.chip-active-bg :
-        ta.has-hover && device.online ? Theme.chip-hover :
+        device.selected && device.sendable ? Theme.chip-active-bg :
+        ta.has-hover && device.sendable ? Theme.chip-hover :
         Theme.chip-bg;
-    border-width: device.selected && device.online ? 0px : 1px;
+    border-width: device.selected && device.sendable ? 0px : 1px;
     border-color: Theme.card-border;
 
     ta := TouchArea {
-        enabled: device.online;
-        mouse-cursor: device.online ? pointer : default;
+        enabled: device.sendable;
+        mouse-cursor: device.sendable ? pointer : default;
         clicked => { root.clicked(device.id); }
         changed has-hover => {
-            if self.has-hover && device.online { root.drag-hovered(device.id); }
+            if self.has-hover && device.sendable { root.drag-hovered(device.id); }
         }
     }
 
@@ -172,19 +172,19 @@ component DeviceChip inherits Rectangle {
             y: 6px;
             width: 11px;
             height: 11px;
-            icon-color: device.selected && device.online ? Theme.chip-active-fg : Theme.ink;
+            icon-color: device.selected && device.sendable ? Theme.chip-active-fg : Theme.ink;
         }
 
         if device.device-type != "mobile" : LaptopIcon {
             y: 6px;
             width: 11px;
             height: 11px;
-            icon-color: device.selected && device.online ? Theme.chip-active-fg : Theme.ink;
+            icon-color: device.selected && device.sendable ? Theme.chip-active-fg : Theme.ink;
         }
 
         Text {
             text: device.alias;
-            color: device.selected && device.online ? Theme.chip-active-fg : Theme.ink;
+            color: device.selected && device.sendable ? Theme.chip-active-fg : Theme.ink;
             font-family: Theme.font-sans;
             font-size: 10.5px;
             font-weight: 600;
@@ -197,9 +197,10 @@ export component DragModeView inherits VerticalLayout {
     in property <int> history-count: 0;
     in property <[CategoryOption]> categories;
     in property <[DeviceChipData]> devices;
-    in property <bool> has-online-device: false;
+    in property <bool> has-sendable-device: false;
     in property <bool> localsend-enabled: true;
     in property <string> selected-device-alias: "";
+    in property <bool> selected-device-awaits-checkin: false;
     in property <string> hovered-drop-target: "";
     in property <SendStatusData> send-status;
 
@@ -447,23 +448,23 @@ export component DragModeView inherits VerticalLayout {
             border-radius: Theme.radius-card;
             background:
                 send-status.active ? Theme.card-bg :
-                !has-online-device ? Theme.card-surface-subtle :
+                !has-sendable-device ? Theme.card-surface-subtle :
                 (hovered-drop-target == "quick-send" || qs-ta.has-hover) ? Theme.accent-tint :
                 Theme.drop-zone-bg;
-            border-width: (hovered-drop-target == "quick-send" || qs-ta.has-hover) && has-online-device ? 2px : 1.5px;
+            border-width: (hovered-drop-target == "quick-send" || qs-ta.has-hover) && has-sendable-device ? 2px : 1.5px;
             border-color:
                 send-status.is-error ? Theme.red :
                 send-status.is-done ? Theme.green :
                 send-status.active ? Theme.accent :
-                has-online-device ? Theme.accent :
+                has-sendable-device ? Theme.accent :
                 Theme.drop-zone-border;
 
             animate background { duration: Theme.anim-fast; }
             animate border-color { duration: Theme.anim-fast; }
 
             qs-ta := TouchArea {
-                enabled: has-online-device && !send-status.active;
-                mouse-cursor: has-online-device && !send-status.active ? pointer : default;
+                enabled: has-sendable-device && !send-status.active;
+                mouse-cursor: has-sendable-device && !send-status.active ? pointer : default;
                 clicked => { root.drop-on-quick-send(); }
             }
 
@@ -539,8 +540,10 @@ export component DragModeView inherits VerticalLayout {
 
                 Text {
                     text:
+                        send-status.queued ? "Delivers when your phone checks in" :
                         send-status.is-error ? "Check that the target device is reachable" :
                         send-status.is-done ? "Transfer complete" :
+                        send-status.finished ? "" :
                         "Transferring over local network";
                     color: Theme.ink-2;
                     font-family: Theme.font-sans;
@@ -593,8 +596,8 @@ export component DragModeView inherits VerticalLayout {
                 }
             }
 
-            // State B: Ready with online device(s)
-            if !send-status.active && has-online-device : VerticalLayout {
+            // State B: Ready to send
+            if !send-status.active && has-sendable-device : VerticalLayout {
                 padding: 12px;
                 spacing: 8px;
                 alignment: space-between;
@@ -656,7 +659,9 @@ export component DragModeView inherits VerticalLayout {
                 }
 
                 Text {
-                    text: "Drop here to send to " + root.selected-device-alias;
+                    text: root.selected-device-awaits-checkin
+                        ? "Delivers when your phone checks in"
+                        : "Drop here to send to " + root.selected-device-alias;
                     color: Theme.ink-2;
                     font-family: Theme.font-sans;
                     font-size: 10.5px;
@@ -664,8 +669,8 @@ export component DragModeView inherits VerticalLayout {
                 }
             }
 
-            // State C: Disabled — no devices online
-            if !send-status.active && !has-online-device : VerticalLayout {
+            // State C: No sendable device
+            if !send-status.active && !has-sendable-device : VerticalLayout {
                 padding: 12px;
                 spacing: 6px;
                 alignment: space-between;

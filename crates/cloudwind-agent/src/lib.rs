@@ -5,6 +5,8 @@ mod install;
 mod lan;
 #[cfg(feature = "shelf")]
 mod localsend_glue;
+#[cfg(feature = "shelf")]
+mod outbox;
 mod remote;
 mod runtime;
 #[cfg(feature = "shelf")]
@@ -418,6 +420,12 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     ));
     rt.record_info(format!("Listening on port {}", addr.port()));
 
+    #[cfg(feature = "shelf")]
+    match outbox::Outbox::open(&state_dir) {
+        Ok(outbox) => { let _ = rt.outbox.set(Arc::new(outbox)); }
+        Err(_) => rt.record_error("Phone outbox could not open".into()),
+    }
+
     #[cfg(all(windows, feature = "shelf"))]
     let use_shelf_ui = !opts.no_tray && match shelf_ui::select_backend() {
         Ok(()) => true,
@@ -447,12 +455,13 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         shelf_ui::DesktopShelf::install(rt.clone(), shelf.api())
     });
 
-    let receiver = Arc::new(
-        lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
-            .with_runtime(rt.clone())
-            .with_files_dir(files_dir.clone())
-            .with_drops(drop_store.clone(), receive_dir.clone()),
-    );
+    let receiver = lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
+        .with_runtime(rt.clone())
+        .with_files_dir(files_dir.clone())
+        .with_drops(drop_store.clone(), receive_dir.clone());
+    #[cfg(feature = "shelf")]
+    let receiver = receiver.with_outbox(rt.outbox.get().cloned());
+    let receiver = Arc::new(receiver);
     let lan_srv_thread = lan_server.clone();
     std::thread::Builder::new()
         .name("lan-srv".into())
@@ -497,6 +506,10 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                 let recv = rt_sync.receive_dir();
                 let organize = rt_sync.organize_by_folder();
                 let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                #[cfg(feature = "shelf")]
+                if let Some(outbox) = rt_sync.outbox.get() {
+                    let _ = outbox.sweep(now_s);
+                }
                 let swept = {
                     #[cfg(feature = "shelf")]
                     let _settings = rt_sync.lock_settings();

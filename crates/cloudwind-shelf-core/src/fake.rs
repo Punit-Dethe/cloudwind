@@ -459,6 +459,7 @@ pub fn sample_devices() -> Vec<Device> {
             device_type: DeviceType::Mobile,
             model: Some("Google Pixel 8".into()),
             online: true,
+            queues_offline: false,
             trusted: true,
         },
         Device {
@@ -467,6 +468,7 @@ pub fn sample_devices() -> Vec<Device> {
             device_type: DeviceType::Desktop,
             model: Some("ThinkPad X1".into()),
             online: false,
+            queues_offline: false,
             trusted: false,
         },
     ]

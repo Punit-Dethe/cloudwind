@@ -223,6 +223,16 @@ Slint is used under the
 Cloudwind's own source code stays under MIT OR Apache-2.0. The Windows release includes `THIRD_PARTY_LICENSES.md` with
 the licenses of every bundled library.
 
+### Send to your phone (Cloudwind app)
+
+Pair the Android app and open it once on the same Wi-Fi as the PC. Then drag files, text, or a link onto the Shelf's
+**Quick Send** box and choose **Your phone (Cloudwind)**. You can queue items while the phone is offline. The phone
+picks them up right away while the app is open, or during its next background check on your home Wi-Fi.
+
+Files land in **Downloads**. Short text and links arrive as notifications. Longer messages arrive as `message.txt`.
+On the PC, **Quick Send & Shelf** in the dashboard shows waiting items and lets you cancel them. Items waiting longer
+than seven days expire. LocalSend can stay off.
+
 ## Privacy and security
 
 - **Encryption:** every photo is encrypted on the phone with XChaCha20-Poly1305 before upload. File names, sizes and

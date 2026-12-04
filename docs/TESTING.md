@@ -147,6 +147,32 @@ show / toggle / enter drag mode** entries in the dashboard's Overview activity i
 - [ ] Cancel a large video while sending → the phone shows it cancelled, with no partial file.
 - [ ] Guest Wi-Fi or AP isolation → no devices; the Quick Send box is disabled and says why.
 
+### Send to your phone (Cloudwind app)
+
+Use the Android build with outbox support and a disposable PC config. Initialize it with a test Worker and test
+tokens as in the [PC setup](../README.md#2-set-up-the-pc), using the throwaway config path and photo folder above.
+The Android pairing and LAN discovery use the existing Worker setup. In the test config, set `lan_port` to the port
+you will pass to `run` (e.g. `47715`) before generating the pairing QR. Bind the test LAN listener to `0.0.0.0` so the
+phone can reach it, and leave LocalSend off. If the real agent owns the Shelf hotkey, use a different hotkey in the test
+config or open the test Shelf with its tray menu.
+
+- [ ] Before pairing and the first LAN check-in, confirm **Your phone (Cloudwind)** is absent. Open the paired Android
+  app on home Wi-Fi and confirm the device appears with an online indicator.
+- [ ] With the phone app open, drop a small file and then a multi-file selection on the phone chip. Confirm immediate
+  pickup, the original names and contents in **Downloads**, and removal from the PC dashboard after delivery.
+- [ ] Drop non-ASCII text and a link. Confirm their notification contents and the link action. Send more than 64 KiB of
+  UTF-8 text and confirm it arrives in **Downloads** as `message.txt`.
+- [ ] Take the phone off Wi-Fi for 90 seconds. Confirm the chip is still selectable and shows **Delivers when your phone
+  checks in**. Queue an item, dismiss the Shelf's waiting status, queue another, then restart the PC test agent.
+  Reconnect the phone on home Wi-Fi with the app in the background and confirm pickup at its next background check
+  (typically around 15 minutes, subject to Android scheduling).
+- [ ] Queue a file while offline, then cancel it from **Quick Send & Shelf** in the PC dashboard before reconnecting.
+  Confirm the row disappears and the phone never receives it.
+- [ ] Start a large file download, briefly disconnect Wi-Fi, and reconnect. Confirm the file resumes and opens intact.
+  While the app is polling, confirm an ordinary backup still uploads.
+
+Run the PC-only pinned TLS check with `cargo test -p cloudwind-agent --features shelf phone_outbox_over_pinned_tls`.
+
 ### Thumbnails
 Copy (or send) each file onto the Shelf and wait a moment.
 - [ ] JPG photo → its thumbnail replaces the placeholder.
@@ -222,8 +248,8 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
   menu closes. Press **Esc** again → the Shelf closes. Do the same with the **+** add-category prompt.
 - [ ] Search, select a card with the arrow keys and press **Enter** → the card is copied, the Shelf hides, and
   **Ctrl+V** in Notepad pastes it.
-- [ ] With **Receive with LocalSend** off, drag a file to the top edge → the Quick Send box says "Turn on LocalSend in
-  Shelf settings", and dropping on it shows that message instead of sending.
+- [ ] With **Receive with LocalSend** off and no Cloudwind phone discovered, drag a file to the top edge → the Quick Send
+  box says "Turn on LocalSend in Shelf settings", and dropping on it shows that message.
 - [ ] With LocalSend on and a phone online, drop a file on Quick Send → progress shows in the Shelf, with **Cancel**
   while it sends and **Dismiss** when it is done. If the phone requires a PIN → a PIN field appears in the Shelf; a
   wrong PIN asks again.

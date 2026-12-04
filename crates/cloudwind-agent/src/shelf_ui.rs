@@ -10,7 +10,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use cloudwind_localsend::OutgoingItem;
 use cloudwind_platform::{
     client_area_animations, place_notch_top_center, register_drop_target, register_global_hotkey,
     DropGuard, DropSink, HotkeyGuard, HoverWindowState, IncomingDrag, MonitorChoice, Point,
@@ -41,6 +40,7 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    outbox::Outgoing,
     runtime::{trim_memory, Runtime},
     shelf_api::AgentShelfApi,
     shelf_runtime::{HoverStateSnapshot, NativeInputs, ShelfUiHandle, ShowReason},
@@ -696,17 +696,17 @@ impl DesktopWindow {
         }
         let action = match target.as_str() {
             "quick-send" => {
-                if !self.ui().get_localsend_enabled() {
-                    self.show_drop_error("Turn on LocalSend in Shelf settings");
-                    return;
-                }
                 let status = self.ui().get_send_status();
                 if status.active && !status.finished {
                     self.show_drop_error("A transfer is already in progress");
                     return;
                 }
                 let Some(device) = self.controller.selected_device() else {
-                    self.show_drop_error("No online device available");
+                    self.show_drop_error(if self.ui().get_localsend_enabled() {
+                        "No device available"
+                    } else {
+                        "Turn on LocalSend in Shelf settings"
+                    });
                     return;
                 };
                 DropAction::Send(device, self.ui().get_selected_device_alias().to_string())
@@ -852,7 +852,13 @@ fn process_drop(
                 input
                     .text
                     .filter(|text| !text.trim().is_empty())
-                    .map(OutgoingItem::Text)
+                    .map(|text| {
+                        if cloudwind_shelf_core::detect_kind(&text) == cloudwind_shelf_core::Kind::Link {
+                            Outgoing::Link(text)
+                        } else {
+                            Outgoing::Text(text)
+                        }
+                    })
                     .into_iter()
                     .collect()
             } else {
@@ -864,7 +870,7 @@ fn process_drop(
     }
 }
 
-fn outgoing_files(input: &cloudwind_shelf_core::capture::CaptureInput) -> Vec<OutgoingItem> {
+fn outgoing_files(input: &cloudwind_shelf_core::capture::CaptureInput) -> Vec<Outgoing> {
     use cloudwind_shelf_core::capture::{
         plan_capture, CaptureDecision, CapturePolicy, PlannedItem,
     };
@@ -888,7 +894,7 @@ fn outgoing_files(input: &cloudwind_shelf_core::capture::CaptureInput) -> Vec<Ou
                 ..
             } = item
             {
-                Some(OutgoingItem::File {
+                Some(Outgoing::File {
                     path: source_path,
                     name,
                     mime,

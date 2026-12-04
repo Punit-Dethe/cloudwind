@@ -151,12 +151,16 @@ impl ControllerState {
     fn sync_devices(&mut self, window: &ShelfWindow) {
         let devices = self.api.devices();
         window.set_localsend_enabled(self.api.settings().localsend_enabled);
-        let has_online = devices.iter().any(|d| d.online);
+        let has_sendable = devices.iter().any(|d| d.can_send());
         let (chips, resolved, alias) = build_device_chips(&devices, self.selected_device.as_ref());
+        let awaits_checkin = devices.iter().any(|d| {
+            resolved.as_ref() == Some(&d.id) && d.queues_offline && !d.online
+        });
         self.selected_device = resolved;
 
         window.set_devices(ModelRc::new(VecModel::from(chips)));
-        window.set_has_online_device(has_online);
+        window.set_has_sendable_device(has_sendable);
+        window.set_selected_device_awaits_checkin(awaits_checkin);
         window.set_selected_device_alias(alias.into());
     }
 
@@ -213,7 +217,7 @@ impl ControllerState {
                 st.show_toast(
                     window,
                     if window.get_localsend_enabled() {
-                        "No online device available"
+                        "No device available"
                     } else {
                         "Turn on LocalSend in Shelf settings"
                     },
@@ -977,7 +981,8 @@ impl ShelfController {
             window.on_dismiss_send_status(move || {
                 if let Some(w) = weak.upgrade() {
                     let mut s = st.borrow_mut();
-                    if w.get_send_status().finished {
+                    let status = w.get_send_status();
+                    if status.finished || status.queued {
                         s.poll_timer.stop();
                         s.active_transfer = None;
                         w.set_send_status(empty_send_status());

@@ -160,6 +160,8 @@ pub struct Lan {
     drops: Option<Arc<DropStore>>,
     receive_dir: Option<PathBuf>,
     files_dir: Option<PathBuf>,
+    #[cfg(feature = "shelf")]
+    outbox: Option<Arc<crate::outbox::Outbox>>,
 }
 
 /// Releases ownership when a transfer ends, but only if it still owns the slot.
@@ -192,7 +194,15 @@ impl Lan {
             drops: None,
             receive_dir: None,
             files_dir: None,
+            #[cfg(feature = "shelf")]
+            outbox: None,
         }
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn with_outbox(mut self, outbox: Option<Arc<crate::outbox::Outbox>>) -> Self {
+        self.outbox = outbox;
+        self
     }
 
     pub fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
@@ -488,30 +498,43 @@ impl Lan {
             None => (req.url().to_string(), String::new()),
         };
         let method = req.method().clone();
-        let result = if !self.authorized(&req) {
-            (401, r#"{"error":"unauthorized"}"#.to_string())
-        } else {
-            match (&method, path.as_str()) {
-                (tiny_http::Method::Get, "/lan/v1/hello") => (200, r#"{"v":1,"service":"cloudwind"}"#.to_string()),
-                (tiny_http::Method::Post, "/lan/v1/plan") => {
-                    let mut buf = String::new();
-                    match req.as_reader().take(MAX_JSON_BODY).read_to_string(&mut buf).ok().and_then(|_| serde_json::from_str::<PlanRequest>(&buf).ok()) {
-                        Some(p) => (200, serde_json::to_string(&self.plan(&p.items)).unwrap()),
-                        None => (400, r#"{"error":"bad_request"}"#.to_string()),
-                    }
-                }
-                (tiny_http::Method::Put, p) if p.starts_with("/lan/v1/file/") => {
-                    let sha = p.trim_start_matches("/lan/v1/file/").to_string();
-                    self.handle_put(&mut req, &sha, &query)
-                }
-                _ => (404, r#"{"error":"not_found"}"#.to_string()),
+        if !self.authorized(&req) {
+            let _ = req.respond(json_response(401, r#"{"error":"unauthorized"}"#));
+            return;
+        }
+        #[cfg(feature = "shelf")]
+        {
+            if let Some(outbox) = &self.outbox {
+                outbox.record_seen(crate::outbox::now_secs());
             }
+            if let Some(suffix) = path
+                .strip_prefix("/lan/v1/outbox")
+                .filter(|s| s.is_empty() || s.starts_with('/'))
+            {
+                if let Some(outbox) = &self.outbox {
+                    handle_outbox(outbox, req, suffix, &query);
+                } else {
+                    let _ = req.respond(json_response(500, r#"{"error":"outbox_unavailable"}"#));
+                }
+                return;
+            }
+        }
+        let result = match (&method, path.as_str()) {
+            (tiny_http::Method::Get, "/lan/v1/hello") => (200, r#"{"v":1,"service":"cloudwind"}"#.to_string()),
+            (tiny_http::Method::Post, "/lan/v1/plan") => {
+                let mut buf = String::new();
+                match req.as_reader().take(MAX_JSON_BODY).read_to_string(&mut buf).ok().and_then(|_| serde_json::from_str::<PlanRequest>(&buf).ok()) {
+                    Some(p) => (200, serde_json::to_string(&self.plan(&p.items)).unwrap()),
+                    None => (400, r#"{"error":"bad_request"}"#.to_string()),
+                }
+            }
+            (tiny_http::Method::Put, p) if p.starts_with("/lan/v1/file/") => {
+                let sha = p.trim_start_matches("/lan/v1/file/").to_string();
+                self.handle_put(&mut req, &sha, &query)
+            }
+            _ => (404, r#"{"error":"not_found"}"#.to_string()),
         };
-        let _ = req.respond(
-            tiny_http::Response::from_string(result.1)
-                .with_status_code(result.0)
-                .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap()),
-        );
+        let _ = req.respond(json_response(result.0, result.1));
     }
 
     fn handle_put(&self, req: &mut tiny_http::Request, sha: &str, query: &str) -> (u16, String) {
@@ -535,6 +558,129 @@ impl Lan {
     }
 }
 
+fn json_response(
+    status: u16,
+    json: impl Into<String>,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    tiny_http::Response::from_string(json)
+        .with_status_code(status)
+        .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap())
+}
+
+#[cfg(feature = "shelf")]
+fn outbox_wait(query: &str) -> Duration {
+    let seconds = parse_query(query)
+        .into_iter()
+        .find(|(k, _)| k == "wait")
+        .map(|(_, value)| match value.parse::<i64>() {
+            Ok(n) => n.clamp(0, 25),
+            Err(err) if err.kind() == &std::num::IntErrorKind::PosOverflow => 25,
+            Err(_) => 0,
+        })
+        .unwrap_or(0);
+    Duration::from_secs(seconds as u64)
+}
+
+#[cfg(feature = "shelf")]
+fn handle_outbox(outbox: &crate::outbox::Outbox, req: tiny_http::Request, suffix: &str, query: &str) {
+    use crate::outbox::Download;
+    use tiny_http::{Header, Method, Response, StatusCode};
+
+    let header = |name: &str, value: &str| Header::from_bytes(name, value).unwrap();
+    let error = || json_response(500, r#"{"error":"outbox_unavailable"}"#);
+    let not_found = || json_response(404, r#"{"error":"not_found"}"#);
+    match (req.method(), suffix) {
+        (Method::Get, "") => {
+            // Each request is dispatched to its own lan-req thread. Only two of those may
+            // wait on the queue's condvar, so backup requests can always dispatch as usual.
+            match outbox.list(outbox_wait(query)) {
+                Ok(list) => {
+                    if req
+                        .respond(json_response(200, serde_json::to_string(&list).unwrap()))
+                        .is_ok()
+                    {
+                        list.mark_inline_served();
+                    }
+                }
+                Err(_) => {
+                    let _ = req.respond(error());
+                }
+            }
+        }
+        (Method::Get, path) if path.len() > 1 && !path[1..].contains('/') => {
+            let range = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Range"))
+                .map(|h| h.value.as_str());
+            match outbox.download(&path[1..], range) {
+                Ok(Download::Body { body, size, offset, mime }) => {
+                    let Ok(len) = usize::try_from(size - offset) else {
+                        let _ = req.respond(error());
+                        return;
+                    };
+                    let mut response = Response::new(
+                        StatusCode(if range.is_some() { 206 } else { 200 }),
+                        vec![header("Content-Type", &mime), header("Accept-Ranges", "bytes")],
+                        body,
+                        Some(len),
+                        None,
+                    )
+                    .with_chunked_threshold(usize::MAX);
+                    if range.is_some() {
+                        response.add_header(header(
+                            "Content-Range",
+                            &format!("bytes {offset}-{}/{size}", size - 1),
+                        ));
+                    }
+                    // The download contract requires a fixed length even if a client advertises
+                    // chunked transfer encoding. tiny_http uses the slice here to negotiate TE.
+                    let version = req.http_version().clone();
+                    let mut writer = req.into_writer();
+                    let _ = response
+                        .raw_print(&mut writer, version, &[], false, None)
+                        .and_then(|_| writer.flush());
+                }
+                Ok(Download::Missing) => {
+                    let _ = req.respond(not_found());
+                }
+                Ok(Download::Unsatisfiable(size)) => {
+                    let _ = req.respond(Response::empty(416)
+                        .with_header(header("Content-Range", &format!("bytes */{size}")))
+                        .with_header(header("Accept-Ranges", "bytes")));
+                }
+                Err(_) => {
+                    let _ = req.respond(error());
+                }
+            }
+        }
+        (Method::Post, path) => {
+            let id = path
+                .strip_prefix('/')
+                .and_then(|p| p.strip_suffix("/ack"))
+                .filter(|id| !id.is_empty() && !id.contains('/'));
+            match id {
+                Some(id) if outbox.ack(id).is_ok() => {
+                    let _ = req.respond(Response::empty(204));
+                }
+                Some(_) => {
+                    let _ = req.respond(error());
+                }
+                None => {
+                    let _ = req.respond(not_found());
+                }
+            }
+        }
+        _ => {
+            let _ = req.respond(not_found());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "shelf"))]
+#[path = "lan_outbox_tests.rs"]
+mod outbox_tests;
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -546,9 +692,9 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'+' => { out.push(b' '); i += 1; }
-            b'%' if b.len() >= i + 3 => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                Ok(v) => { out.push(v); i += 3; }
-                Err(_) => { out.push(b'%'); i += 1; }
+            b'%' if b.len() >= i + 3 => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                Some(v) => { out.push(v); i += 3; }
+                None => { out.push(b'%'); i += 1; }
             },
             c => { out.push(c); i += 1; }
         }

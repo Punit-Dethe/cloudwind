@@ -63,8 +63,17 @@ pub struct Device {
     pub model: Option<String>,
     /// Currently reachable on the network.
     pub online: bool,
+    /// A paired target that accepts sends for later pickup.
+    #[serde(default)]
+    pub queues_offline: bool,
     /// In the user's trusted list (auto-accepts in both directions).
     pub trusted: bool,
+}
+
+impl Device {
+    pub fn can_send(&self) -> bool {
+        self.online || self.queues_offline
+    }
 }
 
 /// Handle to one outgoing transfer started by [`ShelfApi::send_to_device`].
@@ -75,8 +84,10 @@ pub struct SendHandle(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "detail", rename_all = "snake_case")]
 pub enum SendState {
-    /// Queued, not yet contacted the peer.
+    /// About to contact the peer.
     Pending,
+    /// Stored locally, waiting for the phone to check in.
+    Queued,
     /// Waiting for the receiver to accept.
     AwaitingAccept,
     /// The receiver requires a PIN or rejected the previous PIN.
@@ -86,6 +97,7 @@ pub enum SendState {
     /// The receiver declined.
     Rejected,
     Cancelled,
+    Expired,
     Failed(String),
 }
 
@@ -93,7 +105,7 @@ impl SendState {
     pub fn is_finished(&self) -> bool {
         matches!(
             self,
-            SendState::Done | SendState::Rejected | SendState::Cancelled | SendState::Failed(_)
+            SendState::Done | SendState::Rejected | SendState::Cancelled | SendState::Expired | SendState::Failed(_)
         )
     }
 }

@@ -69,6 +69,7 @@ export struct DeviceChipData {
     model: string,
     device-type: string,
     online: bool,
+    sendable: bool,
     trusted: bool,
     selected: bool,
 }
@@ -83,4 +84,5 @@ export struct SendStatusData {
     is-done: bool,
     finished: bool,
     needs-pin: bool,
+    queued: bool,
 }
