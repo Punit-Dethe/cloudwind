@@ -53,6 +53,12 @@ pub enum OutgoingItem {
         /// MIME type, e.g. `image/jpeg`. Empty: `application/octet-stream`.
         mime: String,
     },
+    /// File contents already held in memory, such as a dropped bitmap encoded as PNG.
+    Bytes {
+        bytes: Arc<[u8]>,
+        name: String,
+        mime: String,
+    },
     Text(String),
 }
 
@@ -560,6 +566,19 @@ impl Transfer<'_> {
                         sha256,
                         preview: None,
                         source: Source::File(path),
+                    }
+                }
+                OutgoingItem::Bytes { bytes, name, mime } => {
+                    let size = bytes.len() as u64;
+                    self.job.bytes_total.fetch_add(size, Relaxed);
+                    Outgoing {
+                        id,
+                        name: safe_name(&name),
+                        mime,
+                        size,
+                        sha256: format!("{:x}", Sha256::digest(&bytes)),
+                        preview: None,
+                        source: Source::Bytes(bytes),
                     }
                 }
                 OutgoingItem::Text(text) => {

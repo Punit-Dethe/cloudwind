@@ -369,3 +369,76 @@ part of the HWND beyond the margin of the four-card notch triggered auto-close. 
 and an open card menu each kept the notch open while the pointer left it.
 Multi-monitor placement and mixed DPI, real browser or Explorer drops, and Quick Send to a
 real device still need live coverage.
+
+## Shelf drag entry and frame pacing (WP-V5)
+
+The old OLE strip was three physical pixels tall and inset one pixel from the edge.
+A drag that jumped to the outermost row missed it, and browse mode discarded the
+strip while the notch HWND was mapped. Drags that did enter the visible notch left
+it in browse mode. Starting a drag outside a visible shelf also triggered its
+outside-click dismissal on mouse-down.
+
+The strip now covers the outer 16 physical pixels over the center 30% of the
+configured edge. It is hit-testable while a mouse button is held and remains
+behind the notch in the topmost window band. A real OLE entry opens the drag view.
+The strip still suppresses fullscreen foreground windows. A drag into the visible
+shelf switches it to drop targets, and a browse click outside dismisses on release.
+The strip and notch allow a short gap while handing off the drag. Escape and leaving
+both close drag mode. The drop target reads bounded file, text, URL or bitmap data
+at drop time. Raw images use the same PNG encoding as shelf capture and can go to
+History, a category or Quick Send.
+
+The fixed 16 ms motion timer already integrated the spring using elapsed time.
+The timer and separate redraw requests left irregular intervals between layered
+presents. A dedicated thread now waits for the Windows compositor clock only
+when the shelf requests a frame. The UI thread coalesces redraw requests, advances
+the analytic spring using the clock timestamp, then presents the updated snapshot.
+The open spring peaks around 2.8% over its target and the close spring is critically
+damped. Content fades inside a moving clip at its destination layout size. The
+fixed-size DIB is reused, and the layered upload includes the union of the current
+and previous notch bounds so shrinking clears the exposed pixels. The winit
+software redraw still runs to maintain Slint's redraw bookkeeping.
+
+### Windows 11 frame intervals
+
+Both release runs used a 1920 × 1080 display at 100% scaling and **100 Hz**
+(10 ms refresh interval), 33 thumbnails and 17 text cards, and the same throwaway
+agent configuration with normal motion. The baseline was `c0308d3` with the same
+frame probes. A fixture used the tray toggle to open and close ten times and
+clicked the Favorites and All tabs to narrow and widen the shelf. The trace
+recorded QPC-backed `Instant` timestamps immediately before each successful Win32
+layered-window submission. The table includes adjacent submissions in the first
+430 ms of each operation and excludes the gaps between operations. These are
+application submission intervals. The display can coalesce submissions into a
+single refresh.
+
+| Operation | Build | Intervals | p50 | p95 | p99 | Max | >15 ms | <5 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Open | Before | 430 | 9.88 ms | 16.75 ms | 18.40 ms | 23.26 ms | 16.98% | 13.26% |
+| Open | After | 289 | 10.04 ms | 10.98 ms | 12.89 ms | 20.14 ms | 0.69% | 0.69% |
+| Width | Before | 624 | 10.21 ms | 17.27 ms | 24.04 ms | 39.40 ms | 37.02% | 13.94% |
+| Width | After | 594 | 10.00 ms | 10.77 ms | 13.65 ms | 19.07 ms | 0.51% | 0.00% |
+| Close | Before | 159 | 16.07 ms | 17.58 ms | 21.17 ms | 22.68 ms | 84.28% | 0.00% |
+| Close | After | 208 | 9.96 ms | 10.39 ms | 10.54 ms | 10.94 ms | 0.00% | 0.00% |
+| All | Before | 1,213 | 10.26 ms | 17.06 ms | 21.66 ms | 39.40 ms | 36.11% | 11.87% |
+| All | After | 1,091 | 10.00 ms | 10.74 ms | 12.53 ms | 20.14 ms | 0.46% | 0.18% |
+
+Intervals above 15 ms exceeded 1.5× the measured refresh period. Intervals below
+5 ms identify submissions closer than half a refresh period. The compositor
+clock follows the display cadence and the spring has no 60 Hz cap. The live timing
+run covered 100 Hz.
+
+| Build | Cold private WS | Visible private WS | Hidden private WS |
+|---|---:|---:|---:|
+| Before | 1.24 MiB | 4.68 MiB | 1.02 MiB |
+| After | 1.29 MiB | 4.52 MiB | 1.23 MiB |
+
+The compositor worker blocks between requests. Whole-process CPU time in the
+three-second after samples was 31.25 ms each while visible and hidden, with the
+agent's background services enabled. The shelf has no repeating animation timer
+after settling.
+
+Set `CLOUDWIND_SHELF_FRAME_TRACE` to a CSV path to capture submission timestamps
+from a disposable run. Set `CLOUDWIND_SHELF_DRAG_TRACE=1` to log native drag entries
+and offered format names to stderr. See [the Windows shelf checklist](TESTING.md#drag-out-drag-in-and-hot-zone-from-spike_results_dragmd)
+for the real OLE drag harness.

@@ -1,19 +1,31 @@
-use std::{mem, ptr, slice};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    mem, ptr, slice,
+    sync::OnceLock,
+    thread,
+    time::{Duration, Instant},
+};
 
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, SIZE},
-    Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
-        HGDIOBJ,
+    Foundation::{HANDLE, HWND, POINT, RECT, SIZE},
+    Graphics::{
+        Dwm::{DwmFlush, DwmGetCompositionTimingInfo, DWM_TIMING_INFO},
+        Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+            AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+            DIB_RGB_COLORS, HDC, HGDIOBJ,
+        },
     },
+    System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     UI::WindowsAndMessaging::{
-        SystemParametersInfoW, UpdateLayeredWindow, SPI_GETCLIENTAREAANIMATION, ULW_ALPHA,
+        SystemParametersInfoW, UpdateLayeredWindowIndirect, SPI_GETCLIENTAREAANIMATION, ULW_ALPHA,
+        UPDATELAYEREDWINDOWINFO,
     },
 };
 
 use super::{hwnd, last_error, window::apply_layered_style};
-use crate::{PlatformError, Result, ShelfWindowHandle, Size};
+use crate::{PlatformError, Rect, Result, ShelfWindowHandle, Size};
 
 pub fn client_area_animations() -> bool {
     let mut enabled = 1i32;
@@ -23,25 +35,86 @@ pub fn client_area_animations() -> bool {
     enabled != 0
 }
 
+/// Wait for a compositor heartbeat off the UI thread. Resolve the Windows 11 API at runtime
+/// so the agent can still launch on older systems.
+pub fn wait_for_compositor_frame() -> Instant {
+    type Wait = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
+    static WAIT: OnceLock<Option<Wait>> = OnceLock::new();
+    let wait = WAIT.get_or_init(|| unsafe {
+        // Keep the system module loaded for the life of the process.
+        let dcomp = LoadLibraryExW(
+            windows_sys::w!("dcomp.dll"),
+            ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if dcomp.is_null() {
+            return None;
+        }
+        GetProcAddress(dcomp, c"DCompositionWaitForCompositorClock".as_ptr().cast())
+            .map(|proc| mem::transmute::<unsafe extern "system" fn() -> isize, Wait>(proc))
+    });
+    let start = Instant::now();
+    if wait.is_some_and(|wait| unsafe { wait(0, ptr::null(), 50) } == 0) {
+        return Instant::now();
+    }
+
+    // DwmFlush can return immediately when composition is unavailable. Keep that
+    // path bounded to the reported refresh interval (60 Hz when DWM has no timing).
+    let mut timing = DWM_TIMING_INFO {
+        cbSize: mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    let has_timing = unsafe { DwmGetCompositionTimingInfo(ptr::null_mut(), &mut timing) } >= 0
+        && timing.rateRefresh.uiNumerator != 0
+        && timing.rateRefresh.uiDenominator != 0;
+    let period = if has_timing {
+        Duration::from_secs_f64(
+            f64::from(timing.rateRefresh.uiDenominator) / f64::from(timing.rateRefresh.uiNumerator),
+        )
+        .clamp(Duration::from_millis(1), Duration::from_millis(50))
+    } else {
+        Duration::from_secs_f64(1.0 / 60.0)
+    };
+    if wait.is_none() && has_timing {
+        unsafe { DwmFlush() };
+    }
+    if let Some(remaining) = period.checked_sub(start.elapsed()) {
+        thread::sleep(remaining);
+    }
+    Instant::now()
+}
+
 /// A top-down DIB for per-pixel alpha. The HWND remains owned by the caller.
 /// Use this surface only on the HWND's owning thread and release it before destroying the HWND.
 pub struct LayeredSurface {
     hwnd: HWND,
     dib: Option<Dib>,
+    last_bounds: Option<Rect>,
+    trace: Option<FrameTrace>,
 }
 
 impl LayeredSurface {
     pub fn new(window: &ShelfWindowHandle) -> Result<Self> {
         let hwnd = hwnd(window)?;
         apply_layered_style(window)?;
-        Ok(Self { hwnd, dib: None })
+        Ok(Self {
+            hwnd,
+            dib: None,
+            last_bounds: None,
+            trace: FrameTrace::open(),
+        })
     }
 
     pub fn release_buffer(&mut self) {
         self.dib = None;
+        self.last_bounds = None;
+        if let Some(trace) = &mut self.trace {
+            let _ = trace.file.flush();
+        }
     }
 
-    pub fn present_rgba(&mut self, size: Size, rgba: &[u8]) -> Result<()> {
+    /// Present a frame whose nontransparent pixels are contained in `bounds`.
+    pub fn present_rgba(&mut self, size: Size, rgba: &[u8], bounds: Rect) -> Result<()> {
         let len = (size.width as usize)
             .checked_mul(size.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -55,21 +128,56 @@ impl LayeredSurface {
         };
         if self.dib.as_ref().is_none_or(|dib| dib.size != size) {
             self.dib = Some(Dib::new(size, width, height)?);
+            self.last_bounds = None;
         }
+        // Include the old bounds to clear pixels exposed by a shrinking notch. On
+        // resize, submit the whole new surface so no old alpha mask survives.
+        let dirty = if let Some(last) = self.last_bounds {
+            RECT {
+                left: bounds.x.min(last.x).clamp(0, width),
+                top: bounds.y.min(last.y).clamp(0, height),
+                right: bounds.right().max(last.right()).clamp(0, i64::from(width)) as i32,
+                bottom: bounds
+                    .bottom()
+                    .max(last.bottom())
+                    .clamp(0, i64::from(height)) as i32,
+            }
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            }
+        };
         let dib = self.dib.as_mut().expect("frame size allocated");
         let pixels = unsafe { slice::from_raw_parts_mut(dib.pixels, len) };
-        for (src, dst) in rgba.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
-            let [red, green, blue, alpha] = [src[0], src[1], src[2], src[3]];
-            if alpha == 255 {
-                dst.copy_from_slice(&[blue, green, red, alpha]);
-            } else {
-                let premultiply = |c: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
-                dst.copy_from_slice(&[
-                    premultiply(blue),
-                    premultiply(green),
-                    premultiply(red),
-                    alpha,
-                ]);
+        let stride = size.width as usize * 4;
+        for (src, dst) in rgba
+            .chunks_exact(stride)
+            .zip(pixels.chunks_exact_mut(stride))
+            .take(dirty.bottom as usize)
+            .skip(dirty.top as usize)
+        {
+            let columns = dirty.left as usize * 4..dirty.right as usize * 4;
+            for (src, dst) in src[columns.clone()]
+                .chunks_exact(4)
+                .zip(dst[columns].chunks_exact_mut(4))
+            {
+                let [red, green, blue, alpha] = [src[0], src[1], src[2], src[3]];
+                if alpha == 0 {
+                    dst.fill(0);
+                } else if alpha == 255 {
+                    dst.copy_from_slice(&[blue, green, red, alpha]);
+                } else {
+                    let premultiply = |c: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
+                    dst.copy_from_slice(&[
+                        premultiply(blue),
+                        premultiply(green),
+                        premultiply(red),
+                        alpha,
+                    ]);
+                }
             }
         }
         let physical = SIZE {
@@ -84,23 +192,43 @@ impl LayeredSurface {
         };
         // Passing no destination point keeps the HWND's origin. Windows uses the DIB's
         // alpha channel for native hit testing, including against other processes.
-        if unsafe {
-            UpdateLayeredWindow(
-                self.hwnd,
-                ptr::null_mut(),
-                ptr::null(),
-                &physical,
-                dib.dc,
-                &POINT::default(),
-                0,
-                &blend,
-                ULW_ALPHA,
-            )
-        } == 0
-        {
-            return Err(last_error("UpdateLayeredWindow"));
+        let submitted = self.trace.as_ref().map(|trace| trace.start.elapsed());
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            psize: &physical,
+            hdcSrc: dib.dc,
+            pptSrc: &POINT::default(),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: &dirty,
+            ..Default::default()
+        };
+        if unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) } == 0 {
+            return Err(last_error("UpdateLayeredWindowIndirect"));
+        }
+        self.last_bounds = Some(bounds);
+        if let (Some(trace), Some(submitted)) = (&mut self.trace, submitted) {
+            let _ = writeln!(trace.file, "{}", submitted.as_nanos());
         }
         Ok(())
+    }
+}
+
+struct FrameTrace {
+    start: Instant,
+    file: BufWriter<File>,
+}
+
+impl FrameTrace {
+    fn open() -> Option<Self> {
+        let path = std::env::var_os("CLOUDWIND_SHELF_FRAME_TRACE")?;
+        let mut file = BufWriter::new(File::create(path).ok()?);
+        let _ = writeln!(file, "present_qpc_elapsed_ns");
+        Some(Self {
+            // Windows Instant uses QueryPerformanceCounter.
+            start: Instant::now(),
+            file,
+        })
     }
 }
 

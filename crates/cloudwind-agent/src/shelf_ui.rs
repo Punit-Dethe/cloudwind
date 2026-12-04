@@ -48,6 +48,7 @@ use crate::{
 
 const ARRIVAL_IDLE: Duration = Duration::from_secs(5);
 const DROP_GRACE: Duration = Duration::from_millis(180);
+const DRAG_EXIT_GRACE: Duration = Duration::from_millis(450);
 
 static HOVER_STATE: HoverStateSnapshot = HoverStateSnapshot::new();
 
@@ -103,6 +104,9 @@ impl ShelfUiHandle for SlintShelfUi {
     }
 
     fn enter_drag_mode(&self) {
+        if std::env::var_os("CLOUDWIND_SHELF_DRAG_TRACE").is_some() {
+            eprintln!("Shelf OLE hot-zone entry");
+        }
         // The hot zone calls on the UI thread. Ignore drags sourced by our own cards before
         // posting a command that might otherwise outlive DoDragDrop.
         if with_window(|window| window.controller.is_dragging()) != Some(true) {
@@ -178,13 +182,13 @@ struct Host {
 
 impl Host {
     fn refresh_inputs(&self) {
-        let notch_mapped = self
-            .window
-            .borrow()
-            .as_ref()
-            .is_some_and(|window| window.mapped.get());
+        let window = self.window.borrow();
         if let Some(ui) = self.runtime.shelf_ui.get() {
-            self.inputs.borrow_mut().refresh(&self.runtime, ui, notch_mapped);
+            self.inputs.borrow_mut().refresh(
+                &self.runtime,
+                ui,
+                window.as_ref().map(|window| &window.native),
+            );
         }
     }
 
@@ -280,11 +284,12 @@ struct DesktopWindow {
     shown: Cell<bool>,
     previous: Cell<HWND>,
     input: Cell<Input>,
+    outside_press: Cell<bool>,
     input_timer: Timer,
     search_hotkey: RefCell<Option<HotkeyGuard>>,
     arrival_idle: Cell<Option<Instant>>,
     drag_position: Cell<Option<Point>>,
-    drag_release: Cell<Option<Instant>>,
+    drag_exit: Cell<Option<Instant>>,
     drop_worker: Cell<Option<JoinHandle<()>>>,
     drop_pending: Cell<bool>,
 }
@@ -298,13 +303,13 @@ impl DesktopWindow {
         ui.set_native_host(true);
         let winit = ui.window().winit_window().await?;
         let native = ShelfWindowHandle::from_window(winit.as_ref())?;
-        let surface = NotchSurface::attach(winit.as_ref(), &native, |error| {
+        let surface = NotchSurface::attach(&ui, winit.as_ref(), &native, |error| {
             with_host(|host| {
                 host.runtime
                     .record_error(format!("Shelf rendering failed: {error:#}"))
             });
         })?;
-        let motion = NotchMotion::new(&ui, || {
+        let motion = NotchMotion::new(&ui, surface.clone(), || {
             with_window(DesktopWindow::finish_hide);
         });
         let target = register_drop_target(&native, Arc::new(NativeDropTarget))?;
@@ -320,11 +325,12 @@ impl DesktopWindow {
             shown: Cell::new(false),
             previous: Cell::new(ptr::null_mut()),
             input: Cell::new(Input::default()),
+            outside_press: Cell::new(false),
             input_timer: Timer::default(),
             search_hotkey: RefCell::new(None),
             arrival_idle: Cell::new(None),
             drag_position: Cell::new(None),
-            drag_release: Cell::new(None),
+            drag_exit: Cell::new(None),
             drop_worker: Cell::new(None),
             drop_pending: Cell::new(false),
         });
@@ -366,7 +372,7 @@ impl DesktopWindow {
         {
             return Ok(());
         }
-        self.drag_release.set(None);
+        self.drag_exit.set(None);
         self.set_mode(if drag {
             ShelfMode::Drag
         } else {
@@ -403,7 +409,9 @@ impl DesktopWindow {
             )?;
             self.api.scan_now();
         }
-        self.controller.resume();
+        if !was_shown {
+            self.controller.resume();
+        }
         let reduced = !client_area_animations();
         self.controller.set_reduced_motion(reduced);
         self.motion.open(reduced);
@@ -412,7 +420,7 @@ impl DesktopWindow {
             // Install the alpha mask before making the HWND visible, including on reopen.
             let opened = self
                 .surface
-                .present(self.ui().window())
+                .present(self.ui())
                 .and_then(|()| self.show_native());
             if let Err(error) = opened {
                 self.motion.stop();
@@ -428,6 +436,7 @@ impl DesktopWindow {
         self.ui().window().request_redraw();
         if !was_shown {
             self.input.set(Input::read());
+            self.outside_press.set(false);
             self.ui().invoke_focus_cards();
             let weak = Rc::downgrade(self);
             self.input_timer
@@ -555,6 +564,7 @@ impl DesktopWindow {
             || ui.get_mode() == UiShelfMode::Drag
             || ui.get_send_status().active
             || self.controller.is_dragging()
+            || self.outside_press.get()
             || self.drop_pending.get()
             || self.drag_position.get().is_some()
     }
@@ -610,46 +620,81 @@ impl DesktopWindow {
         }
         // Without focus the shelf only sees Esc through the async key state. With focus, the
         // Slint key handler closes menus/prompts first and then requests close itself.
-        if input.escape && !previous.escape && !self.ui().get_keyboard_active() {
+        let drag = self.ui().get_mode() == UiShelfMode::Drag;
+        if input.escape && !previous.escape && (drag || !self.ui().get_keyboard_active()) {
             self.hide();
             return;
         }
-        if self.ui().get_keyboard_active() && foreground() != self.hwnd() {
+        if !drag
+            && input.mouse == 0
+            && self.ui().get_keyboard_active()
+            && foreground() != self.hwnd()
+        {
             self.hide();
             return;
         }
         let cursor = cursor_position();
         let inside = cursor.is_some_and(|point| unsafe { WindowFromPoint(point) } == self.hwnd());
-        if input.mouse & !previous.mouse != 0 && cursor.is_some() && !inside {
-            self.hide();
-            return;
+        if !drag {
+            // An outside press can start an OLE drag into the already open shelf.
+            // Dismiss on release if no native drag has switched it into drop mode.
+            if input.mouse & !previous.mouse != 0 && cursor.is_some() && !inside {
+                self.outside_press.set(true);
+            }
+            if input.mouse == 0 && self.outside_press.replace(false) {
+                self.hide();
+                return;
+            }
         }
         if let Some(deadline) = self.arrival_idle.get() {
             if inside {
                 self.arrival_idle.set(Some(Instant::now() + ARRIVAL_IDLE));
-            } else if Instant::now() >= deadline {
+            } else if !self.outside_press.get() && Instant::now() >= deadline {
                 self.hide();
             }
         }
-        if self.ui().get_mode() == UiShelfMode::Drag && !self.drop_pending.get() {
-            if input.mouse != 0 {
-                self.drag_release.set(None);
+        if drag && !self.drop_pending.get() && !self.ui().get_send_status().active {
+            let in_strip = cursor.is_some_and(|point| {
+                with_host(|host| {
+                    host.inputs.borrow().drag_zone_contains(Point {
+                        x: point.x,
+                        y: point.y,
+                    })
+                }) == Some(true)
+            });
+            if input.mouse != 0 && (inside || in_strip) {
+                self.drag_exit.set(None);
                 if let Some(point) = self.drag_position.get() {
                     let pos = self.logical_point(point);
                     self.ui().invoke_scroll_drop_targets(pos.x, pos.y);
                     self.update_drop_hover(point);
                 }
-            } else if self.ui().get_send_status().active {
-                // Keep the drop result on screen until dismissed.
-                self.drag_release.set(None);
-            } else if let Some(released) = self.drag_release.get() {
-                if released.elapsed() >= DROP_GRACE {
+            } else if let Some(left) = self.drag_exit.get() {
+                let grace = if input.mouse == 0 {
+                    DROP_GRACE
+                } else {
+                    DRAG_EXIT_GRACE
+                };
+                if left.elapsed() >= grace {
                     self.hide();
                 }
             } else {
-                self.drag_release.set(Some(Instant::now()));
+                self.drag_exit.set(Some(Instant::now()));
             }
         }
+    }
+
+    fn begin_native_drag(&self) {
+        if self.ui().get_mode() == UiShelfMode::Normal {
+            self.arrival_idle.set(None);
+            self.ui().set_show_about(false);
+            self.ui().set_category_menu_open(false);
+            self.set_mode(ShelfMode::Drag);
+            HOVER_STATE.set_open(true, false);
+            HOVER_STATE.set_engaged(true);
+        }
+        self.outside_press.set(false);
+        self.drag_exit.set(None);
     }
 
     fn logical_point(&self, point: Point) -> LogicalPosition {
@@ -786,8 +831,15 @@ impl Input {
 struct NativeDropTarget;
 
 impl DropSink for NativeDropTarget {
-    fn on_enter(&self, _incoming: IncomingDrag) {
-        // The first DragOver supplies client coordinates just as an ordinary pointer move does.
+    fn on_enter(&self, incoming: IncomingDrag) {
+        if std::env::var_os("CLOUDWIND_SHELF_DRAG_TRACE").is_some() {
+            eprintln!("Shelf OLE notch entry: {:?}", incoming.formats);
+        }
+        with_window(|window| {
+            if window.shown.get() && !window.controller.is_dragging() {
+                window.begin_native_drag();
+            }
+        });
     }
 
     fn on_over(&self, point: Point) {
@@ -814,6 +866,16 @@ impl DropSink for NativeDropTarget {
             });
         }
     }
+
+    fn accepts_drop_at(&self, point: Point) -> bool {
+        with_window(|window| {
+            let pos = window.logical_point(point);
+            window.shown.get()
+                && !window.controller.is_dragging()
+                && !window.drop_pending.get()
+                && !window.ui().invoke_drop_target_at(pos.x, pos.y).is_empty()
+        }) == Some(true)
+    }
 }
 
 enum DropAction {
@@ -831,7 +893,9 @@ fn process_drop(
     incoming: IncomingDrag,
     action: DropAction,
 ) -> Result<DropResult> {
-    use cloudwind_shelf_core::capture::{CaptureFile, CaptureInput};
+    use cloudwind_shelf_core::capture::{
+        encode_rgba_to_png, CaptureFile, CaptureImage, CaptureInput,
+    };
 
     let input = CaptureInput {
         files: incoming
@@ -840,6 +904,11 @@ fn process_drop(
             .map(CaptureFile::from_disk)
             .collect(),
         text: incoming.url.or(incoming.text),
+        image: incoming.image.map(|image| CaptureImage {
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba,
+        }),
         ..Default::default()
     };
     match action {
@@ -848,12 +917,18 @@ fn process_drop(
             Ok(DropResult::Saved(category))
         }
         DropAction::Send(device, alias) => {
-            let items = if input.files.is_empty() {
+            let items = if !input.files.is_empty() {
+                outgoing_files(&input)
+            } else if let Some(image) = &input.image {
+                vec![Outgoing::Png(encode_rgba_to_png(image)?)]
+            } else {
                 input
                     .text
                     .filter(|text| !text.trim().is_empty())
                     .map(|text| {
-                        if cloudwind_shelf_core::detect_kind(&text) == cloudwind_shelf_core::Kind::Link {
+                        if cloudwind_shelf_core::detect_kind(&text)
+                            == cloudwind_shelf_core::Kind::Link
+                        {
                             Outgoing::Link(text)
                         } else {
                             Outgoing::Text(text)
@@ -861,8 +936,6 @@ fn process_drop(
                     })
                     .into_iter()
                     .collect()
-            } else {
-                outgoing_files(&input)
             };
             let handle = api.send_items(&device, items)?;
             Ok(DropResult::Sending(alias, handle))

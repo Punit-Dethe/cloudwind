@@ -87,7 +87,7 @@ const OPEN_CLIPBOARD_ATTEMPTS: u64 = 10;
 /// applies its user-configurable policy limits).
 const MAX_TEXT_RAW_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTML_RAW_BYTES: usize = 16 * 1024 * 1024;
-const MAX_IMAGE_RAW_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_IMAGE_RAW_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_IMAGE_PIXELS: usize = 25_000_000;
 const MAX_CLIPBOARD_FILES: usize = 4096;

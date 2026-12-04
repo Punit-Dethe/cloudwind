@@ -19,6 +19,7 @@ pub mod placeholder;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(windows)]
 pub use notch_motion::NotchMotion;
 
 use adapter::{

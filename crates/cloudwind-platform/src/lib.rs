@@ -48,7 +48,9 @@ mod win;
 #[cfg(windows)]
 use win as imp;
 #[cfg(windows)]
-pub use win::{client_area_animations, place_notch_top_center, LayeredSurface};
+pub use win::{
+    client_area_animations, place_notch_top_center, wait_for_compositor_frame, LayeredSurface,
+};
 
 #[cfg(not(windows))]
 mod stub;
@@ -240,15 +242,16 @@ pub struct IncomingDrag {
     pub files: Vec<PathBuf>,
     pub text: Option<String>,
     pub url: Option<String>,
-    /// A bitmap format (CF_DIB / PNG) is available.
+    /// A bitmap format (CF_DIB / PNG) is available. Pixels are read only on drop.
     pub has_image: bool,
+    pub image: Option<Image>,
     /// Clipboard format names offered by the source, for diagnostics.
     pub formats: Vec<String>,
 }
 
 impl IncomingDrag {
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.text.is_none() && self.url.is_none() && !self.has_image
+        self.files.is_empty() && self.text.is_none() && self.url.is_none() && self.image.is_none()
     }
 }
 
@@ -259,6 +262,10 @@ pub trait DropSink: Send + Sync {
     fn on_over(&self, pos: Point);
     fn on_leave(&self);
     fn on_drop(&self, p: IncomingDrag, pos: Point);
+    /// Whether to accept a payload at this position within the native window.
+    fn accepts_drop_at(&self, _pos: Point) -> bool {
+        true
+    }
 }
 
 /// Keeps a drop target registered; revokes it on drop.
@@ -267,10 +274,23 @@ pub struct DropGuard {
     _inner: imp::DropGuardInner,
 }
 
-/// A thin always-present drop-target strip at a screen edge; destroyed on drop.
+/// An OLE drop-target strip at a screen edge; destroyed on drop.
 #[must_use = "the hot zone is destroyed when dropped"]
 pub struct HotZone {
     _inner: imp::HotZoneInner,
+}
+
+#[cfg(windows)]
+impl HotZone {
+    /// Keep the strip behind the shelf's own drop target in the topmost band.
+    pub fn set_below(&self, window: Option<&ShelfWindowHandle>) -> Result<()> {
+        self._inner.set_below(window)
+    }
+
+    /// Check whether the active strip covers a screen point.
+    pub fn contains(&self, point: Point) -> bool {
+        self._inner.contains(point)
+    }
 }
 
 /// Keeps a global hotkey registered; unregisters on drop.

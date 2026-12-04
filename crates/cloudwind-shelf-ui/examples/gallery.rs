@@ -157,9 +157,9 @@ async fn show_notch(ui: &ShelfWindow, reduced: bool) -> anyhow::Result<()> {
     let window = ui.window();
     let winit = window.winit_window().await?;
     let native = ShelfWindowHandle::from_window(winit.as_ref())?;
-    let surface = NotchSurface::attach(winit.as_ref(), &native, |err| eprintln!("{err:#}"))?;
+    let surface = NotchSurface::attach(ui, winit.as_ref(), &native, |err| eprintln!("{err:#}"))?;
     let close_surface = surface.clone();
-    let motion = NotchMotion::new(ui, move || {
+    let motion = NotchMotion::new(ui, surface.clone(), move || {
         close_surface.release_buffer();
         let _ = slint::quit_event_loop();
     });
@@ -179,7 +179,7 @@ async fn show_notch(ui: &ShelfWindow, reduced: bool) -> anyhow::Result<()> {
         MonitorChoice::UnderCursor,
     )?;
     motion.open(reduced);
-    surface.present(window)?;
+    surface.present(ui)?;
     ui.show()?;
     // The standalone gallery is an interactive preview. Follow the launch
     // with an explicit focus request so its keyboard shortcuts work.
