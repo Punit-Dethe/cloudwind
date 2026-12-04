@@ -455,7 +455,7 @@ fn item_route(
                 favorite: bool,
             }
             let Some(req) = parse_body::<Req>(stream, body) else { return };
-            match store.set_favorite(&id, req.favorite) {
+            match api.set_favorite(&id, req.favorite) {
                 Ok(()) => ok(stream),
                 Err(e) => send_shelf_error(stream, e),
             }

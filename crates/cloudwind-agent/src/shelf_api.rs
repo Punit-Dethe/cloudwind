@@ -88,7 +88,8 @@ impl AgentShelfApi {
     }
     fn promote_quick_send(&self, id: &ItemId) -> Result<()> {
         if let Some(drop_id) = self.bridge.drop_id_for(id) {
-            self.drops.promote(&drop_id, &self.runtime.receive_dir())?;
+            let saved = self.drops.promote(&drop_id, &self.runtime.receive_dir())?;
+            self.bridge.upsert(&saved)?;
             return Ok(());
         }
         let store = self.bridge.store();
@@ -106,13 +107,22 @@ impl AgentShelfApi {
         Ok(())
     }
 
+    /// Protect a received payload before changing its Shelf flags.
+    fn protect_received(&self, id: &ItemId) -> Result<bool> {
+        if self.bridge.drop_id_for(id).is_some() {
+            self.promote_quick_send(id)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn categorize(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
         let store = self.bridge.store();
         if let Some(category) = &category {
             if !store.categories().iter().any(|entry| &entry.id == category) {
                 return Err(ShelfError::CategoryNotFound(category.0.clone()));
             }
-            if store
+            if !self.protect_received(id)? && store
                 .get(id)
                 .is_some_and(|item| item.lane == Lane::QuickSend && item.expires_at.is_some())
             {
@@ -181,6 +191,14 @@ impl ShelfApi for AgentShelfApi {
     fn promote(&self, id: &ItemId) -> Result<()> {
         let _settings = self.runtime.lock_settings();
         self.promote_quick_send(id)
+    }
+
+    fn set_favorite(&self, id: &ItemId, favorite: bool) -> Result<()> {
+        let _settings = self.runtime.lock_settings();
+        if favorite {
+            self.protect_received(id)?;
+        }
+        self.bridge.store().set_favorite(id, favorite)
     }
 
     fn set_category(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
@@ -387,6 +405,28 @@ mod tests {
         bridge.reconcile(&drops).unwrap();
         assert!(api.store().get(&saved_item.id).is_none());
         assert!(recv.join("save.txt").is_file());
+
+        let source = dir.path().join("star-source");
+        std::fs::write(&source, b"starred").unwrap();
+        let starred = drops.place_at(&recv, &source, "star.txt", DropMode::Quick, "direct",
+            None, "", None, 10).unwrap();
+        let id = bridge.item_for_drop(&starred.id).unwrap().id;
+        api.set_favorite(&id, true).unwrap();
+        assert_eq!(drops.sweep_expired(3600, 4000), 0);
+        let item = api.store().get(&id).unwrap();
+        assert!(item.favorite);
+        assert_eq!(item.expires_at, None);
+        assert_eq!(std::fs::read(recv.join("star.txt")).unwrap(), b"starred");
+        api.set_favorite(&id, false).unwrap();
+        assert!(!api.store().get(&id).unwrap().favorite);
+
+        std::fs::write(&source, b"gone").unwrap();
+        let gone = drops.place(&recv, &source, "gone.txt", DropMode::Quick, "direct",
+            None, "").unwrap();
+        let gone_id = bridge.item_for_drop(&gone.id).unwrap().id;
+        std::fs::remove_file(&gone.path).unwrap();
+        assert!(api.set_favorite(&gone_id, true).is_err());
+        assert!(!api.store().get(&gone_id).unwrap().favorite);
 
         let now = now_secs();
         let text = api

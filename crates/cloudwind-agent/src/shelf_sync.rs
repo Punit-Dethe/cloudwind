@@ -795,7 +795,7 @@ impl ShelfSync {
             }
         }
         if let Some(f) = favorite {
-            if let Err(e) = self.store.set_favorite(&item_id, f) {
+            if let Err(e) = self.api.set_favorite(&item_id, f) {
                 return store_error(e);
             }
         }

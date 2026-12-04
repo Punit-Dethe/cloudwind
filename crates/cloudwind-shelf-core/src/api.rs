@@ -183,6 +183,10 @@ pub trait ShelfApi: Send + Sync {
     fn promote(&self, id: &ItemId) -> Result<()>;
     /// Remove an item through the backend that owns its payload.
     fn delete(&self, id: &ItemId) -> Result<()>;
+    fn set_favorite(&self, id: &ItemId, favorite: bool) -> Result<()> {
+        self.store().set_favorite(id, favorite)
+    }
+
     fn set_category(&self, id: &ItemId, category: Option<CategoryId>) -> Result<()> {
         self.store().set_category(id, category)
     }
