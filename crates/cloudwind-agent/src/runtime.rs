@@ -23,7 +23,9 @@ use crate::{
 #[cfg(feature = "shelf")]
 use {
     crate::{localsend_glue::PromptQueue, shelf_bridge::ShelfBridge},
-    cloudwind_shelf_core::{ShelfEdge, ShelfSettings, TrustedDevice},
+    cloudwind_shelf_core::{
+        clamp_hover_open_delay_ms, ShelfEdge, ShelfSettings, TrustedDevice,
+    },
     std::sync::{Arc, MutexGuard, OnceLock},
 };
 
@@ -134,6 +136,8 @@ pub struct ShelfSettingsPatch {
     hotkey: Option<String>,
     hot_zone_enabled: Option<bool>,
     hot_zone_edge: Option<ShelfEdge>,
+    hover_open_enabled: Option<bool>,
+    hover_open_delay_ms: Option<u32>,
     auto_reveal: Option<bool>,
     clipboard_capture: Option<bool>,
     retention: Option<ClipboardRetentionPatch>,
@@ -174,6 +178,10 @@ impl ShelfSettingsPatch {
         s.enabled = self.enabled.unwrap_or(s.enabled);
         s.hot_zone_enabled = self.hot_zone_enabled.unwrap_or(s.hot_zone_enabled);
         s.hot_zone_edge = self.hot_zone_edge.unwrap_or(s.hot_zone_edge);
+        s.hover_open_enabled = self.hover_open_enabled.unwrap_or(s.hover_open_enabled);
+        if let Some(delay_ms) = self.hover_open_delay_ms {
+            s.hover_open_delay_ms = clamp_hover_open_delay_ms(delay_ms);
+        }
         s.auto_reveal = self.auto_reveal.unwrap_or(s.auto_reveal);
         s.clipboard_capture = self.clipboard_capture.unwrap_or(s.clipboard_capture);
         s.link_preview_opt_in = self.link_preview_opt_in.unwrap_or(s.link_preview_opt_in);
@@ -492,7 +500,8 @@ impl Runtime {
     }
 
     #[cfg(feature = "shelf")]
-    pub(crate) fn load_shelf_settings(&self, settings: ShelfSettings) {
+    pub(crate) fn load_shelf_settings(&self, mut settings: ShelfSettings) {
+        settings.hover_open_delay_ms = clamp_hover_open_delay_ms(settings.hover_open_delay_ms);
         self.live.lock().unwrap_or_else(|e| e.into_inner()).shelf = settings;
     }
 
