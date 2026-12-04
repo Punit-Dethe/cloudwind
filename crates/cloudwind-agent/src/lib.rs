@@ -545,6 +545,13 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
 
     let paired_devices = Arc::new(paired_devices::PairedDevices::load(&state_dir, legacy_phone_name)?);
     rt.set_paired_devices(paired_devices.clone());
+    #[cfg(feature = "shelf")]
+    if let Some(outbox) = rt.outbox.get() {
+        let paired_ids: Vec<String> = paired_devices.list().into_iter().map(|d| d.id).collect();
+        if let Err(err) = outbox.migrate_legacy_items(&paired_ids) {
+            rt.record_error(format!("Phone outbox migration failed: {err:#}"));
+        }
+    }
 
     let receiver = lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
         .with_runtime(rt.clone())

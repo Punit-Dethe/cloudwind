@@ -13,10 +13,24 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::{api::Api, MainWindow, OutgoingItemView, ReceivedItemView, SendState, SendTarget};
 
+const ALL_PHONES_TARGET_ID: &str = "all-phones";
+
 #[derive(Deserialize, Default)]
 struct DevicesPayload {
     #[serde(default)]
     phone: PhonePayload,
+    #[serde(default)]
+    paired_phones: Vec<PairedPhoneRecord>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct PairedPhoneRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    online: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -36,6 +50,8 @@ struct PhonePayload {
 #[derive(Deserialize)]
 struct OutboxSummary {
     id: String,
+    #[serde(default)]
+    device_id: String,
     kind: String,
     name: Option<String>,
     size: u64,
@@ -521,12 +537,39 @@ fn refresh_with_cache(weak: Weak<MainWindow>, api: Api, drops_cache: Arc<Mutex<C
 
 fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<CachedDrops>>) {
     let s = w.global::<SendState>();
-    s.set_phone_paired(snap.devices.phone.paired);
+    let has_paired = !snap.devices.paired_phones.is_empty() || snap.devices.phone.paired;
+    s.set_phone_paired(has_paired);
 
-    // Build target chips
+    // Build target chips: per paired phone, plus "All paired phones" when 2+ phones are paired.
+    // With a single paired phone, this shows the exact same single chip as before.
     let mut targets = Vec::new();
     let phone = &snap.devices.phone;
-    if phone.can_send {
+    if !snap.devices.paired_phones.is_empty() {
+        for p in &snap.devices.paired_phones {
+            let subtitle = if p.online {
+                "Cloudwind · Online".to_string()
+            } else {
+                "Cloudwind · Queues offline".to_string()
+            };
+            targets.push(SendTarget {
+                id: p.id.clone().into(),
+                name: p.name.clone().into(),
+                subtitle: subtitle.into(),
+                online: p.online,
+                can_send: true,
+            });
+        }
+        if snap.devices.paired_phones.len() >= 2 {
+            let any_online = snap.devices.paired_phones.iter().any(|p| p.online);
+            targets.push(SendTarget {
+                id: ALL_PHONES_TARGET_ID.into(),
+                name: "All paired phones".into(),
+                subtitle: format!("{} phones", snap.devices.paired_phones.len()).into(),
+                online: any_online,
+                can_send: true,
+            });
+        }
+    } else if phone.can_send {
         let subtitle = if phone.online {
             "Cloudwind · Online".to_string()
         } else {
@@ -562,6 +605,13 @@ fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<Ca
         phone.name.clone()
     };
     for item in &snap.outbox {
+        let target_name = snap
+            .devices
+            .paired_phones
+            .iter()
+            .find(|p| p.id == item.device_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| phone_display.clone());
         let kind_label = match item.kind.as_str() {
             "file" => "FILE",
             "link" => "LINK",
@@ -590,7 +640,7 @@ fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<Ca
             id: item.id.clone().into(),
             kind_label: kind_label.into(),
             title: title.into(),
-            target_name: phone_display.clone().into(),
+            target_name: target_name.into(),
             size_text: fmt_bytes(item.size).into(),
             status_text: status_text.into(),
             sending,

@@ -12,7 +12,8 @@ use cloudwind_shelf_core::{
 
 use crate::{
     drops::DropStore,
-    outbox::{self, Outgoing, PHONE_ID},
+    outbox::{self, Outgoing, ALL_PHONES_ID, LEGACY_TARGET_ID},
+    paired_devices::LEGACY_DEVICE_ID,
     runtime::{open_target, reveal_in_folder, Runtime},
     shelf_bridge::ShelfBridge,
 };
@@ -47,6 +48,36 @@ impl AgentShelfApi {
             .retain(|tx| !matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_))));
     }
 
+    fn resolve_target_devices(&self, dev: &DeviceId) -> Result<Vec<String>> {
+        if let Some(pd) = self.runtime.paired_devices() {
+            let records = pd.list();
+            if records.is_empty() {
+                return Err(ShelfError::DeviceNotFound(dev.0.clone()));
+            }
+            if dev.0 == ALL_PHONES_ID {
+                return Ok(records.into_iter().map(|d| d.id).collect());
+            }
+            if dev.0 == LEGACY_TARGET_ID && records.len() == 1 {
+                return Ok(vec![records[0].id.clone()]);
+            }
+            if records.iter().any(|d| d.id == dev.0) {
+                return Ok(vec![dev.0.clone()]);
+            }
+            return Err(ShelfError::DeviceNotFound(dev.0.clone()));
+        }
+        let has_phone = self
+            .runtime
+            .outbox
+            .get()
+            .is_some_and(|outbox| outbox.phone_at(outbox::now_secs()).is_some());
+        if has_phone
+            && (dev.0 == LEGACY_DEVICE_ID || dev.0 == LEGACY_TARGET_ID || dev.0 == ALL_PHONES_ID)
+        {
+            return Ok(vec![LEGACY_DEVICE_ID.to_string()]);
+        }
+        Err(ShelfError::DeviceNotFound(dev.0.clone()))
+    }
+
     pub(crate) fn send_items(
         &self,
         dev: &DeviceId,
@@ -55,21 +86,31 @@ impl AgentShelfApi {
         if items.is_empty() {
             return Err(ShelfError::InvalidInput("Nothing to send".into()));
         }
-        if dev.0 != PHONE_ID {
-            return Err(ShelfError::DeviceNotFound(dev.0.clone()));
-        }
+        let targets = self.resolve_target_devices(dev)?;
         let outbox = self
             .runtime
             .outbox
             .get()
-            .filter(|outbox| outbox.phone_at(outbox::now_secs()).is_some())
             .ok_or_else(|| ShelfError::DeviceNotFound(dev.0.clone()))?;
-        let id = outbox.enqueue(items)?;
+        let id = outbox.enqueue_for(&targets, items)?;
         Ok(SendHandle(format!("{OUTBOX_HANDLE}{id}")))
     }
 
-    pub(crate) fn phone_online(&self) -> Option<bool> {
-        self.runtime.outbox.get()?.phone_at(outbox::now_secs())
+    pub(crate) fn phone_presence_signature(&self) -> Vec<(String, bool)> {
+        let now = outbox::now_secs();
+        if let Some(pd) = self.runtime.paired_devices() {
+            return pd
+                .list()
+                .into_iter()
+                .map(|d| (d.id.clone(), d.is_online(now)))
+                .collect();
+        }
+        self.runtime
+            .outbox
+            .get()
+            .and_then(|o| o.phone_at(now))
+            .map(|online| vec![(LEGACY_DEVICE_ID.to_string(), online)])
+            .unwrap_or_default()
     }
 
     /// Where a file item's bytes are now (Quick Send files move when saved). `None` for text items.
@@ -204,16 +245,43 @@ impl ShelfApi for AgentShelfApi {
     }
 
     fn devices(&self) -> Vec<Device> {
+        let now = outbox::now_secs();
         let mut devices = Vec::new();
-        if let Some(online) = self.phone_online() {
+        if let Some(pd) = self.runtime.paired_devices() {
+            let records = pd.list();
+            for rec in &records {
+                devices.push(Device {
+                    id: DeviceId(rec.id.clone()),
+                    alias: rec.display_name(),
+                    device_type: DeviceType::Mobile,
+                    online: rec.is_online(now),
+                    queues_offline: true,
+                });
+            }
+            if records.len() >= 2 {
+                devices.push(Device {
+                    id: DeviceId(ALL_PHONES_ID.into()),
+                    alias: "All paired phones".into(),
+                    device_type: DeviceType::Mobile,
+                    online: records.iter().any(|r| r.is_online(now)),
+                    queues_offline: true,
+                });
+            }
+            return devices;
+        }
+        if let Some(online) = self
+            .runtime
+            .outbox
+            .get()
+            .and_then(|outbox| outbox.phone_at(now))
+        {
             let alias = self
-                .runtime
-                .paired_devices()
-                .and_then(|pd| pd.primary_name())
-                .or_else(|| self.bridge.store().meta(crate::shelf_sync::DEVICE_NAME_META))
+                .bridge
+                .store()
+                .meta(crate::shelf_sync::DEVICE_NAME_META)
                 .unwrap_or_else(|| "Your phone (Cloudwind)".into());
             devices.push(Device {
-                id: DeviceId(PHONE_ID.into()),
+                id: DeviceId(LEGACY_DEVICE_ID.into()),
                 alias,
                 device_type: DeviceType::Mobile,
                 online,

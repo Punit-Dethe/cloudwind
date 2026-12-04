@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    outbox::{self, Outbox, PHONE_ID},
+    outbox::{self, Outbox, ALL_PHONES_ID},
+    paired_devices::LEGACY_DEVICE_ID,
     shelf_runtime::{LogShelfUi, ShelfRuntime},
     web,
 };
@@ -102,7 +103,7 @@ fn phone_outbox_over_pinned_tls() {
             .request(method, &format!("{base}{path}"))
             .set("Authorization", &auth)
     };
-    let phone = DeviceId(PHONE_ID.into());
+    let phone = DeviceId(LEGACY_DEVICE_ID.into());
     let device_events = api.subscribe_devices();
 
     for (method, path) in [
@@ -512,7 +513,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     assert_ne!(id_a, id_b);
     assert_ne!(tok_a, tok_b);
 
-    // Seed a shared category (via Phone B) and one outbox item so every route has real targets.
+    // Seed a shared category (via Phone B) and fan out one outbox item to both phones so every route has real targets.
     let cat: Value = lan_client
         .post(&format!("{lan_base}/shelf/categories"))
         .set("Authorization", &format!("Bearer {tok_b}"))
@@ -521,12 +522,44 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         .into_json()
         .unwrap();
     let cat_id = cat["id"].as_str().unwrap().to_string();
-    outbox.enqueue(vec![outbox::Outgoing::Text("hello".into())]).unwrap();
-    let outbox_id = outbox.list(Duration::ZERO).unwrap();
-    let outbox_id = serde_json::to_value(&outbox_id).unwrap()["items"][0]["id"]
-        .as_str()
+    // Send a targeted file to Phone A and a fan-out text to ALL_PHONES_ID.
+    let private_file = dir.path().join("only-a.txt");
+    fs::write(&private_file, b"secret-for-phone-a").unwrap();
+    let send_a: Value = local
+        .post(&format!("{dashboard}/api/send"))
+        .send_json(json!({
+            "device_id": id_a,
+            "files": [private_file.display().to_string()],
+        }))
         .unwrap()
-        .to_string();
+        .into_json()
+        .unwrap();
+    assert_eq!(send_a["ok"], true);
+    let send_all: Value = local
+        .post(&format!("{dashboard}/api/send"))
+        .send_json(json!({
+            "device_id": ALL_PHONES_ID,
+            "text": "hello-both",
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(send_all["ok"], true);
+    // Phone B only sees its own fan-out item, NOT Phone A's private file.
+    let list_a_before = outbox.list(&id_a, Duration::ZERO).unwrap();
+    let list_a_val = serde_json::to_value(&list_a_before).unwrap();
+    assert_eq!(list_a_val["items"].as_array().unwrap().len(), 2);
+    let outbox_id = list_a_val["items"][0]["id"].as_str().unwrap().to_string();
+    let list_b_before = outbox.list(&id_b, Duration::ZERO).unwrap();
+    let list_b_val = serde_json::to_value(&list_b_before).unwrap();
+    assert_eq!(list_b_val["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list_b_val["items"][0]["text"], "hello-both");
+    // Shelf API lists both paired phones plus the "All paired phones" fan-out target.
+    let shelf_devs = api.devices();
+    assert_eq!(shelf_devs.len(), 3);
+    assert!(shelf_devs.iter().any(|d| d.id.0 == id_a));
+    assert!(shelf_devs.iter().any(|d| d.id.0 == id_b));
+    assert!(shelf_devs.iter().any(|d| d.id.0 == ALL_PHONES_ID));
 
     // Check GET /lan/v1/hello returns PC name + X-Cloudwind-Pc-Name header and propagates phone name updates.
     let hello_resp = lan_client
@@ -586,7 +619,8 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     assert_eq!(phone_a_after["name"], "Work Phone");
     assert_eq!(phone_a_after["reported_name"], "Pixel 8 Renamed");
 
-    // Unpair / revoke Phone A via agent API
+    // Unpair / revoke Phone A via agent API — must purge Phone A's pending outbox items and staged files
+    // while keeping Phone B's pending items intact!
     let after_unpair: Value = local
         .post(&format!("{dashboard}/api/devices/phones/{id_a}/unpair"))
         .call()
@@ -595,6 +629,21 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         .unwrap();
     assert_eq!(after_unpair["paired_phones"].as_array().unwrap().len(), 1);
     assert_eq!(after_unpair["paired_phones"][0]["id"], id_b);
+    assert!(
+        serde_json::to_value(&outbox.list(&id_a, Duration::ZERO).unwrap()).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "unpairing Phone A must purge Phone A's outbox items"
+    );
+    assert_eq!(
+        serde_json::to_value(&outbox.list(&id_b, Duration::ZERO).unwrap()).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "unpairing Phone A must not purge Phone B's outbox items"
+    );
 
     // Helper: assert a request gets 401 {"error":"device_revoked"}
     let assert_revoked = |res: std::result::Result<ureq::Response, ureq::Error>, label: &str| {

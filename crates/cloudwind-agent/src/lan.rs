@@ -716,7 +716,7 @@ impl Lan {
                 .filter(|s| s.is_empty() || s.starts_with('/'))
             {
                 if let Some(outbox) = &self.outbox {
-                    handle_outbox(outbox, req, suffix, &query);
+                    handle_outbox(outbox, &device_id, req, suffix, &query);
                 } else {
                     req.respond_json(500, r#"{"error":"outbox_unavailable"}"#);
                 }
@@ -816,7 +816,13 @@ fn outbox_wait(query: &str) -> Duration {
 }
 
 #[cfg(feature = "shelf")]
-fn handle_outbox(outbox: &crate::outbox::Outbox, req: &mut crate::lan_http::Request<'_>, suffix: &str, query: &str) {
+fn handle_outbox(
+    outbox: &crate::outbox::Outbox,
+    device_id: &str,
+    req: &mut crate::lan_http::Request<'_>,
+    suffix: &str,
+    query: &str,
+) {
     use crate::outbox::Download;
 
     const UNAVAILABLE: &str = r#"{"error":"outbox_unavailable"}"#;
@@ -825,7 +831,7 @@ fn handle_outbox(outbox: &crate::outbox::Outbox, req: &mut crate::lan_http::Requ
         ("GET", "") => {
             // Each connection has its own thread. Only two of those may wait on the queue's
             // condvar, so backup requests on other connections are never starved.
-            match outbox.list(outbox_wait(query)) {
+            match outbox.list(device_id, outbox_wait(query)) {
                 Ok(list) => {
                     let body = serde_json::to_string(&list).unwrap();
                     if req.respond_stream(200, &[("Content-Type", "application/json")], body.len() as u64, &mut body.as_bytes()) {
@@ -837,7 +843,7 @@ fn handle_outbox(outbox: &crate::outbox::Outbox, req: &mut crate::lan_http::Requ
         }
         ("GET", path) if path.len() > 1 && !path[1..].contains('/') => {
             let range = req.header("Range").map(str::to_string);
-            match outbox.download(&path[1..], range.as_deref()) {
+            match outbox.download(device_id, &path[1..], range.as_deref()) {
                 Ok(Download::Body { mut body, size, offset, mime }) => {
                     let content_range = format!("bytes {offset}-{}/{size}", size.saturating_sub(1));
                     let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
@@ -861,7 +867,7 @@ fn handle_outbox(outbox: &crate::outbox::Outbox, req: &mut crate::lan_http::Requ
                 .and_then(|p| p.strip_suffix("/ack"))
                 .filter(|id| !id.is_empty() && !id.contains('/'));
             match id {
-                Some(id) if outbox.ack(id).is_ok() => req.respond_empty(204, &[]),
+                Some(id) if outbox.ack(device_id, id).is_ok() => req.respond_empty(204, &[]),
                 Some(_) => req.respond_json(500, UNAVAILABLE),
                 None => req.respond_json(404, NOT_FOUND),
             }

@@ -626,12 +626,6 @@ impl PairedDevices {
             .devices
             .is_empty()
     }
-
-    /// Name of the primary (most recently seen) paired phone, if any.
-    #[cfg(feature = "shelf")]
-    pub fn primary_name(&self) -> Option<String> {
-        self.list().into_iter().next().map(|d| d.display_name())
-    }
 }
 
 #[cfg(test)]
