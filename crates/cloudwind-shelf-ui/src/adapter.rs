@@ -407,7 +407,13 @@ pub fn item_to_card_data(
     let has_source_icon = source_icon.is_some();
 
     let ttl_text = if item.lane == Lane::QuickSend {
-        format_ttl_countdown(item, now).unwrap_or_default()
+        // Compact form for the card footer pill: "expires in 3h" -> "3h left".
+        format_ttl_countdown(item, now)
+            .map(|t| match t.strip_prefix("expires in ") {
+                Some(rest) => format!("{rest} left"),
+                None => t,
+            })
+            .unwrap_or_default()
     } else {
         String::new()
     };
