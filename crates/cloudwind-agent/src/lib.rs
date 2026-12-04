@@ -3,6 +3,7 @@ mod drops;
 mod inbox;
 mod install;
 mod lan;
+mod lan_http;
 #[cfg(feature = "shelf")]
 mod localsend_glue;
 #[cfg(feature = "shelf")]

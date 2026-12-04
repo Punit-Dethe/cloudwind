@@ -1,0 +1,421 @@
+//! Minimal HTTP/1.1 server over rustls for the direct (LAN) link. Replaces tiny_http, whose TLS
+//! adapter (rustls 0.20) stalled each keep-alive request by 15-25 ms and wrote responses in pieces
+//! (docs/LAN_SPEED.md). Here every connection is one thread with persistent keep-alive, Nagle is off,
+//! small responses leave in a single write and request bodies are read straight into big buffers.
+//!
+//! Only what the phone protocol needs: `Content-Length` bodies (chunked uploads are refused with
+//! 411), optional `Expect: 100-continue`, fixed-length responses.
+
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+
+use anyhow::{anyhow, Result};
+use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    ServerConfig, ServerConnection, StreamOwned,
+};
+
+use crate::lan::Identity;
+
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+/// How long an idle keep-alive connection waits for its next request.
+const IDLE: Duration = Duration::from_secs(20);
+/// Per read/write while a request is in progress. A phone that vanished mid-upload frees its thread
+/// after this; the file stays resumable and a retry may take it over sooner (`Lan::stale_after`).
+const IO: Duration = Duration::from_secs(60);
+/// Unread body of an unauthenticated request we still swallow to keep the connection alive. Bodies of
+/// authenticated requests are always drained: older phones (HttpsURLConnection) write the whole body
+/// before reading the answer, and fail with a broken pipe if a 409/423 is followed by a close.
+const DRAIN_LIMIT: u64 = 1 << 20;
+pub(crate) const BUF: usize = 256 * 1024;
+
+type Tls = StreamOwned<ServerConnection, TcpStream>;
+type Conn = BufReader<Tls>;
+
+pub struct Server {
+    listener: TcpListener,
+    addr: SocketAddr,
+    tls: Arc<ServerConfig>,
+    stop: AtomicBool,
+    active: Arc<AtomicUsize>,
+}
+
+pub(crate) fn tls_config(identity: &Identity) -> Result<Arc<ServerConfig>> {
+    let cert = CertificateDer::from(crate::lan::pem_to_der(&identity.cert_pem)?);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(crate::lan::pem_to_der(&identity.key_pem)?));
+    let mut config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+impl Server {
+    pub fn bind(identity: &Identity, bind: &str, port: u16) -> Result<Arc<Self>> {
+        let tls = tls_config(identity)?;
+        let listener = TcpListener::bind(format!("{bind}:{port}")).map_err(|e| anyhow!("cannot listen on {bind}:{port}: {e}"))?;
+        let addr = listener.local_addr()?;
+        Ok(Arc::new(Self { listener, addr, tls, stop: AtomicBool::new(false), active: Arc::new(AtomicUsize::new(0)) }))
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stop accepting: wakes the blocking `accept()`; open connections end at their next request.
+    pub fn unblock(&self) {
+        self.stop.store(true, Relaxed);
+        let wake = if self.addr.ip().is_unspecified() {
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), self.addr.port())
+        } else {
+            self.addr
+        };
+        let _ = TcpStream::connect_timeout(&wake, Duration::from_millis(200));
+    }
+
+    /// Accept until [`Self::unblock`]; one lean thread per connection.
+    pub fn serve<H>(self: &Arc<Self>, handler: Arc<H>)
+    where
+        H: Fn(&mut Request<'_>) + Send + Sync + 'static,
+    {
+        for sock in self.listener.incoming() {
+            if self.stop.load(Relaxed) {
+                break;
+            }
+            let Ok(sock) = sock else {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            if self.active.load(Relaxed) >= MAX_CONNECTIONS {
+                continue; // dropped: the phone retries
+            }
+            self.active.fetch_add(1, Relaxed);
+            let slot = Slot(self.active.clone());
+            let (server, handler) = (self.clone(), handler.clone());
+            let _ = thread::Builder::new().name("lan-conn".into()).stack_size(256 * 1024).spawn(move || {
+                let _slot = slot;
+                let _ = server.connection(sock, &*handler);
+            });
+        }
+    }
+
+    fn connection<H: Fn(&mut Request<'_>)>(&self, sock: TcpStream, handler: &H) -> io::Result<()> {
+        sock.set_nodelay(true)?;
+        sock.set_write_timeout(Some(IO))?;
+        sock.set_read_timeout(Some(IO))?;
+        let tls = ServerConnection::new(self.tls.clone()).map_err(io::Error::other)?;
+        let mut conn = BufReader::with_capacity(64 * 1024, StreamOwned::new(tls, sock));
+        loop {
+            conn.get_ref().sock.set_read_timeout(Some(IDLE))?;
+            let Some(head) = read_head(&mut conn)? else { break };
+            conn.get_ref().sock.set_read_timeout(Some(IO))?;
+            let mut req = match Request::parse(&head, &mut conn) {
+                Ok(req) => req,
+                Err(status) => {
+                    let _ = write_simple(conn.get_mut(), status, br#"{"error":"bad_request"}"#, false);
+                    break;
+                }
+            };
+            handler(&mut req);
+            if !req.responded {
+                req.respond_json(500, r#"{"error":"internal"}"#);
+            }
+            let (keep, left, failed, trusted) = (req.keep_alive, req.remaining, req.failed, req.trusted);
+            drop(req);
+            if failed || self.stop.load(Relaxed) {
+                break;
+            }
+            if left > 0 {
+                // The handler answered without reading the whole body (refusal or conflict).
+                if (!trusted && left > DRAIN_LIMIT) || !drain(&mut conn, left) {
+                    lingering_close(&mut conn);
+                    return Ok(());
+                }
+            }
+            if !keep {
+                break;
+            }
+        }
+        let tls = conn.get_mut();
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        Ok(())
+    }
+}
+
+struct Slot(Arc<AtomicUsize>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Read one request head. `None` when the peer closed (or idled out) between requests.
+fn read_head(conn: &mut Conn) -> io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::with_capacity(512);
+    // A head trickled in byte by byte must not hold a connection slot forever.
+    let deadline = std::time::Instant::now() + IDLE + Duration::from_secs(10);
+    while !head.ends_with(b"\r\n\r\n") {
+        let room = MAX_HEAD.saturating_sub(head.len());
+        if room == 0 || std::time::Instant::now() > deadline {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "request head too large or too slow"));
+        }
+        match conn.by_ref().take(room as u64).read_until(b'\n', &mut head) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {
+                if head == b"\r\n" {
+                    head.clear(); // tolerate a stray CRLF between requests
+                }
+            }
+            Err(_) if head.is_empty() => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(head))
+}
+
+fn drain(conn: &mut Conn, mut left: u64) -> bool {
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let want = left.min(buf.len() as u64) as usize;
+        match conn.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => left -= n as u64,
+        }
+    }
+    true
+}
+
+/// Close without resetting: on Windows, closing with request bytes still unread sends RST, which can
+/// destroy the response before the phone reads it.
+fn lingering_close(conn: &mut Conn) {
+    let tls = conn.get_mut();
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+    let _ = tls.sock.shutdown(Shutdown::Write);
+    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut sink = [0u8; 16 * 1024];
+    let mut budget = 4u64 << 20;
+    while budget > 0 {
+        match tls.sock.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => budget = budget.saturating_sub(n as u64),
+        }
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        411 => "Length Required",
+        416 => "Range Not Satisfiable",
+        422 => "Unprocessable Content",
+        423 => "Locked",
+        _ => "Internal Server Error",
+    }
+}
+
+fn write_simple(out: &mut Tls, status: u16, json: &[u8], keep_alive: bool) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(160 + json.len());
+    write!(bytes, "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\n", reason(status), json.len())?;
+    if !json.is_empty() {
+        bytes.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    if !keep_alive {
+        bytes.extend_from_slice(b"Connection: close\r\n");
+    }
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(json);
+    out.write_all(&bytes)?;
+    out.flush()
+}
+
+pub struct Request<'a> {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    headers: Vec<(String, String)>,
+    conn: &'a mut Conn,
+    remaining: u64,
+    expect_continue: bool,
+    keep_alive: bool,
+    responded: bool,
+    failed: bool,
+    trusted: bool,
+}
+
+impl<'a> Request<'a> {
+    fn parse(head: &[u8], conn: &'a mut Conn) -> Result<Self, u16> {
+        let mut slots = [httparse::EMPTY_HEADER; 64];
+        let mut parsed = httparse::Request::new(&mut slots);
+        if !parsed.parse(head).is_ok_and(|s| s.is_complete()) {
+            return Err(400);
+        }
+        let http11 = parsed.version == Some(1);
+        let mut headers = Vec::with_capacity(parsed.headers.len());
+        let (mut length, mut keep_alive, mut expect_continue) = (None, http11, false);
+        for h in parsed.headers.iter() {
+            let value = std::str::from_utf8(h.value).map_err(|_| 400u16)?.trim().to_string();
+            if h.name.eq_ignore_ascii_case("content-length") {
+                if length.is_some() {
+                    return Err(400);
+                }
+                length = Some(value.parse::<u64>().map_err(|_| 400u16)?);
+            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(411);
+            } else if h.name.eq_ignore_ascii_case("connection") {
+                let v = value.to_ascii_lowercase();
+                if v.contains("close") {
+                    keep_alive = false;
+                } else if v.contains("keep-alive") {
+                    keep_alive = true;
+                }
+            } else if h.name.eq_ignore_ascii_case("expect") {
+                expect_continue = value.eq_ignore_ascii_case("100-continue");
+            }
+            headers.push((h.name.to_string(), value));
+        }
+        let target = parsed.path.ok_or(400u16)?;
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        Ok(Self {
+            method: parsed.method.ok_or(400u16)?.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
+            headers,
+            conn,
+            remaining: length.unwrap_or(0),
+            expect_continue,
+            keep_alive,
+            responded: false,
+            failed: false,
+            trusted: false,
+        })
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    /// The request is authenticated: an unread body is drained instead of closing the connection.
+    pub fn trust(&mut self) {
+        self.trusted = true;
+    }
+
+    /// Answer now and close the connection afterwards (used for unauthenticated requests).
+    pub fn close_after(&mut self) {
+        self.keep_alive = false;
+    }
+
+    fn out(&mut self) -> &mut Tls {
+        self.conn.get_mut()
+    }
+
+    pub fn respond_json(&mut self, status: u16, json: &str) {
+        self.respond_bytes(status, json.as_bytes());
+    }
+
+    fn respond_bytes(&mut self, status: u16, body: &[u8]) {
+        if self.responded {
+            return;
+        }
+        self.responded = true;
+        let keep = self.keep_alive;
+        if write_simple(self.out(), status, body, keep).is_err() {
+            self.failed = true;
+        }
+    }
+
+    /// Respond with `len` bytes from `body`, plus extra headers. Returns false if the phone went away.
+    #[cfg_attr(not(feature = "shelf"), allow(dead_code))]
+    pub fn respond_stream(&mut self, status: u16, headers: &[(&str, &str)], len: u64, body: &mut dyn Read) -> bool {
+        if self.responded {
+            return false;
+        }
+        self.responded = true;
+        let mut head = format!("HTTP/1.1 {status} {}\r\nContent-Length: {len}\r\n", reason(status));
+        for (k, v) in headers {
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+        if !self.keep_alive {
+            head.push_str("Connection: close\r\n");
+        }
+        head.push_str("\r\n");
+        let ok = (|| -> io::Result<()> {
+            let out = self.out();
+            out.write_all(head.as_bytes())?;
+            let mut buf = vec![0u8; BUF];
+            let mut left = len;
+            while left > 0 {
+                let want = left.min(buf.len() as u64) as usize;
+                let n = body.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                out.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+            out.flush()
+        })()
+        .is_ok();
+        if !ok {
+            self.failed = true; // the length promise is broken: the connection cannot be reused
+        }
+        ok
+    }
+
+    /// Respond with headers only.
+    #[cfg_attr(not(feature = "shelf"), allow(dead_code))]
+    pub fn respond_empty(&mut self, status: u16, headers: &[(&str, &str)]) {
+        self.respond_stream(status, headers, 0, &mut io::empty());
+    }
+}
+
+/// The request body (bounded by `Content-Length`).
+impl Read for Request<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.expect_continue {
+            self.expect_continue = false;
+            let out = self.out();
+            out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            out.flush()?;
+        }
+        let want = self.remaining.min(buf.len() as u64) as usize;
+        match self.conn.read(&mut buf[..want]) {
+            Ok(0) => {
+                self.failed = true;
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+            Ok(n) => {
+                self.remaining -= n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+}
