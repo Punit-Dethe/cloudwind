@@ -103,7 +103,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     if slint_loop {
         use cloudwind_shelf_ui::slint;
 
-        // Quit when shutdown is requested from another thread (web UI, Ctrl+C). The watcher
+        // Quit when shutdown is requested from another thread (local API, Ctrl+C). The watcher
         // stays registered until the process exits; quitting twice is harmless.
         let watched = Arc::downgrade(&runtime);
         runtime.watch_settings(move || {

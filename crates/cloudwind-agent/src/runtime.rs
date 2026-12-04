@@ -112,7 +112,6 @@ pub struct SettingsSnapshot {
     pub version: String,
     pub device_name: String,
     pub default_device_name: String,
-    pub theme: String,
     #[cfg(feature = "shelf")]
     pub shelf: ShelfSettings,
 }
@@ -128,7 +127,6 @@ pub struct SettingsPatch {
     pub quick_send_ttl_secs: Option<u64>,
     pub ui_port: Option<u16>,
     pub device_name: Option<String>,
-    pub theme: Option<String>,
     #[cfg(feature = "shelf")]
     pub shelf: Option<ShelfSettingsPatch>,
 }
@@ -213,7 +211,6 @@ struct Live {
     receive_dir: PathBuf,
     ui_port: u16,
     device_name: Option<String>,
-    theme: String,
     #[cfg(feature = "shelf")]
     shelf: ShelfSettings,
 }
@@ -307,15 +304,6 @@ pub fn default_device_name() -> String {
     }
 }
 
-pub fn normalize_theme(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "black" | "oled" => Some("black"),
-        "dark" => Some("dark"),
-        "system" => Some("system"),
-        _ => None,
-    }
-}
-
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -362,7 +350,6 @@ impl Runtime {
                 receive_dir,
                 ui_port,
                 device_name: None,
-                theme: "black".to_string(),
                 #[cfg(feature = "shelf")]
                 shelf: ShelfSettings::default(),
             }),
@@ -466,24 +453,16 @@ impl Runtime {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).receive_dir.clone()
     }
 
-    pub fn load_identity_prefs(&self, device_name: Option<String>, theme: Option<String>) {
+    pub fn load_identity_prefs(&self, device_name: Option<String>) {
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
         g.device_name = device_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control));
-        if let Some(t) = theme.as_deref().and_then(normalize_theme) {
-            g.theme = t.to_string();
-        }
     }
 
     pub fn device_name(&self) -> String {
         let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
         g.device_name.clone().unwrap_or_else(default_device_name)
-    }
-
-    #[cfg(test)]
-    pub fn theme(&self) -> String {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).theme.clone()
     }
 
     pub fn health_phone_last_seen(&self) -> Option<u64> {
@@ -636,7 +615,6 @@ impl Runtime {
             version: env!("CARGO_PKG_VERSION").to_string(),
             device_name: g.device_name.clone().unwrap_or_else(default_device_name),
             default_device_name: default_device_name(),
-            theme: g.theme.clone(),
             #[cfg(feature = "shelf")]
             shelf,
         }
@@ -713,7 +691,6 @@ impl Runtime {
         let mut new_ui_port: Option<u16> = None;
         let mut new_organize: Option<bool> = None;
         let mut new_device_name: Option<Option<String>> = None;
-        let mut new_theme: Option<String> = None;
 
         if let Some(secs) = patch.sync_interval_secs {
             if !(10..=3600).contains(&secs) {
@@ -794,14 +771,6 @@ impl Runtime {
             persist_cfg = true;
         }
 
-        if let Some(ref raw_theme) = patch.theme {
-            let Some(norm) = normalize_theme(raw_theme) else {
-                bail!("theme must be 'black', 'dark', or 'system'");
-            };
-            new_theme = Some(norm.to_string());
-            persist_cfg = true;
-        }
-
         if persist_cfg {
             if let Some(cfg_path) = &self.config_path {
                 crate::update_config_file(
@@ -814,7 +783,6 @@ impl Runtime {
                     new_ui_port,
                     new_organize,
                     new_device_name.as_ref().map(|o| o.as_deref()),
-                    new_theme.as_deref(),
                     #[cfg(feature = "shelf")]
                     new_shelf.as_ref(),
                 )?;
@@ -848,9 +816,6 @@ impl Runtime {
             if let Some(name) = new_device_name {
                 g.device_name = name;
             }
-            if let Some(theme) = new_theme {
-                g.theme = theme;
-            }
         }
 
         #[cfg(feature = "shelf")]
@@ -862,7 +827,7 @@ impl Runtime {
         Ok(self.settings_snapshot())
     }
 
-    /// Wake the cloud sync loop immediately (e.g. "Sync now" from tray or web UI).
+    /// Wake the cloud sync loop immediately (e.g. "Sync now" from the tray or the desktop app).
     pub fn trigger_sync(&self) {
         let mut w = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
         *w = true;

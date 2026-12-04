@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn serves_dashboard_status_settings_drops_and_pair_qr() {
+    fn serves_status_settings_drops_and_pair_code() {
         let d = tempfile::tempdir().unwrap();
         let state = Arc::new(State::load(&d.path().join("state")).unwrap());
         let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
@@ -1233,6 +1233,8 @@ mod tests {
             serde_json::json!({
                 "key": cloudwind_core::LibraryKey::generate().to_base64(),
                 "library": d.path().join("photos"),
+                // Retired setting from the web dashboard: still loads, dropped on the next save.
+                "theme": "dark",
             })
             .to_string(),
         )
@@ -1259,20 +1261,14 @@ mod tests {
         let (rt2, st2, dr2, srv2) = (rt.clone(), state.clone(), drops.clone(), server.clone());
         let worker = std::thread::spawn(move || serve(rt2, st2, dr2, srv2));
 
-        // Update device_name and theme via /api/settings
+        // Update device_name via /api/settings; an old client's retired `theme` is ignored.
         let updated: serde_json::Value = ureq::post(&format!("{base}/api/settings"))
-            .send_json(serde_json::json!({ "device_name": "Studio Workstation", "theme": "dark" }))
+            .send_json(serde_json::json!({ "device_name": "Studio Workstation", "theme": "neon" }))
             .unwrap()
             .into_json()
             .unwrap();
         assert_eq!(updated["device_name"], "Studio Workstation");
-        assert_eq!(updated["theme"], "dark");
-        assert_eq!(rt.theme(), "dark");
-
-        // Reject invalid theme and remote origin
-        let bad_theme = ureq::post(&format!("{base}/api/settings"))
-            .send_json(serde_json::json!({ "theme": "neon" }));
-        assert!(matches!(bad_theme, Err(ureq::Error::Status(400, _))));
+        assert!(updated.get("theme").is_none());
 
         let bad_origin = ureq::get(&format!("{base}/api/devices"))
             .set("Origin", "https://evil.example")
@@ -1290,10 +1286,12 @@ mod tests {
         assert_eq!(devices["phone"]["name"], "Your phone");
         assert_eq!(devices["phone"]["paired"], true);
 
-        // Reloading config from disk preserves device_name and theme
+        // Reloading config from disk preserves device_name; the retired theme key is gone.
         let (reloaded, _) = crate::load(&config).unwrap();
         assert_eq!(reloaded.device_name.as_deref(), Some("Studio Workstation"));
-        assert_eq!(reloaded.theme.as_deref(), Some("dark"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(saved.get("theme").is_none());
 
         // Attach paired_devices store and test rename + unpair endpoints + origin guards
         let pd = Arc::new(crate::paired_devices::PairedDevices::load(d.path(), None).unwrap());

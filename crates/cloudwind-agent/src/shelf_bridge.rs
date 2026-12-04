@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(bridge.item_for_drop(&s.id).unwrap().expires_at, None);
         let pi = bridge.item_for_drop(&p.id).unwrap();
         assert_eq!((pi.kind, pi.expires_at, pi.created_at), (Kind::Video, None, 3000));
-        // Newest first, like the dashboard.
+        // Newest first, like the desktop app.
         let names: Vec<_> = bridge
             .store()
             .list(&Query::Lane(Lane::QuickSend), 10, 0)

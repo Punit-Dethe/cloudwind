@@ -163,9 +163,6 @@ struct Config {
     /// Friendly name for this PC (shown to paired phones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_name: Option<String>,
-    /// Desktop app appearance ("black", "dark", or "system").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    theme: Option<String>,
     #[cfg(feature = "shelf")]
     #[serde(default)]
     shelf: cloudwind_shelf_core::ShelfSettings,
@@ -208,7 +205,6 @@ impl Config {
             receive_dir: None,
             quick_send_ttl_secs: None,
             device_name: None,
-            theme: None,
             shelf: Default::default(),
         }
     }
@@ -326,7 +322,6 @@ pub(crate) fn update_config_file(
     ui_port: Option<u16>,
     organize_by_folder: Option<bool>,
     device_name: Option<Option<&str>>,
-    theme: Option<&str>,
     #[cfg(feature = "shelf")] shelf: Option<&cloudwind_shelf_core::ShelfSettings>,
 ) -> Result<()> {
     let (mut cfg, _) = load(path)?;
@@ -353,9 +348,6 @@ pub(crate) fn update_config_file(
     }
     if let Some(name) = device_name {
         cfg.device_name = name.map(str::to_string);
-    }
-    if let Some(theme) = theme {
-        cfg.theme = Some(theme.to_string());
     }
     #[cfg(feature = "shelf")]
     if let Some(shelf) = shelf {
@@ -590,7 +582,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     ));
     #[cfg(windows)]
     handle_console_ctrl(&rt);
-    rt.load_identity_prefs(cfg.device_name.clone(), cfg.theme.clone());
+    rt.load_identity_prefs(cfg.device_name.clone());
     // The port actually bound (e.g. `run --port`), not just the configured default.
     rt.set_pairing_source(cfg.pairing_source(&identity, addr.port()));
     rt.record_info(format!("Listening on port {}", addr.port()));

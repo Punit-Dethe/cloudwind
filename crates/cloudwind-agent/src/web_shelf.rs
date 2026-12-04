@@ -52,7 +52,7 @@ const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WAIT_SECS: u64 = 30;
 const MAX_WAITERS: usize = 8;
 
-/// Whether this module answers `method path`. The shared-category dashboard routes under the
+/// Whether this module answers `method path`. The shared-category local API routes under the
 /// same prefix are served by `web.rs` / `shelf_sync.rs`.
 pub(crate) fn owns(method: &str, path: &str) -> bool {
     let Some(rest) = path.strip_prefix(PREFIX) else { return false };
@@ -579,7 +579,7 @@ fn events(mut stream: TcpStream, store: &Arc<SqliteStore>, query: &str) {
         answer(&mut stream, current);
         return;
     }
-    // The dashboard server is single-threaded: wait on a short-lived thread so other requests
+    // The local API server is single-threaded: wait on a short-lived thread so other requests
     // keep flowing while the desktop app's long poll is open.
     let spawned = std::thread::Builder::new()
         .name("library-poll".into())
