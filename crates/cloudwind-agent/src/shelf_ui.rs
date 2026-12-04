@@ -12,25 +12,25 @@ use std::{
 use anyhow::{Context, Result};
 use cloudwind_localsend::OutgoingItem;
 use cloudwind_platform::{
-    apply_shelf_window_style, place_top_center, register_drop_target, register_global_hotkey,
-    Backdrop, DropGuard, DropSink, HotkeyGuard, IncomingDrag, MonitorChoice, Point,
-    ShelfWindowHandle, Size, StyleOpts,
+    client_area_animations, place_notch_top_center, register_drop_target, register_global_hotkey,
+    DropGuard, DropSink, HotkeyGuard, IncomingDrag, MonitorChoice, Point, ShelfWindowHandle, Size,
 };
 use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle};
 use cloudwind_shelf_ui::{
     slint::{
-        self,
-        platform::WindowEvent,
-        winit_030::{winit::platform::windows::WindowAttributesExtWindows, WinitWindowAccessor},
-        ComponentHandle, LogicalPosition, Timer, TimerMode,
+        self, platform::WindowEvent, winit_030::WinitWindowAccessor, ComponentHandle,
+        LogicalPosition, Timer, TimerMode,
     },
-    ShelfController, ShelfMode, ShelfWindow, UiShelfMode,
+    windows::{select_notch_backend, NotchSurface},
+    NotchMotion, ShelfController, ShelfMode, ShelfWindow, UiShelfMode,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        },
         WindowsAndMessaging::{
             GetCursorPos, GetForegroundWindow, IsWindow, SetForegroundWindow, SetWindowPos,
             WindowFromPoint, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -45,11 +45,6 @@ use crate::{
     shelf_runtime::{NativeInputs, ShelfUiHandle, ShowReason},
 };
 
-// Matches ShelfWindow's preferred size (app.slint, WP-E2) in logical px.
-const SIZE: Size = Size {
-    width: 920,
-    height: 206,
-};
 const ARRIVAL_IDLE: Duration = Duration::from_secs(5);
 const DROP_GRACE: Duration = Duration::from_millis(180);
 
@@ -76,18 +71,7 @@ fn queue(f: impl FnOnce(&Host) + Send + 'static) {
 pub(crate) fn select_backend() -> Result<()> {
     // The tray creates an HWND before the loop starts.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_window_attributes_hook(|attrs| {
-            attrs
-                .with_visible(false)
-                .with_active(false)
-                .with_skip_taskbar(true)
-                .with_drag_and_drop(false)
-        })
-        .select()?;
-    Ok(())
+    select_notch_backend()
 }
 
 pub(crate) struct SlintShelfUi;
@@ -161,6 +145,8 @@ impl Drop for DesktopShelf {
         if let Some(host) = host {
             host.hide();
             if let Some(window) = host.window.borrow().as_ref() {
+                window.motion.stop();
+                window.finish_hide();
                 if let Some(worker) = window.drop_worker.take() {
                     let _ = worker.join();
                 }
@@ -256,10 +242,13 @@ impl Host {
 struct DesktopWindow {
     // Revoke OLE before the component destroys the HWND.
     _drop_target: DropGuard,
+    surface: Rc<NotchSurface>,
+    motion: Rc<NotchMotion>,
     controller: ShelfController,
     api: Arc<AgentShelfApi>,
     native: ShelfWindowHandle,
     started: Cell<bool>,
+    mapped: Cell<bool>,
     shown: Cell<bool>,
     previous: Cell<HWND>,
     input: Cell<Input>,
@@ -275,27 +264,31 @@ struct DesktopWindow {
 impl DesktopWindow {
     async fn create(api: Arc<AgentShelfApi>) -> Result<Rc<Self>> {
         let ui = ShelfWindow::new()?;
-        ui.window().set_size(slint::LogicalSize::new(
-            SIZE.width as f32,
-            SIZE.height as f32,
-        ));
+        let height = ui.get_shelf_canvas_height();
+        ui.window()
+            .set_size(slint::LogicalSize::new(ui.get_shelf_canvas_width(), height));
         ui.set_native_host(true);
         let winit = ui.window().winit_window().await?;
         let native = ShelfWindowHandle::from_window(winit.as_ref())?;
-        apply_shelf_window_style(
-            &native,
-            StyleOpts {
-                backdrop: Backdrop::Blur,
-                ..StyleOpts::default()
-            },
-        )?;
+        let surface = NotchSurface::attach(winit.as_ref(), &native, |error| {
+            with_host(|host| {
+                host.runtime
+                    .record_error(format!("Shelf rendering failed: {error:#}"))
+            });
+        })?;
+        let motion = NotchMotion::new(&ui, || {
+            with_window(DesktopWindow::finish_hide);
+        });
         let target = register_drop_target(&native, Arc::new(NativeDropTarget))?;
         let window = Rc::new(Self {
             _drop_target: target,
+            surface,
+            motion,
             controller: ShelfController::attach(ui, api.clone()),
             api,
             native,
             started: Cell::new(false),
+            mapped: Cell::new(false),
             shown: Cell::new(false),
             previous: Cell::new(ptr::null_mut()),
             input: Cell::new(Input::default()),
@@ -357,19 +350,37 @@ impl DesktopWindow {
             Reveal::Browse | Reveal::Drag => self.arrival_idle.set(None),
         }
         if !was_shown || drag {
-            place_top_center(&self.native, SIZE, MonitorChoice::UnderCursor)?;
+            place_notch_top_center(
+                &self.native,
+                Size {
+                    width: self.ui().get_shelf_canvas_width() as u32,
+                    height: self.ui().get_shelf_canvas_height() as u32,
+                },
+                MonitorChoice::UnderCursor,
+            )?;
             self.api.scan_now();
         }
-        if !self.started.get() {
-            // winit's first show with active=false uses SW_SHOWNOACTIVATE. Subsequent
-            // visibility changes bypass winit's activating show path.
-            self.ui().show()?;
-            self.started.set(true);
+        self.controller.resume();
+        let reduced = !client_area_animations();
+        self.controller.set_reduced_motion(reduced);
+        self.motion.open(reduced);
+        if !self.mapped.get() {
+            // Install the alpha mask before making the HWND visible, including on reopen.
+            let opened = self
+                .surface
+                .present(self.ui().window())
+                .and_then(|()| self.show_native());
+            if let Err(error) = opened {
+                self.motion.stop();
+                let _ = self.set_visible(false);
+                self.surface.release_buffer();
+                self.controller.suspend();
+                return Err(error);
+            }
+            self.mapped.set(true);
         }
-        self.set_visible(true)?;
         self.shown.set(true);
         self.update_search_hotkey();
-        self.controller.resume();
         self.ui().window().request_redraw();
         if !was_shown {
             self.input.set(Input::read());
@@ -383,6 +394,16 @@ impl DesktopWindow {
                 });
         }
         Ok(())
+    }
+
+    fn show_native(&self) -> Result<()> {
+        if !self.started.get() {
+            // winit's first show with active=false uses SW_SHOWNOACTIVATE. Subsequent
+            // visibility changes bypass winit's activating show path.
+            self.ui().show()?;
+            self.started.set(true);
+        }
+        self.set_visible(true)
     }
 
     fn animate_arrival(&self, id: ItemId) {
@@ -445,12 +466,20 @@ impl DesktopWindow {
         self.ui().set_adding_category(false);
         self.ui().set_new_category_name("".into());
         self.ui().set_show_about(false);
+        self.motion.close();
+    }
+
+    fn finish_hide(&self) {
+        if !self.mapped.replace(false) {
+            return;
+        }
         if let Err(error) = self.set_visible(false) {
             with_host(|host| {
                 host.runtime
                     .record_error(format!("Shelf could not hide: {error:#}"))
             });
         }
+        self.surface.release_buffer();
         self.controller.suspend();
         trim_memory();
     }
@@ -486,15 +515,19 @@ impl DesktopWindow {
             hotkey.take();
         } else if hotkey.is_none() {
             // WM_HOTKEY gives this thread foreground permission for the user's shortcut.
-            *hotkey = register_global_hotkey("Ctrl+F", Box::new(|| {
-                queue(|_| {
-                    with_window(|window| {
-                        if window.shown.get() && window.ui().get_mode() == UiShelfMode::Normal {
-                            window.focus_search();
-                        }
+            *hotkey = register_global_hotkey(
+                "Ctrl+F",
+                Box::new(|| {
+                    queue(|_| {
+                        with_window(|window| {
+                            if window.shown.get() && window.ui().get_mode() == UiShelfMode::Normal {
+                                window.focus_search();
+                            }
+                        });
                     });
-                });
-            })).ok();
+                }),
+            )
+            .ok();
         }
     }
 

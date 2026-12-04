@@ -41,6 +41,8 @@ pub use hotkey::{parse_hotkey, HotkeySpec, Modifiers};
 mod win;
 #[cfg(windows)]
 use win as imp;
+#[cfg(windows)]
+pub use win::{client_area_animations, place_notch_top_center, LayeredSurface};
 
 #[cfg(not(windows))]
 mod stub;

@@ -66,6 +66,14 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        cloudwind_shelf_ui::windows::select_notch_backend()?;
+    }
     let window = ShelfWindow::new()?;
     let controller = ShelfController::attach(window, api as Arc<dyn ShelfApi>);
     controller.set_theme(theme);
@@ -75,6 +83,78 @@ fn main() -> anyhow::Result<()> {
     }
 
     eprintln!("Cloudwind Shelf gallery running. Press Ctrl+F to search, arrows to navigate, Esc to close.");
+    run_gallery(&controller)
+}
+
+#[cfg(not(windows))]
+fn run_gallery(controller: &ShelfController) -> anyhow::Result<()> {
     controller.window().run()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_gallery(controller: &ShelfController) -> anyhow::Result<()> {
+    use std::{cell::RefCell, rc::Rc};
+
+    use cloudwind_platform::client_area_animations;
+    let ui = controller.window();
+    let reduced = !client_area_animations();
+    controller.set_reduced_motion(reduced);
+    ui.set_layered_preview(true);
+    let weak = ui.as_weak();
+    let result = Rc::new(RefCell::new(Ok(())));
+    let setup_result = result.clone();
+    slint::spawn_local(async move {
+        if let Some(ui) = weak.upgrade() {
+            if let Err(error) = show_notch(&ui, reduced).await {
+                *setup_result.borrow_mut() = Err(error);
+                let _ = slint::quit_event_loop();
+            }
+        }
+    })?;
+    slint::run_event_loop_until_quit()?;
+    result.replace(Ok(()))
+}
+
+#[cfg(windows)]
+async fn show_notch(ui: &ShelfWindow, reduced: bool) -> anyhow::Result<()> {
+    use cloudwind_platform::{place_notch_top_center, MonitorChoice, ShelfWindowHandle, Size};
+    use cloudwind_shelf_ui::{windows::NotchSurface, NotchMotion};
+    use slint::winit_030::WinitWindowAccessor;
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
+
+    let window = ui.window();
+    let winit = window.winit_window().await?;
+    let native = ShelfWindowHandle::from_window(winit.as_ref())?;
+    let surface = NotchSurface::attach(winit.as_ref(), &native, |err| eprintln!("{err:#}"))?;
+    let close_surface = surface.clone();
+    let motion = NotchMotion::new(ui, move || {
+        close_surface.release_buffer();
+        let _ = slint::quit_event_loop();
+    });
+    let close = motion.clone();
+    ui.on_request_close(move || close.close());
+    let close = motion.clone();
+    window.on_close_requested(move || {
+        close.close();
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    place_notch_top_center(
+        &native,
+        Size {
+            width: ui.get_shelf_canvas_width() as u32,
+            height: ui.get_shelf_canvas_height() as u32,
+        },
+        MonitorChoice::UnderCursor,
+    )?;
+    motion.open(reduced);
+    surface.present(window)?;
+    ui.show()?;
+    // The standalone gallery is an interactive preview. Follow the launch
+    // with an explicit focus request so its keyboard shortcuts work.
+    if let Some(hwnd) = native.hwnd() {
+        unsafe { SetForegroundWindow(hwnd as HWND) };
+    }
+    ui.invoke_focus_cards();
     Ok(())
 }

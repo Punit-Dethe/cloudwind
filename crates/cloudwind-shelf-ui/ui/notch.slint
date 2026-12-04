@@ -1,0 +1,81 @@
+export component Notch inherits Rectangle {
+    in property <length> body-width;
+    in property <length> body-height;
+    in property <float> reveal: 1;
+    in property <float> surface-opacity: 1;
+    out property <length> content-width: content.width;
+
+    private property <length> flare: min(16px, notch-height * 0.3);
+    private property <length> notch-width: min(root.width, 88px + (body-width + 32px - 88px) * reveal);
+    private property <length> notch-height: min(root.height, 10px + (body-height - 10px) * reveal);
+    private property <length> corner: min(24px, notch-height * 0.6);
+    private property <float> content-opacity: clamp((reveal - 0.72) / 0.26, 0, 1);
+    opacity: surface-opacity;
+
+    // The top curves are the reverse of the bottom curves. Their tangents meet
+    // the monitor edge horizontally and the vertical side without a kink.
+    Path {
+        x: (root.width - self.width) / 2;
+        y: 0;
+        width: root.notch-width;
+        height: root.notch-height;
+        fill: #000;
+        private property <float> w: self.width / 1px;
+        private property <float> h: self.height / 1px;
+        private property <float> f: root.flare / 1px;
+        private property <float> r: root.corner / 1px;
+        private property <float> k: 0.55228475;
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: w; y: 0; }
+        CubicTo {
+            control-1-x: w - f * k;
+            control-1-y: 0;
+            control-2-x: w - f;
+            control-2-y: f * (1 - k);
+            x: w - f;
+            y: f;
+        }
+        LineTo { x: w - f; y: h - r; }
+        CubicTo {
+            control-1-x: w - f;
+            control-1-y: h - r + r * k;
+            control-2-x: w - f - r + r * k;
+            control-2-y: h;
+            x: w - f - r;
+            y: h;
+        }
+        LineTo { x: f + r; y: h; }
+        CubicTo {
+            control-1-x: f + r - r * k;
+            control-1-y: h;
+            control-2-x: f;
+            control-2-y: h - r + r * k;
+            x: f;
+            y: h - r;
+        }
+        LineTo { x: f; y: f; }
+        CubicTo {
+            control-1-x: f;
+            control-1-y: f * (1 - k);
+            control-2-x: f * k;
+            control-2-y: 0;
+            x: 0;
+            y: 0;
+        }
+        Close {}
+    }
+
+    // Delay content until the body is large enough to contain it.
+    content := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: 0;
+        width: min(root.notch-width - 2 * root.flare, root.body-width);
+        height: min(root.notch-height, root.body-height);
+        border-bottom-left-radius: root.corner;
+        border-bottom-right-radius: root.corner;
+        opacity: root.content-opacity;
+        visible: root.content-opacity > 0;
+        clip: true;
+        @children
+    }
+}
