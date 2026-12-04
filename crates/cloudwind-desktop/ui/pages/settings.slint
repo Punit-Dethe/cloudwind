@@ -202,12 +202,15 @@ component ProblemBar inherits Rectangle {
         padding: 10px;
         padding-left: 12px;
         spacing: 8px;
-        Rectangle {
-            width: 7px;
-            height: 7px;
-            y: 6px;
-            border-radius: 3.5px;
-            background: root.is-warning ? Theme.orange : Theme.red;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 5px;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: root.is-warning ? Theme.orange : Theme.red;
+            }
         }
         Text {
             horizontal-stretch: 1;

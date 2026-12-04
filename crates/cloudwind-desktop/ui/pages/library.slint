@@ -463,12 +463,15 @@ export component LibraryPage inherits Rectangle {
                     padding-left: 12px;
                     padding-right: 12px;
                     spacing: 8px;
-                    Rectangle {
-                        width: 7px;
-                        height: 7px;
-                        y: 5px;
-                        border-radius: 3.5px;
-                        background: LibraryState.health-error ? Theme.red : Theme.orange;
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 5px;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: LibraryState.health-error ? Theme.red : Theme.orange;
+                        }
                     }
                     Text {
                         horizontal-stretch: 1;

@@ -975,12 +975,15 @@ export component ShelfWindow inherits Window {
                         padding-top: 4px;
                         padding-bottom: 4px;
                         spacing: 6px;
-                        Rectangle {
-                            width: 6px;
-                            height: 6px;
-                            y: 5px;
-                            border-radius: 3px;
-                            background: root.storage-error ? Theme.red : Theme.orange;
+                        VerticalLayout {
+                            alignment: start;
+                            padding-top: 4px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: root.storage-error ? Theme.red : Theme.orange;
+                            }
                         }
                         Text {
                             horizontal-stretch: 1;
