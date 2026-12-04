@@ -27,6 +27,8 @@ mod shelf_ui;
 mod state;
 mod sync;
 mod tray;
+#[cfg(feature = "shelf")]
+mod wake;
 mod web;
 #[cfg(feature = "shelf")]
 mod web_shelf;

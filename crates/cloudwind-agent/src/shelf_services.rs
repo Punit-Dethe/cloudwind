@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::Receiver,
         Arc, Mutex, Weak,
     },
     thread::{self, JoinHandle},
@@ -37,13 +37,17 @@ use cloudwind_shelf_core::{
     CapturePolicy, Item, ItemId, ItemStore, Kind, Payload, Query, ShelfEvent, DEFAULT_PAUSE_HOTKEY,
 };
 
-use crate::runtime::Runtime;
+use crate::{runtime::Runtime, wake::Wake};
 
 /// Existing items checked for a missing thumbnail at startup.
 const STARTUP_THUMB_SCAN: usize = 256;
 /// Recent Link items considered when link previews are switched on.
 const LINK_BACKFILL: usize = 32;
+/// Retry interval while thumbnail jobs wait for room in the thumbnail queue.
 const TICK: Duration = Duration::from_millis(50);
+/// Otherwise the thread sleeps until a store event, a settings change, a window message (the
+/// pause hotkey) or shutdown; this is only a safety net.
+const IDLE_WAIT: Duration = Duration::from_secs(5);
 
 /// `(source path, max side) -> RGBA thumbnail`.
 pub(crate) type Thumbnailer = Box<dyn FnMut(&Path, u32) -> anyhow::Result<Thumbnail> + Send>;
@@ -99,6 +103,7 @@ pub(crate) fn capture_paused() -> Option<bool> {
 pub(crate) struct ShelfServices {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
+    wake: Arc<Wake>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -138,15 +143,23 @@ impl ShelfServices {
         });
         *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&shared));
 
-        let events = shared.store.subscribe();
+        let wake = Wake::new();
+        let events = shared.store.subscribe_with_wake({
+            let hook = wake.hook();
+            move || {
+                hook();
+            }
+        });
+        shared.runtime.watch_settings(wake.hook());
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
             let shared = shared.clone();
             let stop = stop.clone();
+            let wake = wake.clone();
             let os_clipboard = options.os_clipboard;
             thread::Builder::new()
                 .name("shelf-services".into())
-                .spawn(move || run(shared, events, stop, os_clipboard))
+                .spawn(move || run(shared, events, &wake, stop, os_clipboard))
         };
         let worker = match worker {
             Ok(worker) => Some(worker),
@@ -160,6 +173,7 @@ impl ShelfServices {
         Self {
             shared,
             stop,
+            wake,
             worker,
         }
     }
@@ -180,6 +194,7 @@ impl ShelfServices {
 impl Drop for ShelfServices {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.wake();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -209,6 +224,7 @@ fn store_thumbs_dir(store: &Weak<SqliteStore>) -> PathBuf {
 fn run(
     shared: Arc<Shared>,
     events: Receiver<ShelfEvent>,
+    wake: &Wake,
     stop: Arc<AtomicBool>,
     os_clipboard: bool,
 ) {
@@ -248,11 +264,23 @@ fn run(
         #[cfg(windows)]
         native::pump_messages();
 
-        match events.recv_timeout(TICK) {
-            Ok(ShelfEvent::Added(id)) => shared.on_added(&id, &mut backlog),
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => thread::sleep(TICK),
+        for event in events.try_iter() {
+            if let ShelfEvent::Added(id) = event {
+                shared.on_added(&id, &mut backlog);
+            }
         }
+
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let timeout = if backlog.is_empty() { IDLE_WAIT } else { TICK };
+        #[cfg(windows)]
+        if os_clipboard {
+            // The pause hotkey is registered on this thread: wake for its messages too.
+            wake.wait_or_message(timeout);
+            continue;
+        }
+        wake.wait(timeout);
     }
     #[cfg(windows)]
     drop(native);

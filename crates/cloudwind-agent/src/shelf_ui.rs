@@ -115,7 +115,8 @@ impl ShelfUiHandle for SlintShelfUi {
 }
 
 pub(crate) struct DesktopShelf {
-    _settings: Timer,
+    /// Keeps the settings watcher registered; it unregisters once this is dropped.
+    _watching: Arc<()>,
 }
 
 impl DesktopShelf {
@@ -132,12 +133,25 @@ impl DesktopShelf {
         });
         let ui: Arc<dyn ShelfUiHandle> = Arc::new(SlintShelfUi);
         let _ = runtime.shelf_ui.set(ui);
-        // Create the first guard on the running loop, after winit has initialized.
-        let settings = Timer::default();
-        settings.start(TimerMode::Repeated, Duration::from_millis(200), || {
+        // Create the first guards on the running loop, after the platform has initialized, then
+        // follow settings changes (hotkey, hot zone, hover trigger).
+        Timer::single_shot(Duration::ZERO, || {
             with_host(Host::refresh_inputs);
         });
-        Self { _settings: settings }
+        let watching = Arc::new(());
+        let alive = Arc::downgrade(&watching);
+        runtime.watch_settings(move || {
+            if alive.strong_count() == 0 {
+                return false;
+            }
+            let _ = slint::invoke_from_event_loop(|| {
+                with_host(Host::refresh_inputs);
+            });
+            true
+        });
+        Self {
+            _watching: watching,
+        }
     }
 }
 
@@ -241,6 +255,8 @@ impl Host {
                 match result {
                     Ok(window) => {
                         host.window.replace(Some(window));
+                        // Keep the drag strip below the new notch window.
+                        host.refresh_inputs();
                         if let Some(reason) = pending {
                             host.reveal(reason);
                         }

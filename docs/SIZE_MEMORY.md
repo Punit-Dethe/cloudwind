@@ -46,7 +46,41 @@ Measurements below use `GetProcessMemoryInfo` (`PrivateUsage` = Private Bytes, `
 
 ### Caveats & Findings on Agent Memory / Wakeups
 1. **Locked workstation caveat:** During this automated run the Windows desktop session was locked (`GetCursorPos` returned `ERROR_ACCESS_DENIED / 0x5` inside `place_notch_top_center(MonitorChoice::UnderCursor)`). Posting `WM_HOTKEY` created the `CloudwindShelfWindowClass` HWND, attached `NotchSurface` + `ShelfController`, and loaded the 500-item model and thumbnails (+3.07 MiB Private WS, well within the 90 MB budget), then returned before `ShowWindow` — so `finish_hide()` + `trim_memory()` did not run on close in this locked session. On an unlocked desktop, [SPIKE_RESULTS.md](SPIKE_RESULTS.md) verified post-hide trim drops Private WS to **0.35–0.50 MiB**.
-2. **Idle wakeups (regression vs `HOVER_TRIGGER.md`):** With `hot_zone_enabled = true`, idle context switches rose to **~240–310/s** (vs **79.6/s** with `hot_zone_enabled = false`, and **47–57/s** in `HOVER_TRIGGER.md`). The extra ~165–220 ctx/s comes from `crates/cloudwind-platform/src/windows/hot_zone.rs` running a `32 ms` `SetTimer` (`REFRESH_MS = 32`, ~31 Hz) on the main UI thread even when idle. Secondary idle wakeups (~80/s total) come from `shelf_runtime.rs` (`recv_timeout(32 ms)` ≈ 32/s), `shelf_services.rs` (`TICK = 50 ms` ≈ 24/s), and `tray.rs` / `shelf_ui.rs` (250 ms / 200 ms timers ≈ 24/s).
+2. **Idle wakeups (regression vs `HOVER_TRIGGER.md`):** With `hot_zone_enabled = true`, idle context switches rose to **~240–310/s** (vs **79.6/s** with `hot_zone_enabled = false`, and **47–57/s** in `HOVER_TRIGGER.md`). The extra ~165–220 ctx/s comes from `crates/cloudwind-platform/src/windows/hot_zone.rs` running a `32 ms` `SetTimer` (`REFRESH_MS = 32`, ~31 Hz) on the main UI thread even when idle. Secondary idle wakeups (~80/s total) come from `shelf_runtime.rs` (`recv_timeout(32 ms)` ≈ 32/s), `shelf_services.rs` (`TICK = 50 ms` ≈ 24/s), and `tray.rs` / `shelf_ui.rs` (250 ms / 200 ms timers ≈ 24/s). **Fixed 2026-12-04, see [Idle wakeups after WP-W1](#idle-wakeups-after-wp-w1).**
+3. **Locked-session placement:** `place_notch_top_center` / `place_top_center` with `MonitorChoice::UnderCursor` now fall back to the primary monitor when `GetCursorPos` fails (locked session, secure desktop), instead of returning an error.
+
+### Idle wakeups after WP-W1
+
+Same scratch-config method (section 7, ports `48315`/`48316`, defaults `hot_zone = true`, `hover = true`,
+0 items, shelf never opened), release `cloudwind.exe --features shelf`, 10 s windows of
+`Win32_PerfRawData_PerfProc_Thread.ContextSwitchesPersec`. The PC was in use during every after-run
+(`GetLastInputInfo` showed input in each window), so the "user active" rows are the fair comparison;
+threads are identified by start order (#0 = main/UI thread, last = hover zone).
+
+| Build | Condition | Total ctx/s | Main/UI thread | Shelf runtime | Shelf services | Hover zone | Private Bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | user idle (1 run) | 141.1 | 92.3 | 22.7 | 16.7 | 9.5 | 3.1 MiB |
+| Before | user active (8 runs) | 154–354 | 100–218 | 22–25 | 16–19 | 11–78 | 3.1–3.9 MiB |
+| After | user active (3 runs, final build) | **22–43** | **7–21** | **2.0–2.5** | **0.4–0.6** | 12–20 | 3.1–3.2 MiB |
+| After, hover off | user active (earlier build) | 18.2 | 15.9 | 2.1 | 0.1 | — | 3.1 MiB |
+| After, hover + hot zone off | user active (earlier build) | **2.7** | ~0 | 2.2 | 0.5 | — | 2.8 MiB |
+
+An earlier build that kept the capture hook installed while a button was held measured 18–40 ctx/s in
+seven runs and 86 ctx/s in one (main thread 67/s during heavy mouse use); the final build removes the hook
+while a button is held, which caps the main thread at the 32 ms poll during a press.
+
+With no input at all, the expected steady state is ~11–12 ctx/s: hover zone ~6.6/s (unchanged, 150 ms idle
+poll), hot zone ~2.4/s (500 ms fallback timer plus the occasional capture event, measured in isolation),
+shelf runtime 2/s, services and tray ~0. While the user works, the main thread rises with mouse presses
+(the hot zone polls at 32 ms only while a button is held) and the hover thread with mouse movement.
+
+| Source | Before | After | How |
+| --- | --- | --- | --- |
+| `hot_zone.rs` strip timer | 32 ms always (~31 timer msgs/s, ~165–220 ctx/s) | 500 ms idle, 32 ms only while a mouse button is held | `EVENT_SYSTEM_CAPTURESTART` out-of-context WinEvent hook refreshes the strip the moment any window captures the mouse (drag sources and `DoDragDrop` do), so the strip still arms within a few ms of a drag starting. The hook is removed while a button is held (some apps re-capture on every move) and re-added when idle. |
+| `shelf_runtime.rs` worker | `recv_timeout(32 ms)` | wakes on store events, settings changes, shutdown; 500 ms poll for LocalSend peers / phone-online | `SqliteStore::subscribe_with_wake` + `Runtime::watch_settings` feed a `wake::Wake` (condvar). |
+| `shelf_services.rs` worker | `TICK = 50 ms` | wakes on store events, settings changes, the pause hotkey's messages, shutdown; 50 ms only while thumbnail jobs wait for queue room; 5 s safety net | Same `Wake`; on Windows it waits in `MsgWaitForMultipleObjectsEx` and wakes by `PostThreadMessageW`. |
+| `shelf_ui.rs` settings timer | 200 ms | none | Settings watcher posts `refresh_inputs` to the UI loop; one refresh on start and one when the shelf window is created. |
+| `tray.rs` shutdown timer | 250 ms | none | Settings watcher (also run on `request_shutdown`) quits the Slint loop. |
 
 ---
 
@@ -119,11 +153,11 @@ Android R8/resource shrinking (rows 1–2, which also cut loaded classes and so 
 
 Worth doing (memory or CPU wins):
 
-1. **Cut idle agent wakeups from ~240–310 ctx/s to < 30 ctx/s.**
-   - `crates/cloudwind-platform/src/windows/hot_zone.rs` runs a `32 ms` `SetTimer` unconditionally (~165–220 ctx/s); switch to an adaptive backoff (or only poll fast while a mouse button is held / cursor approaches the edge, like `hover_zone.rs`).
-   - `crates/cloudwind-agent/src/shelf_runtime.rs` (`recv_timeout(32 ms)`), `shelf_services.rs` (`TICK = 50 ms`), and `shelf_ui.rs`/`tray.rs` (`200 ms`/`250 ms` timers) can switch to event-driven condvars/channels or longer idle timeouts (e.g., 500–1000 ms).
-2. **Fallback to primary monitor in `place_notch_top_center(MonitorChoice::UnderCursor)` when `GetCursorPos` returns `ERROR_ACCESS_DENIED`.**
-   Prevents error log spam if a hotkey or arrival fires while the workstation is locked / on a secure desktop, and makes headless/locked-session automated shelf tests clean.
+1. ~~**Cut idle agent wakeups from ~240–310 ctx/s to < 30 ctx/s.**~~ Done (WP-W1): ~11–12 ctx/s expected with no
+   input, 18–43 ctx/s measured while the PC was in use; see [Idle wakeups after WP-W1](#idle-wakeups-after-wp-w1).
+   What is left is the hover zone's own adaptive polling (6.6/s idle), kept as is for its feel.
+2. ~~**Fallback to primary monitor in `place_notch_top_center(MonitorChoice::UnderCursor)` when `GetCursorPos` returns `ERROR_ACCESS_DENIED`.**~~
+   Done (WP-W1).
 
 Deferred decision (later):
 
@@ -166,7 +200,10 @@ Get-Item target\release\cloudwind.exe, target\release\cloudwind-app.exe | Select
    .\target\release\cloudwind.exe --config "$temp\config.json" init --library "$temp\photos" --inbox "$temp\inbox"
    ```
 2. Set `files_dir`, `receive_dir`, and `shelf` (`hotkey: "Ctrl+Alt+Shift+M"`, `localsend_enabled: false`, `clipboard_capture: false`, `link_previews: false`, `auto_reveal: false`) in `$temp\config.json`.
-3. Start the agent with `--bind 127.0.0.1 --port 48115 --ui-port 48116` and sample:
+3. Start the agent with `--bind 127.0.0.1 --port 48115 --ui-port 48116` (or any free pair; WP-W1 used
+   `48315`/`48316`) and sample. For wakeups, diff `ContextSwitchesPersec` per thread (order threads by
+   `StartTime` to tell the main thread from the hover thread) and record whether `GetLastInputInfo` saw input
+   during the window: mouse use raises the hover and hot-zone threads.
    - Private Bytes & Total WS via Win32 `GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX.PrivateUsage` and `WorkingSetSize`).
    - Private WS via `Win32_PerfRawData_PerfProc_Process.WorkingSetPrivate`.
    - Idle CPU & context switches/s over 5 s via `GetProcessTimes` and `Win32_PerfRawData_PerfProc_Thread.ContextSwitchesPersec`.

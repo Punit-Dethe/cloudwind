@@ -18,8 +18,12 @@ use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, Lane, ShelfApi, ShelfEve
 
 use crate::{
     drops::DropStore, localsend_glue, runtime::Runtime, shelf_api::AgentShelfApi,
-    shelf_bridge::ShelfBridge,
+    shelf_bridge::ShelfBridge, wake::Wake,
 };
+
+/// How often the worker rechecks state that has no change notification: LocalSend peers and
+/// whether the phone is online. Store events, settings changes and shutdown wake it at once.
+const STATE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ShowReason {
@@ -144,6 +148,7 @@ pub(crate) struct ShelfRuntime {
     api: Arc<AgentShelfApi>,
     sync: Arc<crate::shelf_sync::ShelfSync>,
     stop: Arc<AtomicBool>,
+    wake: Arc<Wake>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -167,7 +172,15 @@ impl ShelfRuntime {
         ));
         let sync = crate::shelf_sync::ShelfSync::new(api.clone(), bridge.store().clone());
         let store = api.store();
-        let events = store.subscribe();
+        let wake = Wake::new();
+        let events = bridge.store().subscribe_with_wake({
+            let hook = wake.hook();
+            move || {
+                hook();
+            }
+        });
+        runtime.watch_settings(wake.hook());
+        let worker_wake = wake.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_rt = runtime.clone();
@@ -251,9 +264,10 @@ impl ShelfRuntime {
                         worker_api.notify_devices();
                     }
 
-                    if let Ok(ShelfEvent::Added(id)) =
-                        events.recv_timeout(Duration::from_millis(32))
-                    {
+                    for event in events.try_iter() {
+                        let ShelfEvent::Added(id) = event else {
+                            continue;
+                        };
                         if worker_rt.with_shelf_settings(|s| s.enabled && s.auto_reveal)
                             && store
                                 .get(&id)
@@ -262,6 +276,9 @@ impl ShelfRuntime {
                         {
                             worker_ui.show(ShowReason::Arrival(id));
                         }
+                    }
+                    if !worker_stop.load(Ordering::Relaxed) {
+                        worker_wake.wait(STATE_POLL);
                     }
                 }
                 worker_api.set_sender(None);
@@ -275,6 +292,7 @@ impl ShelfRuntime {
             api,
             sync,
             stop,
+            wake,
             worker: Some(worker),
         })
     }
@@ -292,6 +310,7 @@ impl ShelfRuntime {
 impl Drop for ShelfRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.wake.wake();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
