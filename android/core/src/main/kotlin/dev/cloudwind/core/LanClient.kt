@@ -25,7 +25,14 @@ fun lanAuthToken(key: ByteArray): String {
     return Crypto.hex(mac.doFinal("cloudwind/lan-auth/v1".toByteArray()))
 }
 
-@Serializable data class LanPlanItem(val id: String, val sha256: String, val size: Long, val object_id: String? = null, val delivery: String? = null)
+@Serializable data class LanPlanItem(
+    val id: String,
+    val sha256: String,
+    val size: Long,
+    val object_id: String? = null,
+    val delivery: String? = null,
+    val client_id: String? = null,
+)
 @Serializable data class LanWant(val id: String, val offset: Long = 0)
 @Serializable data class LanPlan(val have: List<String> = emptyList(), val cloud: List<String> = emptyList(), val want: List<LanWant> = emptyList())
 @Serializable data class LanHelloInfo(val v: Int = 1, val pc_name: String? = null, val device_id: String? = null)
@@ -35,6 +42,7 @@ fun lanAuthToken(key: ByteArray): String {
 @Serializable private data class LanErrorBody(val error: String? = null)
 @Serializable private data class LanPlanRequest(val items: List<LanPlanItem>)
 @Serializable private data class HaveBody(val have: Long = 0)
+@Serializable private data class PutStoredBody(val stored: Boolean = true, val duplicate: Boolean = false, val drop_id: String? = null)
 
 sealed interface LanSend {
     /** Verified and stored on the PC. `duplicate` means it already had these bytes. */
@@ -94,11 +102,11 @@ class LanClient(
         recordPcName(decoded)
     }
 
-    internal fun isRevokedBody(code: Int, body: String): Boolean {
-        if (code != 401) return false
-        val err = try { json.decodeFromString(LanErrorBody.serializer(), body).error } catch (_: Exception) { null }
-        return err == "device_revoked"
-    }
+    internal fun parseErrorCode(body: String): String? =
+        try { json.decodeFromString(LanErrorBody.serializer(), body).error?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Exception) { null }
+
+    internal fun isRevokedBody(code: Int, body: String): Boolean =
+        code == 401 && parseErrorCode(body) == "device_revoked"
 
     internal fun throwAuthError(code: Int, body: String): Nothing {
         if (isRevokedBody(code, body)) throw LanRevoked()
@@ -172,7 +180,10 @@ class LanClient(
         val r = http.exchange("POST", "/lan/v1/plan", auth + ("Content-Type" to "application/json"), body.size.toLong()) { it.write(body) }
         val text = r.text()
         if (r.code == 401 || r.code == 403) throwAuthError(r.code, text)
-        if (r.code != 200) throw LanUnavailable("PC refused the plan: HTTP ${r.code}")
+        if (r.code != 200) {
+            val err = parseErrorCode(text)
+            throw LanUnavailable("PC refused the plan: HTTP ${r.code}${err?.let { " ($it)" } ?: ""}")
+        }
         observePcNameHeader(r)
         return json.decodeFromString(LanPlan.serializer(), text)
     }
@@ -184,18 +195,20 @@ class LanClient(
     fun send(
         sha256: String, size: Long, offset: Long, name: String, modified: Long?, objectId: String?,
         open: () -> InputStream, shouldStop: () -> Boolean = { false }, folder: String? = null,
-        delivery: String? = null,
+        delivery: String? = null, clientId: String? = null,
     ): LanSend {
         val cleanFolder = folder?.trim()?.ifEmpty { null }
         val cleanDelivery = delivery?.trim()?.ifEmpty { null }
+        val cleanClientId = clientId?.trim()?.ifEmpty { null }
         val q = buildString {
-            append("?size=$size&offset=$offset&name=${URLEncoder.encode(name, "UTF-8")}")
-            if (cleanFolder != null) append("&folder=${URLEncoder.encode(cleanFolder, "UTF-8")}")
-            if (cleanDelivery != null) append("&delivery=${URLEncoder.encode(cleanDelivery, "UTF-8")}")
+            append("?size=$size&offset=$offset&name=${ShelfSync.urlEncode(name)}")
+            if (cleanFolder != null) append("&folder=${ShelfSync.urlEncode(cleanFolder)}")
+            if (cleanDelivery != null) append("&delivery=${ShelfSync.urlEncode(cleanDelivery)}")
+            if (cleanClientId != null) append("&client_id=${ShelfSync.urlEncode(cleanClientId)}")
             if (modified != null) append("&modified=$modified")
-            if (objectId != null) append("&object=${URLEncoder.encode(objectId, "UTF-8")}")
+            if (objectId != null) append("&object=${ShelfSync.urlEncode(objectId)}")
         }
-        val r = http.exchange("PUT", "/lan/v1/file/$sha256$q", auth, size - offset) { out ->
+        val r = http.exchange("PUT", "/lan/v1/file/${sha256.lowercase()}$q", auth, size - offset) { out ->
             open().use { input ->
                 var skipped = 0L
                 while (skipped < offset) { val n = input.skip(offset - skipped); if (n <= 0) throw IOException("file shorter than expected"); skipped += n }
@@ -214,13 +227,20 @@ class LanClient(
         if (code in 200..299) observePcNameHeader(r)
         fun have() = try { json.decodeFromString(HaveBody.serializer(), text).have } catch (e: Exception) { 0L }
         return when (code) {
-            200 -> LanSend.Stored(duplicate = text.contains("\"stored\":false"))
+            200 -> {
+                val parsed = try { json.decodeFromString(PutStoredBody.serializer(), text) } catch (_: Exception) { null }
+                val duplicate = parsed?.let { it.duplicate || !it.stored } ?: text.contains("\"stored\":false")
+                LanSend.Stored(duplicate = duplicate)
+            }
             202 -> LanSend.Progress(have())
             409 -> LanSend.Conflict(have())
             422 -> LanSend.BadHash
             423 -> LanSend.Busy
             401, 403 -> throwAuthError(code, text)
-            else -> throw IOException("PC replied HTTP $code")
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 
@@ -344,6 +364,10 @@ class LanClient(
     companion object {
         const val HEADER_PC_NAME = "x-cloudwind-pc-name"
         private const val BUF = 256 * 1024
+
+        /** Matches LAN_PROTOCOL.md: 1–128 printable ASCII bytes (`0x21..=0x7E`, no whitespace). */
+        fun isValidClientId(raw: String): Boolean =
+            raw.length in 1..128 && raw.all { it.code in 0x21..0x7E }
     }
 }
 

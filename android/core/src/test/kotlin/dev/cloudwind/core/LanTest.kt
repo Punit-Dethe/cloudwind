@@ -90,6 +90,143 @@ class LanBasicsTest {
         assertNull(LanHint.decode(payload, ByteArray(32) { 9 }), "wrong key")
         assertNull(LanHint.decode("%%%", key))
     }
+
+    @Test
+    fun client_id_validation_matches_protocol() {
+        assertTrue(LanClient.isValidClientId("job-1234_abc.XYZ~"))
+        assertTrue(LanClient.isValidClientId("a".repeat(128)))
+        assertFalse(LanClient.isValidClientId(""))
+        assertFalse(LanClient.isValidClientId("a".repeat(129)))
+        assertFalse(LanClient.isValidClientId("has space"))
+        assertFalse(LanClient.isValidClientId("tab\tid"))
+        assertFalse(LanClient.isValidClientId("non-ascii-\u00e9"))
+    }
+}
+
+class LanQuickSendIdempotencyTest {
+    private var server: com.sun.net.httpserver.HttpsServer? = null
+    private val token = "tok-qs"
+
+    @AfterTest
+    fun stop() {
+        server?.stop(0)
+        server = null
+    }
+
+    private data class Pc(val port: Int, val pin: String)
+
+    private fun startPc(handler: (com.sun.net.httpserver.HttpExchange, ByteArray) -> Unit): Pc {
+        val dir = File.createTempFile("cwqs", "").also { it.delete(); it.mkdirs() }
+        val ks = File(dir, "k.p12")
+        val keytool = File(
+            System.getProperty("java.home"),
+            "bin/keytool" + if (System.getProperty("os.name").startsWith("Windows")) ".exe" else "",
+        )
+        val p = ProcessBuilder(
+            keytool.path, "-genkeypair", "-alias", "pc", "-keyalg", "EC", "-groupname", "secp256r1",
+            "-dname", "CN=cloudwind-qs-test", "-validity", "2", "-storetype", "PKCS12",
+            "-keystore", ks.path, "-storepass", "changeit", "-keypass", "changeit",
+        ).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        check(p.waitFor() == 0) { "keytool failed: $out" }
+        val store = java.security.KeyStore.getInstance("PKCS12").apply { ks.inputStream().use { load(it, "changeit".toCharArray()) } }
+        val pin = Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(store.getCertificate("pc").encoded))
+        val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(store, "changeit".toCharArray())
+        }
+        val ctx = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, null) }
+        val s = com.sun.net.httpserver.HttpsServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        s.httpsConfigurator = com.sun.net.httpserver.HttpsConfigurator(ctx)
+        s.createContext("/") { ex ->
+            try {
+                val reqBody = ex.requestBody.readBytes()
+                if (ex.requestHeaders.getFirst("Authorization") != "Bearer $token") {
+                    ex.sendResponseHeaders(401, -1)
+                    return@createContext
+                }
+                handler(ex, reqBody)
+            } finally {
+                ex.close()
+            }
+        }
+        s.start()
+        server = s
+        return Pc(s.address.port, pin)
+    }
+
+    private fun com.sun.net.httpserver.HttpExchange.reply(code: Int, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        responseHeaders.add("Content-Type", "application/json")
+        sendResponseHeaders(code, bytes.size.toLong())
+        responseBody.use { it.write(bytes) }
+    }
+
+    @Test
+    fun plan_and_put_send_client_id_and_parse_duplicate_replay_as_stored() {
+        val data = "hello quick send".toByteArray()
+        val sha = Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(data))
+        val receipts = LinkedHashMap<String, String>()
+        var planRequests = 0
+        var putRequests = 0
+        val seenPlanBodies = mutableListOf<String>()
+        val seenPutQueries = mutableListOf<String>()
+
+        val pc = startPc { ex, body ->
+            val path = ex.requestURI.path
+            val query = ex.requestURI.rawQuery.orEmpty()
+            when {
+                path == "/lan/v1/plan" -> {
+                    planRequests++
+                    val raw = body.toString(Charsets.UTF_8)
+                    seenPlanBodies += raw
+                    val cid = Regex("\"client_id\":\"([^\"]+)\"").find(raw)?.groupValues?.get(1)
+                    if (cid != null && cid in receipts) {
+                        ex.reply(200, """{"have":["job1"],"cloud":[],"want":[]}""")
+                    } else {
+                        ex.reply(200, """{"have":[],"cloud":[],"want":[{"id":"job1","offset":0}]}""")
+                    }
+                }
+                path == "/lan/v1/file/$sha" -> {
+                    putRequests++
+                    seenPutQueries += query
+                    val cid = Regex("(?:^|&)client_id=([^&]+)").find(query)?.groupValues?.get(1)
+                    if (cid != null && cid in receipts) {
+                        ex.reply(200, """{"stored":true,"duplicate":true,"drop_id":"${receipts[cid]}"}""")
+                    } else {
+                        val dropId = "drop-${receipts.size + 1}"
+                        if (cid != null) receipts[cid] = dropId
+                        ex.reply(200, """{"stored":true,"drop_id":"$dropId"}""")
+                    }
+                }
+                else -> ex.reply(404, """{"error":"not_found"}""")
+            }
+        }
+
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val cid = "cid-quick-001"
+            val p1 = lan.plan(listOf(LanPlanItem("job1", sha, data.size.toLong(), delivery = "quick", client_id = cid)))
+            assertEquals(emptyList(), p1.have)
+            assertEquals(listOf(LanWant("job1", 0)), p1.want)
+            assertTrue(seenPlanBodies.single().contains("\"client_id\":\"$cid\""))
+
+            val r1 = lan.send(sha, data.size.toLong(), 0, "note.txt", 1700, null, { ByteArrayInputStream(data) }, delivery = "quick", clientId = cid)
+            assertEquals(LanSend.Stored(duplicate = false), r1)
+            assertTrue(seenPutQueries.single().contains("client_id=$cid"))
+            assertTrue(seenPutQueries.single().contains("delivery=quick"))
+
+            // Direct PUT replay with same client_id returns stored:true, duplicate:true -> LanSend.Stored(duplicate = true).
+            val r2 = lan.send(sha, data.size.toLong(), 0, "note.txt", 1700, null, { ByteArrayInputStream(data) }, delivery = "quick", clientId = cid)
+            assertEquals(LanSend.Stored(duplicate = true), r2)
+            assertEquals(1, receipts.size)
+
+            // Subsequent /plan with same client_id sees receipt in `have`.
+            val p2 = lan.plan(listOf(LanPlanItem("job1", sha, data.size.toLong(), delivery = "quick", client_id = cid)))
+            assertEquals(listOf("job1"), p2.have)
+            assertEquals(emptyList(), p2.want)
+            assertEquals(2, planRequests)
+            assertEquals(2, putRequests)
+        }
+    }
 }
 
 /**

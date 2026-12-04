@@ -52,6 +52,8 @@ data class SendJob(
     val createdAt: Long,
     /** SHA-256 of the staged copy, computed while staging (null for jobs queued by older versions). */
     val sha256: String? = null,
+    /** Stable per-job idempotency key sent on `/lan/v1/plan` and `PUT /lan/v1/file/<sha256>`. */
+    val clientId: String = id,
 )
 
 /** Pure filename resolution and manifest encoding helpers (JVM-testable). */
@@ -143,6 +145,7 @@ object SendNaming {
             "", // Former cloud object ID column, kept for manifest compatibility.
             j.createdAt.toString(),
             j.sha256 ?: "", // older versions ignore extra columns
+            j.clientId, // persisted idempotency key; older rows fall back to id
         ).joinToString("\t")
     }
 
@@ -153,14 +156,22 @@ object SendNaming {
             val p = line.split('\t')
             if (p.size < 7) return@mapNotNull null
             try {
+                val id = p[0]
+                val rawClientId = p.getOrNull(8)?.trim()
+                val clientId = when {
+                    rawClientId != null && LanClient.isValidClientId(rawClientId) -> rawClientId
+                    LanClient.isValidClientId(id) -> id
+                    else -> UUID.randomUUID().toString()
+                }
                 SendJob(
-                    id = p[0],
+                    id = id,
                     name = URLDecoder.decode(p[1], "UTF-8"),
                     fileNameOnDisk = p[2],
                     size = p[3].toLong(),
                     delivery = SendDelivery.fromWire(p[4]),
                     createdAt = p[6].toLong(),
                     sha256 = p.getOrNull(7)?.takeIf { it.length == 64 },
+                    clientId = clientId,
                 )
             } catch (_: Exception) {
                 null
@@ -204,6 +215,7 @@ class SendQueue(private val dir: File) {
         val current = pruneExpiredLocked(nowSecs).first
         checkCapacityLocked(current, incomingSize)
         val id = UUID.randomUUID().toString().replace("-", "").take(16)
+        val clientId = UUID.randomUUID().toString()
         val destName = "$id.bin"
         val dest = File(dir, destName)
         if (!stagedFile.renameTo(dest)) {
@@ -218,6 +230,7 @@ class SendQueue(private val dir: File) {
             delivery = delivery,
             createdAt = nowSecs,
             sha256 = sha256,
+            clientId = clientId,
         )
         val all = current.toMutableList().apply { add(job) }
         saveLocked(all)
@@ -452,18 +465,46 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
         }
         if (ready.isEmpty() || shouldStop()) return Outcome(0, true, expired.size)
 
-        val offsets = try {
-            lan.plan(ready.map { LanPlanItem(it.job.id, it.sha, it.size, delivery = it.job.delivery.wire) })
-                .want.associate { it.id to it.offset }
+        val plan = try {
+            lan.plan(
+                ready.map {
+                    LanPlanItem(
+                        id = it.job.id,
+                        sha256 = it.sha,
+                        size = it.size,
+                        delivery = it.job.delivery.wire,
+                        client_id = it.job.clientId,
+                    )
+                },
+            )
         } catch (e: LanRevoked) {
             throw e
         } catch (e: LanUnavailable) {
             throw e
         } catch (_: IOException) {
-            emptyMap() // Older PCs can still accept an upload starting at byte zero.
+            null // Older PCs can still accept an upload starting at byte zero.
         }
-        val sent = sendDirectAll(lan, ready, offsets, shouldStop)
-        return Outcome(sent, queue.list().isNotEmpty(), expired.size)
+        var alreadyDelivered = 0
+        val toSend: List<Ready>
+        val offsets: Map<String, Long>
+        if (plan != null) {
+            val haveIds = plan.have.toHashSet()
+            if (haveIds.isNotEmpty()) {
+                for (r in ready) {
+                    if (r.job.id in haveIds) {
+                        queue.remove(r.job.id)
+                        alreadyDelivered++
+                    }
+                }
+            }
+            toSend = ready.filterNot { it.job.id in haveIds }
+            offsets = plan.want.associate { it.id to it.offset }
+        } else {
+            toSend = ready
+            offsets = emptyMap()
+        }
+        val uploaded = if (toSend.isNotEmpty()) sendDirectAll(lan, toSend, offsets, shouldStop) else 0
+        return Outcome(alreadyDelivered + uploaded, queue.list().isNotEmpty(), expired.size)
     }
 
     private class Ready(val job: SendJob, val file: File, val sha: String, val size: Long)
@@ -516,8 +557,20 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
         return delivered.get()
     }
 
-    private fun queryDropResumeOffset(lan: LanClient, job: SendJob, sha: String, size: Long): Long {
-        val plan = lan.plan(listOf(LanPlanItem(job.id, sha, size, delivery = job.delivery.wire)))
+    /** Returns resume byte offset, or null if `/plan` reports the job already has a receipt (`have`). */
+    private fun queryDropResumeOffset(lan: LanClient, job: SendJob, sha: String, size: Long): Long? {
+        val plan = lan.plan(
+            listOf(
+                LanPlanItem(
+                    id = job.id,
+                    sha256 = sha,
+                    size = size,
+                    delivery = job.delivery.wire,
+                    client_id = job.clientId,
+                ),
+            ),
+        )
+        if (job.id in plan.have) return null
         return plan.want.firstOrNull { it.id == job.id }?.offset?.coerceIn(0L, size) ?: 0L
     }
 
@@ -544,6 +597,7 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
                         open = { file.inputStream() },
                         shouldStop = shouldStop,
                         delivery = job.delivery.wire,
+                        clientId = job.clientId,
                     )
                 ) {
                     is LanSend.Stored -> return true
@@ -565,8 +619,8 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
                 } catch (_: InterruptedException) {
                     throw UploadInterrupted()
                 }
-                // Re-query the PC's partial offset so large Wi-Fi drops resume from the last confirmed byte.
-                offset = queryDropResumeOffset(lan, job, sha, size)
+                // Re-query the PC's partial offset (or receipt in `have`) so post-commit drops don't duplicate.
+                offset = queryDropResumeOffset(lan, job, sha, size) ?: return true
             }
         }
         throw LanUnavailable("Direct send did not finish")
