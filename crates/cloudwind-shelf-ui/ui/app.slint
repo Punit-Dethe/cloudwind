@@ -44,10 +44,38 @@ export {
     SendStatusData,
 }
 
+// Card-drop feedback layered under a pill's content. The hover wash is deliberately not
+// animated: while a card drag is in progress OLE owns the message loop, the shelf repaints
+// explicitly and animations do not tick. The post-drop pulse runs once the loop is back.
+component PillDropRing inherits Rectangle {
+    in property <bool> drop-hover: false;
+    in property <bool> pulse: false;
+
+    width: 100%;
+    height: 100%;
+    border-radius: self.height / 2;
+    background: drop-hover ? Theme.chip-drop-bg : transparent;
+    border-width: 1px;
+    border-color: drop-hover ? Theme.chip-drop-border : transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: self.height / 2;
+        border-width: 1.5px;
+        border-color: Theme.chip-drop-border;
+        background: Theme.chip-drop-bg;
+        opacity: root.pulse ? 1 : 0;
+        animate opacity { duration: root.pulse ? 0ms : 560ms; easing: ease-out; }
+    }
+}
+
 // Full pill (radius = height / 2): quiet when inactive, bright when active.
 component IconChip inherits Rectangle {
     in property <bool> active: false;
     in property <int> count: -1;
+    in property <bool> drop-hover: false;
+    in property <bool> pulse: false;
     callback clicked();
 
     height: 26px;
@@ -60,6 +88,11 @@ component IconChip inherits Rectangle {
         Theme.chip-bg;
 
     animate background { duration: Theme.anim-fast; }
+
+    PillDropRing {
+        drop-hover: root.drop-hover;
+        pulse: root.pulse;
+    }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -87,6 +120,8 @@ component IconChip inherits Rectangle {
 
 component TextTabChip inherits Rectangle {
     in property <TabChipData> tab;
+    in property <bool> drop-hover: false;
+    in property <bool> pulse: false;
     callback clicked(id: string);
 
     height: 26px;
@@ -99,6 +134,11 @@ component TextTabChip inherits Rectangle {
     border-color: tab.active ? Theme.chip-active-border : transparent;
 
     animate background { duration: Theme.anim-fast; }
+
+    PillDropRing {
+        drop-hover: root.drop-hover;
+        pulse: root.pulse;
+    }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -249,6 +289,21 @@ export component ShelfWindow inherits Window {
     in property <int> history-count: 0;
     in property <[TabChipData]> tabs;
     in property <[CategoryOption]> categories;
+
+    // Dragging a card onto a pill: `card-drop-tab` is the pill under the pointer (set by Rust
+    // from the geometry below) and `pulse-tab` briefly marks the pill that just took a card.
+    in-out property <string> card-drop-tab: "";
+    in-out property <string> pulse-tab: "";
+    // Tab row geometry in window coordinates; pill x/width relative to the row.
+    out property <length> tab-row-x: tab-viewport.absolute-position.x - root.tab-scroll-x;
+    out property <length> tab-row-y: tab-viewport.absolute-position.y;
+    out property <length> tab-clip-x: tab-viewport.absolute-position.x;
+    out property <length> tab-clip-width: tab-viewport.width;
+    out property <length> tab-row-height: tab-viewport.height;
+    out property <length> fav-pill-x: fav-chip.x;
+    out property <length> fav-pill-width: fav-chip.width;
+    // Reported by each History/category pill (index into `tabs`) whenever it moves or resizes.
+    callback tab-pill-geometry(index: int, x: length, width: length);
 
     // Inline add-category flow
     in-out property <bool> adding-category: false;
@@ -747,9 +802,11 @@ export component ShelfWindow inherits Window {
                             alignment: start;
 
                             // Star (Favorites) icon chip
-                            IconChip {
+                            fav-chip := IconChip {
                                 active: root.active-tab-id == "favorites";
                                 count: root.favorites-count > 0 ? root.favorites-count : -1;
+                                drop-hover: root.card-drop-tab == "favorites";
+                                pulse: root.pulse-tab == "favorites";
                                 clicked => { root.tab-selected("favorites"); }
 
                                 StarIcon {
@@ -806,9 +863,14 @@ export component ShelfWindow inherits Window {
                             }
 
                             // History + user category chips
-                            for tab in root.tabs : TextTabChip {
+                            for tab[i] in root.tabs : TextTabChip {
                                 tab: tab;
+                                drop-hover: root.card-drop-tab != "" && root.card-drop-tab == tab.id;
+                                pulse: root.pulse-tab != "" && root.pulse-tab == tab.id;
                                 clicked(id) => { root.tab-selected(id); }
+                                init => { root.tab-pill-geometry(i, self.x, self.width); }
+                                changed x => { root.tab-pill-geometry(i, self.x, self.width); }
+                                changed width => { root.tab-pill-geometry(i, self.x, self.width); }
                             }
 
                             // Inline "+" add-category button OR active name entry pill

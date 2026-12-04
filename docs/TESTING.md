@@ -127,6 +127,10 @@ powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File crates/cloudwind-ag
 - [ ] Drag a text, a link and a color card into a browser text box and into Notepad → plain text is inserted (URL and
   `#RRGGBB` as text, never a `.txt` file).
 - [ ] Drag a file card and a text card into a WhatsApp or Telegram Desktop draft → attachment and inserted text.
+- [ ] Drag a card onto a category pill in the Shelf's tab row → the pill shows a blue wash + hairline while hovered,
+  dropping moves the card there (pill count bumps, pill pulses once, "Moved to …" toast). Drop on the star pill →
+  starred (a second drop does not unstar). The card's current category, History, All and Quick Send never highlight
+  and show the no-drop cursor. Dragging the same card on past the shelf edge still drops into Explorer/Notepad.
 - [ ] Drag an Explorer file slowly to the top center → drag mode opens with the categories and the Quick Send box.
   Repeat with a fast sweep, a browser text selection and a link. Drop on a category → item saved there; drop on
   **History** → saved to the clipboard lane; Esc → cancelled.

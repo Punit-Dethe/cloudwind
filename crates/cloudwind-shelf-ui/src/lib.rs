@@ -10,11 +10,12 @@ use cloudwind_shelf_core::{
     Category, CategoryId, DeviceId, Item, ItemId, Kind, Result, SendHandle, SendProgress, ShelfApi,
 };
 pub use slint;
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 pub mod adapter;
 pub mod format;
 mod notch_motion;
+pub mod tab_drop;
 pub mod placeholder;
 #[cfg(windows)]
 pub mod windows;
@@ -91,6 +92,9 @@ struct ControllerState {
     toast_timer: Timer,
     suspended: bool,
     dragging: bool,
+    // The card being dragged (set while `dragging`), for drops onto a tab pill.
+    drag_item: Option<Item>,
+    pulse_timer: Timer,
     theme: ThemeMode,
 }
 
@@ -294,6 +298,8 @@ impl ControllerState {
 pub struct ShelfController {
     window: ShelfWindow,
     state: Rc<RefCell<ControllerState>>,
+    // x/width of each `tabs` pill relative to the tab row, reported by Slint.
+    pill_geometry: Rc<RefCell<Vec<Option<(f32, f32)>>>>,
     subscribe_live: bool,
 }
 
@@ -338,13 +344,32 @@ impl ShelfController {
             toast_timer: Timer::default(),
             suspended: false,
             dragging: false,
+            drag_item: None,
+            pulse_timer: Timer::default(),
             theme: ThemeMode::Dark,
         }));
 
         Self::wire_callbacks(&window, &state);
+        // Kept apart from `state`: Slint reports pill geometry during layout, which can run
+        // while `state` is borrowed.
+        let pill_geometry: Rc<RefCell<Vec<Option<(f32, f32)>>>> = Rc::default();
+        {
+            let pills = Rc::clone(&pill_geometry);
+            window.on_tab_pill_geometry(move |index, x, width| {
+                let Ok(index) = usize::try_from(index) else {
+                    return;
+                };
+                let mut pills = pills.borrow_mut();
+                if pills.len() <= index {
+                    pills.resize(index + 1, None);
+                }
+                pills[index] = Some((x, width));
+            });
+        }
         let controller = Self {
             window,
             state,
+            pill_geometry,
             subscribe_live,
         };
         controller.resume();
@@ -400,6 +425,125 @@ impl ShelfController {
 
     pub fn is_dragging(&self) -> bool {
         self.state.borrow().dragging
+    }
+
+    /// While one of our own cards is being dragged, the droppable tab pill (Favorites or a
+    /// category) under the window point (logical pixels), if any.
+    pub fn card_drop_tab_at(&self, x: f32, y: f32) -> Option<String> {
+        if self.dragged_item().is_none()
+            || self.window.get_mode() != UiShelfMode::Normal
+            || self.window.get_show_about()
+        {
+            return None;
+        }
+        // Read layout-dependent geometry before borrowing state or the pill list: evaluating
+        // it may run the tab row's geometry callbacks.
+        let w = &self.window;
+        let row = tab_drop::RowGeometry {
+            origin_x: w.get_tab_row_x(),
+            origin_y: w.get_tab_row_y(),
+            height: w.get_tab_row_height(),
+            clip_left: w.get_tab_clip_x(),
+            clip_right: w.get_tab_clip_x() + w.get_tab_clip_width(),
+        };
+        let tabs = w.get_tabs();
+        let mut pills = vec![tab_drop::PillRect {
+            id: tab_drop::FAVORITES_TAB.to_owned(),
+            x: w.get_fav_pill_x(),
+            width: w.get_fav_pill_width(),
+        }];
+        let geometry = self.pill_geometry.borrow().clone();
+        let state = self.state.borrow();
+        pills.extend(
+            tabs.iter()
+                .zip(geometry.iter())
+                .filter_map(|(tab, geometry)| {
+                    let (x, width) = (*geometry)?;
+                    Some(tab_drop::PillRect {
+                        id: tab.id.to_string(),
+                        x,
+                        width,
+                    })
+                }),
+        );
+        let categories: Vec<CategoryId> = state.categories.iter().map(|c| c.id.clone()).collect();
+        let item = state.drag_item.as_ref()?;
+        tab_drop::drop_target_at(&row, &pills, &categories, item, x, y).map(str::to_owned)
+    }
+
+    /// Track a card drag over the shelf window. Returns true when the highlighted pill changed
+    /// (the caller repaints, since OLE owns the message loop during the drag).
+    pub fn card_drag_over(&self, x: f32, y: f32) -> bool {
+        let target = self.card_drop_tab_at(x, y).unwrap_or_default();
+        self.set_card_drop_tab(&target)
+    }
+
+    /// The card drag left the shelf window or ended. Returns true when a highlight was cleared.
+    pub fn card_drag_leave(&self) -> bool {
+        self.set_card_drop_tab("")
+    }
+
+    fn set_card_drop_tab(&self, target: &str) -> bool {
+        if self.window.get_card_drop_tab() == target {
+            return false;
+        }
+        self.window.set_card_drop_tab(target.into());
+        true
+    }
+
+    /// Test hook: mark `id` as the card being dragged (or clear it) without starting an OLE drag.
+    #[doc(hidden)]
+    pub fn set_dragged_card_for_test(&self, id: Option<&ItemId>) {
+        let mut state = self.state.borrow_mut();
+        state.drag_item = id.and_then(|id| state.items.iter().find(|it| &it.id == id).cloned());
+        state.dragging = state.drag_item.is_some();
+    }
+
+    /// The card being dragged right now, if any.
+    pub fn dragged_item(&self) -> Option<ItemId> {
+        let state = self.state.borrow();
+        state
+            .dragging
+            .then(|| state.drag_item.as_ref().map(|it| it.id.clone()))
+            .flatten()
+    }
+
+    /// Apply a card dropped on a tab pill. Uses the same callbacks as the card menu
+    /// ("Move to category" / Star). A drop that would change nothing is ignored.
+    pub fn drop_card_on_tab(&self, item: &ItemId, tab_id: &str) {
+        let action = {
+            let state = self.state.borrow();
+            let categories: Vec<CategoryId> =
+                state.categories.iter().map(|c| c.id.clone()).collect();
+            state
+                .api
+                .store()
+                .get(item)
+                .and_then(|it| tab_drop::resolve(tab_id, &it, &categories))
+        };
+        let id: slint::SharedString = item.as_str().into();
+        match action {
+            Some(tab_drop::CardDrop::Favorite) => self.window.invoke_card_favorite(id),
+            Some(tab_drop::CardDrop::Category(category)) => self
+                .window
+                .invoke_card_move_to_category(id, category.as_str().into()),
+            None => return,
+        }
+        self.pulse_tab(tab_id);
+    }
+
+    fn pulse_tab(&self, tab_id: &str) {
+        self.window.set_pulse_tab(tab_id.into());
+        let weak = self.window.as_weak();
+        self.state.borrow().pulse_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(180),
+            move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_pulse_tab("".into());
+                }
+            },
+        );
     }
 
     pub fn selected_device(&self) -> Option<DeviceId> {
@@ -724,7 +868,11 @@ impl ShelfController {
                     if st.borrow().dragging {
                         return;
                     }
-                    st.borrow_mut().dragging = true;
+                    {
+                        let mut s = st.borrow_mut();
+                        s.dragging = true;
+                        s.drag_item = s.items.iter().find(|it| it.id == item_id).cloned();
+                    }
                     let weak = w.as_weak();
                     let state = Rc::clone(&st);
                     // OLE pumps a modal loop. Let Slint complete pointer dispatch first.
@@ -748,8 +896,11 @@ impl ShelfController {
                                     button: slint::platform::PointerEventButton::Left,
                                 },
                             );
+                            w.set_card_drop_tab("".into());
                         }
-                        state.borrow_mut().dragging = false;
+                        let mut s = state.borrow_mut();
+                        s.dragging = false;
+                        s.drag_item = None;
                     });
                 }
             });
