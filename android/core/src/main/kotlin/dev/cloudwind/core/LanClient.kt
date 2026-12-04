@@ -369,10 +369,11 @@ class LanFinder(
     private val token: String,
     private val port: Int,
     private val deviceName: String? = null,
+    private val openSocket: () -> java.net.Socket = { java.net.Socket() },
 ) {
     fun find(candidates: List<String>, hintPort: Int? = null): LanClient? {
         for (host in candidates.distinct()) {
-            val c = LanClient(host, hintPort ?: port, pin, token, deviceName = deviceName)
+            val c = LanClient(host, hintPort ?: port, pin, token, deviceName = deviceName, openSocket = openSocket)
             if (c.hello()) return c
             c.close()
         }

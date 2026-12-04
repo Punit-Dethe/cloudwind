@@ -262,8 +262,9 @@ class SyncRunner(private val context: Context) {
         val devName = settings.effectiveDeviceName()
         val onPcName: (String) -> Unit = { name -> settings.pcName = name }
         val token = pairing.effectiveLanToken() ?: return null
+        val socketFactory = Device.localSocketFactory(context) ?: return null
         for (host in candidates.distinct()) {
-            val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName)
+            val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName, openSocket = socketFactory)
             try {
                 if (c.hello()) {
                     settings.lastLanHost = host

@@ -64,6 +64,7 @@ internal class LanHttp(
         val raw = openSocket()
         try {
             raw.tcpNoDelay = true
+            raw.keepAlive = true
             raw.connect(InetSocketAddress(host, port), connectTimeoutMs)
             raw.soTimeout = readTimeoutMs
             val s = factory.createSocket(raw, host, port, true) as SSLSocket

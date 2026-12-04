@@ -463,4 +463,20 @@ class ShelfSyncClientTest {
             assertEquals(408, assertFailsWith<ShelfOpTransientError> { lan.updateShelfCategory("c408", name = "x") }.status)
         }
     }
+
+    @Test
+    fun lan_client_and_finder_use_bound_socket_factory_with_keepalive() {
+        val pc = startPc { ex, _ ->
+            if (ex.requestURI.path == "/lan/v1/hello") ex.reply(200, """{"v":2,"service":"cloudwind"}""".toByteArray())
+            else ex.reply(404)
+        }
+        val opened = CopyOnWriteArrayList<java.net.Socket>()
+        val finder = LanFinder(pc.pin, token, pc.port) { java.net.Socket().also { sock -> opened += sock } }
+        val client = finder.find(listOf("127.0.0.1"))
+        assertTrue(client != null)
+        client.use {
+            assertEquals(1, opened.size)
+            assertTrue(opened.single().keepAlive, "SO_KEEPALIVE must be enabled on bound LAN sockets")
+        }
+    }
 }

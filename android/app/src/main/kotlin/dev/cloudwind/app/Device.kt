@@ -2,6 +2,7 @@ package dev.cloudwind.app
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.BatteryManager
@@ -9,21 +10,101 @@ import android.os.Build
 import androidx.work.Constraints
 import androidx.work.NetworkType
 import dev.cloudwind.core.Conditions
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Tracks active non-VPN Wi-Fi / Ethernet [Network] instances via a single process-wide
+ * [ConnectivityManager.NetworkCallback], so LAN sockets can be bound per-socket via
+ * `network.socketFactory` even when a full-tunnel Android VPN owns `cm.activeNetwork`.
+ */
+internal object LocalNetworkMonitor {
+    private val lock = Any()
+    private val registered = AtomicBoolean(false)
+    private val networks = LinkedHashSet<Network>()
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val changed = synchronized(lock) {
+                networks.remove(network)
+                networks.add(network)
+            }
+            if (changed) LanSession.invalidate()
+        }
+
+        override fun onLost(network: Network) {
+            val removed = synchronized(lock) { networks.remove(network) }
+            if (removed) LanSession.invalidate()
+        }
+    }
+
+    fun ensureRegistered(ctx: Context) {
+        if (!registered.compareAndSet(false, true)) return
+        try {
+            val cm = ctx.applicationContext.getSystemService(ConnectivityManager::class.java)
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+        } catch (_: Exception) {
+            registered.set(false)
+        }
+    }
+
+    fun current(ctx: Context): Network? {
+        val app = ctx.applicationContext
+        ensureRegistered(app)
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        synchronized(lock) {
+            val iter = networks.iterator()
+            var best: Network? = null
+            while (iter.hasNext()) {
+                val n = iter.next()
+                if (isNonVpnLocal(cm, n)) {
+                    best = n
+                } else {
+                    iter.remove()
+                }
+            }
+            if (best != null) return best
+        }
+        val active = cm.activeNetwork ?: return null
+        return active.takeIf { isNonVpnLocal(cm, it) }
+    }
+
+    private fun isNonVpnLocal(cm: ConnectivityManager, network: Network): Boolean {
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+}
 
 /** Reads what the route planner needs to know about the phone right now. */
 object Device {
+    /** Starts monitoring non-VPN Wi-Fi/Ethernet networks at app launch. */
+    fun initNetworkMonitor(ctx: Context) {
+        LocalNetworkMonitor.ensureRegistered(ctx)
+    }
+
     /** Default display name for this phone (sent to the PC as X-Cloudwind-Device-Name). */
     fun defaultName(): String {
         val model = try { Build.MODEL?.trim().orEmpty() } catch (_: Throwable) { "" }
         return model.ifEmpty { "Android Phone" }
     }
 
+    /** Active non-VPN Wi-Fi or Ethernet [Network], even when a full-tunnel VPN is active. */
+    fun localNetwork(ctx: Context): Network? = LocalNetworkMonitor.current(ctx)
+
+    /** Per-socket factory bound to the active non-VPN Wi-Fi/Ethernet [Network] so VPNs don't hijack LAN traffic. */
+    fun localSocketFactory(ctx: Context): (() -> Socket)? =
+        localNetwork(ctx)?.let { net -> { net.socketFactory.createSocket() } }
+
     /** Wi-Fi or Ethernet: somewhere the PC could be. Cellular can't be "the same network". */
-    fun onLocalNetwork(ctx: Context): Boolean {
-        val cm = ctx.getSystemService(ConnectivityManager::class.java)
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-    }
+    fun onLocalNetwork(ctx: Context): Boolean = localNetwork(ctx) != null
 
     /**
      * WorkManager constraints for LAN-only sync/outbox/send workers: requires Wi-Fi or Ethernet
@@ -35,6 +116,7 @@ object Device {
             NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build(),
             NetworkType.UNMETERED,
@@ -47,8 +129,9 @@ object Device {
         val internet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         // "Wi-Fi" here means a local connection that isn't metered, so a phone hotspot doesn't count.
-        val unmeteredLocal = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
-            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        val localCaps = localNetwork(ctx)?.let { cm.getNetworkCapabilities(it) } ?: caps
+        val unmeteredLocal = localCaps != null && localCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            (localCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || localCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
         val bm = ctx.getSystemService(BatteryManager::class.java)
         val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).let { if (it in 0..100) it else 100 }
         return Conditions(lanReachable, internet, unmeteredLocal, bm.isCharging, pct)
