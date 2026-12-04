@@ -763,8 +763,11 @@ impl ShelfController {
                                 s.show_toast(&w, "Opened item");
                             }
                             Kind::Text | Kind::Color => {
-                                s.api.copy_to_clipboard(&item_id);
-                                s.show_toast(&w, "Copied to clipboard");
+                                let message = match s.api.copy_to_clipboard(&item_id) {
+                                    Ok(()) => "Copied to clipboard".to_string(),
+                                    Err(err) => err.to_string(),
+                                };
+                                s.show_toast(&w, &message);
                             }
                         }
                         w.invoke_item_picked();
@@ -780,8 +783,11 @@ impl ShelfController {
             window.on_card_copy(move |id| {
                 if let Some(w) = weak.upgrade() {
                     let s = st.borrow();
-                    s.api.copy_to_clipboard(&ItemId(id.to_string()));
-                    s.show_toast(&w, "Copied to clipboard");
+                    let message = match s.api.copy_to_clipboard(&ItemId(id.to_string())) {
+                        Ok(()) => "Copied to clipboard".to_string(),
+                        Err(err) => err.to_string(),
+                    };
+                    s.show_toast(&w, &message);
                     w.invoke_item_picked();
                 }
             });
@@ -1079,8 +1085,11 @@ impl ShelfController {
                     let ids = s.selection.ordered_selected_ids(&s.items);
                     let focused = s.items.get(s.selection.focused_index).map(|item| &item.id);
                     if let Some(first) = ids.first().or(focused) {
-                        s.api.copy_to_clipboard(first);
-                        s.show_toast(&w, "Copied to clipboard");
+                        let message = match s.api.copy_to_clipboard(first) {
+                            Ok(()) => "Copied to clipboard".to_string(),
+                            Err(err) => err.to_string(),
+                        };
+                        s.show_toast(&w, &message);
                         w.invoke_item_picked();
                     }
                 }

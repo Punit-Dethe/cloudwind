@@ -34,6 +34,19 @@ pub fn dedupe_key(p: &Payload) -> Option<String> {
 
 /// Whether inserting `new` would duplicate the already stored `existing`.
 pub fn is_duplicate(new: &NewItem, existing: &Item) -> bool {
+    if new.lane != existing.lane
+        || new.category != existing.category
+        || new.origin.device != existing.origin.device
+    {
+        return false;
+    }
+    if let (Payload::File { name: a, .. }, Payload::File { name: b, .. }) =
+        (&new.payload, &existing.payload)
+    {
+        if a != b {
+            return false;
+        }
+    }
     if new.created_at.abs_diff(existing.created_at) > DEDUPE_WINDOW_SECS {
         return false;
     }

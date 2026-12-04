@@ -365,8 +365,13 @@ export component DetailPanel inherits Rectangle {
                 spacing: 4px;
                 MetaLabel { text: "FILE"; }
                 MetaValue { text: d.size; }
-                Text {
-                    text: d.file-exists ? d.path : "The file is no longer there: " + d.path;
+                if d.file-status != "" : Text {
+                    text: d.file-status;
+                    color: d.file-exists ? Theme.ink-3 : Theme.orange;
+                    font-size: 11px;
+                }
+                if d.path != "" : Text {
+                    text: d.path;
                     color: d.file-exists ? Theme.ink-3 : Theme.orange;
                     font-size: 11px;
                     wrap: char-wrap;

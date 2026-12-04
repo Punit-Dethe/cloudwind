@@ -137,7 +137,12 @@ pub trait ItemStore: Send + Sync {
     fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item>;
     fn counts(&self) -> Counts;
     fn get(&self, id: &ItemId) -> Option<Item>;
-    fn insert(&self, item: NewItem) -> Result<Item>;
+    fn insert(&self, item: NewItem) -> Result<Item> {
+        self.insert_with_status(item, false).map(|(item, _)| item)
+    }
+
+    /// Returns the stored row and whether it was newly inserted.
+    fn insert_with_status(&self, item: NewItem, refresh_history: bool) -> Result<(Item, bool)>;
     fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()>;
     fn set_favorite(&self, id: &ItemId, fav: bool) -> Result<()>;
     /// Update only an item's cached thumbnail path without touching any other fields.

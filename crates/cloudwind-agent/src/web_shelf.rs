@@ -157,6 +157,7 @@ struct ItemDetail {
     /// Where the file is now (files only).
     path: Option<String>,
     file_exists: bool,
+    file_provenance: Option<cloudwind_shelf_core::FileProvenance>,
 }
 
 fn kind_name(item: &Item) -> &'static str {
@@ -397,7 +398,11 @@ fn item_route(
                 summary: summary(&item),
                 full_text,
                 truncated,
-                file_exists: path.as_ref().is_some_and(|p| p.exists()),
+                file_exists: path.is_some(),
+                file_provenance: match &item.payload {
+                    Payload::File { path, .. } => Some(api.file_provenance(&id, path)),
+                    _ => None,
+                },
                 path: path.map(|p| p.to_string_lossy().into_owned()),
             };
             send_json(stream, &detail);
@@ -429,10 +434,10 @@ fn item_route(
             Some(png) => write_response(stream, "200 OK", "image/png", png),
             None => send_error(stream, "404 Not Found", "not_found"),
         },
-        ("POST", ["copy"]) => {
-            api.copy_to_clipboard(&id);
-            ok(stream);
-        }
+        ("POST", ["copy"]) => match api.copy_to_clipboard(&id) {
+            Ok(()) => ok(stream),
+            Err(err) => send_shelf_error(stream, err),
+        },
         ("POST", ["open"]) => {
             api.open(&id);
             ok(stream);

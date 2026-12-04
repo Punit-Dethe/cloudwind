@@ -404,7 +404,10 @@ fn migrates_a_v2_database_with_categories_and_items() {
         .unwrap();
     }
     let s = SqliteStore::open(&db, &d.path().join(SHELF_DIR_NAME)).unwrap();
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), 3);
+    assert_eq!(
+        schema::user_version(&s.lock()).unwrap(),
+        super::SCHEMA_VERSION
+    );
     assert!(s.sync_categories().iter().all(|c| c.shared && c.color.is_none()));
     let p = s.sync_changes(None, 500).unwrap();
     // Categories by position, old ids preserved, updated = created time.
@@ -444,6 +447,46 @@ fn ids_are_unique_across_databases() {
     assert_ne!(x.id, y.id);
     let x2 = a.insert(text_in("other", None)).unwrap();
     assert!(x2.id > x.id, "string order = insertion order");
+}
+
+#[test]
+fn concurrent_streams_never_replace_same_named_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_in_state_dir(dir.path()).unwrap();
+    let rendezvous = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writers = [b'a', b'b'].map(|value| {
+            let store = &store;
+            let rendezvous = &rendezvous;
+            scope.spawn(move || {
+                struct Source<'a> {
+                    inner: std::io::Cursor<Vec<u8>>,
+                    ready: Option<&'a std::sync::Barrier>,
+                }
+                impl std::io::Read for Source<'_> {
+                    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                        assert!(output.len() <= 64 * 1024);
+                        if let Some(barrier) = self.ready.take() {
+                            barrier.wait();
+                        }
+                        self.inner.read(output)
+                    }
+                }
+                let mut source = Source {
+                    inner: std::io::Cursor::new(vec![value; 65_537]),
+                    ready: Some(rendezvous),
+                };
+                let (path, _) = store
+                    .write_owned_file_from("shared.bin", &mut source, 65_537)
+                    .unwrap();
+                (path, value)
+            })
+        });
+        let [(a, av), (b, bv)] = writers.map(|handle| handle.join().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(a).unwrap(), vec![av; 65_537]);
+        assert_eq!(std::fs::read(b).unwrap(), vec![bv; 65_537]);
+    });
 }
 
 #[test]
@@ -731,7 +774,10 @@ fn existing_v3_database_with_old_triggers_is_upgraded_on_open() {
     }
     // Reopening upgrades the triggers in place without bumping schema version.
     let s = SqliteStore::open(&db, &shelf).unwrap();
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), 3);
+    assert_eq!(
+        schema::user_version(&s.lock()).unwrap(),
+        super::SCHEMA_VERSION
+    );
     s.upsert_category(cat("c", "C", 0)).unwrap();
     let it = s.insert(text_in("x", Some("c"))).unwrap();
     let mut m = Mirror::default();

@@ -81,11 +81,31 @@ impl AgentShelfApi {
     }
 
     pub(crate) fn file_path(&self, id: &ItemId, path: PathBuf) -> Option<PathBuf> {
-        match self.bridge.drop_id_for(id) {
-            Some(drop_id) => self.drops.existing_path(&drop_id).ok(),
-            None => Some(path),
+        let item = self.store().get(id)?;
+        if item
+            .effective_expires_at()
+            .is_some_and(|at| at <= cloudwind_shelf_core::now_secs())
+        {
+            return None;
+        }
+        let path = match self.bridge.drop_id_for(id) {
+            Some(drop_id) => self.drops.existing_path(&drop_id).ok()?,
+            None => path,
+        };
+        path.exists().then_some(path)
+    }
+    pub(crate) fn file_provenance(
+        &self,
+        id: &ItemId,
+        path: &std::path::Path,
+    ) -> cloudwind_shelf_core::FileProvenance {
+        if self.bridge.drop_id_for(id).is_some() {
+            cloudwind_shelf_core::FileProvenance::Owned
+        } else {
+            self.bridge.store().file_provenance(path)
         }
     }
+
     fn promote_quick_send(&self, id: &ItemId) -> Result<()> {
         if let Some(drop_id) = self.bridge.drop_id_for(id) {
             self.drops.promote(&drop_id, &self.runtime.receive_dir())?;
@@ -128,7 +148,9 @@ impl AgentShelfApi {
         input: &cloudwind_shelf_core::capture::CaptureInput,
         category: Option<CategoryId>,
     ) -> Result<()> {
-        use cloudwind_shelf_core::capture::{execute_capture, CaptureOutcome, CapturePolicy};
+        use cloudwind_shelf_core::capture::{
+            execute_capture_in_category, CaptureOutcome, CapturePolicy,
+        };
 
         let _settings = self.runtime.lock_settings();
         let store = self.bridge.store().as_ref();
@@ -141,21 +163,24 @@ impl AgentShelfApi {
             enabled: true,
             ..Default::default()
         };
-        let CaptureOutcome::Stored(items) = execute_capture(
+        match execute_capture_in_category(
             store,
             store,
             input,
             &policy,
             cloudwind_shelf_core::now_secs(),
-        )?
-        else {
-            return Err(ShelfError::InvalidInput(
-                "Drop a file, image, link or text".into(),
-            ));
-        };
-        if let Some(category) = category {
-            for entry in items {
-                self.categorize(&entry.item.id, Some(category.clone()))?;
+            category,
+        )? {
+            CaptureOutcome::Stored(_) => {}
+            CaptureOutcome::Partial { failed_files, .. } => {
+                return Err(ShelfError::Other(anyhow::anyhow!(
+                    "Could not save {failed_files} file(s)"
+                )));
+            }
+            CaptureOutcome::Skipped(_) => {
+                return Err(ShelfError::InvalidInput(
+                    "Drop a file, image, link or text".into(),
+                ));
             }
         }
         Ok(())
@@ -310,23 +335,38 @@ impl ShelfApi for AgentShelfApi {
         }
     }
 
-    fn copy_to_clipboard(&self, id: &ItemId) {
-        let Some(item) = self.store().get(id) else {
-            return;
-        };
+    fn copy_to_clipboard(&self, id: &ItemId) -> Result<()> {
+        let item = self
+            .store()
+            .get(id)
+            .ok_or_else(|| ShelfError::ItemNotFound(id.0.clone()))?;
+        if item
+            .effective_expires_at()
+            .is_some_and(|at| at <= cloudwind_shelf_core::now_secs())
+        {
+            return Err(ShelfError::Other(anyhow::anyhow!("Item has expired")));
+        }
         let result = match item.payload {
-            Payload::File { path, .. } => match self.file_path(id, path) {
-                Some(path) => cloudwind_platform::set_clipboard_files(&[path]),
-                None => return,
-            },
+            Payload::File { path, .. } => {
+                let path = self
+                    .file_path(id, path)
+                    .ok_or_else(|| ShelfError::Other(anyhow::anyhow!("File is unavailable")))?;
+                cloudwind_platform::set_clipboard_files(&[path])
+            }
             Payload::Text(text) | Payload::Url(text) | Payload::Hex(text) => {
                 cloudwind_platform::set_clipboard_text(&text)
             }
         };
-        if let Err(err) = result {
-            self.runtime
-                .record_error(format!("Shelf could not copy to the clipboard: {err}"));
-        }
+        result.map_err(|err| {
+            let message = match err {
+                cloudwind_platform::PlatformError::Os {
+                    op: "OpenClipboard",
+                    ..
+                } => "Clipboard is busy",
+                _ => "Could not copy to clipboard",
+            };
+            ShelfError::Other(anyhow::anyhow!(message))
+        })
     }
 }
 
@@ -385,6 +425,35 @@ mod tests {
         assert!(recv.join("save.txt").is_file());
 
         let now = now_secs();
+        let missing = api
+            .store()
+            .insert(NewItem::from_file(
+                Lane::Clipboard,
+                dir.path().join("missing.txt"),
+                1,
+                "text/plain",
+                None,
+                Origin::pc(None),
+                now,
+            ))
+            .unwrap();
+        assert!(api.item_file_path(&missing.id).is_none());
+        assert_eq!(
+            api.copy_to_clipboard(&missing.id).unwrap_err().to_string(),
+            "File is unavailable"
+        );
+        let expired = api
+            .store()
+            .insert(
+                NewItem::from_text(Lane::QuickSend, "expired", Origin::pc(None), now)
+                    .expiring_at(Some(now.saturating_sub(1))),
+            )
+            .unwrap();
+        assert_eq!(
+            api.copy_to_clipboard(&expired.id).unwrap_err().to_string(),
+            "Item has expired"
+        );
+
         let text = api
             .store()
             .insert(

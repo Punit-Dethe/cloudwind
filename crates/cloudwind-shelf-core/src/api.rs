@@ -205,7 +205,7 @@ pub trait ShelfApi: Send + Sync {
     /// Show the item's file in Explorer.
     fn reveal(&self, id: &ItemId);
     /// Text / URL / hex as text; files as a file list (CF_HDROP on Windows).
-    fn copy_to_clipboard(&self, id: &ItemId);
+    fn copy_to_clipboard(&self, id: &ItemId) -> Result<()>;
 }
 
 #[cfg(test)]

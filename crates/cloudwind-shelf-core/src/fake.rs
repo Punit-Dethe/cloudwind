@@ -19,7 +19,6 @@ use crate::{
     api::{
         Device, DeviceId, DeviceType, SendHandle, SendProgress, SendState, ShelfApi, ShelfSettings,
     },
-    dedupe::find_duplicate,
     error::{Result, ShelfError},
     model::{Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, SourceApp},
     retention::{items_to_expire, quick_send_expires_at, RetentionPolicy},
@@ -90,24 +89,17 @@ impl FakeStore {
     }
 }
 
-fn sort_newest_first(v: &mut [Item]) {
-    v.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-}
-
 impl ItemStore for FakeStore {
     fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item> {
         let st = self.lock();
         let mut v: Vec<Item> = st
             .items
             .iter()
+            .rev()
             .filter(|it| q.matches(it))
             .cloned()
             .collect();
-        sort_newest_first(&mut v);
+        v.sort_by_key(|item| std::cmp::Reverse(item.created_at));
         v.into_iter().skip(offset).take(limit).collect()
     }
 
@@ -120,11 +112,28 @@ impl ItemStore for FakeStore {
         self.lock().items.iter().find(|it| &it.id == id).cloned()
     }
 
-    fn insert(&self, item: NewItem) -> Result<Item> {
+    fn insert_with_status(&self, item: NewItem, refresh_history: bool) -> Result<(Item, bool)> {
         let mut st = self.lock();
         st.check_category(&item.category)?;
-        if let Some(dup) = find_duplicate(&item, &st.items) {
-            return Ok(dup.clone());
+        if let Some((index, dup)) = st
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, old)| crate::is_duplicate(&item, old))
+            .min_by_key(|(_, old)| &old.id)
+        {
+            let mut dup = dup.clone();
+            if refresh_history
+                && item.lane == crate::Lane::Clipboard
+                && item.category.is_none()
+                && item.created_at >= dup.created_at
+            {
+                dup.created_at = item.created_at;
+                st.items.remove(index);
+                st.items.push(dup.clone());
+                st.emit(ShelfEvent::Changed(dup.id.clone()));
+            }
+            return Ok((dup, false));
         }
         st.next_id += 1;
         let id = ItemId(format!("fake-{:04}", st.next_id));
@@ -132,7 +141,7 @@ impl ItemStore for FakeStore {
         st.items.push(stored.clone());
         st.emit(ShelfEvent::Added(id));
         st.emit(ShelfEvent::CountsChanged);
-        Ok(stored)
+        Ok((stored, true))
     }
 
     fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()> {
@@ -426,8 +435,9 @@ impl ShelfApi for FakeShelfApi {
         self.record(FakeCall::Reveal(id.clone()));
     }
 
-    fn copy_to_clipboard(&self, id: &ItemId) {
+    fn copy_to_clipboard(&self, id: &ItemId) -> Result<()> {
         self.record(FakeCall::CopyToClipboard(id.clone()));
+        Ok(())
     }
 }
 
@@ -1144,7 +1154,7 @@ mod tests {
         ));
         api.open(&items[0]);
         api.reveal(&items[0]);
-        api.copy_to_clipboard(&items[1]);
+        api.copy_to_clipboard(&items[1]).unwrap();
         assert_eq!(
             api.calls(),
             vec![

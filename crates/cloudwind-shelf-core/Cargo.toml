@@ -10,7 +10,7 @@ license.workspace = true
 fake = []
 # `sqlite::SqliteStore`: the persistent `ItemStore` (bundled SQLite with FTS5). The agent's
 # `shelf` feature enables this.
-sqlite = ["dep:rusqlite"]
+sqlite = ["dep:rusqlite", "dep:tempfile"]
 # `linkmeta::LinkPreviewer`: opt-in link previews (page title + og:image) fetched over HTTP(S)
 # with `ureq`. Nothing is fetched unless the user enabled link previews.
 linkmeta = ["dep:ureq", "dep:url"]

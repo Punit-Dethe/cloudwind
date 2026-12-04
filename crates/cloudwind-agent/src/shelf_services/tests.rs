@@ -550,7 +550,7 @@ fn live_copy_from_shelf_is_not_captured() {
         ))
         .unwrap();
     for _ in 0..3 {
-        api.copy_to_clipboard(&item.id);
+        api.copy_to_clipboard(&item.id).unwrap();
         thread::sleep(Duration::from_millis(400));
     }
     assert!(

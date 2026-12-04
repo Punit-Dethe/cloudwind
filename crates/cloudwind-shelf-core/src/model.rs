@@ -69,6 +69,14 @@ impl Lane {
 #[serde(transparent)]
 pub struct ItemId(pub String);
 
+/// Whether the shelf controls a file's lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileProvenance {
+    Owned,
+    Referenced,
+}
+
 /// Opaque category identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]

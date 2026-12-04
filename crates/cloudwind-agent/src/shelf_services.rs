@@ -29,18 +29,53 @@ use std::{
 
 use cloudwind_platform::ClipboardSnapshot;
 use cloudwind_shelf_core::{
-    capture::{execute_capture, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome},
+    capture::{execute_owned_capture, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome},
     linkmeta::{log_host, sqlite_image_writer, LinkEvent, LinkPreviewConfig, LinkPreviewer},
     now_secs,
-    sqlite::SqliteStore,
+    sqlite::{SqliteStore, ThumbnailJob},
     thumbs::{RequestStatus, ThumbCache, Thumbnail},
-    CapturePolicy, Item, ItemId, ItemStore, Kind, Payload, Query, ShelfEvent, DEFAULT_PAUSE_HOTKEY,
+    CapturePolicy, Item, ItemId, ItemStore, Payload, Query, ShelfEvent, DEFAULT_PAUSE_HOTKEY,
 };
 
 use crate::{runtime::Runtime, wake::Wake};
 
-/// Existing items checked for a missing thumbnail at startup.
-const STARTUP_THUMB_SCAN: usize = 256;
+const MAX_THUMB_BACKLOG: usize = 64;
+const MAX_THUMB_BACKLOG_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ThumbBacklog {
+    jobs: VecDeque<ThumbnailJob>,
+    bytes: usize,
+}
+
+impl ThumbBacklog {
+    fn push(&mut self, job: ThumbnailJob, front: bool) -> bool {
+        let bytes = Self::job_bytes(&job);
+        if self.jobs.iter().any(|(id, _, _)| id == &job.0) {
+            return true;
+        }
+        if self.jobs.len() >= MAX_THUMB_BACKLOG || bytes > MAX_THUMB_BACKLOG_BYTES - self.bytes {
+            return false;
+        }
+        self.bytes += bytes;
+        if front {
+            self.jobs.push_front(job);
+        } else {
+            self.jobs.push_back(job);
+        }
+        true
+    }
+
+    fn pop(&mut self) -> Option<ThumbnailJob> {
+        let job = self.jobs.pop_front()?;
+        self.bytes -= Self::job_bytes(&job);
+        Some(job)
+    }
+
+    fn job_bytes(job: &ThumbnailJob) -> usize {
+        job.0 .0.capacity() + job.1.capacity() + size_of::<ThumbnailJob>()
+    }
+}
 /// Recent Link items considered when link previews are switched on.
 const LINK_BACKFILL: usize = 32;
 /// Retry interval while thumbnail jobs wait for room in the thumbnail queue.
@@ -144,7 +179,7 @@ impl ShelfServices {
         *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&shared));
 
         let wake = Wake::new();
-        let events = shared.store.subscribe_with_wake({
+        let (events, overflow) = shared.store.subscribe_bounded_with_wake({
             let hook = wake.hook();
             move || {
                 hook();
@@ -159,7 +194,7 @@ impl ShelfServices {
             let os_clipboard = options.os_clipboard;
             thread::Builder::new()
                 .name("shelf-services".into())
-                .spawn(move || run(shared, events, &wake, stop, os_clipboard))
+                .spawn(move || run(shared, events, overflow, &wake, stop, os_clipboard))
         };
         let worker = match worker {
             Ok(worker) => Some(worker),
@@ -187,13 +222,21 @@ impl ShelfServices {
     /// Capture one clipboard update (what the OS watcher calls). Exposed for tests.
     #[cfg(test)]
     fn capture(&self, input: &CaptureInput) -> Option<CaptureOutcome> {
-        self.shared.capture(input)
+        capture(
+            &self.shared.store,
+            &self.shared.runtime,
+            input.clone(),
+            &self.shared.policy(),
+        )
     }
 }
 
 impl Drop for ShelfServices {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(thumbs) = &self.shared.thumbs {
+            thumbs.cancel_pending();
+        }
         self.wake.wake();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -224,11 +267,13 @@ fn store_thumbs_dir(store: &Weak<SqliteStore>) -> PathBuf {
 fn run(
     shared: Arc<Shared>,
     events: Receiver<ShelfEvent>,
+    overflow: Arc<AtomicBool>,
     wake: &Wake,
     stop: Arc<AtomicBool>,
     os_clipboard: bool,
 ) {
-    let mut backlog = startup_thumb_backlog(&shared.store);
+    let mut backlog = ThumbBacklog::default();
+    let mut recovery = shared.thumbs.as_ref().map(|_| 0);
     let mut capture_on = false;
     let mut previews_on = false;
     #[cfg(windows)]
@@ -259,21 +304,42 @@ fn run(
             shared.set_link_previews(previews_on);
         }
 
+        if backlog.jobs.is_empty() {
+            if let Some(after) = recovery {
+                let (next, jobs) = shared
+                    .store
+                    .pending_thumbnail_jobs(after)
+                    .unwrap_or_default();
+                recovery = next;
+                for job in jobs {
+                    backlog.push(job, false);
+                }
+            }
+        }
         shared.drain_thumb_backlog(&mut backlog);
 
         #[cfg(windows)]
         native::pump_messages();
 
-        for event in events.try_iter() {
+        for event in events.try_iter().take(256) {
             if let ShelfEvent::Added(id) = event {
-                shared.on_added(&id, &mut backlog);
+                if !shared.on_added(&id, &mut backlog) {
+                    overflow.store(true, Ordering::Release);
+                }
             }
+        }
+        if recovery.is_none() && overflow.swap(false, Ordering::AcqRel) && shared.thumbs.is_some() {
+            recovery = Some(0);
         }
 
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let timeout = if backlog.is_empty() { IDLE_WAIT } else { TICK };
+        let timeout = if backlog.jobs.is_empty() && recovery.is_none() {
+            IDLE_WAIT
+        } else {
+            TICK
+        };
         #[cfg(windows)]
         if os_clipboard {
             // The pause hotkey is registered on this thread: wake for its messages too.
@@ -286,15 +352,7 @@ fn run(
     drop(native);
 }
 
-fn startup_thumb_backlog(store: &SqliteStore) -> VecDeque<(ItemId, PathBuf, Kind)> {
-    store
-        .list(&Query::All, STARTUP_THUMB_SCAN, 0)
-        .into_iter()
-        .filter_map(|item| thumb_job(&item))
-        .collect()
-}
-
-fn thumb_job(item: &Item) -> Option<(ItemId, PathBuf, Kind)> {
+fn thumb_job(item: &Item) -> Option<ThumbnailJob> {
     if !item.kind.is_file_backed() || item.thumb.as_ref().is_some_and(|t| t.is_file()) {
         return None;
     }
@@ -331,26 +389,13 @@ impl Shared {
         }
     }
 
-    /// Store one clipboard update. Never logs content; errors are reported without details.
-    fn capture(&self, input: &CaptureInput) -> Option<CaptureOutcome> {
-        let store: &SqliteStore = &self.store;
-        match execute_capture(store, store, input, &self.policy(), now_secs()) {
-            Ok(outcome) => Some(outcome),
-            Err(err) => {
-                self.runtime
-                    .record_error("Clipboard capture could not save an item".into());
-                debug_log(|| format!("clipboard capture failed: {err}"));
-                None
-            }
-        }
-    }
-
-    fn on_added(&self, id: &ItemId, backlog: &mut VecDeque<(ItemId, PathBuf, Kind)>) {
+    fn on_added(&self, id: &ItemId, backlog: &mut ThumbBacklog) -> bool {
         let Some(item) = self.store.get(id) else {
-            return;
+            return true;
         };
+        let mut queued = true;
         if let Some(job) = thumb_job(&item) {
-            backlog.push_front(job);
+            queued = backlog.push(job, true);
             self.drain_thumb_backlog(backlog);
         }
         if let (Payload::Url(url), None) = (&item.payload, &item.link_meta) {
@@ -358,21 +403,22 @@ impl Shared {
                 previewer.request(item.id.clone(), url);
             }
         }
+        queued
     }
 
-    fn drain_thumb_backlog(&self, backlog: &mut VecDeque<(ItemId, PathBuf, Kind)>) {
+    fn drain_thumb_backlog(&self, backlog: &mut ThumbBacklog) {
         let Some(thumbs) = &self.thumbs else {
-            backlog.clear();
+            *backlog = ThumbBacklog::default();
             return;
         };
-        while let Some((id, path, kind)) = backlog.pop_front() {
+        while let Some((id, path, kind)) = backlog.pop() {
             match thumbs.request(id.clone(), path.clone(), kind) {
                 RequestStatus::Full => {
-                    backlog.push_front((id, path, kind));
+                    backlog.push((id, path, kind), true);
                     return;
                 }
                 RequestStatus::Closed => {
-                    backlog.clear();
+                    *backlog = ThumbBacklog::default();
                     return;
                 }
                 RequestStatus::Queued | RequestStatus::InFlight | RequestStatus::Skipped => {}
@@ -411,6 +457,29 @@ impl Shared {
                 .for_each(|(id, url)| {
                     previewer.request(id, &url);
                 });
+        }
+    }
+}
+
+/// Store one clipboard update. Never logs content; errors are reported without details.
+fn capture(
+    store: &SqliteStore,
+    runtime: &Runtime,
+    input: CaptureInput,
+    policy: &CapturePolicy,
+) -> Option<CaptureOutcome> {
+    match execute_owned_capture(store, store, input, policy, now_secs()) {
+        Ok(outcome) => {
+            if let CaptureOutcome::Partial { failed_files, .. } = &outcome {
+                runtime.record_error(format!(
+                    "Clipboard capture could not save {failed_files} file(s)"
+                ));
+            }
+            Some(outcome)
+        }
+        Err(_) => {
+            runtime.record_error("Clipboard capture could not save an item".into());
+            None
         }
     }
 }
@@ -485,7 +554,7 @@ mod native {
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
     };
 
-    use super::{capture_input, Shared};
+    use super::{capture, capture_input, Shared};
 
     /// OS registrations owned by the services thread (the hotkey must be dropped there).
     #[derive(Default)]
@@ -503,9 +572,15 @@ mod native {
             }
             let weak = Arc::downgrade(shared);
             match watch_clipboard(Box::new(move |snapshot| {
-                if let Some(shared) = weak.upgrade() {
-                    shared.capture(&capture_input(snapshot));
+                let Some(shared) = weak.upgrade() else { return };
+                let policy = shared.policy();
+                if !policy.is_active() || shared.runtime.is_shutdown() {
+                    return;
                 }
+                let store = shared.store.clone();
+                let runtime = shared.runtime.clone();
+                drop(shared);
+                capture(&store, &runtime, capture_input(snapshot), &policy);
             })) {
                 Ok(guard) => self.watcher = Some(guard),
                 Err(err) => {

@@ -1,41 +1,17 @@
-//! Windows clipboard listener (WP-I, `SHELF_PLAN.md` sections 6 & 9).
-//!
-//! Spawns a dedicated thread owning a hidden message-only window (`HWND_MESSAGE`) registered via
-//! `AddClipboardFormatListener`. On `WM_CLIPBOARDUPDATE`:
-//! 1. Ignores self-originated updates so copying from the shelf does not re-capture itself. The
-//!    primary check is the clipboard sequence number: `clipboard_write.rs` records the sequence
-//!    number its own writes produced (`note_self_written`) and the watcher skips updates whose
-//!    sequence number is in that set. `WM_CLIPBOARDUPDATE` arrives asynchronously, usually after
-//!    the writer's temporary owner window was destroyed, so the owner check (`GetClipboardOwner`
-//!    PID == `GetCurrentProcessId`) alone is not reliable; it is kept as a second signal.
-//! 2. Resolves `source` from the clipboard owner process first (accurately identifying background /
-//!    tray / UWP clipboard producers such as password managers), falling back to `foreground_app()`.
-//! 3. Opens the clipboard with retry backoff if another process temporarily holds it.
-//! 4. Checks Windows privacy exclusion formats BEFORE reading any content:
-//!    - `ExcludeClipboardContentFromMonitorProcessing` (presence => excluded)
-//!    - `Clipboard Viewer Ignore` (presence => excluded)
-//!    - `CanIncludeInClipboardHistory` (DWORD == 0 => excluded; DWORD != 0 => explicitly allowed)
-//!    - `CanUploadToCloudClipboard` (DWORD == 0 => hint only: Cloudwind never uploads clipboard
-//!      items to any cloud; when `CanIncludeInClipboardHistory` is absent we conservatively treat
-//!      `CanUploadToCloudClipboard = 0` as a sensitivity hint and exclude, whereas an explicit
-//!      `CanIncludeInClipboardHistory != 0` permits local capture).
-//!
-//!    When excluded, NO content format is read and `ClipboardSnapshot { excluded: true, source, .. }`
-//!    is emitted immediately.
-//! 5. Otherwise reads `CF_HDROP`, `CF_UNICODETEXT`, raw `"HTML Format"`, and image data (preferring
-//!    the registered `"PNG"` format, then `CF_DIBV5`, then `CF_DIB`, decoded to RGBA8 with strict
-//!    byte and pixel caps).
-//! 6. Closes the clipboard before invoking the user callback so other applications are never blocked.
-//!
-//! Privacy: clipboard text/HTML is never logged.
+//! Event-driven clipboard acquisition and bounded FIFO capture.
 
 use std::{
+    cell::Cell,
+    collections::VecDeque,
     ffi::OsString,
-    io::Cursor,
+    io::{Cursor, Write},
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    sync::{mpsc, Mutex, OnceLock},
-    thread::{self, JoinHandle},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Condvar, Mutex, OnceLock,
+    },
+    thread,
     time::Duration,
 };
 
@@ -57,18 +33,18 @@ use windows::{
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
             Threading::{
-                GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
-                PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+                PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
         UI::{
             Shell::{DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-                GetWindowLongPtrW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage,
-                RegisterClassExW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA,
-                HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE,
-                WM_CLOSE, WM_DESTROY, WNDCLASSEXW,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+                PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
+                TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WNDCLASSEXW,
             },
         },
     },
@@ -94,99 +70,116 @@ const MAX_CLIPBOARD_FILES: usize = 4096;
 
 static CLASS_REGISTERED: OnceLock<std::result::Result<(), i64>> = OnceLock::new();
 
-/// Clipboard sequence numbers produced by this process's own clipboard writes.
-static SELF_WRITTEN: Mutex<SelfWritten> = Mutex::new(SelfWritten::new());
+pub(super) const SELF_WRITE_MARKER: PCWSTR = w!("Cloudwind Clipboard Write");
 
-/// A small ring of recent self-written clipboard sequence numbers (0 is never stored).
-pub(crate) struct SelfWritten {
-    seqs: [u32; 16],
-    next: usize,
+const MAX_QUEUE_JOBS: usize = 8;
+const MAX_QUEUE_BYTES: usize = 80 * 1024 * 1024;
+
+#[derive(Default)]
+struct SnapshotQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+    dropped: AtomicU64,
 }
 
-impl SelfWritten {
-    pub(crate) const fn new() -> Self {
-        Self {
-            seqs: [0; 16],
-            next: 0,
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<RawSnapshot>,
+    bytes: usize,
+    stopped: bool,
+}
+
+impl SnapshotQueue {
+    fn drop_capture(&self, reason: &str) {
+        let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[clipboard] dropped {count} updates ({reason})"
+            );
         }
     }
 
-    pub(crate) fn note(&mut self, seq: u32) {
-        if seq == 0 || self.contains(seq) {
+    fn push(&self, job: RawSnapshot) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
             return;
         }
-        self.seqs[self.next] = seq;
-        self.next = (self.next + 1) % self.seqs.len();
+        let bytes = job.bytes();
+        if state.jobs.len() >= MAX_QUEUE_JOBS || bytes > MAX_QUEUE_BYTES - state.bytes {
+            drop(state);
+            self.drop_capture("capture queue full");
+            return;
+        }
+        state.bytes += bytes;
+        state.jobs.push_back(job);
+        self.ready.notify_one();
     }
 
-    pub(crate) fn contains(&self, seq: u32) -> bool {
-        seq != 0 && self.seqs.contains(&seq)
+    fn pop(&self) -> Option<RawSnapshot> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .ready
+            .wait_while(state, |s| !s.stopped && s.jobs.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        let job = state.jobs.pop_front()?;
+        state.bytes -= job.bytes();
+        Some(job)
     }
-}
 
-/// Record that this process wrote the clipboard content with sequence number `seq`, so the
-/// watcher ignores the matching `WM_CLIPBOARDUPDATE` even when it is delivered late.
-pub(crate) fn note_self_written(seq: u32) {
-    SELF_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .note(seq);
-}
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        state.jobs.clear();
+        state.bytes = 0;
+        self.ready.notify_one();
+    }
 
-fn is_self_written(seq: u32) -> bool {
-    SELF_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(seq)
+    fn stopped(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
+    }
 }
 
 pub(crate) struct ClipGuardInner {
     hwnd: isize,
-    thread: Option<JoinHandle<()>>,
+    queue: Arc<SnapshotQueue>,
 }
 
 impl Drop for ClipGuardInner {
     fn drop(&mut self) {
-        let hwnd = HWND(self.hwnd as _);
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_STOP, WPARAM(0), LPARAM(0));
-        }
-        if let Some(handle) = self.thread.take() {
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
-        }
+        self.queue.stop();
+        // GetClipboardData can synchronously wait for a foreign owner. A callback can also
+        // be blocked by file I/O. Never join either thread from runtime teardown.
+        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_STOP, WPARAM(0), LPARAM(0)) };
     }
 }
 
-/// Start listening for Windows clipboard updates on a dedicated thread with a hidden message-only
-/// window. Dropping the returned guard removes the clipboard listener and terminates the thread.
-pub(crate) fn watch_clipboard(
-    cb: Box<dyn Fn(ClipboardSnapshot) + Send>,
-) -> Result<ClipGuardInner> {
+pub(crate) fn watch_clipboard(cb: Box<dyn Fn(ClipboardSnapshot) + Send>) -> Result<ClipGuardInner> {
     let (tx, rx) = mpsc::sync_channel::<Result<isize>>(1);
-    let handle = thread::Builder::new()
+    let queue = Arc::new(SnapshotQueue::default());
+    let listener_queue = queue.clone();
+    thread::Builder::new()
         .name("cloudwind-clipboard".into())
-        .spawn(move || watcher_thread(cb, tx))
-        .map_err(PlatformError::Io)?;
-
-    match rx.recv() {
-        Ok(Ok(hwnd)) => Ok(ClipGuardInner {
-            hwnd,
-            thread: Some(handle),
-        }),
-        Ok(Err(err)) => {
-            let _ = handle.join();
-            Err(err)
-        }
-        Err(_) => {
-            let _ = handle.join();
-            Err(PlatformError::Os {
-                op: "watch_clipboard (watcher startup)",
-                code: 0,
-            })
-        }
-    }
+        .spawn(move || watcher_thread(listener_queue, tx))?;
+    let hwnd = rx.recv().map_err(|_| PlatformError::Os {
+        op: "watch_clipboard (watcher startup)",
+        code: 0,
+    })??;
+    let guard = ClipGuardInner {
+        hwnd,
+        queue: queue.clone(),
+    };
+    thread::Builder::new()
+        .name("cloudwind-capture".into())
+        .spawn(move || {
+            while let Some(raw) = queue.pop() {
+                let snapshot = raw.decode();
+                if !queue.stopped() {
+                    ffi(|| (), || cb(snapshot));
+                }
+            }
+        })?;
+    Ok(guard)
 }
 
 struct ClipboardFormats {
@@ -194,6 +187,7 @@ struct ClipboardFormats {
     can_include_history: u32,
     can_upload_cloud: u32,
     viewer_ignore: u32,
+    own: u32,
     html: u32,
     png: u32,
 }
@@ -208,6 +202,7 @@ impl ClipboardFormats {
                 can_include_history: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
                 can_upload_cloud: RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
                 viewer_ignore: RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
+                own: RegisterClipboardFormatW(SELF_WRITE_MARKER),
                 html: RegisterClipboardFormatW(w!("HTML Format")),
                 png: RegisterClipboardFormatW(w!("PNG")),
             }
@@ -216,11 +211,11 @@ impl ClipboardFormats {
 }
 
 struct WatcherState {
-    cb: Box<dyn Fn(ClipboardSnapshot) + Send>,
+    queue: Arc<SnapshotQueue>,
     formats: ClipboardFormats,
     current_pid: u32,
-    last_sequence: Option<u32>,
-    listener_added: bool,
+    last_sequence: Cell<Option<u32>>,
+    listener_added: Cell<bool>,
 }
 
 fn ensure_window_class() -> Result<()> {
@@ -247,10 +242,7 @@ fn ensure_window_class() -> Result<()> {
     })
 }
 
-fn watcher_thread(
-    cb: Box<dyn Fn(ClipboardSnapshot) + Send>,
-    startup: mpsc::SyncSender<Result<isize>>,
-) {
+fn watcher_thread(queue: Arc<SnapshotQueue>, startup: mpsc::SyncSender<Result<isize>>) {
     if let Err(err) = ensure_window_class() {
         let _ = startup.send(Err(err));
         return;
@@ -280,19 +272,28 @@ fn watcher_thread(
         }
     };
 
-    let mut state = Box::new(WatcherState {
-        cb,
+    let state = Box::new(WatcherState {
+        queue,
         formats: ClipboardFormats::register(),
         current_pid: unsafe { GetCurrentProcessId() },
-        last_sequence: None,
-        listener_added: false,
+        last_sequence: Cell::new(None),
+        listener_added: Cell::new(false),
     });
 
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw mut *state) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *state) as isize);
     }
 
-    if let Err(err) = unsafe { AddClipboardFormatListener(hwnd) } {
+    let register = || {
+        for delay in [10, 20, 40, 80, 160] {
+            if unsafe { AddClipboardFormatListener(hwnd) }.is_ok() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(delay));
+        }
+        unsafe { AddClipboardFormatListener(hwnd) }
+    };
+    if let Err(err) = register() {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
@@ -300,9 +301,12 @@ fn watcher_thread(
         let _ = startup.send(Err(os_error("AddClipboardFormatListener")(err)));
         return;
     }
-    state.listener_added = true;
+    state.listener_added.set(true);
 
-    let _ = startup.send(Ok(hwnd.0 as isize));
+    if startup.send(Ok(hwnd.0 as isize)).is_err() {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return;
+    }
 
     let mut msg = MSG::default();
     loop {
@@ -317,8 +321,7 @@ fn watcher_thread(
     }
 
     // Defensive cleanup if the loop exited without WM_STOP/WM_DESTROY.
-    if state.listener_added {
-        state.listener_added = false;
+    if state.listener_added.replace(false) {
         unsafe {
             let _ = RemoveClipboardFormatListener(hwnd);
         }
@@ -326,6 +329,7 @@ fn watcher_thread(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
+    state.queue.stop();
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -339,9 +343,10 @@ unsafe extern "system" fn wnd_proc(
             ffi(
                 || (),
                 || {
-                    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WatcherState;
+                    let ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherState;
                     if !ptr.is_null() {
-                        let state = unsafe { &mut *ptr };
+                        let state = unsafe { &*ptr };
                         handle_clipboard_update(hwnd, state);
                     }
                 },
@@ -352,11 +357,11 @@ unsafe extern "system" fn wnd_proc(
             ffi(
                 || (),
                 || {
-                    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WatcherState;
+                    let ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherState;
                     if !ptr.is_null() {
-                        let state = unsafe { &mut *ptr };
-                        if state.listener_added {
-                            state.listener_added = false;
+                        let state = unsafe { &*ptr };
+                        if state.listener_added.replace(false) {
                             let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
                         }
                     }
@@ -376,85 +381,147 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn handle_clipboard_update(hwnd: HWND, state: &mut WatcherState) {
-    // 1. Ignore self-originated updates: a sequence number our own writer recorded, or (second
-    //    signal) a clipboard owner window that belongs to this process.
-    let owner_pid = clipboard_owner_pid();
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    if is_self_written(seq) || is_self_owned(owner_pid, state.current_pid) {
-        if seq != 0 {
-            state.last_sequence = Some(seq);
-        }
-        return;
-    }
-
-    // 2. Resolve source app: prefer the clipboard owner's process (works even when a background
-    //    or tray process copies without taking foreground focus), falling back to foreground_app().
-    let source = owner_pid
-        .and_then(app_for_pid)
-        .or_else(super::window::foreground_app);
-
-    // 3. Open the clipboard with retry backoff in case the copying app still holds it briefly.
-    let Some(open_guard) = open_clipboard_with_retry(hwnd) else {
-        return;
-    };
-
-    let sequence = unsafe { GetClipboardSequenceNumber() };
-    if sequence != 0 && (state.last_sequence == Some(sequence) || is_self_written(sequence)) {
-        drop(open_guard);
-        return;
-    }
-    if sequence != 0 {
-        state.last_sequence = Some(sequence);
-    }
-
-    // 4. Privacy exclusions FIRST — never touch any content format if excluded.
-    let signals = read_privacy_signals(&state.formats);
-    if is_excluded_by_privacy(signals) {
-        drop(open_guard);
-        (state.cb)(ClipboardSnapshot {
-            sequence,
-            text: None,
-            html: None,
-            files: Vec::new(),
-            image: None,
-            source,
-            excluded: true,
-        });
-        return;
-    }
-
-    // 5. Read clipboard content formats under strict size/pixel caps.
-    let files = read_hdrop();
-    let text = read_unicode_text();
-    let html = if state.formats.html != 0 {
-        read_html_format(state.formats.html)
-    } else {
-        None
-    };
-    let image = read_image(&state.formats);
-
-    // Close the clipboard BEFORE running user callback so other apps are never blocked.
-    drop(open_guard);
-
-    (state.cb)(ClipboardSnapshot {
-        sequence,
-        text,
-        html,
-        files,
-        image,
-        source,
-        excluded: false,
-    });
+#[derive(Default)]
+struct RawSnapshot {
+    sequence: u32,
+    owner_pid: Option<u32>,
+    foreground_pid: Option<u32>,
+    excluded: bool,
+    files: Vec<PathBuf>,
+    text: Vec<u8>,
+    image: Option<(bool, Vec<u8>)>,
+    html: Vec<u8>,
 }
 
-fn clipboard_owner_pid() -> Option<u32> {
-    let owner = unsafe { GetClipboardOwner() }.ok()?;
-    if owner.0.is_null() {
+impl RawSnapshot {
+    fn bytes(&self) -> usize {
+        self.text.capacity()
+            + self.html.capacity()
+            + self.image.as_ref().map_or(0, |(_, v)| v.capacity())
+            + self.files.capacity() * size_of::<PathBuf>()
+            + self.files.iter().map(|p| p.capacity()).sum::<usize>()
+    }
+
+    fn decode(self) -> ClipboardSnapshot {
+        let text = (!self.text.is_empty())
+            .then(|| parse_unicode_text(&self.text))
+            .flatten();
+        let image = self.image.and_then(|(png, bytes)| {
+            if png {
+                decode_png(&bytes)
+            } else {
+                decode_dib(&bytes)
+            }
+        });
+        ClipboardSnapshot {
+            sequence: self.sequence,
+            text,
+            files: self.files,
+            html: (!self.html.is_empty())
+                .then(|| parse_utf8_nul(&self.html))
+                .flatten(),
+            image,
+            source: self.owner_pid.and_then(app_for_pid).or_else(|| {
+                self.foreground_pid
+                    .filter(|pid| Some(*pid) != self.owner_pid)
+                    .and_then(app_for_pid)
+            }),
+            excluded: self.excluded,
+        }
+    }
+}
+
+fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
+    if state.queue.stopped() {
+        return;
+    }
+    let notified_sequence = unsafe { GetClipboardSequenceNumber() };
+    let Some(open_guard) = open_clipboard_with_retry(hwnd) else {
+        state.queue.drop_capture("clipboard busy");
+        return;
+    };
+
+    // A writer can replace the live slot during OpenClipboard retry.
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let superseded = notified_sequence != 0 && sequence != notified_sequence;
+    let owner_pid = window_pid(unsafe { GetClipboardOwner() }.unwrap_or_default());
+    if sequence != 0 && state.last_sequence.get() == Some(sequence) {
+        return;
+    }
+    if is_own_update(available(state.formats.own), owner_pid, state.current_pid) {
+        return;
+    }
+
+    let excluded = is_excluded_by_privacy(read_privacy_signals(&state.formats));
+    let mut job = RawSnapshot {
+        sequence,
+        owner_pid,
+        excluded,
+        ..Default::default()
+    };
+    let mut missed_files = 0;
+    if !excluded {
+        (job.files, missed_files) = read_hdrop();
+        if job.files.is_empty() && missed_files == 0 {
+            job.text = read_raw(CF_UNICODETEXT.0.into(), MAX_TEXT_RAW_BYTES);
+            let units = job
+                .text
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .take_while(|&u| u != 0);
+            let has_text = char::decode_utf16(units)
+                .any(|c| !c.unwrap_or(char::REPLACEMENT_CHARACTER).is_whitespace());
+            if !has_text {
+                let budget = MAX_IMAGE_RAW_BYTES
+                    .min(MAX_QUEUE_BYTES - job.text.capacity() - MAX_HTML_RAW_BYTES);
+                for (png, format) in [
+                    (true, state.formats.png),
+                    (false, CF_DIBV5.0.into()),
+                    (false, CF_DIB.0.into()),
+                ] {
+                    let bytes = read_raw(format, budget);
+                    if (!png && !bytes.is_empty()) || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        job.image = Some((png, bytes));
+                        break;
+                    }
+                }
+                job.html = read_raw(state.formats.html, MAX_HTML_RAW_BYTES);
+            }
+        }
+    }
+    let rendered_seq = unsafe { GetClipboardSequenceNumber() };
+    job.sequence = rendered_seq;
+    state
+        .last_sequence
+        .set((rendered_seq != 0).then_some(rendered_seq));
+    drop(open_guard);
+    if superseded {
+        state
+            .queue
+            .drop_capture("clipboard was replaced during open");
+    }
+
+    if missed_files != 0 {
+        state.queue.drop_capture("clipboard file list incomplete");
+    }
+    job.foreground_pid = window_pid(unsafe { GetForegroundWindow() });
+    state.queue.push(job);
+}
+
+fn available(format: u32) -> bool {
+    format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+fn is_own_update(marker: bool, owner_pid: Option<u32>, current_pid: u32) -> bool {
+    marker || is_self_owned(owner_pid, current_pid)
+}
+
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    if hwnd.0.is_null() {
         return None;
     }
-    let mut pid: u32 = 0;
-    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     (pid != 0).then_some(pid)
 }
 
@@ -541,7 +608,6 @@ pub(crate) fn is_excluded_by_privacy(signals: PrivacySignals) -> bool {
 }
 
 fn read_privacy_signals(formats: &ClipboardFormats) -> PrivacySignals {
-    let available = |fmt: u32| fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) }.is_ok();
     let exclude_from_monitor = available(formats.exclude_monitor);
     let viewer_ignore = available(formats.viewer_ignore);
     if exclude_from_monitor || viewer_ignore {
@@ -584,7 +650,11 @@ fn parse_privacy_dword(bytes: &[u8]) -> Option<u32> {
     }
 }
 
-fn read_clipboard_bytes<T>(format: u32, max_bytes: usize, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+fn read_clipboard_bytes<T>(
+    format: u32,
+    max_bytes: usize,
+    f: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
     let handle = unsafe { GetClipboardData(format) }.ok()?;
     if handle.0.is_null() {
         return None;
@@ -603,27 +673,24 @@ fn read_clipboard_bytes<T>(format: u32, max_bytes: usize, f: impl FnOnce(&[u8]) 
     result
 }
 
-fn read_unicode_text() -> Option<String> {
-    if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_err() {
-        return None;
+fn read_raw(format: u32, max: usize) -> Vec<u8> {
+    if max != 0 && available(format) {
+        read_clipboard_bytes(format, max, |bytes| Some(bytes.to_vec())).unwrap_or_default()
+    } else {
+        Vec::new()
     }
-    read_clipboard_bytes(u32::from(CF_UNICODETEXT.0), MAX_TEXT_RAW_BYTES, parse_unicode_text)
 }
 
 fn parse_unicode_text(bytes: &[u8]) -> Option<String> {
-    let units: Vec<u16> = bytes
+    let units = bytes
         .chunks_exact(2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .take_while(|&u| u != 0)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
-}
-
-fn read_html_format(format: u32) -> Option<String> {
-    if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
-        return None;
-    }
-    read_clipboard_bytes(format, MAX_HTML_RAW_BYTES, parse_utf8_nul)
+        .take_while(|&u| u != 0);
+    Some(
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
 }
 
 fn parse_utf8_nul(bytes: &[u8]) -> Option<String> {
@@ -631,15 +698,18 @@ fn parse_utf8_nul(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
-fn read_hdrop() -> Vec<PathBuf> {
-    if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_err() {
-        return Vec::new();
+fn read_hdrop() -> (Vec<PathBuf>, usize) {
+    if !available(CF_HDROP.0.into()) {
+        return (Vec::new(), 0);
     }
     let Ok(handle) = (unsafe { GetClipboardData(u32::from(CF_HDROP.0)) }) else {
-        return Vec::new();
+        return (Vec::new(), 1);
     };
     if handle.0.is_null() {
-        return Vec::new();
+        return (Vec::new(), 1);
+    }
+    if unsafe { GlobalSize(HGLOBAL(handle.0)) } > 1024 * 1024 {
+        return (Vec::new(), 1);
     }
     let hdrop = HDROP(handle.0);
     let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) } as usize;
@@ -656,33 +726,8 @@ fn read_hdrop() -> Vec<PathBuf> {
             paths.push(PathBuf::from(OsString::from_wide(&buf[..copied])));
         }
     }
-    paths
-}
-
-fn read_image(formats: &ClipboardFormats) -> Option<Image> {
-    // 1. Prefer registered "PNG" format (preserves lossless alpha cleanly).
-    if formats.png != 0 && unsafe { IsClipboardFormatAvailable(formats.png) }.is_ok() {
-        if let Some(img) = read_clipboard_bytes(formats.png, MAX_IMAGE_RAW_BYTES, decode_png) {
-            return Some(img);
-        }
-    }
-    // 2. Fall back to CF_DIBV5 (retains alpha bitmasks).
-    if unsafe { IsClipboardFormatAvailable(u32::from(CF_DIBV5.0)) }.is_ok() {
-        if let Some(img) =
-            read_clipboard_bytes(u32::from(CF_DIBV5.0), MAX_IMAGE_RAW_BYTES, decode_dib)
-        {
-            return Some(img);
-        }
-    }
-    // 3. Fall back to CF_DIB.
-    if unsafe { IsClipboardFormatAvailable(u32::from(CF_DIB.0)) }.is_ok() {
-        if let Some(img) =
-            read_clipboard_bytes(u32::from(CF_DIB.0), MAX_IMAGE_RAW_BYTES, decode_dib)
-        {
-            return Some(img);
-        }
-    }
-    None
+    let missed = count.saturating_sub(paths.len());
+    (paths, missed)
 }
 
 fn check_image_dims(width: u32, height: u32) -> Option<usize> {
@@ -1063,19 +1108,43 @@ mod tests {
     }
 
     #[test]
-    fn self_written_ring_remembers_recent_sequences() {
-        let mut ring = SelfWritten::new();
-        ring.note(0);
-        assert!(!ring.contains(0));
-        for seq in 1..=16 {
-            ring.note(seq);
+    fn unicode_text_preserves_crlf() {
+        let units = "one\r\ntwo\r\n\0ignored"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parse_unicode_text(&units).as_deref(),
+            Some("one\r\ntwo\r\n")
+        );
+    }
+
+    #[test]
+    fn foreign_copy_after_marked_write_is_admitted() {
+        assert!(is_own_update(true, None, 123));
+        assert!(!is_own_update(false, Some(456), 123));
+        assert!(!is_own_update(false, None, 123));
+    }
+
+    #[test]
+    fn queue_preserves_fifo_and_rejects_count_and_byte_overflow() {
+        let queue = SnapshotQueue::default();
+        queue.push(RawSnapshot {
+            text: Vec::with_capacity(MAX_QUEUE_BYTES + 1),
+            ..Default::default()
+        });
+        for seq in 0..=MAX_QUEUE_JOBS as u32 {
+            queue.push(RawSnapshot {
+                sequence: seq,
+                ..Default::default()
+            });
         }
-        assert!((1..=16).all(|seq| ring.contains(seq)));
-        ring.note(16); // already present: nothing is evicted
-        assert!(ring.contains(1));
-        ring.note(17);
-        assert!(!ring.contains(1), "the oldest entry is evicted");
-        assert!(ring.contains(2) && ring.contains(17));
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 2);
+        for seq in 0..MAX_QUEUE_JOBS as u32 {
+            assert_eq!(queue.pop().unwrap().sequence, seq);
+        }
+        queue.stop();
+        assert!(queue.pop().is_none());
     }
 
     #[test]
@@ -1137,13 +1206,13 @@ mod tests {
             ]
         );
 
-        // Top-down with real alpha preserved.
+        // Top-down with mixed zero and nonzero alpha.
         let bgra_alpha = vec![
-            0, 0, 255, 100, 0, 255, 0, 200, // row 0
+            0, 0, 255, 0, 0, 255, 0, 200, // row 0
         ];
         let dib_td = make_dib_32(2, -1, &bgra_alpha);
         let img_td = decode_dib(&dib_td).unwrap();
-        assert_eq!(img_td.rgba, vec![255, 0, 0, 100, 0, 255, 0, 200]);
+        assert_eq!(img_td.rgba, vec![255, 0, 0, 0, 0, 255, 0, 200]);
     }
 
     #[test]
@@ -1218,7 +1287,10 @@ mod tests {
 
     impl ClipboardBackup {
         fn capture() -> Self {
-            let saved_text = open_test_clipboard(None).and_then(|_g| read_unicode_text());
+            let saved_text = open_test_clipboard(None).and_then(|_g| {
+                let raw = read_raw(CF_UNICODETEXT.0.into(), MAX_TEXT_RAW_BYTES);
+                (!raw.is_empty()).then(|| parse_unicode_text(&raw)).flatten()
+            });
             Self { saved_text }
         }
     }
@@ -1469,8 +1541,8 @@ mod tests {
     }
 
     /// The shelf's "Copy" path (`set_clipboard_text` / `set_clipboard_files`) destroys its
-    /// temporary owner window before the watcher sees `WM_CLIPBOARDUPDATE`; the recorded
-    /// sequence number must still suppress the update.
+    /// temporary owner window before the watcher sees `WM_CLIPBOARDUPDATE`; the marker
+    /// stays in the clipboard until the next write.
     #[test]
     #[ignore = "writes to the real Windows clipboard (saves/restores text); run manually with --ignored"]
     fn windows_watcher_ignores_copy_from_shelf() {
@@ -1482,7 +1554,7 @@ mod tests {
         const BUSY: &str = "external-keeps-watcher-busy";
         let (tx, rx) = mpsc::channel();
         let guard = watch_clipboard(Box::new(move |snap| {
-            // Hold the watcher thread so the next update is handled only after the shelf
+            // Hold the worker while the listener admits snapshots from the shelf
             // writer has already destroyed its temporary owner window (the real-world race).
             let busy = snap.text.as_deref() == Some(BUSY);
             let _ = tx.send(snap);

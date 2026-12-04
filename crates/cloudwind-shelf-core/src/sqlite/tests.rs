@@ -552,12 +552,12 @@ fn dedupe_window() {
     );
     // 104 is within 2s of b (103) but 4s from a, so it duplicates b.
     assert_eq!(s.insert(clip("hello", 104)).unwrap().id, b.id);
-    // Files by hash (case-insensitive), not by path; hashless files are never deduped.
+    // Files match by hash (case-insensitive) and name; hashless files are never deduped.
     let f = s
         .insert(file_item(Path::new("/a.png"), Some("ABC"), 200))
         .unwrap();
     assert_eq!(
-        s.insert(file_item(Path::new("/b.png"), Some("abc"), 201))
+        s.insert(file_item(Path::new("/another/a.png"), Some("abc"), 201))
             .unwrap()
             .id,
         f.id
@@ -572,6 +572,83 @@ fn dedupe_window() {
     // Text and a file can never collide.
     assert_ne!(s.insert(clip("abc", 200)).unwrap().id, f.id);
     assert_eq!(s.len(), 6);
+}
+
+#[test]
+fn history_refresh_respects_lane_collection_origin_and_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = mem(dir.path());
+    let category = CategoryId("notes".into());
+    store
+        .upsert_category(Category {
+            id: category.clone(),
+            name: "Notes".into(),
+            position: 0,
+        })
+        .unwrap();
+    let quick = store
+        .insert(NewItem::from_text(
+            Lane::QuickSend,
+            "same",
+            Origin::pc(None),
+            100,
+        ))
+        .unwrap();
+    let categorized = store
+        .insert(clip("same", 100).in_category(Some(category)))
+        .unwrap();
+    let phone = store
+        .insert(NewItem::from_text(
+            Lane::Clipboard,
+            "same",
+            Origin::device("phone"),
+            100,
+        ))
+        .unwrap();
+    let (history, inserted) = store.insert_with_status(clip("same", 101), true).unwrap();
+    assert!(inserted);
+    assert_ne!(history.id, quick.id);
+    assert_ne!(history.id, categorized.id);
+    assert_ne!(history.id, phone.id);
+    let (bumped, inserted) = store.insert_with_status(clip("same", 102), true).unwrap();
+    assert!(!inserted);
+    assert_eq!(bumped.id, history.id);
+    assert_eq!(bumped.created_at, 102);
+    store.insert(clip("another clip", 102)).unwrap();
+    store.insert_with_status(clip("same", 102), true).unwrap();
+    assert_eq!(store.list(&Query::All, 1, 0)[0].id, history.id);
+    let first = store
+        .insert(file_item(Path::new("/a.png"), Some("ABC"), 200))
+        .unwrap();
+    let renamed = store
+        .insert(file_item(Path::new("/b.png"), Some("ABC"), 201))
+        .unwrap();
+    assert_ne!(first.id, renamed.id);
+}
+
+#[test]
+fn pending_thumbnail_jobs_find_old_files_past_recent_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = mem(dir.path());
+    let file = store
+        .insert(file_item(Path::new("/old.png"), None, 100))
+        .unwrap();
+    for i in 0..280 {
+        store.insert(clip(&format!("text {i}"), 101 + i)).unwrap();
+    }
+    store
+        .set_thumb(&file.id, Some(&dir.path().join("deleted.png")))
+        .unwrap();
+    let cached = store
+        .insert(file_item(Path::new("/cached.png"), None, 100))
+        .unwrap();
+    let cache_path = dir.path().join("cached.png");
+    std::fs::write(&cache_path, b"cached thumbnail").unwrap();
+    store.set_thumb(&cached.id, Some(&cache_path)).unwrap();
+    let (next, jobs) = store.pending_thumbnail_jobs(0).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, file.id);
+    assert!(next.is_none());
 }
 
 #[test]

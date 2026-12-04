@@ -1532,6 +1532,15 @@ fn detail_from(s: &Summary, d: Option<&Detail>, st: &State) -> LibDetail {
             if let Some(d) = d {
                 out.path = d.path.clone().unwrap_or_default().into();
                 out.file_exists = d.file_exists;
+                out.can_open = d.file_exists;
+                out.can_reveal = d.file_exists;
+                out.file_status = match (d.file_exists, d.file_provenance.as_deref()) {
+                    (false, _) => "File is unavailable",
+                    (true, Some("referenced")) => "Referenced in place",
+                    (true, Some("owned")) => "Managed by Cloudwind",
+                    _ => "",
+                }
+                .into();
             } else {
                 out.file_exists = true;
             }

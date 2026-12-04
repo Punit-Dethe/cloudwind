@@ -122,6 +122,7 @@ struct Job {
 struct WorkerState {
     pending: Mutex<HashSet<ItemId>>,
     stopping: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 /// One FIFO thumbnail worker with space for 32 waiting items. Create one per thumbnails directory.
@@ -157,6 +158,9 @@ impl ThumbCache {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
                         let thumbnail = thumbnailer(&job.source_path, MAX_THUMBNAIL_DIMENSION)?;
                         let thumbnail = fit_thumbnail(thumbnail, MAX_THUMBNAIL_DIMENSION)?;
+                        if worker_state.cancelled.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
                         let path = write_thumbnail(&thumbs_dir, &job.item_id, &thumbnail)?;
                         if !on_ready(&job.item_id, &path) {
                             let _ = fs::remove_file(path);
@@ -177,10 +181,21 @@ impl ThumbCache {
         })
     }
 
+    /// Cancel pending work. Dropping after cancellation detaches an in-flight OS provider call.
+    pub fn cancel_pending(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+        self.state.stopping.store(true, Ordering::Release);
+    }
+
     /// Queue a file-backed item. A full queue can be retried later. IDs must be nonempty ASCII
     /// letters, digits, dashes or underscores so they can be used as cache file names.
     pub fn request(&self, item_id: ItemId, source_path: PathBuf, kind: Kind) -> RequestStatus {
+        if self.state.stopping.load(Ordering::Acquire) {
+            return RequestStatus::Closed;
+        }
         if !kind.is_file_backed()
+            || source_path.as_os_str().len() > 128 * 1024
+            || item_id.0.len() > 128
             || item_id.0.is_empty()
             || !item_id
                 .0
@@ -212,9 +227,10 @@ impl ThumbCache {
 impl Drop for ThumbCache {
     fn drop(&mut self) {
         self.state.stopping.store(true, Ordering::Release);
+        let cancelled = self.state.cancelled.load(Ordering::Acquire);
         drop(self.sender.take());
         if let Some(worker) = self.worker.take() {
-            if worker.thread().id() != thread::current().id() {
+            if !cancelled && worker.thread().id() != thread::current().id() {
                 let _ = worker.join();
             }
         }
@@ -446,6 +462,44 @@ mod tests {
             ready_rx.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn cancelling_thumbnails_releases_shutdown_with_an_active_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let cache = ThumbCache::new(
+            dir.path().into(),
+            move |_, _| {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(TIMEOUT).unwrap();
+                Ok(Thumbnail::new(1, 1))
+            },
+            move |_, _| ready_tx.send(()).is_ok(),
+        )
+        .unwrap();
+        assert_eq!(
+            request(&cache, "active", "active", Kind::Image),
+            RequestStatus::Queued
+        );
+        started_rx.recv_timeout(TIMEOUT).unwrap();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            cache.cancel_pending();
+            drop(cache);
+            dropped_tx.send(()).unwrap();
+        });
+        let dropped = dropped_rx.recv_timeout(TIMEOUT / 2);
+        release_tx.send(()).unwrap();
+        dropper.join().unwrap();
+        dropped.unwrap();
+        assert_eq!(
+            ready_rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(!dir.path().join("active.png").exists());
     }
 
     fn request(cache: &ThumbCache, id: &str, path: &str, kind: Kind) -> RequestStatus {
