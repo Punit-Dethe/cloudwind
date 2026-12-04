@@ -321,16 +321,29 @@ class LanClient(
         sink: (append: Boolean) -> OutputStream,
         shouldStop: () -> Boolean = { false },
         onBytes: (total: Long) -> Unit = {},
+        ifRange: String? = null,
+        onEtag: (String) -> Unit = {},
     ): OutboxFetch {
         require(Outbox.isValidId(id)) { "bad outbox id" }
+        val formattedIfRange = if (offset > 0) Outbox.formatIfRangeEtag(ifRange) else null
         val headers = auth + ("Accept-Encoding" to "identity") + // byte offsets must mean file offsets
-            listOfNotNull(Outbox.rangeHeader(offset)?.let { "Range" to it })
+            listOfNotNull(
+                Outbox.rangeHeader(offset)?.let { "Range" to it },
+                formattedIfRange?.let { "If-Range" to it },
+            )
         val r = http.exchange("GET", "/lan/v1/outbox/$id", headers)
         r.use {
+            val responseEtag = r.header("etag")?.trim()?.takeIf { it.isNotEmpty() }
+            val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
+                ?: Outbox.normalizeSha256(responseEtag)
             val append = when (val code = r.code) {
                 206 -> {
                     observePcNameHeader(r)
                     if (Outbox.contentRangeStart(r.header("content-range")) != offset) return OutboxFetch.RangeRejected
+                    if (ifRange != null) {
+                        if (responseEtag != null && !Outbox.etagsMatch(ifRange, responseEtag)) return OutboxFetch.RangeRejected
+                        if (headerSha != null && !Outbox.etagsMatch(ifRange, headerSha)) return OutboxFetch.RangeRejected
+                    }
                     true
                 }
                 200 -> { observePcNameHeader(r); false }
@@ -347,8 +360,7 @@ class LanClient(
                     throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
                 }
             }
-            val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
-                ?: Outbox.normalizeSha256(r.header("etag"))
+            (responseEtag ?: headerSha?.let { "\"$it\"" })?.let(onEtag)
             val rangeTotal = if (append) Outbox.contentRangeTotal(r.header("content-range")) else null
             var total = if (append) offset else 0L
             sink(append).use { out ->

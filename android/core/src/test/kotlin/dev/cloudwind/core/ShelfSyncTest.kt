@@ -144,6 +144,7 @@ class ShelfSyncClientTest {
         val deviceNameHeader: String?,
         val contentType: String?,
         val range: String?,
+        val ifRange: String?,
         val body: ByteArray,
     )
 
@@ -185,6 +186,7 @@ class ShelfSyncClientTest {
                     deviceNameHeader = ex.requestHeaders.getFirst(ShelfSync.HEADER_DEVICE_NAME),
                     contentType = ex.requestHeaders.getFirst("Content-Type"),
                     range = ex.requestHeaders.getFirst("Range"),
+                    ifRange = ex.requestHeaders.getFirst("If-Range"),
                     body = reqBody,
                 )
                 if (checkAuth && ex.requestHeaders.getFirst("Authorization") != "Bearer $token") {
@@ -554,5 +556,52 @@ class ShelfSyncClientTest {
         }
         val elapsedMs = (System.nanoTime() - started) / 1_000_000L
         assertTrue(elapsedMs < 3_000L, "Long-poll interrupt must unblock immediately (took ${elapsedMs}ms)")
+    }
+
+    @Test
+    fun fetch_shelf_file_sends_if_range_and_rejects_mismatched_etag_on_206() {
+        val data = ByteArray(10_000) { (it * 3 % 251).toByte() }
+        val shaOld = "1".repeat(64)
+        val shaNew = Crypto.hex(MessageDigest.getInstance("SHA-256").digest(data))
+        val pc = startPc { ex, _ ->
+            if (ex.requestURI.path == "/lan/v1/shelf/items/it1/file") {
+                val range = ex.requestHeaders.getFirst("Range")
+                val headers = mapOf("ETag" to "\"$shaNew\"")
+                if (range == null) {
+                    ex.reply(200, data, headers)
+                } else {
+                    val start = range.removePrefix("bytes=").removeSuffix("-").toInt()
+                    ex.reply(
+                        206,
+                        data.copyOfRange(start, data.size),
+                        headers + ("Content-Range" to "bytes $start-${data.size - 1}/${data.size}"),
+                    )
+                }
+            } else {
+                ex.reply(404)
+            }
+        }
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val sink = ByteArrayOutputStream()
+            val rej = lan.fetchShelfFile(
+                id = "it1",
+                offset = 2000,
+                sink = { append -> if (!append) sink.reset(); sink },
+                ifRange = shaOld,
+            )
+            assertEquals(ShelfFileFetch.RangeRejected, rej)
+            assertEquals("\"$shaOld\"", requests.last().ifRange)
+
+            var observedEtag: String? = null
+            val ok = lan.fetchShelfFile(
+                id = "it1",
+                offset = 0,
+                sink = { append -> if (!append) sink.reset(); sink },
+                onEtag = { observedEtag = it },
+            )
+            assertEquals(ShelfFileFetch.Done(data.size.toLong(), shaNew), ok)
+            assertEquals("\"$shaNew\"", observedEtag)
+            assertContentEquals(data, sink.toByteArray())
+        }
     }
 }

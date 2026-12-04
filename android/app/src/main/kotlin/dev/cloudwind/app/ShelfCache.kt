@@ -107,9 +107,14 @@ object ShelfCache {
         }
 
         val part = File(dir, "${safeKey(itemId)}.part")
+        val etagFile = File(dir, "${safeKey(itemId)}.part.etag")
+        val normExpectedSha = Outbox.normalizeSha256(expectedSha256)
+        val storedEtag = try { etagFile.takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } } catch (_: IOException) { null }
         var offset = if (part.exists()) part.length() else 0L
-        if (expectedSize > 0L && offset > expectedSize) {
+        val staleEtag = offset > 0L && storedEtag != null && normExpectedSha != null && !Outbox.etagsMatch(storedEtag, normExpectedSha)
+        if ((expectedSize > 0L && offset > expectedSize) || staleEtag) {
             part.delete()
+            etagFile.delete()
             offset = 0L
         }
 
@@ -120,6 +125,7 @@ object ShelfCache {
             pruneDir(thumbDir(ctx), maxBytes = THUMB_MAX_BYTES / 2)
             if (!DownloadIntegrity.hasEnoughSpace(availableBytes(dir), needed)) {
                 part.delete()
+                etagFile.delete()
                 return ShelfFileResult.Failed("Not enough free space on this phone")
             }
         }
@@ -131,12 +137,14 @@ object ShelfCache {
             return ShelfFileResult.Failed("This phone was unpaired from the PC")
         }
 
-        fun download(lanClient: LanClient, start: Long): ShelfFileFetch = try {
+        fun download(lanClient: LanClient, start: Long, ifRange: String?): ShelfFileFetch = try {
             lanClient.fetchShelfFile(
                 id = itemId,
                 offset = start,
                 sink = { append -> FileOutputStream(part, append) },
                 shouldStop = shouldStop,
+                ifRange = ifRange,
+                onEtag = { tag -> try { etagFile.writeText(tag) } catch (_: IOException) {} },
             )
         } catch (e: LanRevoked) {
             throw e
@@ -147,8 +155,9 @@ object ShelfCache {
             throw e
         }
 
+        val initialIfRange = if (offset > 0L) Outbox.formatIfRangeEtag(storedEtag ?: normExpectedSha) else null
         var res = try {
-            download(lan, offset)
+            download(lan, offset, initialIfRange)
         } catch (_: LanRevoked) {
             RevocationHandler.handleRevoked(ctx)
             return ShelfFileResult.Failed("This phone was unpaired from the PC")
@@ -157,6 +166,7 @@ object ShelfCache {
         }
         if (res == ShelfFileFetch.RangeRejected) {
             part.delete()
+            etagFile.delete()
             if (expectedSize > 0L && !DownloadIntegrity.hasEnoughSpace(availableBytes(dir), expectedSize)) {
                 pruneDir(dir, maxBytes = 0L)
                 if (!DownloadIntegrity.hasEnoughSpace(availableBytes(dir), expectedSize)) {
@@ -164,7 +174,7 @@ object ShelfCache {
                 }
             }
             res = try {
-                download(lan, 0L)
+                download(lan, 0L, null)
             } catch (_: LanRevoked) {
                 RevocationHandler.handleRevoked(ctx)
                 return ShelfFileResult.Failed("This phone was unpaired from the PC")
@@ -174,9 +184,16 @@ object ShelfCache {
         }
         return when (res) {
             is ShelfFileFetch.Done -> {
-                val effectiveSha = Outbox.normalizeSha256(expectedSha256) ?: Outbox.normalizeSha256(res.sha256)
+                val resSha = Outbox.normalizeSha256(res.sha256)
+                if (normExpectedSha != null && resSha != null && normExpectedSha != resSha) {
+                    part.delete()
+                    etagFile.delete()
+                    return ShelfFileResult.Failed("Downloaded file failed checksum verification and was deleted")
+                }
+                val effectiveSha = normExpectedSha ?: resSha
                 when (val check = DownloadIntegrity.verifyFile(part, expectedSize, effectiveSha)) {
                     DownloadIntegrity.VerifyResult.Ok -> {
+                        etagFile.delete()
                         if (!part.renameTo(dst)) {
                             part.copyTo(dst, overwrite = true)
                             part.delete()
@@ -186,20 +203,24 @@ object ShelfCache {
                     }
                     is DownloadIntegrity.VerifyResult.SizeMismatch -> {
                         part.delete()
+                        etagFile.delete()
                         ShelfFileResult.Failed("Downloaded file was incomplete and was deleted")
                     }
                     is DownloadIntegrity.VerifyResult.HashMismatch -> {
                         part.delete()
+                        etagFile.delete()
                         ShelfFileResult.Failed("Downloaded file failed checksum verification and was deleted")
                     }
                 }
             }
             ShelfFileFetch.Gone -> {
                 part.delete()
+                etagFile.delete()
                 ShelfFileResult.Failed("File is no longer available on your PC")
             }
             ShelfFileFetch.RangeRejected -> {
                 part.delete()
+                etagFile.delete()
                 ShelfFileResult.Failed("Download couldn't resume; please try again")
             }
         }
@@ -242,7 +263,7 @@ object ShelfCache {
         val files = dir.listFiles() ?: return 0
         var deleted = 0
         for (f in files) {
-            if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".tmp"))) {
+            if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".part.etag") || f.name.endsWith(".tmp"))) {
                 if (f.delete()) deleted++
             }
         }
@@ -259,14 +280,14 @@ object ShelfCache {
         val all = dir.listFiles() ?: return
         // Clean up stale abandoned partial files (>24h old).
         for (f in all) {
-            if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".tmp")) &&
+            if (f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".part.etag") || f.name.endsWith(".tmp")) &&
                 (keep == null || f.absolutePath != keep.absolutePath) &&
                 nowMs - f.lastModified() >= STALE_PART_MS
             ) {
                 f.delete()
             }
         }
-        val files = all.filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") }
+        val files = all.filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") && !it.name.endsWith(".part.etag") }
         var total = files.sumOf { it.length() }
         if (total <= maxBytes) return
         val oldestFirst = files.sortedBy { it.lastModified() }

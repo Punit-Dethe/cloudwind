@@ -291,16 +291,29 @@ fun LanClient.fetchShelfFile(
     sink: (append: Boolean) -> OutputStream,
     shouldStop: () -> Boolean = { false },
     onBytes: (total: Long) -> Unit = {},
+    ifRange: String? = null,
+    onEtag: (String) -> Unit = {},
 ): ShelfFileFetch {
     require(id.isNotBlank()) { "blank item id" }
+    val formattedIfRange = if (offset > 0) Outbox.formatIfRangeEtag(ifRange) else null
     val headers = auth + ("Accept-Encoding" to "identity") +
-        listOfNotNull(Outbox.rangeHeader(offset)?.let { "Range" to it })
+        listOfNotNull(
+            Outbox.rangeHeader(offset)?.let { "Range" to it },
+            formattedIfRange?.let { "If-Range" to it },
+        )
     val r = http.exchange("GET", "/lan/v1/shelf/items/${ShelfSync.urlEncode(id)}/file", headers)
     r.use {
+        val responseEtag = r.header("etag")?.trim()?.takeIf { it.isNotEmpty() }
+        val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
+            ?: Outbox.normalizeSha256(responseEtag)
         val append = when (val code = r.code) {
             206 -> {
                 observePcNameHeader(r)
                 if (Outbox.contentRangeStart(r.header("content-range")) != offset) return ShelfFileFetch.RangeRejected
+                if (ifRange != null) {
+                    if (responseEtag != null && !Outbox.etagsMatch(ifRange, responseEtag)) return ShelfFileFetch.RangeRejected
+                    if (headerSha != null && !Outbox.etagsMatch(ifRange, headerSha)) return ShelfFileFetch.RangeRejected
+                }
                 true
             }
             200 -> { observePcNameHeader(r); false }
@@ -309,8 +322,7 @@ fun LanClient.fetchShelfFile(
             401, 403 -> throwAuthError(code, r.text())
             else -> throw IOException("PC replied HTTP $code")
         }
-        val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
-            ?: Outbox.normalizeSha256(r.header("etag"))
+        (responseEtag ?: headerSha?.let { "\"$it\"" })?.let(onEtag)
         val rangeTotal = if (append) Outbox.contentRangeTotal(r.header("content-range")) else null
         var total = if (append) offset else 0L
         sink(append).use { out ->

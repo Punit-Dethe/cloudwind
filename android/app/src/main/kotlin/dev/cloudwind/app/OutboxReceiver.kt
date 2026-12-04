@@ -77,11 +77,13 @@ class OutboxStore(context: Context) {
 
     fun partialUri(id: String): String? = sp.getString("partial_$id", null)
     fun setPartialUri(id: String, uri: String) = sp.edit().putString("partial_$id", uri).apply()
+    fun partialEtag(id: String): String? = sp.getString("partial_etag_$id", null)
+    fun setPartialEtag(id: String, etag: String) = sp.edit().putString("partial_etag_$id", etag).apply()
 
     /** Ids with an in-flight download row. */
-    fun partialIds(): List<String> = sp.all.keys.filter { it.startsWith("partial_") }.map { it.removePrefix("partial_") }
+    fun partialIds(): List<String> = sp.all.keys.filter { it.startsWith("partial_") && !it.startsWith("partial_etag_") }.map { it.removePrefix("partial_") }
 
-    fun clearPartial(id: String) = sp.edit().remove("partial_$id").apply()
+    fun clearPartial(id: String) = sp.edit().remove("partial_$id").remove("partial_etag_$id").apply()
 
     /** Large (>100 MB) outbox files wait for explicit user tap on the Download notification action. */
     fun isDownloadApproved(id: String): Boolean = sp.getBoolean("approved_$id", false)
@@ -106,6 +108,7 @@ class OutboxStore(context: Context) {
     /** Forget in-flight state for an item (done, or gone from the PC). */
     fun clearWork(id: String) = sp.edit()
         .remove("partial_$id")
+        .remove("partial_etag_$id")
         .remove("fail_$id")
         .remove("failnote_$id")
         .remove("approved_$id")
@@ -423,8 +426,11 @@ class OutboxReceiver(context: Context) {
         } else {
             ensureSpace(item.size - have)
         }
-        if (item.size > 0 && have > item.size) {
-            // Stale oversized partial: delete and start clean.
+        val storedEtag = store.partialEtag(item.id)
+        val manifestSha = Outbox.normalizeSha256(item.sha256)
+        val staleEtag = have > 0 && storedEtag != null && manifestSha != null && !Outbox.etagsMatch(storedEtag, manifestSha)
+        if ((item.size > 0 && have > item.size) || staleEtag) {
+            // Stale oversized or changed partial: delete and start clean.
             downloads.delete(uri)
             store.clearPartial(item.id)
             ensureSpace(item.size)
@@ -436,10 +442,14 @@ class OutboxReceiver(context: Context) {
         val complete = item.size > 0 && have == item.size
         if (!complete) {
             if (item.size - have > LARGE_BYTES) onLargeDownload()
-            var r = fetch(lan, item.id, uri, have, shouldStop)
+            val ifRange = if (have > 0) Outbox.formatIfRangeEtag(store.partialEtag(item.id) ?: manifestSha) else null
+            var r = fetch(lan, item.id, uri, have, ifRange, shouldStop)
             if (r == OutboxFetch.RangeRejected) {
+                // File changed or offset rejected: reset partial metadata and restart cleanly from byte 0.
+                store.clearPartial(item.id)
+                store.setPartialUri(item.id, uri.toString())
                 ensureSpace(item.size)
-                r = fetch(lan, item.id, uri, 0, shouldStop)
+                r = fetch(lan, item.id, uri, 0, null, shouldStop)
             }
             when (r) {
                 OutboxFetch.Gone -> {
@@ -451,6 +461,10 @@ class OutboxReceiver(context: Context) {
                 }
                 is OutboxFetch.Done -> {
                     headerSha = r.sha256
+                    if (manifestSha != null && headerSha != null && manifestSha != headerSha) {
+                        downloads.delete(uri); store.clearPartial(item.id)
+                        throw DownloadIntegrityException("ETag/manifest SHA-256 mismatch")
+                    }
                     if (item.size > 0 && r.total != item.size) {
                         downloads.delete(uri); store.clearPartial(item.id)
                         throw DownloadIntegrityException("size mismatch (${r.total} != ${item.size})")
@@ -464,7 +478,7 @@ class OutboxReceiver(context: Context) {
             downloads.delete(uri); store.clearPartial(item.id)
             throw DownloadIntegrityException("disk size mismatch ($actualLen != ${item.size})")
         }
-        val expectedSha = Outbox.normalizeSha256(item.sha256) ?: Outbox.normalizeSha256(headerSha)
+        val expectedSha = manifestSha ?: Outbox.normalizeSha256(headerSha)
         if (expectedSha != null) {
             val check = downloads.openRead(uri).buffered().use {
                 DownloadIntegrity.verifyStream(it, item.size, expectedSha)
@@ -485,8 +499,22 @@ class OutboxReceiver(context: Context) {
         return entry
     }
 
-    private fun fetch(lan: LanClient, id: String, uri: Uri, offset: Long, shouldStop: () -> Boolean) = try {
-        lan.fetchOutbox(id, offset, { append -> downloads.open(uri, append, offset) }, shouldStop)
+    private fun fetch(
+        lan: LanClient,
+        id: String,
+        uri: Uri,
+        offset: Long,
+        ifRange: String?,
+        shouldStop: () -> Boolean,
+    ) = try {
+        lan.fetchOutbox(
+            id = id,
+            offset = offset,
+            sink = { append -> downloads.open(uri, append, offset) },
+            shouldStop = shouldStop,
+            ifRange = ifRange,
+            onEtag = { tag -> store.setPartialEtag(id, tag) },
+        )
     } catch (e: UploadInterrupted) {
         throw e
     } catch (e: LanRevoked) {
