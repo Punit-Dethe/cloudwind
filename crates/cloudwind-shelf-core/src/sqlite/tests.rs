@@ -81,13 +81,14 @@ fn scenario(s: &dyn ItemStore) -> Vec<String> {
         v.iter()
             .map(|it| {
                 format!(
-                    "{}:{}:{}:{}:{}:{:?}:{:?}",
+                    "{}:{}:{}:{}:{}:{:?}:{:?}:{:?}",
                     labels.get(&it.id).cloned().unwrap_or("?".into()),
                     it.kind.as_str(),
                     it.lane.as_str(),
                     it.favorite,
                     it.category.as_ref().map(|c| c.as_str()).unwrap_or("-"),
                     it.expires_at,
+                    it.thumb,
                     it.payload,
                 )
             })
@@ -140,6 +141,13 @@ fn scenario(s: &dyn ItemStore) -> Vec<String> {
     s.set_category(&ids[3], Some("c".into())).unwrap();
     s.set_category(&ids[7], Some("a".into())).unwrap();
     s.set_category(&ids[7], None).unwrap();
+    s.set_thumb(&ids[9], Some(Path::new("/thumbs/a.png")))
+        .unwrap();
+    log!(
+        "thumb unknown: {:?}",
+        s.set_thumb(&"nope".into(), Some(Path::new("/thumbs/x.png")))
+            .map_err(|e| e.to_string())
+    );
     log!(
         "fav unknown: {:?}",
         s.set_favorite(&"nope".into(), true)
@@ -881,6 +889,186 @@ fn external_links() {
 }
 
 #[test]
+fn set_thumb_preserves_concurrent_edits_and_never_resurrects() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("assets", "Assets", 0)).unwrap();
+    let item = s
+        .insert(
+            NewItem::from_file(
+                Lane::QuickSend,
+                Path::new("/tmp/photo.png"),
+                128,
+                "image/png",
+                None,
+                Origin::device("Pixel 8"),
+                NOW,
+            )
+            .expiring_at(Some(NOW + 3600)),
+        )
+        .unwrap();
+    // Stale snapshot taken before the user edits the item.
+    let stale = s.get(&item.id).unwrap();
+
+    // User favorites, moves to a category, promotes (Save), and link meta is attached.
+    s.set_favorite(&item.id, true).unwrap();
+    s.set_category(&item.id, Some("assets".into())).unwrap();
+    s.set_expires_at(&item.id, None).unwrap();
+    let meta = LinkMeta {
+        title: Some("Saved photo".into()),
+        image: None,
+        fetched_at: NOW + 1,
+    };
+    s.set_link_meta(&item.id, Some(meta.clone())).unwrap();
+
+    // Background thumbnail worker writes only the thumb column.
+    let rx = s.subscribe();
+    let thumb = s.thumbs_dir().join("photo.png");
+    s.set_thumb(&stale.id, Some(&thumb)).unwrap();
+    assert_eq!(drain(&rx), vec![ShelfEvent::Changed(item.id.clone())]);
+
+    let after = s.get(&item.id).unwrap();
+    assert_eq!(after.thumb, Some(thumb.clone()));
+    assert!(after.favorite);
+    assert_eq!(after.category, Some("assets".into()));
+    assert_eq!(after.expires_at, None);
+    assert_eq!(after.link_meta, Some(meta));
+
+    // Clearing the thumb keeps all other columns intact.
+    s.set_thumb(&stale.id, None).unwrap();
+    let cleared = s.get(&item.id).unwrap();
+    assert_eq!(cleared.thumb, None);
+    assert!(cleared.favorite);
+    assert_eq!(cleared.category, Some("assets".into()));
+    assert_eq!(cleared.expires_at, None);
+
+    // Item deleted meanwhile: set_thumb returns ItemNotFound and never resurrects it.
+    s.delete(&item.id).unwrap();
+    assert!(matches!(
+        s.set_thumb(&stale.id, Some(&thumb)),
+        Err(ShelfError::ItemNotFound(_))
+    ));
+    assert!(s.get(&item.id).is_none());
+    assert!(s.is_empty());
+}
+
+#[test]
+fn set_link_meta_preserves_concurrent_edits_and_never_resurrects() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("links", "Links", 0)).unwrap();
+    let item = s
+        .insert(quick("https://example.com/article", NOW, Some(NOW + 3600)))
+        .unwrap();
+
+    // Concurrent user and thumbnail edits before link preview finishes.
+    s.set_favorite(&item.id, true).unwrap();
+    s.set_category(&item.id, Some("links".into())).unwrap();
+    s.set_expires_at(&item.id, None).unwrap();
+    let thumb = s.thumbs_dir().join("link.png");
+    s.set_thumb(&item.id, Some(&thumb)).unwrap();
+
+    let rx = s.subscribe();
+    let meta = LinkMeta {
+        title: Some("Interesting Article".into()),
+        image: Some(s.thumbs_dir().join("og.png")),
+        fetched_at: NOW + 5,
+    };
+    s.set_link_meta(&item.id, Some(meta.clone())).unwrap();
+    assert_eq!(drain(&rx), vec![ShelfEvent::Changed(item.id.clone())]);
+
+    let after = s.get(&item.id).unwrap();
+    assert!(after.favorite);
+    assert_eq!(after.category, Some("links".into()));
+    assert_eq!(after.expires_at, None);
+    assert_eq!(after.thumb, Some(thumb));
+    assert_eq!(after.link_meta, Some(meta.clone()));
+    assert_eq!(
+        texts(&s.list(&Query::Search("interesting".into()), 10, 0)),
+        ["https://example.com/article"]
+    );
+
+    // Deleted meanwhile: returns ItemNotFound without resurrecting.
+    s.delete(&item.id).unwrap();
+    assert!(matches!(
+        s.set_link_meta(&item.id, Some(meta)),
+        Err(ShelfError::ItemNotFound(_))
+    ));
+    assert!(s.is_empty());
+}
+
+#[test]
+fn expiry_and_external_upsert_preserve_other_columns() {
+    let d = tempfile::tempdir().unwrap();
+    let s = mem(d.path());
+    s.upsert_category(cat("assets", "Assets", 0)).unwrap();
+
+    let (ext_item, created) = s
+        .insert_external(
+            "drop:1",
+            NewItem::from_file(
+                Lane::QuickSend,
+                Path::new("/tmp/Temp/pic.jpg"),
+                42,
+                "image/jpeg",
+                Some("aa".into()),
+                Origin::device("Phone"),
+                NOW,
+            )
+            .expiring_at(Some(NOW + 3600)),
+        )
+        .unwrap();
+    assert!(created);
+
+    // User edits + thumbnail + link meta on the bridged item.
+    s.set_favorite(&ext_item.id, true).unwrap();
+    s.set_category(&ext_item.id, Some("assets".into())).unwrap();
+    let thumb = s.thumbs_dir().join("pic.png");
+    s.set_thumb(&ext_item.id, Some(&thumb)).unwrap();
+    let meta = LinkMeta {
+        title: Some("Meta".into()),
+        image: None,
+        fetched_at: NOW + 2,
+    };
+    s.set_link_meta(&ext_item.id, Some(meta.clone())).unwrap();
+
+    // TTL change updates only expires_at and keeps every other column intact.
+    assert_eq!(s.update_quick_send_expiry(|t| t + 600).unwrap(), 1);
+    let after_ttl = s.get(&ext_item.id).unwrap();
+    assert_eq!(after_ttl.expires_at, Some(NOW + 600));
+    assert!(after_ttl.favorite);
+    assert_eq!(after_ttl.category, Some("assets".into()));
+    assert_eq!(after_ttl.thumb, Some(thumb.clone()));
+    assert_eq!(after_ttl.link_meta, Some(meta.clone()));
+
+    // Promoting via upsert_external updates payload/expires_at without losing user/thumb/link fields.
+    let promoted = s
+        .upsert_external(
+            "drop:1",
+            NewItem::from_file(
+                Lane::QuickSend,
+                Path::new("/tmp/pic.jpg"),
+                42,
+                "image/jpeg",
+                Some("aa".into()),
+                Origin::device("Phone"),
+                NOW,
+            )
+            .expiring_at(None),
+        )
+        .unwrap();
+    assert_eq!(promoted.id, ext_item.id);
+    assert_eq!(promoted.expires_at, None);
+    assert!(promoted.favorite);
+    assert_eq!(promoted.category, Some("assets".into()));
+    assert_eq!(promoted.thumb, Some(thumb));
+    assert_eq!(promoted.link_meta, Some(meta));
+    // Saved item is not re-expired by a later TTL change.
+    assert_eq!(s.update_quick_send_expiry(|t| t + 900).unwrap(), 0);
+    assert_eq!(s.get(&ext_item.id).unwrap().expires_at, None);
+}
+
+#[test]
 fn rejects_non_utf8_paths() {
     #[cfg(unix)]
     {
@@ -890,6 +1078,11 @@ fn rejects_non_utf8_paths() {
         let p = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff.png"));
         assert!(matches!(
             s.insert(file_item(p, None, 1)),
+            Err(ShelfError::InvalidInput(_))
+        ));
+        let ok = s.insert(clip("utf8", 2)).unwrap();
+        assert!(matches!(
+            s.set_thumb(&ok.id, Some(p)),
             Err(ShelfError::InvalidInput(_))
         ));
     }
