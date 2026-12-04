@@ -163,6 +163,8 @@ pub struct Lan {
     files_dir: Option<PathBuf>,
     #[cfg(feature = "shelf")]
     outbox: Option<Arc<crate::outbox::Outbox>>,
+    #[cfg(feature = "shelf")]
+    shelf_sync: Option<Arc<crate::shelf_sync::ShelfSync>>,
 }
 
 /// Releases ownership when a transfer ends, but only if it still owns the slot.
@@ -197,12 +199,21 @@ impl Lan {
             files_dir: None,
             #[cfg(feature = "shelf")]
             outbox: None,
+            #[cfg(feature = "shelf")]
+            shelf_sync: None,
         }
     }
 
     #[cfg(feature = "shelf")]
     pub(crate) fn with_outbox(mut self, outbox: Option<Arc<crate::outbox::Outbox>>) -> Self {
         self.outbox = outbox;
+        self
+    }
+
+    /// Shared-category sync (`/lan/v1/shelf/*`, docs/SHELF_SYNC.md).
+    #[cfg(feature = "shelf")]
+    pub(crate) fn with_shelf_sync(mut self, sync: Option<Arc<crate::shelf_sync::ShelfSync>>) -> Self {
+        self.shelf_sync = sync;
         self
     }
 
@@ -511,6 +522,15 @@ impl Lan {
         {
             if let Some(outbox) = &self.outbox {
                 outbox.record_seen(crate::outbox::now_secs());
+            }
+            if let Some(sync) = &self.shelf_sync {
+                if let Some(name) = req.header("X-Cloudwind-Device-Name") {
+                    sync.record_device_name(name);
+                }
+                if let Some(suffix) = path.strip_prefix("/lan/v1/shelf/") {
+                    crate::shelf_sync::serve_lan(sync, req, &format!("/{suffix}"));
+                    return;
+                }
             }
             if let Some(suffix) = path
                 .strip_prefix("/lan/v1/outbox")

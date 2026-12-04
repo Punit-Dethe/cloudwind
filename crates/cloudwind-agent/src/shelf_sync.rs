@@ -1,7 +1,7 @@
 //! Shared-category sync with the paired Cloudwind phone (`docs/SHELF_SYNC.md`, contract v1).
 //!
 //! Transport-agnostic: [`ShelfSync::handle`] takes a parsed [`SyncRequest`] and returns a
-//! [`SyncReply`]; the LAN server only adapts its HTTP types ([`serve_tiny_http`]). The PC is the
+//! [`SyncReply`]; the LAN server only adapts its HTTP types ([`serve_lan`]). The PC is the
 //! single source of truth: phone edits are requests the PC applies in arrival order, through the
 //! same store / `ShelfApi` paths the PC shelf uses, so they show up on the PC immediately.
 
@@ -534,7 +534,7 @@ impl ShelfSync {
         let item = s.item;
         match &item.payload {
             Payload::File { path, mime, .. } => {
-                match self.api.item_file_path(&item.id, path.clone()) {
+                match self.api.file_path(&item.id, path.clone()) {
                     Some(path) => file_reply(&path, mime.clone(), range),
                     None => SyncReply::error(404, "not_found"),
                 }
@@ -899,85 +899,46 @@ fn file_reply(path: &Path, mime: String, range: Option<&str>) -> SyncReply {
     }
 }
 
-// ---- tiny_http adapter (the only HTTP-specific code) -----------------------------------------
+// ---- LAN server adapter (the only HTTP-specific code) ----------------------------------------
 
-/// Serve one `/lan/v1/shelf/...` request (`suffix` = path after `/lan/v1/shelf`). Auth has
-/// already been checked by the caller.
-pub(crate) fn serve_tiny_http(
-    sync: &ShelfSync,
-    mut req: tiny_http::Request,
-    suffix: &str,
-    query: &str,
-) {
-    use tiny_http::{Header, Response, StatusCode};
-    let header_of = |req: &tiny_http::Request, name: &str| {
-        req.headers()
-            .iter()
-            .find(|h| h.field.equiv(name))
-            .map(|h| h.value.as_str().to_owned())
-    };
-    let method = req.method().as_str().to_ascii_uppercase();
-    let content_type = header_of(&req, "Content-Type");
-    let range = header_of(&req, "Range");
-    let content_length = req.body_length().map(|n| n as u64).or_else(|| {
-        header_of(&req, "Content-Length").and_then(|v| v.trim().parse().ok())
-    });
+/// Serve one `/lan/v1/shelf/...` request (`suffix` = path after `/lan/v1/shelf`). The caller has
+/// already checked the `Authorization` token.
+pub(crate) fn serve_lan(sync: &ShelfSync, req: &mut crate::lan_http::Request<'_>, suffix: &str) {
+    let method = req.method.to_ascii_uppercase();
+    let query = req.query.clone();
+    let content_type = req.header("Content-Type").map(str::to_owned);
+    let range = req.header("Range").map(str::to_owned);
+    let content_length = req
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
     let reply = sync.handle(SyncRequest {
         method: &method,
         path: suffix,
-        query,
+        query: &query,
         content_type: content_type.as_deref(),
         content_length,
         range: range.as_deref(),
-        body: req.as_reader(),
+        body: req,
     });
-    let header = |n: &str, v: &str| Header::from_bytes(n, v).unwrap();
     match reply {
-        SyncReply::Json(status, body) => {
-            let _ = req.respond(
-                Response::from_string(body)
-                    .with_status_code(status)
-                    .with_header(header("Content-Type", "application/json")),
-            );
-        }
-        SyncReply::NoContent => {
-            let _ = req.respond(Response::empty(204));
-        }
+        SyncReply::Json(status, body) => req.respond_json(status, &body),
+        SyncReply::NoContent => req.respond_empty(204, &[]),
         SyncReply::Unsatisfiable(size) => {
-            let _ = req.respond(
-                Response::empty(416)
-                    .with_header(header("Content-Range", &format!("bytes */{size}")))
-                    .with_header(header("Accept-Ranges", "bytes")),
-            );
+            let cr = format!("bytes */{size}");
+            req.respond_empty(416, &[("Content-Range", cr.as_str()), ("Accept-Ranges", "bytes")]);
         }
         SyncReply::Bytes {
             status,
             mime,
             len,
             content_range,
-            body,
+            mut body,
         } => {
-            let Ok(len) = usize::try_from(len) else {
-                let _ = req.respond(Response::empty(500));
-                return;
-            };
-            let mut response = Response::new(
-                StatusCode(status),
-                vec![header("Content-Type", &mime), header("Accept-Ranges", "bytes")],
-                body,
-                Some(len),
-                None,
-            )
-            .with_chunked_threshold(usize::MAX);
-            if let Some(cr) = content_range {
-                response.add_header(header("Content-Range", &cr));
+            let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
+            if let Some(cr) = &content_range {
+                headers.push(("Content-Range", cr.as_str()));
             }
-            // Exact length, never chunked or compressed (same as the outbox download).
-            let version = req.http_version().clone();
-            let mut writer = req.into_writer();
-            let _ = response
-                .raw_print(&mut writer, version, &[], false, None)
-                .and_then(|_| std::io::Write::flush(&mut writer));
+            req.respond_stream(status, &headers, len, &mut body);
         }
     }
 }

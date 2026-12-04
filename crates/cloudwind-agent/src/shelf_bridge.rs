@@ -52,7 +52,7 @@ fn external_id(drop_id: &str) -> String {
 }
 
 /// A best-effort MIME type from the file extension (the kind is derived from it too).
-fn mime_for_name(name: &str) -> &'static str {
+pub(crate) fn mime_for_name(name: &str) -> &'static str {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
