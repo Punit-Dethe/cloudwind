@@ -1,0 +1,135 @@
+// Library data shared between the Slint UI and src/library.rs (WP-D1).
+
+// One card slot of the virtualized grid. Rust places it (x, y, w, h in content coordinates)
+// and only creates slots for the rows near the viewport.
+export struct LibCard {
+    index: int,
+    id: string,
+    // "" (not loaded yet), text, code, link, image, video, file, color
+    kind: string,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    title: string,
+    subtitle: string,
+    has-thumb: bool,
+    thumb: image,
+    swatch: color,
+    swatch-dark-text: bool,
+    file-ext: string,
+    ext-color: color,
+    time: string,
+    size: string,
+    ttl: string,
+    source: string,
+    source-mono: string,
+    source-color: color,
+    has-icon: bool,
+    icon: image,
+    favorite: bool,
+    selected: bool,
+    can-save: bool,
+}
+
+export struct LibTab {
+    id: string,
+    label: string,
+    count: int,
+    active: bool,
+    is-category: bool,
+    // Private category: stays on this PC, not synced to the phone.
+    private: bool,
+}
+
+export struct LibOption {
+    id: string,
+    label: string,
+    detail: string,
+    enabled: bool,
+    checked: bool,
+}
+
+export struct LibDetail {
+    id: string,
+    kind: string,
+    loading: bool,
+    title: string,
+    body: string,
+    note: string,
+    url: string,
+    domain: string,
+    hex: string,
+    rgb: string,
+    swatch: color,
+    swatch-dark-text: bool,
+    has-preview: bool,
+    preview: image,
+    file-ext: string,
+    ext-color: color,
+    created: string,
+    source: string,
+    source-mono: string,
+    source-color: color,
+    has-icon: bool,
+    icon: image,
+    device: string,
+    size: string,
+    path: string,
+    file-exists: bool,
+    category-name: string,
+    favorite: bool,
+    ttl: string,
+    can-open: bool,
+    can-reveal: bool,
+    can-save: bool,
+}
+
+// State of the Library page. A global so Rust can drive it while the page is shown.
+export global LibraryState {
+    in property <[LibTab]> tabs;
+    in property <string> type-filter: "";
+    in-out property <string> search;
+    in property <[LibCard]> cards;
+    in property <length> content-height: 0px;
+    in property <int> total: 0;
+    in property <bool> loading: false;
+    in property <bool> offline: false;
+    in property <string> empty-title;
+    in property <string> empty-body;
+
+    in property <bool> detail-open: false;
+    in property <LibDetail> detail;
+    in property <[LibOption]> categories;
+    in property <[LibOption]> devices;
+
+    in property <string> toast;
+    in property <int> toast-serial: 0;
+
+    // Rust asks the grid to scroll: set `scroll-to` and bump `scroll-serial`.
+    in property <length> scroll-to: 0px;
+    in property <int> scroll-serial: 0;
+    // Ctrl+F from anywhere: bump to focus the search field.
+    in property <int> focus-search-serial: 0;
+
+    // Grid viewport: scroll offset and size of the grid area.
+    callback viewport-changed(/* scroll-y */ length, /* width */ length, /* height */ length);
+    callback select-tab(string);
+    callback select-type(string);
+    callback search-edited(string);
+    callback card-clicked(string, int);
+    // Right-click / More: select without opening the panel.
+    callback card-selected(string);
+    callback card-drag(string);
+    // name: copy, open, reveal, delete, favorite, unfavorite, save, move (arg: category id or ""),
+    // send (arg: device id).
+    callback action(/* name */ string, /* item id */ string, /* arg */ string);
+    // up, down, left, right, home, end, pageup, pagedown, enter, delete, escape, first
+    callback key(string);
+    callback add-category(string);
+    callback rename-category(string, string);
+    callback delete-category(string);
+    callback set-category-private(/* tab id */ string, bool);
+    callback close-detail();
+    callback load-devices();
+}

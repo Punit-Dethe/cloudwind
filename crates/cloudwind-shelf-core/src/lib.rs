@@ -20,6 +20,7 @@ pub mod capture;
 mod dedupe;
 mod error;
 mod kind;
+mod library;
 mod model;
 mod retention;
 mod store;
@@ -47,6 +48,7 @@ pub use capture::{
 pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, DEDUPE_WINDOW_SECS};
 pub use error::{Result, ShelfError};
 pub use kind::{detect_kind, kind_for_file, normalize_hex};
+pub use library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter};
 pub use model::{
     Category, CategoryId, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin, Payload, SourceApp,
 };

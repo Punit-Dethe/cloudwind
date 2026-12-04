@@ -381,9 +381,13 @@ fn fetch_all(weak: Weak<MainWindow>, api: Api) {
         let status: anyhow::Result<StatusPayload> = api.get("/api/status");
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = weak.upgrade() else { return };
+            let state = w.global::<SettingsState>();
             match settings {
-                Ok(snap) => apply_settings(&w, snap),
-                Err(err) => set_feedback(&weak, &format!("Could not load settings: {err}"), true),
+                Ok(snap) => {
+                    state.set_load_error("".into());
+                    apply_settings(&w, snap);
+                }
+                Err(err) => state.set_load_error(format!("Could not load settings: {err}").into()),
             }
             if let Ok(st) = status {
                 apply_status(&w, st);

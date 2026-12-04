@@ -1,0 +1,713 @@
+//! `/api/shelf/*`: the Library API used by the desktop app (`cloudwind-desktop`, WP-D1).
+//!
+//! The agent stays the only owner of `shelf.db`: the desktop app lists, previews and changes
+//! items only through these endpoints. Every route is restricted to local requests with a
+//! `127.0.0.1` / `localhost` Host header (see `web::is_shelf_dashboard_request`); the native app
+//! sends no Origin header. Clipboard contents are never logged.
+//!
+//! Routes (ids are path segments, JSON bodies are small):
+//! - `GET  /api/shelf/overview` -> counts per tab and the category list
+//! - `GET  /api/shelf/items?tab=&type=&q=&offset=&limit=` -> one page of item summaries
+//! - `GET  /api/shelf/items/{id}` -> full detail (whole text, file path, link, colour)
+//! - `GET  /api/shelf/items/{id}/thumb` | `/preview` | `/icon` -> image bytes
+//! - `POST /api/shelf/items/{id}/copy` | `/open` | `/reveal` | `/delete` | `/save` (keep a Quick Send item)
+//! - `POST /api/shelf/items/{id}/favorite` `{"favorite":bool}`
+//! - `POST /api/shelf/items/{id}/category` `{"category":id|null}`
+//! - `POST /api/shelf/items/{id}/send` `{"device":id}`
+//! - `GET  /api/shelf/devices`
+//! - `POST /api/shelf/categories` `{"name"}`; `POST /api/shelf/categories/{id}/rename` `{"name"}`;
+//!   `POST /api/shelf/categories/{id}/delete` (items stay, uncategorized)
+//! - `GET /api/shelf/categories` and `POST /api/shelf/categories/{id}/shared` belong to the
+//!   shared-category sync work (`shelf_sync.rs`, routed in `web.rs`); see [`owns`].
+//! - `GET  /api/shelf/events?since=REV&wait=SECS` -> `{"rev"}` once the shelf changed (long poll)
+
+use std::{
+    collections::HashMap,
+    net::TcpStream,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
+    time::Duration,
+};
+
+use cloudwind_shelf_core::{
+    looks_like_code, sqlite::SqliteStore, Category, CategoryId, DeviceId, Item, ItemId, ItemStore,
+    Kind, LibraryFilter, LibraryTab, Payload, ShelfApi, ShelfError, TypeFilter,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{runtime::Runtime, shelf_api::AgentShelfApi, web::write_response};
+
+const JSON: &str = "application/json; charset=utf-8";
+pub(crate) const PREFIX: &str = "/api/shelf/";
+const MAX_PAGE: usize = 500;
+/// Summaries carry at most this much text; the detail endpoint has the rest.
+const PREVIEW_CHARS: usize = 600;
+/// The detail endpoint truncates larger texts (the app shows a note).
+const MAX_DETAIL_TEXT: usize = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_WAIT_SECS: u64 = 30;
+const MAX_WAITERS: usize = 8;
+
+/// Whether this module answers `method path`. The shared-category dashboard routes under the
+/// same prefix are served by `web.rs` / `shelf_sync.rs`.
+pub(crate) fn owns(method: &str, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(PREFIX) else { return false };
+    !matches!(
+        (method, rest.split('/').collect::<Vec<_>>().as_slice()),
+        ("GET", ["categories"]) | ("POST", ["categories", _, "shared"])
+    )
+}
+
+/// Change counter for one store, bumped by a listener thread on every store event.
+struct Revision {
+    rev: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl Revision {
+    fn get(&self) -> u64 {
+        *self.rev.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_change(&self, since: u64, timeout: Duration) -> u64 {
+        let guard = self.rev.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |rev| *rev == since)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+/// The revision for `store`, starting its listener thread on first use. The thread ends when the
+/// store is dropped (its event channel closes).
+fn revision(store: &Arc<SqliteStore>) -> Arc<Revision> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Arc<Revision>>>> = OnceLock::new();
+    let key = Arc::as_ptr(store) as usize;
+    let mut map = MAP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rev) = map.get(&key) {
+        return rev.clone();
+    }
+    let rev = Arc::new(Revision { rev: Mutex::new(1), cv: Condvar::new() });
+    let events = store.subscribe();
+    let bump = rev.clone();
+    let spawned = std::thread::Builder::new()
+        .name("library-events".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            while events.recv().is_ok() {
+                // Coalesce bursts (e.g. a sweep) into one wake-up.
+                while events.try_recv().is_ok() {}
+                *bump.rev.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                bump.cv.notify_all();
+            }
+        });
+    if spawned.is_ok() {
+        map.insert(key, rev.clone());
+    }
+    rev
+}
+
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Serialize)]
+struct CategoryView {
+    id: String,
+    name: String,
+    count: u32,
+    /// `false`: private, stays on this PC (not synced to the phone).
+    shared: bool,
+    color: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ItemSummary {
+    id: String,
+    /// `text`, `code`, `link`, `image`, `video`, `file` or `color`.
+    kind: &'static str,
+    lane: &'static str,
+    created_at: u64,
+    expires_at: Option<u64>,
+    favorite: bool,
+    category: Option<String>,
+    /// Text preview (first characters), URL, `#RRGGBB` or file name.
+    text: String,
+    /// Full payload size in bytes (file size or text length).
+    size: u64,
+    link_title: Option<String>,
+    has_thumb: bool,
+    mime: Option<String>,
+    source_app: Option<String>,
+    has_icon: bool,
+    /// `pc` or the sending device's name.
+    source_device: String,
+}
+
+#[derive(Serialize)]
+struct ItemDetail {
+    #[serde(flatten)]
+    summary: ItemSummary,
+    /// Whole text / URL / hex (up to 2 MiB) or the file name.
+    full_text: String,
+    truncated: bool,
+    /// Where the file is now (files only).
+    path: Option<String>,
+    file_exists: bool,
+}
+
+fn kind_name(item: &Item) -> &'static str {
+    match (&item.kind, &item.payload) {
+        (Kind::Text, Payload::Text(t)) if looks_like_code(t) => "code",
+        (k, _) => k.as_str(),
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> (String, bool) {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => (s[..i].to_owned(), true),
+        None => (s.to_owned(), false),
+    }
+}
+
+fn summary(item: &Item) -> ItemSummary {
+    let (text, mime) = match &item.payload {
+        Payload::Text(t) => (truncate_chars(t, PREVIEW_CHARS).0, None),
+        Payload::Url(t) | Payload::Hex(t) => (truncate_chars(t, 2048).0, None),
+        Payload::File { name, mime, .. } => (name.clone(), Some(mime.clone())),
+    };
+    let link = item.link_meta.as_ref();
+    ItemSummary {
+        id: item.id.0.clone(),
+        kind: kind_name(item),
+        lane: item.lane.as_str(),
+        created_at: item.created_at,
+        expires_at: item.effective_expires_at(),
+        favorite: item.favorite,
+        category: item.category.as_ref().map(|c| c.0.clone()),
+        text,
+        size: item.payload.size(),
+        link_title: link.and_then(|m| m.title.clone()),
+        has_thumb: item.thumb.is_some()
+            || link.is_some_and(|m| m.image.is_some())
+            || item.kind == Kind::Image,
+        mime,
+        source_app: item.origin.app.as_ref().map(|a| a.name.clone()),
+        has_icon: item.origin.app.as_ref().is_some_and(|a| a.icon_png.is_some()),
+        source_device: item.origin.device.clone(),
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (percent_decode(k) == key).then(|| percent_decode(v))
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| (b as char).to_digit(16);
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 2;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn send_json<T: Serialize>(stream: &mut TcpStream, value: &T) {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(stream, "200 OK", JSON, &body);
+}
+
+fn send_error(stream: &mut TcpStream, status: &str, message: &str) {
+    write_response(stream, status, JSON, json!({ "error": message }).to_string().as_bytes());
+}
+
+fn send_shelf_error(stream: &mut TcpStream, err: ShelfError) {
+    let status = match err {
+        ShelfError::ItemNotFound(_) | ShelfError::CategoryNotFound(_) | ShelfError::DeviceNotFound(_) => "404 Not Found",
+        ShelfError::InvalidInput(_) | ShelfError::Unsupported(_) => "400 Bad Request",
+        _ => "500 Internal Server Error",
+    };
+    // Shelf errors name ids and settings, never clipboard contents.
+    send_error(stream, status, &err.to_string());
+}
+
+fn send_file(stream: &mut TcpStream, path: &Path) {
+    let ok = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_IMAGE_BYTES);
+    match ok.then(|| std::fs::read(path)).and_then(|r| r.ok()) {
+        Some(bytes) => write_response(stream, "200 OK", content_type_for(path), &bytes),
+        None => send_error(stream, "404 Not Found", "not_found"),
+    }
+}
+
+fn parse_body<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream, body: &[u8]) -> Option<T> {
+    let parsed = serde_json::from_slice(if body.is_empty() { b"{}" } else { body }).ok();
+    if parsed.is_none() {
+        send_error(stream, "400 Bad Request", "invalid_json");
+    }
+    parsed
+}
+
+fn ok(stream: &mut TcpStream) {
+    write_response(stream, "200 OK", JSON, br#"{"ok":true}"#);
+}
+
+/// Handle one `/api/shelf/*` request. Takes the stream because `events` may answer later from
+/// its own thread.
+pub(crate) fn handle(
+    mut stream: TcpStream,
+    runtime: &Runtime,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) {
+    let api = runtime.shelf_api();
+    let store = runtime.shelf_bridge.get().map(|b| b.store().clone());
+    let (Some(api), Some(store)) = (api, store) else {
+        send_error(&mut stream, "503 Service Unavailable", "shelf_unavailable");
+        return;
+    };
+    let rest = &path[PREFIX.len()..];
+    let segments: Vec<&str> = rest.split('/').collect();
+    match (method, segments.as_slice()) {
+        ("GET", ["overview"]) => overview(&mut stream, &store),
+        ("GET", ["items"]) => list(&mut stream, &store, query),
+        ("GET", ["events"]) => events(stream, &store, query),
+        ("GET", ["devices"]) => {
+            let devices: Vec<_> = api
+                .devices()
+                .into_iter()
+                .map(|d| {
+                    let can_send = d.can_send();
+                    json!({
+                        "id": d.id.0, "alias": d.alias, "device_type": d.device_type,
+                        "online": d.online, "can_send": can_send, "trusted": d.trusted,
+                    })
+                })
+                .collect();
+            send_json(&mut stream, &devices);
+        }
+        ("POST", ["categories"]) => {
+            #[derive(Deserialize)]
+            struct Req {
+                name: String,
+            }
+            let Some(req) = parse_body::<Req>(&mut stream, body) else { return };
+            let name = req.name.trim();
+            if name.is_empty() || name.chars().count() > 40 {
+                send_error(&mut stream, "400 Bad Request", "Category names are 1 to 40 characters");
+                return;
+            }
+            let existing = store.categories();
+            let id = CategoryId(format!("cat-{:016x}", rand::random::<u64>()));
+            let position = existing.iter().map(|c| c.position + 1).max().unwrap_or(0);
+            match store.upsert_category(Category { id: id.clone(), name: name.to_owned(), position }) {
+                Ok(()) => send_json(&mut stream, &json!({ "id": id.0 })),
+                Err(e) => send_shelf_error(&mut stream, e),
+            }
+        }
+        ("POST", ["categories", id, "rename"]) => {
+            #[derive(Deserialize)]
+            struct Req {
+                name: String,
+            }
+            let Some(req) = parse_body::<Req>(&mut stream, body) else { return };
+            let name = req.name.trim();
+            if name.is_empty() || name.chars().count() > 40 {
+                send_error(&mut stream, "400 Bad Request", "Category names are 1 to 40 characters");
+                return;
+            }
+            match store.update_category(&CategoryId(percent_decode(id)), Some(name), None) {
+                Ok(_) => ok(&mut stream),
+                Err(e) => send_shelf_error(&mut stream, e),
+            }
+        }
+        ("POST", ["categories", id, "delete"]) => {
+            match api.delete_category(&CategoryId(percent_decode(id))) {
+                Ok(()) => ok(&mut stream),
+                Err(e) => send_shelf_error(&mut stream, e),
+            }
+        }
+        (_, ["items", id, rest @ ..]) => {
+            let id = ItemId((*id).to_owned());
+            let Some(item) = store.get(&id) else {
+                send_error(&mut stream, "404 Not Found", "not_found");
+                return;
+            };
+            item_route(&mut stream, &api, &store, item, method, rest, body);
+        }
+        _ => send_error(&mut stream, "404 Not Found", "not_found"),
+    }
+}
+
+fn item_route(
+    stream: &mut TcpStream,
+    api: &AgentShelfApi,
+    store: &SqliteStore,
+    item: Item,
+    method: &str,
+    rest: &[&str],
+    body: &[u8],
+) {
+    let id = item.id.clone();
+    match (method, rest) {
+        ("GET", []) => {
+            let (full_text, truncated) = match &item.payload {
+                Payload::Text(t) | Payload::Url(t) | Payload::Hex(t) => truncate_bytes(t, MAX_DETAIL_TEXT),
+                Payload::File { name, .. } => (name.clone(), false),
+            };
+            let path = api.item_file_path(&id);
+            let detail = ItemDetail {
+                summary: summary(&item),
+                full_text,
+                truncated,
+                file_exists: path.as_ref().is_some_and(|p| p.exists()),
+                path: path.map(|p| p.to_string_lossy().into_owned()),
+            };
+            send_json(stream, &detail);
+        }
+        ("GET", ["thumb"]) => {
+            let thumb = item
+                .thumb
+                .clone()
+                .filter(|p| p.is_file())
+                .or_else(|| item.link_meta.as_ref().and_then(|m| m.image.clone()).filter(|p| p.is_file()))
+                .or_else(|| (item.kind == Kind::Image).then(|| api.item_file_path(&id)).flatten());
+            match thumb {
+                Some(p) => send_file(stream, &p),
+                None => send_error(stream, "404 Not Found", "not_found"),
+            }
+        }
+        ("GET", ["preview"]) => {
+            let source = match item.kind {
+                Kind::Image => api.item_file_path(&id),
+                Kind::Link => item.link_meta.as_ref().and_then(|m| m.image.clone()),
+                _ => item.thumb.clone(),
+            };
+            match source {
+                Some(p) => send_file(stream, &p),
+                None => send_error(stream, "404 Not Found", "not_found"),
+            }
+        }
+        ("GET", ["icon"]) => match item.origin.app.as_ref().and_then(|a| a.icon_png.as_deref()) {
+            Some(png) => write_response(stream, "200 OK", "image/png", png),
+            None => send_error(stream, "404 Not Found", "not_found"),
+        },
+        ("POST", ["copy"]) => {
+            api.copy_to_clipboard(&id);
+            ok(stream);
+        }
+        ("POST", ["open"]) => {
+            api.open(&id);
+            ok(stream);
+        }
+        ("POST", ["reveal"]) => {
+            api.reveal(&id);
+            ok(stream);
+        }
+        ("POST", ["save"]) => match api.promote(&id) {
+            Ok(()) => ok(stream),
+            Err(e) => send_shelf_error(stream, e),
+        },
+        ("POST", ["delete"]) => match api.delete(&id) {
+            Ok(()) => ok(stream),
+            Err(e) => send_shelf_error(stream, e),
+        },
+        ("POST", ["favorite"]) => {
+            #[derive(Deserialize)]
+            struct Req {
+                favorite: bool,
+            }
+            let Some(req) = parse_body::<Req>(stream, body) else { return };
+            match store.set_favorite(&id, req.favorite) {
+                Ok(()) => ok(stream),
+                Err(e) => send_shelf_error(stream, e),
+            }
+        }
+        ("POST", ["category"]) => {
+            #[derive(Deserialize)]
+            struct Req {
+                category: Option<String>,
+            }
+            let Some(req) = parse_body::<Req>(stream, body) else { return };
+            match api.set_category(&id, req.category.map(CategoryId)) {
+                Ok(()) => ok(stream),
+                Err(e) => send_shelf_error(stream, e),
+            }
+        }
+        ("POST", ["send"]) => {
+            #[derive(Deserialize)]
+            struct Req {
+                device: String,
+            }
+            let Some(req) = parse_body::<Req>(stream, body) else { return };
+            match api.send_to_device(&DeviceId(req.device), &[id]) {
+                Ok(handle) => send_json(stream, &json!({ "handle": handle.0 })),
+                Err(e) => send_shelf_error(stream, e),
+            }
+        }
+        _ => send_error(stream, "404 Not Found", "not_found"),
+    }
+}
+
+fn truncate_bytes(s: &str, max: usize) -> (String, bool) {
+    if s.len() <= max {
+        return (s.to_owned(), false);
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_owned(), true)
+}
+
+fn overview(stream: &mut TcpStream, store: &Arc<SqliteStore>) {
+    let rev = revision(store).get();
+    let counts = store.counts();
+    let categories: Vec<CategoryView> = store
+        .sync_categories()
+        .into_iter()
+        .map(|c| CategoryView {
+            count: counts.category(&c.id),
+            id: c.id.0,
+            name: c.name,
+            shared: c.shared,
+            color: c.color,
+        })
+        .collect();
+    send_json(
+        stream,
+        &json!({
+            "rev": rev,
+            "counts": {
+                "history": counts.clipboard, "favorites": counts.favorites,
+                "all": counts.all, "quick_send": counts.quick_send,
+            },
+            "categories": categories,
+        }),
+    );
+}
+
+fn list(stream: &mut TcpStream, store: &Arc<SqliteStore>, query: &str) {
+    let rev = revision(store).get();
+    let tab = query_param(query, "tab").unwrap_or_default();
+    let Some(tab) = LibraryTab::parse(&tab) else {
+        send_error(stream, "400 Bad Request", "unknown_tab");
+        return;
+    };
+    let kind = match query_param(query, "type").filter(|t| !t.is_empty() && t != "all") {
+        Some(t) => match TypeFilter::parse(&t) {
+            Some(k) => Some(k),
+            None => {
+                send_error(stream, "400 Bad Request", "unknown_type");
+                return;
+            }
+        },
+        None => None,
+    };
+    let search = query_param(query, "q").unwrap_or_default();
+    let offset = query_param(query, "offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let limit = query_param(query, "limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .min(MAX_PAGE);
+    match store.library_page(&LibraryFilter { tab, kind, search }, limit, offset) {
+        Ok(page) => {
+            let items: Vec<ItemSummary> = page.items.iter().map(summary).collect();
+            send_json(stream, &json!({ "rev": rev, "total": page.total, "offset": offset, "items": items }));
+        }
+        Err(e) => send_shelf_error(stream, e),
+    }
+}
+
+fn events(mut stream: TcpStream, store: &Arc<SqliteStore>, query: &str) {
+    let rev = revision(store);
+    let since: u64 = query_param(query, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let wait = query_param(query, "wait")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25)
+        .min(MAX_WAIT_SECS);
+    let current = rev.get();
+    let answer = |stream: &mut TcpStream, rev: u64| send_json(stream, &json!({ "rev": rev }));
+    if current != since || wait == 0 || WAITERS.fetch_add(1, Ordering::SeqCst) >= MAX_WAITERS {
+        if current == since && wait > 0 {
+            WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+        answer(&mut stream, current);
+        return;
+    }
+    // The dashboard server is single-threaded: wait on a short-lived thread so other requests
+    // keep flowing while the desktop app's long poll is open.
+    let spawned = std::thread::Builder::new()
+        .name("library-poll".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let now = rev.wait_change(since, Duration::from_secs(wait));
+            answer(&mut stream, now);
+            WAITERS.fetch_sub(1, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+    use crate::{drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge, state::State};
+    use cloudwind_shelf_core::{sqlite::SqliteStore, ItemStore, Lane, NewItem, Origin, SourceApp};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    #[test]
+    fn library_api_lists_filters_changes_and_long_polls() {
+        let d = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::new(
+            None, d.path().join("photos"), d.path().join("files"), d.path().join("received"),
+            3600, 0, 0, 60, true, String::new(), None, None, String::new(),
+        ));
+        let store = Arc::new(SqliteStore::open_in_state_dir(d.path()).unwrap());
+        let drops = Arc::new(DropStore::load(d.path()).unwrap());
+        let bridge = Arc::new(ShelfBridge::new(store.clone(), 3600));
+        let api = Arc::new(AgentShelfApi::new(runtime.clone(), drops.clone(), bridge.clone()));
+        let _ = runtime.shelf_bridge.set(bridge);
+        let _ = runtime.shelf_api.set(Arc::downgrade(&api));
+
+        let image = d.path().join("shelf").join("pic.png");
+        std::fs::write(&image, b"\x89PNG fake").unwrap();
+        let mut ids = Vec::new();
+        for (i, text) in ["hello world", "let x = run();", "https://example.com", "#00FF00"].iter().enumerate() {
+            let mut n = NewItem::from_text(Lane::Clipboard, *text, Origin::pc(None), 100 + i as u64);
+            if i == 0 {
+                n.origin.app = Some(SourceApp { name: "Notepad".into(), icon_png: Some(vec![1, 2, 3]) });
+            }
+            ids.push(store.insert(n).unwrap().id.0);
+        }
+        let img = store
+            .insert(NewItem::from_file(Lane::QuickSend, image.clone(), 9, "image/png", None, Origin::device("Phone"), 200))
+            .unwrap();
+
+        let state = Arc::new(State::load(d.path()).unwrap());
+        let server = crate::web::start(0).unwrap();
+        let base = format!("http://{}/api/shelf", server.addr());
+        let (rt2, srv2) = (runtime.clone(), server.clone());
+        let worker = std::thread::spawn(move || crate::web::serve(rt2, state, drops, srv2));
+        let get = |p: &str| ureq::get(&format!("{base}{p}")).call().unwrap().into_json::<Value>().unwrap();
+        let post = |p: &str, body: Value| ureq::post(&format!("{base}{p}")).send_json(body);
+
+        let ov = get("/overview");
+        assert_eq!(ov["counts"]["history"], 4);
+        assert_eq!(ov["counts"]["quick_send"], 1);
+        let page = get("/items?tab=history&limit=2");
+        assert_eq!(page["total"], 4);
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page["items"][0]["kind"], "color");
+        assert_eq!(get("/items?tab=all&type=code")["items"][0]["kind"], "code");
+        assert_eq!(get("/items?tab=all&type=image")["items"][0]["id"], img.id.0);
+        assert_eq!(get("/items?tab=all&q=hello%20wor")["total"], 1);
+        assert!(matches!(ureq::get(&format!("{base}/items?tab=bogus")).call(), Err(ureq::Error::Status(400, _))));
+
+        let detail = get(&format!("/items/{}", ids[0]));
+        assert_eq!(detail["full_text"], "hello world");
+        assert_eq!(detail["source_app"], "Notepad");
+        assert_eq!(detail["has_icon"], true);
+        let icon = ureq::get(&format!("{base}/items/{}/icon", ids[0])).call().unwrap();
+        assert_eq!(icon.header("Content-Type"), Some("image/png"));
+        let thumb = ureq::get(&format!("{base}/items/{}/thumb", img.id.0)).call().unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut thumb.into_reader(), &mut bytes).unwrap();
+        assert_eq!(bytes, b"\x89PNG fake");
+        assert_eq!(get(&format!("/items/{}", img.id.0))["path"], image.to_string_lossy().as_ref());
+
+        // Changes bump the revision; a long poll returns as soon as something changes.
+        let rev = get("/overview")["rev"].as_u64().unwrap();
+        assert_eq!(get(&format!("/events?since={}&wait=0", rev))["rev"], rev);
+        let poll = {
+            let url = format!("{base}/events?since={rev}&wait=10");
+            std::thread::spawn(move || ureq::get(&url).call().unwrap().into_json::<Value>().unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The single-threaded server still answers while the poll waits.
+        assert_eq!(get("/overview")["counts"]["favorites"], 0);
+        post(&format!("/items/{}/favorite", ids[1]), json!({"favorite": true})).unwrap();
+        assert!(poll.join().unwrap()["rev"].as_u64().unwrap() > rev);
+        assert_eq!(get("/items?tab=favorites")["items"][0]["id"], ids[1]);
+
+        let cat = post("/categories", json!({"name": "Work"})).unwrap().into_json::<Value>().unwrap();
+        let cat_id = cat["id"].as_str().unwrap().to_owned();
+        post(&format!("/items/{}/category", ids[0]), json!({"category": cat_id})).unwrap();
+        assert_eq!(get(&format!("/items?tab=cat:{cat_id}"))["total"], 1);
+        post(&format!("/categories/{cat_id}/rename"), json!({"name": "Jobs"})).unwrap();
+        let ov = get("/overview");
+        assert_eq!(ov["categories"][0]["name"], "Jobs");
+        assert_eq!(ov["categories"][0]["count"], 1);
+        assert_eq!(ov["categories"][0]["shared"], true);
+        // The shared-category routes (shelf_sync.rs) still answer under the same prefix.
+        post(&format!("/categories/{cat_id}/shared"), json!({"shared": false})).unwrap();
+        assert_eq!(get("/overview")["categories"][0]["shared"], false);
+        assert_eq!(get("/categories")["categories"][0]["shared"], false);
+        assert!(matches!(post("/categories", json!({"name": "  "})), Err(ureq::Error::Status(400, _))));
+        assert!(matches!(post("/items/nope/category", json!({"category": null})), Err(ureq::Error::Status(404, _))));
+        post(&format!("/categories/{cat_id}/delete"), json!({})).unwrap();
+        assert!(get("/overview")["categories"].as_array().unwrap().is_empty());
+        assert_eq!(store.get(&ids[0].as_str().into()).unwrap().category, None);
+
+        post(&format!("/items/{}/delete", ids[2]), json!({})).unwrap();
+        assert_eq!(get("/items?tab=history")["total"], 3);
+        assert!(get("/devices").as_array().unwrap().is_empty());
+
+        // Foreign origins and Host headers (DNS rebinding) are refused.
+        let foreign = ureq::get(&format!("{base}/overview")).set("Origin", "https://evil.example").call();
+        assert!(matches!(foreign, Err(ureq::Error::Status(403, _))));
+        let rebind = ureq::get(&format!("{base}/overview")).set("Host", "evil.example").call();
+        assert!(matches!(rebind, Err(ureq::Error::Status(403, _))));
+
+        runtime.request_shutdown();
+        server.unblock();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn decodes_query_values() {
+        assert_eq!(percent_decode("a%20b+c"), "a b c");
+        assert_eq!(percent_decode("%E2%9C%93"), "✓");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+}
