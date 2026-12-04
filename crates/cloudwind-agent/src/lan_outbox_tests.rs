@@ -774,3 +774,240 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     web_thread.join().unwrap();
     lan_thread.join().unwrap();
 }
+
+/// Regression (P1-7): revoking a paired phone must immediately wake all parked long-polls
+/// (`/outbox/events`, `/outbox?wait=25`, `/shelf/changes?wait=25`) with 401 `device_revoked`
+/// and abort an active upload mid-transfer with 401 `device_revoked` without committing the file.
+#[test]
+fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
+    use crate::paired_devices::PairedDevices;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let key = LibraryKey::generate();
+    let library = dir.path().join("photos");
+    fs::write(
+        &config,
+        json!({ "key": key.to_base64(), "library": library }).to_string(),
+    )
+    .unwrap();
+    let (cfg, key) = crate::load(&config).unwrap();
+    let state_dir = crate::state_dir(&config).unwrap();
+    let state = Arc::new(State::load(&state_dir).unwrap());
+    let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+    let identity = load_or_create_identity(&state_dir).unwrap();
+    let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
+    let web_server = web::start(0).unwrap();
+    let dashboard = format!("http://{}", web_server.addr());
+    let recv_dir = dir.path().join("received");
+    let runtime = Arc::new(Runtime::new(
+        Some(config),
+        cfg.library.clone(),
+        dir.path().join("files"),
+        recv_dir.clone(),
+        3600,
+        addr.port(),
+        web_server.addr().port(),
+        60,
+        true,
+        identity.fingerprint.clone(),
+        None,
+        None,
+        dashboard.clone(),
+    ));
+    runtime.set_pairing_source(cfg.pairing_source(&identity, addr.port()));
+    let paired_devices = Arc::new(PairedDevices::load(&state_dir, None).unwrap());
+    runtime.set_paired_devices(paired_devices.clone());
+
+    let outbox = Arc::new(Outbox::open(&state_dir).unwrap());
+    assert!(runtime.outbox.set(outbox.clone()).is_ok());
+    let shelf = ShelfRuntime::start(
+        &state_dir,
+        runtime.clone(),
+        drops.clone(),
+        Arc::new(LogShelfUi::new(&runtime)),
+    )
+    .unwrap();
+    let receiver = Arc::new(
+        Lan::new(cfg.library, state.clone(), &key, None)
+            .with_runtime(runtime.clone())
+            .with_drops(drops.clone(), recv_dir.clone())
+            .with_paired_devices(paired_devices.clone())
+            .with_outbox(Some(outbox.clone()))
+            .with_shelf_sync(Some(shelf.sync())),
+    );
+    let lan_thread = {
+        let server = lan_server.clone();
+        thread::spawn(move || serve(receiver, server))
+    };
+    let web_thread = {
+        let server = web_server.clone();
+        let runtime = runtime.clone();
+        let drops = drops.clone();
+        thread::spawn(move || web::serve(runtime, state, drops, server))
+    };
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(pem_to_der(&identity.cert_pem).unwrap().into())
+        .unwrap();
+    let tls_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let lan_client = ureq::AgentBuilder::new()
+        .tls_config(tls_cfg.clone())
+        .resolver(move |_: &str| Ok(vec![addr]))
+        .timeout(Duration::from_secs(10))
+        .build();
+    let local = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let lan_base = format!("https://cloudwind.local:{}/lan/v1", addr.port());
+
+    let offer = paired_devices
+        .create_offer(crate::paired_devices::now_secs())
+        .unwrap();
+    let (dev, tok) = paired_devices
+        .redeem_offer(&offer, Some("Pixel Revoke"), crate::paired_devices::now_secs())
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {tok}");
+
+    let ev_snap: Value = lan_client
+        .get(&format!("{lan_base}/outbox/events"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let ev_gen = ev_snap["generation"].as_str().unwrap().to_string();
+
+    let shelf_snap: Value = lan_client
+        .get(&format!("{lan_base}/shelf/changes?wait=0"))
+        .set("Authorization", &auth)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let shelf_cursor = shelf_snap["cursor"].as_str().unwrap().to_string();
+
+    let t_events = {
+        let client = lan_client.clone();
+        let url = format!("{lan_base}/outbox/events?after={ev_gen}&wait=30");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+    };
+    let t_outbox = {
+        let client = lan_client.clone();
+        let url = format!("{lan_base}/outbox?wait=25");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+    };
+    let t_shelf = {
+        let client = lan_client.clone();
+        let url = format!("{lan_base}/shelf/changes?since={shelf_cursor}&wait=25");
+        let auth = auth.clone();
+        thread::spawn(move || client.get(&url).set("Authorization", &auth).call())
+    };
+
+    let sync = shelf.sync();
+    let wait_parked = Instant::now();
+    while outbox.event_waiters() != 1 || outbox.waiters() != 1 || sync.waiters() != 1 {
+        assert!(
+            wait_parked.elapsed() < Duration::from_secs(3),
+            "long-polls failed to park"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let payload = vec![0x5Au8; 600_000];
+    let sha = hash_reader(payload.as_slice()).unwrap().0;
+    let upload_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_second_chunk = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t_upload = {
+        let tls_cfg = tls_cfg.clone();
+        let auth = auth.clone();
+        let started = upload_started.clone();
+        let cont = allow_second_chunk.clone();
+        let payload = payload.clone();
+        thread::spawn(move || -> String {
+            use std::io::{Read, Write};
+            let sock = std::net::TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let name = rustls::pki_types::ServerName::try_from("cloudwind.local").unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ClientConnection::new(tls_cfg, name).unwrap(),
+                sock,
+            );
+            let head = format!(
+                "PUT /lan/v1/file/{sha}?size={}&offset=0&name=slow.bin&delivery=quick HTTP/1.1\r\n\
+                 Host: cloudwind.local\r\n\
+                 Authorization: {auth}\r\n\
+                 Content-Length: {}\r\n\
+                 \r\n",
+                payload.len(),
+                payload.len()
+            );
+            tls.write_all(head.as_bytes()).unwrap();
+            tls.write_all(&payload[..300_000]).unwrap();
+            tls.flush().unwrap();
+            started.store(true, std::sync::atomic::Ordering::Release);
+            while !cont.load(std::sync::atomic::Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = tls.write_all(&payload[300_000..]);
+            let _ = tls.flush();
+            let mut resp = Vec::new();
+            let _ = tls.read_to_end(&mut resp);
+            String::from_utf8_lossy(&resp).into_owned()
+        })
+    };
+    while !upload_started.load(std::sync::atomic::Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(50));
+
+    let revoke_start = Instant::now();
+    local
+        .post(&format!("{dashboard}/api/devices/phones/{}/unpair", dev.id))
+        .call()
+        .unwrap();
+    allow_second_chunk.store(true, std::sync::atomic::Ordering::Release);
+
+    let assert_revoked = |res: std::result::Result<ureq::Response, ureq::Error>, label: &str| {
+        let Err(ureq::Error::Status(401, resp)) = res else {
+            panic!("{label}: expected 401 device_revoked, got {res:?}");
+        };
+        let v: Value = resp.into_json().unwrap();
+        assert_eq!(v["error"], "device_revoked", "{label}: body={v}");
+    };
+
+    assert_revoked(t_events.join().unwrap(), "/outbox/events");
+    assert_revoked(t_outbox.join().unwrap(), "/outbox?wait=25");
+    assert_revoked(t_shelf.join().unwrap(), "/shelf/changes?wait=25");
+    assert!(
+        revoke_start.elapsed() < Duration::from_secs(3),
+        "revocation must wake all parked long-polls immediately, elapsed={:?}",
+        revoke_start.elapsed()
+    );
+
+    let upload_resp = t_upload.join().unwrap();
+    assert!(
+        upload_resp.starts_with("HTTP/1.1 401") && upload_resp.contains("device_revoked"),
+        "active upload must abort with 401 device_revoked, got: {upload_resp}"
+    );
+    assert_eq!(
+        drops.quick_count(86_400),
+        0,
+        "aborted upload must not be committed"
+    );
+
+    outbox.shutdown();
+    runtime.request_shutdown();
+    web_server.unblock();
+    lan_server.unblock();
+    web_thread.join().unwrap();
+    lan_thread.join().unwrap();
+}

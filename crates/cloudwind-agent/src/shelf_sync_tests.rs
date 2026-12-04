@@ -273,6 +273,7 @@ fn phone_edits_round_trip_through_the_pc_store() {
             content_length: len,
             range: None,
             device_name: None,
+            is_active: None,
             body: &mut &body[..],
         })
         .status()

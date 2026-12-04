@@ -156,6 +156,8 @@ pub enum Received {
     BadHash,
     /// Another transfer of the same file is running.
     Busy,
+    /// The paired device was revoked mid-transfer.
+    Revoked,
 }
 
 fn valid_sha(s: &str) -> bool {
@@ -306,6 +308,14 @@ impl Lan {
 
     #[cfg(feature = "shelf")]
     pub(crate) fn with_outbox(mut self, outbox: Option<Arc<crate::outbox::Outbox>>) -> Self {
+        if let (Some(pd), Some(ob)) = (&self.paired_devices, &outbox) {
+            let weak = Arc::downgrade(ob);
+            pd.on_revoke(move |dev_id| {
+                if let Some(ob) = weak.upgrade() {
+                    let _ = ob.purge_device(dev_id);
+                }
+            });
+        }
         self.outbox = outbox;
         self
     }
@@ -313,6 +323,14 @@ impl Lan {
     /// Shared-category sync (`/lan/v1/shelf/*`, docs/SHELF_SYNC.md).
     #[cfg(feature = "shelf")]
     pub(crate) fn with_shelf_sync(mut self, sync: Option<Arc<crate::shelf_sync::ShelfSync>>) -> Self {
+        if let (Some(pd), Some(s)) = (&self.paired_devices, &sync) {
+            let weak = Arc::downgrade(s);
+            pd.on_revoke(move |_dev_id| {
+                if let Some(s) = weak.upgrade() {
+                    s.wake_all();
+                }
+            });
+        }
         self.shelf_sync = sync;
         self
     }
@@ -323,8 +341,33 @@ impl Lan {
     }
 
     pub fn with_paired_devices(mut self, paired_devices: Arc<PairedDevices>) -> Self {
+        #[cfg(feature = "shelf")]
+        {
+            if let Some(ob) = &self.outbox {
+                let weak = Arc::downgrade(ob);
+                paired_devices.on_revoke(move |dev_id| {
+                    if let Some(ob) = weak.upgrade() {
+                        let _ = ob.purge_device(dev_id);
+                    }
+                });
+            }
+            if let Some(s) = &self.shelf_sync {
+                let weak = Arc::downgrade(s);
+                paired_devices.on_revoke(move |_dev_id| {
+                    if let Some(s) = weak.upgrade() {
+                        s.wake_all();
+                    }
+                });
+            }
+        }
         self.paired_devices = Some(paired_devices);
         self
+    }
+
+    fn is_device_active(&self, device_id: &str) -> bool {
+        self.paired_devices
+            .as_ref()
+            .is_none_or(|pd| pd.is_device_active(device_id))
     }
 
     pub fn with_drops(mut self, drops: Arc<DropStore>, receive_dir: PathBuf) -> Self {
@@ -584,8 +627,18 @@ impl Lan {
         let mut buf = vec![0u8; crate::lan_http::BUF];
         let mut len = offset;
         loop {
+            if !self.is_device_active(device_id) {
+                drop(out);
+                let _ = fs::remove_file(&part);
+                return Ok(Received::Revoked);
+            }
             let (n, ended) = read_full(&mut limited, &mut buf);
             if n > 0 {
+                if !self.is_device_active(device_id) {
+                    drop(out);
+                    let _ = fs::remove_file(&part);
+                    return Ok(Received::Revoked);
+                }
                 if !self.write_owned(&flight_key, gen, &mut out, &buf[..n])? {
                     return Ok(Received::Busy); // a retry took over while we were stalled
                 }
@@ -598,6 +651,10 @@ impl Lan {
         }
         out.flush()?;
         drop(out);
+        if !self.is_device_active(device_id) {
+            let _ = fs::remove_file(&part);
+            return Ok(Received::Revoked);
+        }
 
         if len < size {
             return Ok(Received::Progress { have: len });
@@ -846,11 +903,13 @@ impl Lan {
                     sync.record_device_name(name);
                 }
                 if let Some(suffix) = path.strip_prefix("/lan/v1/shelf/") {
+                    let is_active = || self.is_device_active(&device_id);
                     crate::shelf_sync::serve_lan(
                         sync,
                         req,
                         &format!("/{suffix}"),
                         explicit_device_name.as_deref(),
+                        &is_active,
                     );
                     return;
                 }
@@ -888,7 +947,7 @@ impl Lan {
                 .filter(|s| s.is_empty() || s.starts_with('/'))
             {
                 if let Some(outbox) = &self.outbox {
-                    handle_outbox(outbox, &device_id, req, suffix, &query);
+                    self.handle_outbox(outbox, &device_id, req, suffix, &query);
                 } else {
                     req.respond_json(500, r#"{"error":"outbox_unavailable"}"#);
                 }
@@ -990,6 +1049,10 @@ impl Lan {
             Ok(Received::Conflict { have }) => (409, format!(r#"{{"error":"offset_mismatch","have":{have}}}"#)),
             Ok(Received::BadHash) => (422, r#"{"error":"hash_mismatch"}"#.into()),
             Ok(Received::Busy) => (423, r#"{"error":"busy"}"#.into()),
+            Ok(Received::Revoked) => {
+                req.close_after();
+                (401, r#"{"error":"device_revoked"}"#.into())
+            }
             Err(e) => (500, format!(r#"{{"error":"{}"}}"#, e.to_string().replace('"', "'"))),
         }
     }
@@ -1035,67 +1098,75 @@ fn outbox_wait(query: &str) -> Duration {
 }
 
 #[cfg(feature = "shelf")]
-fn handle_outbox(
-    outbox: &crate::outbox::Outbox,
-    device_id: &str,
-    req: &mut crate::lan_http::Request<'_>,
-    suffix: &str,
-    query: &str,
-) {
-    use crate::outbox::Download;
+impl Lan {
+    fn handle_outbox(
+        &self,
+        outbox: &crate::outbox::Outbox,
+        device_id: &str,
+        req: &mut crate::lan_http::Request<'_>,
+        suffix: &str,
+        query: &str,
+    ) {
+        use crate::outbox::Download;
 
-    const UNAVAILABLE: &str = r#"{"error":"outbox_unavailable"}"#;
-    const NOT_FOUND: &str = r#"{"error":"not_found"}"#;
-    match (req.method.as_str(), suffix) {
-        ("GET", "") => {
-            // Each connection has its own thread. Only two of those may wait on the queue's
-            // condvar, so backup requests on other connections are never starved.
-            match outbox.list(device_id, outbox_wait(query)) {
-                Ok(list) => {
-                    let body = serde_json::to_string(&list).unwrap();
-                    if req.respond_stream(200, &[("Content-Type", "application/json")], body.len() as u64, &mut body.as_bytes()) {
-                        list.mark_inline_served();
+        const UNAVAILABLE: &str = r#"{"error":"outbox_unavailable"}"#;
+        const NOT_FOUND: &str = r#"{"error":"not_found"}"#;
+        match (req.method.as_str(), suffix) {
+            ("GET", "") => {
+                // Each connection has its own thread. Only two of those may wait on the queue's
+                // condvar, so backup requests on other connections are never starved.
+                match outbox.list(device_id, outbox_wait(query)) {
+                    Ok(list) => {
+                        if !self.is_device_active(device_id) {
+                            req.close_after();
+                            req.respond_json(401, r#"{"error":"device_revoked"}"#);
+                            return;
+                        }
+                        let body = serde_json::to_string(&list).unwrap();
+                        if req.respond_stream(200, &[("Content-Type", "application/json")], body.len() as u64, &mut body.as_bytes()) {
+                            list.mark_inline_served();
+                        }
                     }
+                    Err(_) => req.respond_json(500, UNAVAILABLE),
                 }
-                Err(_) => req.respond_json(500, UNAVAILABLE),
             }
-        }
-        ("GET", path) if path.len() > 1 && !path[1..].contains('/') => {
-            let range = req.header("Range").map(str::to_string);
-            match outbox.download(device_id, &path[1..], range.as_deref()) {
-                Ok(Download::Body { mut body, size, offset, mime, sha256 }) => {
-                    let content_range = format!("bytes {offset}-{}/{size}", size.saturating_sub(1));
-                    let etag = sha256.as_ref().map(|h| format!("\"{h}\""));
-                    let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
-                    if let Some(ref tag) = etag {
-                        headers.push(("ETag", tag.as_str()));
+            ("GET", path) if path.len() > 1 && !path[1..].contains('/') => {
+                let range = req.header("Range").map(str::to_string);
+                match outbox.download(device_id, &path[1..], range.as_deref()) {
+                    Ok(Download::Body { mut body, size, offset, mime, sha256 }) => {
+                        let content_range = format!("bytes {offset}-{}/{size}", size.saturating_sub(1));
+                        let etag = sha256.as_ref().map(|h| format!("\"{h}\""));
+                        let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
+                        if let Some(ref tag) = etag {
+                            headers.push(("ETag", tag.as_str()));
+                        }
+                        if range.is_some() {
+                            headers.push(("Content-Range", content_range.as_str()));
+                        }
+                        let status = if range.is_some() { 206 } else { 200 };
+                        req.respond_stream(status, &headers, size - offset, &mut body);
                     }
-                    if range.is_some() {
-                        headers.push(("Content-Range", content_range.as_str()));
+                    Ok(Download::Missing) => req.respond_json(404, NOT_FOUND),
+                    Ok(Download::Unsatisfiable(size)) => {
+                        let cr = format!("bytes */{size}");
+                        req.respond_empty(416, &[("Content-Range", cr.as_str()), ("Accept-Ranges", "bytes")]);
                     }
-                    let status = if range.is_some() { 206 } else { 200 };
-                    req.respond_stream(status, &headers, size - offset, &mut body);
+                    Err(_) => req.respond_json(500, UNAVAILABLE),
                 }
-                Ok(Download::Missing) => req.respond_json(404, NOT_FOUND),
-                Ok(Download::Unsatisfiable(size)) => {
-                    let cr = format!("bytes */{size}");
-                    req.respond_empty(416, &[("Content-Range", cr.as_str()), ("Accept-Ranges", "bytes")]);
+            }
+            ("POST", path) => {
+                let id = path
+                    .strip_prefix('/')
+                    .and_then(|p| p.strip_suffix("/ack"))
+                    .filter(|id| !id.is_empty() && !id.contains('/'));
+                match id {
+                    Some(id) if outbox.ack(device_id, id).is_ok() => req.respond_empty(204, &[]),
+                    Some(_) => req.respond_json(500, UNAVAILABLE),
+                    None => req.respond_json(404, NOT_FOUND),
                 }
-                Err(_) => req.respond_json(500, UNAVAILABLE),
             }
+            _ => req.respond_json(404, NOT_FOUND),
         }
-        ("POST", path) => {
-            let id = path
-                .strip_prefix('/')
-                .and_then(|p| p.strip_suffix("/ack"))
-                .filter(|id| !id.is_empty() && !id.contains('/'));
-            match id {
-                Some(id) if outbox.ack(device_id, id).is_ok() => req.respond_empty(204, &[]),
-                Some(_) => req.respond_json(500, UNAVAILABLE),
-                None => req.respond_json(404, NOT_FOUND),
-            }
-        }
-        _ => req.respond_json(404, NOT_FOUND),
     }
 }
 

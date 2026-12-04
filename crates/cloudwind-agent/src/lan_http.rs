@@ -111,6 +111,7 @@ impl Server {
 
     fn connection<H: Fn(&mut Request<'_>)>(&self, sock: TcpStream, handler: &H) -> io::Result<()> {
         sock.set_nodelay(true)?;
+        let _ = enable_tcp_keepalive(&sock);
         sock.set_write_timeout(Some(IO))?;
         sock.set_read_timeout(Some(IO))?;
         let tls = ServerConnection::new(self.tls.clone()).map_err(io::Error::other)?;
@@ -458,5 +459,80 @@ impl Read for Request<'_> {
                 Err(e)
             }
         }
+    }
+}
+
+/// Enable TCP keepalive (20 s idle, 5 s probe interval) so silently dropped Wi-Fi peers free
+/// long-poll and transfer threads within ~30 s instead of hanging for the OS 2-hour default.
+#[cfg(windows)]
+pub(crate) fn enable_tcp_keepalive(sock: &TcpStream) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        tcp_keepalive, WSAIoctl, SIO_KEEPALIVE_VALS, SOCKET, SOCKET_ERROR,
+    };
+
+    let ka = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: 20_000,
+        keepaliveinterval: 5_000,
+    };
+    let mut returned: u32 = 0;
+    let rc = unsafe {
+        WSAIoctl(
+            sock.as_raw_socket() as SOCKET,
+            SIO_KEEPALIVE_VALS,
+            (&ka as *const tcp_keepalive).cast(),
+            std::mem::size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn enable_tcp_keepalive(_sock: &TcpStream) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_keepalive_enables_on_lan_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server_sock, _) = listener.accept().unwrap();
+        enable_tcp_keepalive(&server_sock).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                getsockopt, SOCKET, SOL_SOCKET, SO_KEEPALIVE,
+            };
+            let mut val: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as i32;
+            let rc = unsafe {
+                getsockopt(
+                    server_sock.as_raw_socket() as SOCKET,
+                    SOL_SOCKET as i32,
+                    SO_KEEPALIVE as i32,
+                    (&mut val as *mut i32).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_ne!(val, 0, "SO_KEEPALIVE must be enabled on LAN socket");
+        }
+        drop(client);
     }
 }

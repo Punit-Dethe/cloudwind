@@ -7,10 +7,10 @@
 
 use std::{
     fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{self, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -61,6 +61,8 @@ pub(crate) struct SyncRequest<'a> {
     pub range: Option<&'a str>,
     /// Optional authenticated device display name override for `Origin`.
     pub device_name: Option<&'a str>,
+    /// Optional liveness check returning `false` once the authenticated device is revoked.
+    pub is_active: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub body: &'a mut dyn Read,
 }
 
@@ -437,6 +439,16 @@ impl ShelfSync {
             .clone()
     }
 
+    /// Immediately wake all parked `/lan/v1/shelf/changes` long-polls (e.g. after device revocation).
+    pub(crate) fn wake_all(&self) {
+        *self
+            .wake
+            .generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
+        self.wake.cv.notify_all();
+    }
+
     #[cfg(test)]
     pub(crate) fn waiters(&self) -> usize {
         self.waiters.load(Ordering::Acquire)
@@ -449,7 +461,7 @@ impl ShelfSync {
             .split('/')
             .collect();
         match (req.method, segs.as_slice()) {
-            ("GET", ["changes"]) => self.changes(req.query),
+            ("GET", ["changes"]) => self.changes(req.query, req.is_active),
             ("GET", ["items", id, "file"]) => self.file(&percent_decode(id), req.range),
             ("GET", ["items", id, "thumb"]) => self.thumb(&percent_decode(id)),
             ("POST", ["items"]) => self.add_item(&mut req),
@@ -479,7 +491,7 @@ impl ShelfSync {
 
     // ---- reads -------------------------------------------------------------------------------
 
-    fn changes(&self, query: &str) -> SyncReply {
+    fn changes(&self, query: &str, is_active: Option<&(dyn Fn() -> bool + Sync)>) -> SyncReply {
         let since = query_get(query, "since").filter(|s| !s.is_empty());
         let wait = wait_of(query);
         let deadline = Instant::now() + wait;
@@ -491,6 +503,9 @@ impl ShelfSync {
             })
             .flatten();
         loop {
+            if is_active.is_some_and(|check| !check()) {
+                return SyncReply::error(401, "device_revoked");
+            }
             let seen = *self
                 .wake
                 .generation
@@ -502,6 +517,9 @@ impl ShelfSync {
             };
             let now = Instant::now();
             if !page.is_empty() || slot.is_none() || now >= deadline {
+                if is_active.is_some_and(|check| !check()) {
+                    return SyncReply::error(401, "device_revoked");
+                }
                 return SyncReply::json(&WireChanges {
                     v: 1,
                     cursor: page.cursor,
@@ -914,6 +932,25 @@ fn file_reply(path: &Path, mime: String, range: Option<&str>) -> SyncReply {
 
 // ---- LAN server adapter (the only HTTP-specific code) ----------------------------------------
 
+struct RevokeGuardReader<'a, R> {
+    inner: R,
+    is_active: &'a (dyn Fn() -> bool + Sync),
+    revoked: &'a AtomicBool,
+}
+
+impl<R: Read> Read for RevokeGuardReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !(self.is_active)() {
+            self.revoked.store(true, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "device_revoked",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// Serve one `/lan/v1/shelf/...` request (`suffix` = path after `/lan/v1/shelf`). The caller has
 /// already checked the `Authorization` token.
 pub(crate) fn serve_lan(
@@ -921,6 +958,7 @@ pub(crate) fn serve_lan(
     req: &mut crate::lan_http::Request<'_>,
     suffix: &str,
     device_name: Option<&str>,
+    is_active: &(dyn Fn() -> bool + Sync),
 ) {
     let method = req.method.to_ascii_uppercase();
     let query = req.query.clone();
@@ -929,18 +967,37 @@ pub(crate) fn serve_lan(
     let content_length = req
         .header("Content-Length")
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let reply = sync.handle(SyncRequest {
-        method: &method,
-        path: suffix,
-        query: &query,
-        content_type: content_type.as_deref(),
-        content_length,
-        range: range.as_deref(),
-        device_name,
-        body: req,
-    });
+    let revoked_during_read = AtomicBool::new(false);
+    let reply = {
+        let mut guarded_body = RevokeGuardReader {
+            inner: &mut *req,
+            is_active,
+            revoked: &revoked_during_read,
+        };
+        sync.handle(SyncRequest {
+            method: &method,
+            path: suffix,
+            query: &query,
+            content_type: content_type.as_deref(),
+            content_length,
+            range: range.as_deref(),
+            device_name,
+            is_active: Some(is_active),
+            body: &mut guarded_body,
+        })
+    };
+    if revoked_during_read.load(Ordering::Acquire) || !is_active() {
+        req.close_after();
+        req.respond_json(401, r#"{"error":"device_revoked"}"#);
+        return;
+    }
     match reply {
-        SyncReply::Json(status, body) => req.respond_json(status, &body),
+        SyncReply::Json(status, body) => {
+            if status == 401 || status == 413 {
+                req.close_after();
+            }
+            req.respond_json(status, &body);
+        }
         SyncReply::NoContent => req.respond_empty(204, &[]),
         SyncReply::Unsatisfiable(size) => {
             let cr = format!("bytes */{size}");
@@ -951,13 +1008,19 @@ pub(crate) fn serve_lan(
             mime,
             len,
             content_range,
-            mut body,
+            body,
         } => {
             let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
             if let Some(cr) = &content_range {
                 headers.push(("Content-Range", cr.as_str()));
             }
-            req.respond_stream(status, &headers, len, &mut body);
+            let revoked_during_write = AtomicBool::new(false);
+            let mut guarded = RevokeGuardReader {
+                inner: body,
+                is_active,
+                revoked: &revoked_during_write,
+            };
+            req.respond_stream(status, &headers, len, &mut guarded);
         }
     }
 }

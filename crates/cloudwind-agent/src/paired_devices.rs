@@ -143,9 +143,12 @@ struct Inner {
     file_mtime: Option<SystemTime>,
 }
 
+type RevokeHook = Box<dyn Fn(&str) + Send + Sync>;
+
 pub struct PairedDevices {
     path: PathBuf,
     inner: Mutex<Inner>,
+    revoke_hooks: Mutex<Vec<RevokeHook>>,
 }
 
 pub fn now_secs() -> u64 {
@@ -293,6 +296,7 @@ impl PairedDevices {
                 last_persisted_seen,
                 file_mtime: None,
             }),
+            revoke_hooks: Mutex::new(Vec::new()),
         };
         if should_persist {
             let mut g = store.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,6 +319,7 @@ impl PairedDevices {
                 last_persisted_seen: std::collections::HashMap::new(),
                 file_mtime: None,
             }),
+            revoke_hooks: Mutex::new(Vec::new()),
         }
     }
 
@@ -569,27 +574,54 @@ impl PairedDevices {
         Ok(Some(updated))
     }
 
+    /// Register a callback invoked immediately after a device is revoked (used to purge queues
+    /// and wake parked long-polls).
+    #[cfg_attr(not(feature = "shelf"), allow(dead_code))]
+    pub fn on_revoke(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        self.revoke_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Box::new(hook));
+    }
+
+    /// Fast in-memory check whether `device_id` is still an active (non-revoked) paired phone.
+    pub fn is_device_active(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file
+            .devices
+            .iter()
+            .any(|d| d.id == device_id)
+    }
+
     /// Revoke and remove one paired phone. Returns `Ok(true)` if removed, `Ok(false)` if unknown.
     pub fn revoke(&self, device_id: &str) -> Result<bool> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(idx) = g.file.devices.iter().position(|d| d.id == device_id) else {
-            return Ok(false);
-        };
-        let removed = g.file.devices.remove(idx);
-        g.last_persisted_seen.remove(&removed.id);
-        if removed.legacy {
-            g.file.legacy_allowed = false;
-            g.file.legacy_revoked = true;
-        } else if let Some(hash) = removed.token_hash {
-            if !g.file.revoked_token_hashes.contains(&hash) {
-                g.file.revoked_token_hashes.push(hash);
-                if g.file.revoked_token_hashes.len() > MAX_REVOKED_HASHES {
-                    let excess = g.file.revoked_token_hashes.len() - MAX_REVOKED_HASHES;
-                    g.file.revoked_token_hashes.drain(0..excess);
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(idx) = g.file.devices.iter().position(|d| d.id == device_id) else {
+                return Ok(false);
+            };
+            let removed = g.file.devices.remove(idx);
+            g.last_persisted_seen.remove(&removed.id);
+            if removed.legacy {
+                g.file.legacy_allowed = false;
+                g.file.legacy_revoked = true;
+            } else if let Some(hash) = removed.token_hash {
+                if !g.file.revoked_token_hashes.contains(&hash) {
+                    g.file.revoked_token_hashes.push(hash);
+                    if g.file.revoked_token_hashes.len() > MAX_REVOKED_HASHES {
+                        let excess = g.file.revoked_token_hashes.len() - MAX_REVOKED_HASHES;
+                        g.file.revoked_token_hashes.drain(0..excess);
+                    }
                 }
             }
+            self.persist_locked(&mut g)?;
         }
-        self.persist_locked(&mut g)?;
+        let hooks = self.revoke_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        for hook in hooks.iter() {
+            hook(device_id);
+        }
         Ok(true)
     }
 
