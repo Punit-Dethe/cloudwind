@@ -54,10 +54,25 @@ sealed interface LanSend {
 }
 
 /** The PC can't be reached or authenticated on this network. */
-class LanUnavailable(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class LanUnavailable(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-/** The paired PC explicitly revoked this phone's credential (HTTP 401 `device_revoked`). */
+/** The PC rejected this request with HTTP 401/403 (e.g. `unauthorized`), distinct from explicit revocation. */
+class LanUnauthorized(
+    val errorCode: String = "unauthorized",
+    message: String = "PC rejected this phone ($errorCode)",
+) : LanUnavailable(message)
+
+/** `POST /lan/v1/pair` rejected an expired or already-used pairing token (`401 {"error":"invalid_pair_token"}`). */
+class LanInvalidPairToken(message: String = "Pairing code expired or already used") : IOException(message)
+
+/** The paired PC explicitly revoked this phone's credential (`401 {"error":"device_revoked"}`). */
 class LanRevoked(message: String = "This phone was unpaired from the PC") : IOException(message)
+
+/** Another event listener is already parked for this phone or the PC hit its 4-listener cap (`409 {"error":"event_listener_busy"}`). */
+class LanEventListenerBusy(message: String = "Another event listener is already active on the PC") : IOException(message)
+
+/** The PC's outbox could not serve the request right now (`500 {"error":"outbox_unavailable"}`). */
+class OutboxUnavailable(message: String = "PC outbox is temporarily unavailable") : IOException(message)
 
 /**
  * Talks to the PC over HTTPS, trusting exactly one certificate: the one whose SHA-256 fingerprint was in the
@@ -109,8 +124,10 @@ class LanClient(
         code == 401 && parseErrorCode(body) == "device_revoked"
 
     internal fun throwAuthError(code: Int, body: String): Nothing {
-        if (isRevokedBody(code, body)) throw LanRevoked()
-        throw LanUnavailable("PC rejected this phone")
+        val err = parseErrorCode(body)
+        if (code == 401 && err == "device_revoked") throw LanRevoked()
+        if (code == 401 && err == "invalid_pair_token") throw LanInvalidPairToken()
+        throw LanUnauthorized(err ?: "unauthorized")
     }
 
     /** Drop idle connections (they also expire on their own). */
@@ -170,8 +187,14 @@ class LanClient(
                 recordPcName(reply.pc_name)
                 reply
             }
-            401 -> throw LanRevoked("Pairing code expired or already used")
-            else -> throw IOException("PC refused pairing: HTTP ${r.code}")
+            401 -> {
+                if (isRevokedBody(r.code, text)) throw LanRevoked()
+                throw LanInvalidPairToken()
+            }
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC refused pairing: HTTP ${r.code}${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 
@@ -278,7 +301,11 @@ class LanClient(
             200 -> { observePcNameHeader(r); Outbox.parse(text) }
             404 -> throw OutboxUnsupported()
             401, 403 -> throwAuthError(code, text)
-            else -> throw IOException("PC replied HTTP $code")
+            500 -> if (parseErrorCode(text) == "outbox_unavailable") throw OutboxUnavailable() else throw IOException("PC replied HTTP 500")
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 
@@ -310,7 +337,15 @@ class LanClient(
                 404, 410 -> return OutboxFetch.Gone
                 416 -> return OutboxFetch.RangeRejected
                 401, 403 -> throwAuthError(code, r.text())
-                else -> throw IOException("PC replied HTTP $code")
+                500 -> {
+                    val text = r.text()
+                    if (parseErrorCode(text) == "outbox_unavailable") throw OutboxUnavailable()
+                    throw IOException("PC replied HTTP 500")
+                }
+                else -> {
+                    val err = parseErrorCode(r.text())
+                    throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+                }
             }
             val headerSha = Outbox.normalizeSha256(r.header("x-cloudwind-sha256"))
                 ?: Outbox.normalizeSha256(r.header("etag"))
@@ -339,11 +374,15 @@ class LanClient(
         require(Outbox.isValidId(id)) { "bad outbox id" }
         val r = http.exchange("POST", "/lan/v1/outbox/$id/ack", auth, 0)
         val code = r.code
-        val text = if (code == 401 || code == 403) r.text() else { r.close(); "" }
+        val text = if (code == 401 || code == 403 || code >= 400) r.text() else { r.close(); "" }
         return when (code) {
             200, 204, 404 -> { observePcNameHeader(r); true }
             401, 403 -> throwAuthError(code, text)
-            else -> throw IOException("PC replied HTTP $code")
+            500 -> if (parseErrorCode(text) == "outbox_unavailable") throw OutboxUnavailable() else throw IOException("PC replied HTTP 500")
+            else -> {
+                val err = parseErrorCode(text)
+                throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+            }
         }
     }
 

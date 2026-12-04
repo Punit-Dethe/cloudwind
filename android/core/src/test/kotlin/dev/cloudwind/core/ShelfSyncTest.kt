@@ -393,9 +393,18 @@ class ShelfSyncClientTest {
         assertEquals("Studio PC", pairReply.pc_name)
         assertEquals(listOf("Studio PC"), observedNames)
 
-        // Expired / reused offer throws LanRevoked
+        // Expired / reused offer throws LanInvalidPairToken (distinct from LanRevoked)
         LanClient("127.0.0.1", pc.port, pc.pin, "").use { probe ->
-            assertFailsWith<LanRevoked> { probe.pair("bad-offer", "Pixel 9") }
+            assertFailsWith<LanInvalidPairToken> { probe.pair("bad-offer", "Pixel 9") }
+        }
+
+        // Wrong bearer token returns 401 unauthorized -> LanUnauthorized (NOT LanRevoked)
+        LanClient("127.0.0.1", pc.port, pc.pin, "wrong-token").use { bad ->
+            assertFalse(bad.hello())
+            val err = assertFailsWith<LanUnauthorized> { bad.shelfChanges(null, 0) }
+            assertEquals("unauthorized", err.errorCode)
+            assertFailsWith<LanUnauthorized> { bad.outbox(0) }
+            assertFailsWith<LanUnauthorized> { bad.plan(listOf(LanPlanItem("1", "a".repeat(64), 3))) }
         }
 
         // 2. Authenticated requests pick up renamed PC name via X-Cloudwind-Pc-Name header
@@ -426,6 +435,47 @@ class ShelfSyncClientTest {
             assertFailsWith<LanRevoked> { lan.createShelfCategory("c2", "New") }
             assertFailsWith<LanRevoked> { lan.updateShelfCategory("cat1", name = "Renamed") }
             assertFailsWith<LanRevoked> { lan.deleteShelfCategory("cat1") }
+            assertFailsWith<LanRevoked> { lan.outboxEvent(null) }
+        }
+    }
+
+    @Test
+    fun mid_stream_revocation_on_upload_and_outbox_unavailable_error_code() {
+        val id = "1".repeat(32)
+        val sha = "a".repeat(64)
+        var outboxDown = true
+        val pc = startPc(checkAuth = false) { ex, _ ->
+            val path = ex.requestURI.path
+            when {
+                path == "/lan/v1/outbox" && outboxDown -> {
+                    ex.reply(500, """{"error":"outbox_unavailable"}""".toByteArray())
+                }
+                path == "/lan/v1/outbox/$id" && outboxDown -> {
+                    ex.reply(500, """{"error":"outbox_unavailable"}""".toByteArray())
+                }
+                path == "/lan/v1/outbox/$id/ack" && outboxDown -> {
+                    ex.reply(500, """{"error":"outbox_unavailable"}""".toByteArray())
+                }
+                path == "/lan/v1/file/$sha" || path == "/lan/v1/shelf/items" -> {
+                    ex.responseHeaders.add("Connection", "close")
+                    ex.reply(401, """{"error":"device_revoked"}""".toByteArray())
+                }
+                else -> ex.reply(404)
+            }
+        }
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            assertFailsWith<OutboxUnavailable> { lan.outbox(0) }
+            assertFailsWith<OutboxUnavailable> { lan.fetchOutbox(id, 0, { ByteArrayOutputStream() }) }
+            assertFailsWith<OutboxUnavailable> { lan.ackOutbox(id) }
+
+            outboxDown = false
+            val payload = ByteArray(128 * 1024) { it.toByte() }
+            assertFailsWith<LanRevoked> {
+                lan.send(sha, payload.size.toLong(), 0, "big.bin", null, null, { ByteArrayInputStream(payload) }, delivery = "quick", clientId = "cid-rev")
+            }
+            assertFailsWith<LanRevoked> {
+                lan.addShelfFileItem("cid-srev", "cat1", "file", "big.bin", "application/octet-stream", payload.size.toLong(), { ByteArrayInputStream(payload) })
+            }
         }
     }
 

@@ -131,13 +131,21 @@ object ShelfCache {
             return ShelfFileResult.Failed("This phone was unpaired from the PC")
         }
 
-        fun download(lanClient: LanClient, start: Long): ShelfFileFetch =
+        fun download(lanClient: LanClient, start: Long): ShelfFileFetch = try {
             lanClient.fetchShelfFile(
                 id = itemId,
                 offset = start,
                 sink = { append -> FileOutputStream(part, append) },
                 shouldStop = shouldStop,
             )
+        } catch (e: LanRevoked) {
+            throw e
+        } catch (e: IOException) {
+            if (!shouldStop()) {
+                try { lanClient.helloInfo() } catch (revoked: LanRevoked) { throw revoked } catch (_: IOException) {}
+            }
+            throw e
+        }
 
         var res = try {
             download(lan, offset)

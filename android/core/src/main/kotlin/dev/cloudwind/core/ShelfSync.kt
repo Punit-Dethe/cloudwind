@@ -459,7 +459,7 @@ fun LanClient.updateShelfItem(
 fun LanClient.deleteShelfItem(id: String): Boolean {
     val r = http.exchange("POST", "/lan/v1/shelf/items/${ShelfSync.urlEncode(id)}/delete", auth, 0)
     val code = r.code
-    val text = if (code in listOf(400, 401, 403, 413, 422)) r.text() else { r.close(); "" }
+    val text = if (code in listOf(400, 401, 403, 411, 413, 422)) r.text() else { r.close(); "" }
     return when (code) {
         200, 204, 404 -> { observePcNameHeader(r); true }
         403 -> throw ShelfCategoryPrivate()
@@ -530,7 +530,7 @@ fun LanClient.updateShelfCategory(
 fun LanClient.deleteShelfCategory(id: String): Boolean {
     val r = http.exchange("POST", "/lan/v1/shelf/categories/${ShelfSync.urlEncode(id)}/delete", auth, 0)
     val code = r.code
-    val text = if (code in listOf(400, 401, 403, 413, 422)) r.text() else { r.close(); "" }
+    val text = if (code in listOf(400, 401, 403, 411, 413, 422)) r.text() else { r.close(); "" }
     return when (code) {
         200, 204, 404 -> { observePcNameHeader(r); true }
         403 -> throw ShelfCategoryPrivate()

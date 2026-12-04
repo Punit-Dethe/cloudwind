@@ -485,8 +485,20 @@ class OutboxReceiver(context: Context) {
         return entry
     }
 
-    private fun fetch(lan: LanClient, id: String, uri: Uri, offset: Long, shouldStop: () -> Boolean) =
+    private fun fetch(lan: LanClient, id: String, uri: Uri, offset: Long, shouldStop: () -> Boolean) = try {
         lan.fetchOutbox(id, offset, { append -> downloads.open(uri, append, offset) }, shouldStop)
+    } catch (e: UploadInterrupted) {
+        throw e
+    } catch (e: LanRevoked) {
+        throw e
+    } catch (e: IOException) {
+        // Per LAN_PROTOCOL.md, mid-stream revocation closes a streaming download and returns 401 device_revoked
+        // on the next request. Probe once so revocation triggers RevocationHandler immediately instead of waiting.
+        if (!shouldStop()) {
+            try { lan.helloInfo() } catch (revoked: LanRevoked) { throw revoked } catch (_: IOException) {}
+        }
+        throw e
+    }
 
     private fun ensureSpace(needed: Long) {
         if (!DownloadIntegrity.hasEnoughSpace(downloads.freeBytes(), needed, RESERVE_BYTES)) throw NoSpace()

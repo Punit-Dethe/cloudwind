@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cloudwind.core.LanInvalidPairToken
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.Pairing
 import dev.cloudwind.core.ShelfCategory
@@ -783,6 +784,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     LanSession.tryEnrollAtPair(app, p, settings.effectiveDeviceName())
                 }
+            } catch (_: LanInvalidPairToken) {
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        message = "That pairing code has already been used or expired. Open a new QR code on your PC and try again.",
+                    )
+                }
+                return@launch
             } catch (_: LanRevoked) {
                 _state.update {
                     it.copy(
