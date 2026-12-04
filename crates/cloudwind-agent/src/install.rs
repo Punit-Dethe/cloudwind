@@ -26,7 +26,7 @@ pub fn is_installed() -> bool {
 }
 
 #[cfg(windows)]
-pub fn install(enable_autostart: bool) -> Result<()> {
+pub fn install(enable_autostart: bool, lan_port: u16) -> Result<Option<String>> {
     use std::fs;
     use windows_sys::Win32::{
         Foundation::ERROR_SUCCESS,
@@ -114,7 +114,35 @@ pub fn install(enable_autostart: bool) -> Result<()> {
     if enable_autostart {
         println!("Startup: Enabled (Cloudwind will start quietly in the tray when Windows starts).");
     }
-    Ok(())
+    let warning = (!allow_private_lan(&dst_app, lan_port)).then(|| {
+        format!("Cloudwind is installed. Windows Firewall setup failed for TCP port {lan_port}. Run Install as administrator, or allow cloudwind-app.exe on Private networks in Windows Security.")
+    });
+    Ok(warning)
+}
+
+#[cfg(windows)]
+fn allow_private_lan(program: &std::path::Path, port: u16) -> bool {
+    let rule = format!("name=Cloudwind LAN ({})", program.display());
+    let app = format!("program={}", program.display());
+    let port = format!("localport={port}");
+    let _ = firewall_rule("delete", &[&rule, &app]);
+    firewall_rule(
+        "add",
+        &[&rule, &app, &port, "dir=in", "action=allow", "protocol=TCP", "profile=private", "remoteip=localsubnet"],
+    )
+}
+
+#[cfg(windows)]
+fn firewall_rule(verb: &str, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    std::process::Command::new("netsh.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", verb, "rule"])
+        .args(args)
+        .output()
+        .is_ok_and(|result| result.status.success())
 }
 
 #[cfg(windows)]
@@ -132,7 +160,11 @@ pub fn uninstall() -> Result<()> {
     }
     if let Some(dir) = install_dir() {
         if dir.exists() {
-            let _ = fs::remove_file(dir.join("cloudwind-app.exe"));
+            let app = dir.join("cloudwind-app.exe");
+            let rule = format!("name=Cloudwind LAN ({})", app.display());
+            let program = format!("program={}", app.display());
+            let _ = firewall_rule("delete", &[&rule, &program]);
+            let _ = fs::remove_file(app);
             let _ = fs::remove_file(dir.join("cloudwind.exe"));
             let _ = fs::remove_file(dir.join("cloudwind-desktop.exe"));
             let _ = fs::remove_dir(&dir);
@@ -220,7 +252,7 @@ fn set_reg_dword(hkey: windows_sys::Win32::System::Registry::HKEY, name: &str, v
 }
 
 #[cfg(not(windows))]
-pub fn install(_enable_autostart: bool) -> Result<()> {
+pub fn install(_enable_autostart: bool, _lan_port: u16) -> Result<Option<String>> {
     anyhow::bail!("app installation is currently implemented for Windows")
 }
 

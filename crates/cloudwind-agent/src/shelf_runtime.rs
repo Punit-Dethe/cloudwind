@@ -199,7 +199,7 @@ impl ShelfRuntime {
             .name("shelf-runtime".into())
             .spawn(move || {
                 let _services = services;
-                let mut phone_online = None;
+                let mut phone_presence: Vec<(String, bool)> = Vec::new();
                 let mut idle_sweep = Instant::now();
                 let mut burst_start = None;
                 let mut quiet_until = Instant::now();
@@ -211,9 +211,9 @@ impl ShelfRuntime {
                         worker_ui.hide();
                     }
                     was_enabled = enabled;
-                    let current_phone = worker_api.phone_online();
-                    let phone_changed = current_phone != phone_online;
-                    phone_online = current_phone;
+                    let current_presence = worker_api.phone_presence_signature();
+                    let phone_changed = current_presence != phone_presence;
+                    phone_presence = current_presence;
                     if phone_changed {
                         worker_api.notify_devices();
                     }

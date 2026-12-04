@@ -377,17 +377,160 @@ fn state_dir(config: &Path) -> Result<PathBuf> {
     Ok(config.parent().context("config has no parent dir")?.join("state"))
 }
 
+/// Returns true if an adapter name looks like a virtual switch, container bridge, VM host-only NIC,
+/// or VPN/tunnel interface that a phone on home Wi-Fi cannot reach.
+fn is_virtual_or_vpn_interface(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    const VIRTUAL_SUBSTRINGS: &[&str] = &[
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "docker",
+        "podman",
+        "virtualbox",
+        "vbox",
+        "vmware",
+        "vmnet",
+        "qemu",
+        "virbr",
+        "veth",
+        "parallels",
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "openvpn",
+        "nordlynx",
+        "mullvad",
+        "proton",
+        "cloudflare",
+        "warp",
+        "hamachi",
+        "radmin",
+        "vpn",
+        "teredo",
+        "isatap",
+        "6to4",
+        "loopback",
+        "local area connection*",
+    ];
+    if VIRTUAL_SUBSTRINGS.iter().any(|s| n.contains(s)) {
+        return true;
+    }
+    const VIRTUAL_PREFIXES: &[&str] = &["tap", "tun", "utun", "wg", "br-", "cni", "flannel", "calico", "ppp", "lo"];
+    VIRTUAL_PREFIXES.iter().any(|p| {
+        n == *p
+            || n.strip_prefix(p).is_some_and(|rest| {
+                rest.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '_' || c == ' ')
+            })
+    })
+}
+
+fn is_preferred_physical_interface(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n.contains("wi-fi")
+        || n.contains("wifi")
+        || n.contains("wlan")
+        || n.contains("wireless")
+        || n.contains("ethernet")
+        || n.starts_with("en")
+        || n.starts_with("eth")
+        || n.starts_with("wl")
+}
+
+fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_private()
+}
+
+fn private_range_rank(ip: std::net::Ipv4Addr) -> u8 {
+    match ip.octets() {
+        [192, 168, _, _] => 0,
+        [10, _, _, _] => 1,
+        [172, 16..=31, _, _] => 2,
+        _ => 3,
+    }
+}
+
+/// Ask the OS routing table which local IPv4 address carries the default route (UDP `connect`
+/// performs a route lookup only and sends zero packets).
+fn default_route_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if is_usable_lan_ipv4(v4) => Some(v4),
+        _ => None,
+    }
+}
+
+/// Filter virtual/VPN adapters, reject loopback/link-local addresses, and rank candidate LAN IPv4
+/// addresses with the active default-route physical Wi-Fi/Ethernet interface first.
+fn select_lan_addrs(
+    candidates: &[(String, std::net::Ipv4Addr)],
+    default_route: Option<std::net::Ipv4Addr>,
+) -> Vec<String> {
+    let mut ranked: Vec<(u8, u8, std::net::Ipv4Addr)> = Vec::new();
+    for (name, ip) in candidates {
+        if !is_usable_lan_ipv4(*ip) || is_virtual_or_vpn_interface(name) {
+            continue;
+        }
+        let tier = if default_route == Some(*ip) {
+            0
+        } else if is_preferred_physical_interface(name) {
+            1
+        } else {
+            2
+        };
+        ranked.push((tier, private_range_rank(*ip), *ip));
+    }
+
+    ranked.sort_unstable();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(ranked.len());
+    for (_, _, ip) in ranked {
+        if seen.insert(ip) {
+            out.push(ip.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_virtual_adapter(index: u32) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    if unsafe { GetIfEntry2(&mut row) } != 0 {
+        return false;
+    }
+    let len = row.Description.iter().position(|&ch| ch == 0).unwrap_or(row.Description.len());
+    is_virtual_or_vpn_interface(&String::from_utf16_lossy(&row.Description[..len]))
+}
+
 /// Private IPv4 addresses of this machine: what the phone should try on the home network.
+/// Filters out virtual/VPN adapters and prefers the active default-route Wi-Fi/Ethernet NIC.
 pub(crate) fn local_addrs() -> Vec<String> {
-    if_addrs::get_if_addrs()
+    let candidates: Vec<(String, std::net::Ipv4Addr)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
-        .filter(|i| !i.is_loopback())
+        .filter(|i| i.is_oper_up() && !i.is_p2p && !i.is_loopback())
         .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(v4) if v4.is_private() => Some(v4.to_string()),
+            std::net::IpAddr::V4(v4) => {
+                #[cfg(windows)]
+                if i.index.is_some_and(windows_virtual_adapter) {
+                    return None;
+                }
+                Some((i.name, v4))
+            }
             _ => None,
         })
-        .collect()
+        .collect();
+    select_lan_addrs(&candidates, default_route_ipv4())
 }
 
 /// Encrypted with the library key, so the cloud only ever sees an opaque blob.
@@ -545,7 +688,9 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let link: Option<Arc<dyn lan::CloudLink>> = remote.clone().map(|r| r as Arc<dyn lan::CloudLink>);
 
     let port = opts.port.or(cfg.lan_port).unwrap_or(lan::DEFAULT_PORT);
-    let (lan_server, addr) = lan::start(&identity, opts.bind, port)?;
+    let (lan_server, addr) = lan::start(&identity, opts.bind, port).with_context(|| {
+        format!("Could not start the LAN listener on TCP port {port}. Check whether the port is already in use or blocked by Windows network policy.")
+    })?;
     println!("listening on {addr} (certificate {})", identity.fingerprint);
 
     let (ui_server, ui_url) = if opts.no_ui {
@@ -632,6 +777,13 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
 
     let paired_devices = Arc::new(paired_devices::PairedDevices::load(&state_dir, legacy_phone_name)?);
     rt.set_paired_devices(paired_devices.clone());
+    #[cfg(feature = "shelf")]
+    if let Some(outbox) = rt.outbox.get() {
+        let paired_ids: Vec<String> = paired_devices.list().into_iter().map(|d| d.id).collect();
+        if let Err(err) = outbox.migrate_legacy_items(&paired_ids) {
+            rt.record_error(format!("Phone outbox migration failed: {err:#}"));
+        }
+    }
 
     let receiver = lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
         .with_runtime(rt.clone())
@@ -718,20 +870,35 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             }
         })?;
 
+    let mut sync_handle = Some(sync_handle);
     if opts.no_tray {
-        let _ = sync_handle.join();
+        if let Some(h) = sync_handle.take() {
+            let _ = h.join();
+        }
     } else if let Err(e) = tray::run(rt.clone(), ui_server.is_some()) {
         eprintln!("warning: system tray unavailable ({e:#}); continuing without tray");
-        let _ = sync_handle.join();
-    } else {
-        #[cfg(all(windows, feature = "shelf"))]
-        drop(desktop_shelf);
-        rt.request_shutdown();
-        lan_server.unblock();
-        if let Some(srv) = &ui_server {
-            srv.unblock();
+        if let Some(h) = sync_handle.take() {
+            let _ = h.join();
         }
-        let _ = sync_handle.join();
+    }
+    #[cfg(all(windows, feature = "shelf"))]
+    drop(desktop_shelf);
+    rt.request_shutdown();
+    #[cfg(feature = "shelf")]
+    {
+        if let Some(outbox) = rt.outbox.get() {
+            outbox.shutdown();
+        }
+        if let Some(shelf) = &shelf {
+            shelf.sync().wake_all();
+        }
+    }
+    lan_server.unblock();
+    if let Some(srv) = &ui_server {
+        srv.unblock();
+    }
+    if let Some(h) = sync_handle.take() {
+        let _ = h.join();
     }
     Ok(())
 }
@@ -863,7 +1030,13 @@ pub fn run_cli() -> Result<()> {
             println!("Created {path:?}\nLibrary key (keep a copy somewhere safe): {}", cfg.key);
         }
         Cmd::Install { autostart } => {
-            install::install(autostart)?;
+            let port = load(&path)
+                .ok()
+                .and_then(|(config, _)| config.lan_port)
+                .unwrap_or(lan::DEFAULT_PORT);
+            if let Some(warning) = install::install(autostart, port)? {
+                eprintln!("{warning}");
+            }
         }
         Cmd::Uninstall => {
             install::uninstall()?;
@@ -1098,6 +1271,38 @@ mod tests {
         assert!(describe_phone(&health(None, 5)).0.contains("not contacted"));
         let stalled = describe_phone(&health(Some(0), 3 * 86_400));
         assert!(stalled.1 && stalled.0.contains("3 days ago") && stalled.0.contains("battery"));
+    }
+
+    #[test]
+    fn select_lan_addrs_filters_virtual_and_vpn_and_prefers_default_route_physical() {
+        use std::net::Ipv4Addr;
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let candidates = vec![
+            ("vEthernet (WSL (Hyper-V firewall))".into(), ip("172.24.16.1")),
+            ("vEthernet (Default Switch)".into(), ip("172.29.112.1")),
+            ("VirtualBox Host-Only Network".into(), ip("192.168.56.1")),
+            ("VMware Network Adapter VMnet8".into(), ip("192.168.184.1")),
+            ("Tailscale".into(), ip("100.64.1.2")),
+            ("WireGuard Tunnel".into(), ip("10.66.66.2")),
+            ("Wintun Userspace Tunnel".into(), ip("10.8.0.2")),
+            ("TAP-Windows Adapter V9".into(), ip("10.9.0.2")),
+            ("Local Area Connection* 10".into(), ip("192.168.137.1")),
+            ("Loopback Pseudo-Interface 1".into(), ip("127.0.0.1")),
+            ("Ethernet 2".into(), ip("169.254.12.34")),
+            ("Ethernet".into(), ip("10.0.0.12")),
+            ("Wi-Fi".into(), ip("192.168.1.42")),
+        ];
+
+        // Active default route is Ethernet -> Ethernet comes first, then Wi-Fi; all virtual/VPN/link-local excluded.
+        let picked = select_lan_addrs(&candidates, Some(ip("10.0.0.12")));
+        assert_eq!(picked, vec!["10.0.0.12", "192.168.1.42"]);
+
+        // If default route goes through a full-tunnel VPN (filtered out), physical Wi-Fi/Ethernet still win!
+        let picked_vpn = select_lan_addrs(&candidates, Some(ip("10.66.66.2")));
+        assert_eq!(picked_vpn, vec!["192.168.1.42", "10.0.0.12"]);
+
+        let virtual_only = vec![("vEthernet (Default Switch)".into(), ip("172.20.0.5"))];
+        assert!(select_lan_addrs(&virtual_only, Some(ip("172.20.0.5"))).is_empty());
     }
 }
 

@@ -280,7 +280,7 @@ fn apply_devices(w: &MainWindow, data: DevicesPayload) {
     s.set_pc_name(data.this_pc.name.into());
     s.set_pc_default_name(data.this_pc.default_name.into());
     let lan_info = if data.this_pc.lan_ips.is_empty() {
-        format!("Port {}", data.this_pc.lan_port)
+        "No suitable LAN address. Connect the PC to Wi-Fi or Ethernet.".into()
     } else {
         format!("{} : {}", data.this_pc.lan_ips.join(", "), data.this_pc.lan_port)
     };

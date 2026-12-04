@@ -1,20 +1,37 @@
-//! Durable PC-to-phone Quick Send queue. Payload files are private copies named by item ID.
+//! Durable per-device PC-to-phone Quick Send queue.
+//!
+//! - Small files (<= 16 MiB), temporary files, screenshots, and >64 KiB text messages are staged as
+//!   private `.data` copies in `state/outbox/` off-thread on a single bounded worker using a fixed
+//!   64 KiB streaming buffer (computing SHA-256 in the same pass).
+//! - Large non-temporary files (> 16 MiB) are referenced in place instead of duplicated on disk:
+//!   the worker streams 64 KiB chunks only to compute SHA-256 and records `(source_path, size,
+//!   mtime, sha256)`, re-checking `(size, mtime)` before serving downloads. This keeps RAM flat at
+//!   64 KiB and avoids doubling multi-GB disk usage.
+//! - Per-device caps: 200 items and 2 GiB queued bytes per paired phone, 7-day expiry TTL.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Result};
 use cloudwind_shelf_core::{SendProgress, SendState};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-pub(crate) const PHONE_ID: &str = "cloudwind-phone";
+/// Virtual send target ID that fans out one send to all currently paired phones with per-device acks.
+pub(crate) const ALL_PHONES_ID: &str = "all-phones";
+/// Legacy single-phone target alias kept for backward compatibility when exactly one phone is paired.
+pub(crate) const LEGACY_TARGET_ID: &str = "cloudwind-phone";
 const TTL: u64 = 7 * 24 * 60 * 60;
 const ONLINE_SECS: u64 = 90;
 const INLINE_LIMIT: usize = 64 * 1024;
@@ -22,6 +39,20 @@ const LIST_LIMIT: usize = 100;
 const POLL_LIMIT: usize = 2;
 // Leave room in the LAN server's 32-connection limit for ordinary requests.
 const EVENT_LIMIT: usize = 4;
+/// Per-device queue caps (P0-8).
+pub(crate) const MAX_ITEMS_PER_DEVICE: usize = 200;
+pub(crate) const MAX_BYTES_PER_DEVICE: u64 = 2 * 1024 * 1024 * 1024;
+/// Non-temp files strictly larger than this are referenced in place rather than copied.
+const DEFAULT_REFERENCE_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// Fixed streaming copy/hash buffer size (keeps peak staging RAM flat at 64 KiB).
+const STAGE_BUF_SIZE: usize = 64 * 1024;
+/// Maximum queued background staging batches.
+const MAX_STAGING_JOBS: usize = 64;
+const MAX_STAGING_MEMORY: u64 = 64 * 1024 * 1024;
+/// Trailing debounce for Instant Receive event wakes so bursts (e.g., 50 quick adds) collapse into one wake.
+const COALESCE_TRAILING: Duration = Duration::from_millis(150);
+/// Hard upper bound on burst coalescing so continuous streams still wake promptly.
+const COALESCE_MAX: Duration = Duration::from_millis(1000);
 
 pub(crate) enum Outgoing {
     File {
@@ -46,6 +77,21 @@ enum Kind {
 #[derive(Clone, Serialize, Deserialize)]
 struct Item {
     id: String,
+    /// Owning paired device ID (`dev-...` or `"legacy"`). Empty only on pre-migration v1 manifests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    device_id: String,
+    /// Shared `.data` file stem when fanned out to multiple phones (`None` means `<id>.data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blob_id: Option<String>,
+    /// When set, the file is streamed directly from its original path rather than a `.data` copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_path: Option<PathBuf>,
+    /// Modified timestamp (Unix secs) recorded when referencing `source_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_mtime: Option<u64>,
+    /// Lowercase hex SHA-256 digest of the file payload (computed while staging or referencing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
     kind: Kind,
     name: Option<String>,
     size: u64,
@@ -54,60 +100,141 @@ struct Item {
     created: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl Item {
+    fn uses_blob_copy(&self) -> bool {
+        self.kind == Kind::File && self.source_path.is_none()
+    }
+
+    fn payload_stem(&self) -> &str {
+        self.blob_id.as_deref().unwrap_or(&self.id)
+    }
+
+    fn wire(&self) -> WireItem {
+        WireItem {
+            id: self.id.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+            size: self.size,
+            mime: self.mime.clone(),
+            text: self.text.clone(),
+            sha256: self.sha256.clone(),
+            created: self.created,
+        }
+    }
+}
+
+/// Phone-facing wire item shape (keeps internal `device_id`, `blob_id`, `source_path` off the wire).
+#[derive(Clone, Serialize)]
+struct WireItem {
+    id: String,
+    kind: Kind,
+    name: Option<String>,
+    size: u64,
+    mime: Option<String>,
+    text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    created: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 enum Delivery {
+    Staging,
     Waiting,
     Sending,
     Delivered,
     Cancelled,
     Expired,
+    Failed(String),
 }
 
 struct Ticket {
     id: String,
     size: u64,
+    /// `(delivery_state, bytes_transferred_or_staged)`.
     progress: Mutex<(Delivery, u64)>,
 }
 
 impl Ticket {
+    fn new(id: String, size: u64, initial: Delivery) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            size,
+            progress: Mutex::new((initial, 0)),
+        })
+    }
+
+    fn staged(&self, bytes: u64) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.0 == Delivery::Staging {
+            progress.1 = progress.1.max(bytes).min(self.size);
+        }
+    }
+
+    fn ready(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.0 == Delivery::Staging {
+            *progress = (Delivery::Waiting, 0);
+        }
+    }
+
     fn served(&self, bytes: u64) {
-        let mut progress = self.progress.lock().unwrap();
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(progress.0, Delivery::Waiting | Delivery::Sending) {
             *progress = (Delivery::Sending, progress.1.max(bytes));
         }
     }
+
+    fn fail(&self, message: &str) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            progress.0,
+            Delivery::Staging | Delivery::Waiting | Delivery::Sending
+        ) {
+            progress.0 = Delivery::Failed(message.to_owned());
+        }
+    }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 struct Pending {
-    #[serde(flatten)]
     item: Item,
-    #[serde(skip)]
     ticket: Arc<Ticket>,
 }
 
 impl Pending {
     fn new(item: Item) -> Self {
-        let ticket = Arc::new(Ticket {
-            id: item.id.clone(),
-            size: item.size,
-            progress: Mutex::new((Delivery::Waiting, 0)),
-        });
+        let ticket = Ticket::new(item.id.clone(), item.size, Delivery::Waiting);
         Self { item, ticket }
     }
+}
+
+/// Placeholder for an item currently being copied/hashed on the background worker thread.
+#[derive(Clone)]
+struct StagingEntry {
+    id: String,
+    device_id: String,
+    kind: Kind,
+    name: Option<String>,
+    size: u64,
+    created: u64,
+    ticket: Arc<Ticket>,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Listing {
     v: u8,
-    items: Vec<Pending>,
+    items: Vec<WireItem>,
+    #[serde(skip)]
+    tickets: Vec<(Kind, u64, Arc<Ticket>)>,
 }
 
 impl Listing {
     pub(crate) fn mark_inline_served(&self) {
-        for pending in &self.items {
-            if pending.item.kind != Kind::File {
-                pending.ticket.served(pending.item.size);
+        for (kind, size, ticket) in &self.tickets {
+            if *kind != Kind::File {
+                ticket.served(*size);
             }
         }
     }
@@ -117,10 +244,15 @@ impl Listing {
 #[derive(Serialize)]
 pub(crate) struct Summary {
     id: String,
+    device_id: String,
     kind: Kind,
     name: Option<String>,
     size: u64,
     bytes_served: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_staged: Option<u64>,
+    /// `"staging"`, `"queued"`, or `"sending"`.
+    state: &'static str,
     created: u64,
 }
 
@@ -134,26 +266,45 @@ impl Batch {
         let mut bytes_sent = 0u64;
         let mut bytes_total = 0u64;
         let mut items_done = 0;
+        let mut staging = false;
         let mut waiting = false;
         let mut sending = false;
         let mut cancelled = false;
         let mut expired = false;
+        let mut failed: Option<String> = None;
         for ticket in &self.tickets {
-            let (delivery, served) = *ticket.progress.lock().unwrap();
+            let (delivery, bytes) = ticket
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             bytes_total = bytes_total.saturating_add(ticket.size);
-            bytes_sent = bytes_sent.saturating_add(served);
             match delivery {
+                Delivery::Staging => staging = true,
                 Delivery::Waiting => waiting = true,
-                Delivery::Sending => sending = true,
-                Delivery::Delivered => items_done += 1,
+                Delivery::Sending => {
+                    sending = true;
+                    bytes_sent = bytes_sent.saturating_add(bytes);
+                }
+                Delivery::Delivered => {
+                    items_done += 1;
+                    bytes_sent = bytes_sent.saturating_add(ticket.size);
+                }
                 Delivery::Cancelled => cancelled = true,
                 Delivery::Expired => expired = true,
+                Delivery::Failed(msg) => {
+                    if failed.is_none() {
+                        failed = Some(msg);
+                    }
+                }
             }
         }
         let state = if sending {
             SendState::Sending
-        } else if waiting {
+        } else if staging || waiting {
             SendState::Queued
+        } else if let Some(msg) = failed {
+            SendState::Failed(msg)
         } else if expired {
             SendState::Expired
         } else if cancelled {
@@ -171,21 +322,139 @@ impl Batch {
     }
 }
 
+struct StagedSourceSpec {
+    payload: StagedPayload,
+    name: Option<String>,
+    mime: Option<String>,
+    size: u64,
+    /// Per-target `(item_id, device_id, ticket, cancelled)`.
+    targets: Vec<(String, String, Arc<Ticket>, Arc<AtomicBool>)>,
+}
+
+enum StagedPayload {
+    FileCopy { path: PathBuf },
+    FileRef { path: PathBuf, mtime: Option<u64> },
+    Bytes(Vec<u8>),
+    InlineText { kind: Kind, text: String },
+}
+
+struct StagingJob {
+    memory: u64,
+    created: u64,
+    specs: Vec<StagedSourceSpec>,
+}
+
+/// Wire response for `GET /lan/v1/events` and `GET /lan/v1/outbox/events`.
+/// Backward compatible with older Android clients that only read `v` and `generation`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct EventReply {
+    pub(crate) v: u8,
+    pub(crate) generation: String,
+    /// `"none"` (snapshot/heartbeat), `"outbox"`, `"shelf"`, or `"both"`.
+    pub(crate) kind: &'static str,
+    /// Subset of `["outbox", "shelf"]` indicating which planes changed.
+    pub(crate) kinds: Vec<&'static str>,
+    pub(crate) outbox_generation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shelf_cursor: Option<String>,
+}
+
 struct State {
     pending: Vec<Pending>,
+    staging: Vec<StagingEntry>,
+    jobs: VecDeque<StagingJob>,
+    active_jobs: usize,
+    staging_memory: u64,
     batches: VecDeque<Batch>,
     garbage: Vec<PathBuf>,
     known_phone: bool,
     last_seen: Option<u64>,
     waiters: usize,
-    generation: u64,
+    generation_seed: u64,
+    device_generations: HashMap<String, u64>,
+    last_outbox_change: HashMap<String, Instant>,
+    shelf_generation: u64,
+    shelf_cursor: Option<String>,
+    last_shelf_change: Option<Instant>,
+    revoked_epoch: u64,
     event_devices: HashSet<String>,
+    max_items_per_device: usize,
+    max_bytes_per_device: u64,
 }
 
-pub(crate) struct Outbox {
+impl State {
+    fn outbox_generation_for(&self, device_id: &str) -> u64 {
+        self.device_generations
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn generation_for(&self, device_id: &str) -> u64 {
+        self.generation_seed
+            .wrapping_add(self.outbox_generation_for(device_id))
+            .wrapping_add(self.shelf_generation)
+    }
+
+    fn bump_generation(&mut self, device_id: &str) {
+        let entry = self
+            .device_generations
+            .entry(device_id.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        self.last_outbox_change
+            .insert(device_id.to_owned(), Instant::now());
+    }
+
+    fn latest_change_at(&self, device_id: &str) -> Option<Instant> {
+        match (
+            self.last_outbox_change.get(device_id).copied(),
+            self.last_shelf_change,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn has_pending_for(&self, device_id: &str) -> bool {
+        self.pending
+            .iter()
+            .any(|entry| entry.item.device_id == device_id)
+    }
+
+    fn device_usage(&self, device_id: &str) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for entry in &self.pending {
+            if entry.item.device_id == device_id {
+                count += 1;
+                bytes = bytes.saturating_add(entry.item.size);
+            }
+        }
+        for entry in &self.staging {
+            if entry.device_id == device_id && !entry.cancelled.load(Ordering::Relaxed) {
+                count += 1;
+                bytes = bytes.saturating_add(entry.size);
+            }
+        }
+        (count, bytes)
+    }
+}
+
+struct Inner {
     dir: PathBuf,
     state: Mutex<State>,
     ready: Condvar,
+    worker_cv: Condvar,
+    stop: AtomicBool,
+    reference_threshold: AtomicU64,
+}
+
+pub(crate) struct Outbox {
+    inner: Arc<Inner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -205,10 +474,472 @@ fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn delete_copy(path: &Path) -> bool {
     match fs::remove_file(path) {
         Ok(()) => true,
         Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn mtime_secs(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+#[cfg(windows)]
+fn available_disk_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    let result = unsafe {
+        GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+fn is_temp_path(path: &Path) -> bool {
+    let temp_dir = std::env::temp_dir();
+    if path.starts_with(&temp_dir) {
+        return true;
+    }
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("temp"))
+    })
+}
+
+fn clean_mime(mime: String) -> String {
+    if mime.contains('/') && mime.bytes().all(|b| b.is_ascii_graphic()) {
+        mime
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn data_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.data"))
+    }
+
+    fn persist<'a>(&self, items: impl Iterator<Item = &'a Item>) -> Result<()> {
+        let path = self.dir.join("queue.tmp");
+        let mut file = BufWriter::new(File::create(&path)?);
+        serde_json::to_writer(&mut file, &items.collect::<Vec<_>>())?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        drop(file);
+        fs::rename(path, self.dir.join("queue.json"))?;
+        Ok(())
+    }
+
+    fn remove(
+        &self,
+        state: &mut State,
+        delivery: Delivery,
+        matches: impl Fn(&Item) -> bool,
+    ) -> Result<bool> {
+        if !state.pending.iter().any(|entry| matches(&entry.item)) {
+            return Ok(false);
+        }
+        self.persist(
+            state
+                .pending
+                .iter()
+                .filter(|entry| !matches(&entry.item))
+                .map(|entry| &entry.item),
+        )?;
+        let mut candidate_stems: Vec<String> = Vec::new();
+        state.pending.retain(|entry| {
+            if !matches(&entry.item) {
+                return true;
+            }
+            let mut progress = entry
+                .ticket
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            progress.0 = delivery.clone();
+            if delivery == Delivery::Delivered {
+                progress.1 = entry.item.size;
+            }
+            if entry.item.uses_blob_copy() {
+                candidate_stems.push(entry.item.payload_stem().to_owned());
+            }
+            false
+        });
+        let still_referenced: HashSet<&str> = state
+            .pending
+            .iter()
+            .filter(|entry| entry.item.uses_blob_copy())
+            .map(|entry| entry.item.payload_stem())
+            .collect();
+        let mut deleted_stems = HashSet::new();
+        for stem in candidate_stems {
+            if !still_referenced.contains(stem.as_str()) && deleted_stems.insert(stem.clone()) {
+                let path = self.data_path(&stem);
+                if !delete_copy(&path) {
+                    state.garbage.push(path);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn trim_finished_batches(state: &mut State) {
+        let mut finished = 0;
+        let mut i = state.batches.len();
+        while i > 0 {
+            i -= 1;
+            if state.batches[i].progress().state.is_finished() {
+                finished += 1;
+                if finished > 128 {
+                    state.batches.remove(i);
+                }
+            }
+        }
+    }
+
+    /// Stream from `source` into `dst` (or hash-only when `dst` is `None`) using a fixed 64 KiB
+    /// buffer, checking cancellation/shutdown on every chunk.
+    fn stream_and_hash(
+        &self,
+        source: &mut dyn Read,
+        mut dst: Option<&mut File>,
+        expected_size: u64,
+        targets: &[(String, String, Arc<Ticket>, Arc<AtomicBool>)],
+        buf: &mut [u8],
+    ) -> Result<Option<(u64, String)>> {
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        loop {
+            if self.stop.load(Ordering::Acquire)
+                || targets.iter().all(|(_, _, _, c)| c.load(Ordering::Relaxed))
+            {
+                return Ok(None);
+            }
+            let n = source.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(ref mut out) = dst {
+                out.write_all(&buf[..n])?;
+            }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+            for (_, _, ticket, cancelled) in targets {
+                if !cancelled.load(Ordering::Relaxed) {
+                    ticket.staged(total);
+                }
+            }
+            if total > expected_size {
+                bail!("Source file grew while preparing to send");
+            }
+        }
+        if total != expected_size {
+            bail!("Source file shrank while preparing to send");
+        }
+        if let Some(out) = dst {
+            out.sync_all()?;
+        }
+        Ok(Some((total, hex_lower(&hasher.finalize()))))
+    }
+
+    fn run_staging_job(&self, job: StagingJob, buf: &mut [u8]) {
+        let mut created_blobs: Vec<String> = Vec::new();
+        let mut ready_entries: Vec<Pending> = Vec::new();
+        let mut all_staged_ids: HashSet<String> = HashSet::new();
+        for spec in &job.specs {
+            for (id, _, _, _) in &spec.targets {
+                all_staged_ids.insert(id.clone());
+            }
+        }
+
+        let outcome: Result<()> = (|| {
+            #[cfg(windows)]
+            {
+                let bytes_to_copy = job.specs.iter().filter(|spec| matches!(
+                    spec.payload, StagedPayload::FileCopy { .. } | StagedPayload::Bytes(_)
+                )).map(|spec| spec.size).sum();
+                if bytes_to_copy > 0 && available_disk_bytes(&self.dir)? < bytes_to_copy {
+                    bail!("Not enough free disk space to prepare this send");
+                }
+            }
+            for spec in &job.specs {
+                if self.stop.load(Ordering::Acquire)
+                    || spec
+                        .targets
+                        .iter()
+                        .all(|(_, _, _, c)| c.load(Ordering::Relaxed))
+                {
+                    continue;
+                }
+                match &spec.payload {
+                    StagedPayload::InlineText { kind, text } => {
+                        for (id, dev_id, ticket, cancelled) in &spec.targets {
+                            if cancelled.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            ready_entries.push(Pending {
+                                item: Item {
+                                    id: id.clone(),
+                                    device_id: dev_id.clone(),
+                                    blob_id: None,
+                                    source_path: None,
+                                    source_mtime: None,
+                                    sha256: None,
+                                    kind: *kind,
+                                    name: None,
+                                    size: text.len() as u64,
+                                    mime: None,
+                                    text: Some(text.clone()),
+                                    created: job.created,
+                                },
+                                ticket: ticket.clone(),
+                            });
+                        }
+                    }
+                    StagedPayload::FileRef { path, mtime } => {
+                        let mut f = File::open(path)?;
+                        let Some((size, sha256)) =
+                            self.stream_and_hash(&mut f, None, spec.size, &spec.targets, buf)?
+                        else {
+                            continue;
+                        };
+                        let meta = f.metadata()?;
+                        if meta.len() != spec.size || mtime_secs(&meta) != *mtime {
+                            bail!("Source file changed while preparing to send");
+                        }
+                        for (id, dev_id, ticket, cancelled) in &spec.targets {
+                            if cancelled.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            ready_entries.push(Pending {
+                                item: Item {
+                                    id: id.clone(),
+                                    device_id: dev_id.clone(),
+                                    blob_id: None,
+                                    source_path: Some(path.clone()),
+                                    source_mtime: *mtime,
+                                    sha256: Some(sha256.clone()),
+                                    kind: Kind::File,
+                                    name: spec.name.clone(),
+                                    size,
+                                    mime: spec.mime.clone(),
+                                    text: None,
+                                    created: job.created,
+                                },
+                                ticket: ticket.clone(),
+                            });
+                        }
+                    }
+                    StagedPayload::FileCopy { path } => {
+                        let blob_stem = spec.targets[0].0.clone();
+                        let dst_path = self.data_path(&blob_stem);
+                        let mut src = File::open(path)?;
+                        let mut dst = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&dst_path)?;
+                        let res = self.stream_and_hash(
+                            &mut src,
+                            Some(&mut dst),
+                            spec.size,
+                            &spec.targets,
+                            buf,
+                        );
+                        drop(dst);
+                        let Some((size, sha256)) = (match res {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let _ = delete_copy(&dst_path);
+                                return Err(err);
+                            }
+                        }) else {
+                            let _ = delete_copy(&dst_path);
+                            continue;
+                        };
+                        created_blobs.push(blob_stem.clone());
+                        let shared_blob = (spec.targets.len() > 1).then(|| blob_stem.clone());
+                        for (id, dev_id, ticket, cancelled) in &spec.targets {
+                            if cancelled.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let blob_id = if shared_blob.is_some() || id != &blob_stem {
+                                Some(blob_stem.clone())
+                            } else {
+                                None
+                            };
+                            ready_entries.push(Pending {
+                                item: Item {
+                                    id: id.clone(),
+                                    device_id: dev_id.clone(),
+                                    blob_id,
+                                    source_path: None,
+                                    source_mtime: None,
+                                    sha256: Some(sha256.clone()),
+                                    kind: Kind::File,
+                                    name: spec.name.clone(),
+                                    size,
+                                    mime: spec.mime.clone(),
+                                    text: None,
+                                    created: job.created,
+                                },
+                                ticket: ticket.clone(),
+                            });
+                        }
+                    }
+                    StagedPayload::Bytes(bytes) => {
+                        let blob_stem = spec.targets[0].0.clone();
+                        let dst_path = self.data_path(&blob_stem);
+                        let mut src = Cursor::new(bytes.as_slice());
+                        let mut dst = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&dst_path)?;
+                        let res = self.stream_and_hash(
+                            &mut src,
+                            Some(&mut dst),
+                            bytes.len() as u64,
+                            &spec.targets,
+                            buf,
+                        );
+                        drop(dst);
+                        let Some((size, sha256)) = (match res {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let _ = delete_copy(&dst_path);
+                                return Err(err);
+                            }
+                        }) else {
+                            let _ = delete_copy(&dst_path);
+                            continue;
+                        };
+                        created_blobs.push(blob_stem.clone());
+                        let shared_blob = (spec.targets.len() > 1).then(|| blob_stem.clone());
+                        for (id, dev_id, ticket, cancelled) in &spec.targets {
+                            if cancelled.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let blob_id = if shared_blob.is_some() || id != &blob_stem {
+                                Some(blob_stem.clone())
+                            } else {
+                                None
+                            };
+                            ready_entries.push(Pending {
+                                item: Item {
+                                    id: id.clone(),
+                                    device_id: dev_id.clone(),
+                                    blob_id,
+                                    source_path: None,
+                                    source_mtime: None,
+                                    sha256: Some(sha256.clone()),
+                                    kind: Kind::File,
+                                    name: spec.name.clone(),
+                                    size,
+                                    mime: spec.mime.clone(),
+                                    text: None,
+                                    created: job.created,
+                                },
+                                ticket: ticket.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut state = self.lock();
+            // Filter out any target that was cancelled/purged between copy end and lock acquisition.
+            ready_entries.retain(|entry| {
+                state
+                    .staging
+                    .iter()
+                    .any(|s| s.id == entry.item.id && !s.cancelled.load(Ordering::Relaxed))
+            });
+            state.staging.retain(|s| !all_staged_ids.contains(&s.id));
+
+            if ready_entries.is_empty() {
+                return Ok(());
+            }
+
+            let mut ordered: Vec<_> = state
+                .pending
+                .iter()
+                .chain(&ready_entries)
+                .map(|entry| &entry.item)
+                .collect();
+            ordered.sort_by_key(|item| item.created);
+            self.persist(ordered.into_iter())?;
+
+            let mut woken_devices: HashSet<String> = HashSet::new();
+            let mut committed_blobs: HashSet<String> = HashSet::new();
+            for entry in &ready_entries {
+                entry.ticket.ready();
+                woken_devices.insert(entry.item.device_id.clone());
+                if entry.item.uses_blob_copy() {
+                    committed_blobs.insert(entry.item.payload_stem().to_owned());
+                }
+            }
+            state.pending.append(&mut ready_entries);
+            state.pending.sort_by_key(|entry| entry.item.created);
+            for dev_id in woken_devices {
+                state.bump_generation(&dev_id);
+            }
+            self.ready.notify_all();
+            created_blobs.retain(|stem| !committed_blobs.contains(stem));
+            Ok(())
+        })();
+
+        if let Err(err) = outcome {
+            let msg = format!("{err:#}");
+            let mut state = self.lock();
+            state.staging.retain(|s| !all_staged_ids.contains(&s.id));
+            drop(state);
+            for spec in &job.specs {
+                for (_, _, ticket, cancelled) in &spec.targets {
+                    if !cancelled.load(Ordering::Relaxed) {
+                        ticket.fail(&msg);
+                    }
+                }
+            }
+        } else if !created_blobs.is_empty() {
+            // Remove any blob whose targets were all cancelled before commit.
+            for blob in &created_blobs {
+                let _ = delete_copy(&self.data_path(blob));
+            }
+            return;
+        }
+        for blob in created_blobs {
+            let _ = delete_copy(&self.data_path(&blob));
+        }
+    }
+}
+
+impl Drop for Outbox {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -228,15 +959,21 @@ impl Outbox {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(err) => return Err(err.into()),
         };
-        if items.iter().any(|item| !valid_id(&item.id)) {
+        if items.iter().any(|item| {
+            !valid_id(&item.id)
+                || item
+                    .blob_id
+                    .as_deref()
+                    .is_some_and(|blob| !valid_id(blob))
+        }) {
             bail!("Invalid phone outbox manifest");
         }
         items.sort_by_key(|item| item.created);
         let mut garbage = Vec::new();
         let live: HashSet<_> = items
             .iter()
-            .filter(|item| item.kind == Kind::File)
-            .map(|item| item.id.as_str())
+            .filter(|item| item.uses_blob_copy())
+            .map(Item::payload_stem)
             .collect();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -251,32 +988,144 @@ impl Outbox {
         }
         let state = State {
             pending: items.into_iter().map(Pending::new).collect(),
+            staging: Vec::new(),
+            jobs: VecDeque::new(),
+            active_jobs: 0,
+            staging_memory: 0,
             batches: VecDeque::new(),
             garbage,
             known_phone: dir.join("phone-seen").is_file(),
             last_seen: None,
             waiters: 0,
-            generation: OsRng.next_u64(),
+            generation_seed: OsRng.next_u64(),
+            device_generations: HashMap::new(),
+            last_outbox_change: HashMap::new(),
+            shelf_generation: 0,
+            shelf_cursor: None,
+            last_shelf_change: None,
+            revoked_epoch: 0,
             event_devices: HashSet::new(),
+            max_items_per_device: MAX_ITEMS_PER_DEVICE,
+            max_bytes_per_device: MAX_BYTES_PER_DEVICE,
         };
-        let outbox = Self {
+        let inner = Arc::new(Inner {
             dir,
             state: Mutex::new(state),
             ready: Condvar::new(),
+            worker_cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            reference_threshold: AtomicU64::new(DEFAULT_REFERENCE_THRESHOLD),
+        });
+        let worker_inner = inner.clone();
+        let worker = thread::Builder::new()
+            .name("outbox-stage".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut buf = vec![0u8; STAGE_BUF_SIZE];
+                loop {
+                    let job = {
+                        let mut state = worker_inner.lock();
+                        while state.jobs.is_empty() && !worker_inner.stop.load(Ordering::Acquire) {
+                            state = worker_inner
+                                .worker_cv
+                                .wait(state)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        if worker_inner.stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let job = state.jobs.pop_front();
+                        if job.is_some() {
+                            state.active_jobs += 1;
+                        }
+                        job
+                    };
+                    if let Some(job) = job {
+                        let memory = job.memory;
+                        worker_inner.run_staging_job(job, &mut buf);
+                        let mut state = worker_inner.lock();
+                        state.staging_memory = state.staging_memory.saturating_sub(memory);
+                        state.active_jobs = state.active_jobs.saturating_sub(1);
+                        worker_inner.worker_cv.notify_all();
+                    }
+                }
+            })?;
+        let outbox = Self {
+            inner,
+            worker: Mutex::new(Some(worker)),
         };
         outbox.sweep(now_secs())?;
         Ok(outbox)
     }
 
+    /// Stop the background staging worker promptly and join it cleanly (idempotent).
+    pub(crate) fn shutdown(&self) {
+        self.inner.stop.store(true, Ordering::Release);
+        {
+            let mut state = self.inner.lock();
+            for entry in state.staging.drain(..) {
+                entry.cancelled.store(true, Ordering::Relaxed);
+                let mut p = entry
+                    .ticket
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                p.0 = Delivery::Cancelled;
+            }
+            let queued_memory = state.jobs.iter().map(|job| job.memory).sum::<u64>();
+            state.staging_memory = state.staging_memory.saturating_sub(queued_memory);
+            state.jobs.clear();
+            state.revoked_epoch = state.revoked_epoch.wrapping_add(1);
+        }
+        self.inner.worker_cv.notify_all();
+        self.inner.ready.notify_all();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_staging_idle(&self) {
+        let mut state = self.inner.lock();
+        while !state.jobs.is_empty() || state.active_jobs > 0 {
+            state = self
+                .inner
+                .worker_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reference_threshold(&self, bytes: u64) {
+        self.inner.reference_threshold.store(bytes, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_caps(&self, max_items: usize, max_bytes: u64) {
+        let mut state = self.inner.lock();
+        state.max_items_per_device = max_items;
+        state.max_bytes_per_device = max_bytes;
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
+        self.inner.lock()
+    }
+
+    fn data_path(&self, id: &str) -> PathBuf {
+        self.inner.data_path(id)
     }
 
     pub(crate) fn record_seen(&self, now: u64) {
         let mut state = self.lock();
         if !state.known_phone {
             // Retry on the next request if the marker could not be written.
-            state.known_phone = fs::write(self.dir.join("phone-seen"), []).is_ok();
+            state.known_phone = fs::write(self.inner.dir.join("phone-seen"), []).is_ok();
         }
         state.last_seen = Some(now);
     }
@@ -286,7 +1135,7 @@ impl Outbox {
         let mut state = self.lock();
         state.known_phone = false;
         state.last_seen = None;
-        let _ = fs::remove_file(self.dir.join("phone-seen"));
+        let _ = fs::remove_file(self.inner.dir.join("phone-seen"));
     }
 
     pub(crate) fn phone_at(&self, now: u64) -> Option<bool> {
@@ -310,85 +1159,133 @@ impl Outbox {
         None
     }
 
-    fn data_path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("{id}.data"))
-    }
-
-    fn persist<'a>(&self, items: impl Iterator<Item = &'a Item>) -> Result<()> {
-        let path = self.dir.join("queue.tmp");
-        let mut file = BufWriter::new(File::create(&path)?);
-        serde_json::to_writer(&mut file, &items.collect::<Vec<_>>())?;
-        file.flush()?;
-        file.get_ref().sync_all()?;
-        drop(file);
-        fs::rename(path, self.dir.join("queue.json"))?;
-        Ok(())
-    }
-
-    fn copy_payload(&self, id: &str, mut source: impl Read) -> Result<u64> {
-        let path = self.data_path(id);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let result = io::copy(&mut source, &mut file).and_then(|size| {
-            file.sync_all()?;
-            Ok(size)
-        });
-        drop(file);
-        if result.is_err() {
-            let _ = delete_copy(&path);
+    /// Migrate pre-upgrade unassigned items (`device_id == ""`) into per-device queues:
+    /// - 0 paired phones: delete unassigned items & their `.data` copies so they cannot leak to a newly paired phone.
+    /// - 1 paired phone: assign all unassigned items in place to that phone.
+    /// - 2+ paired phones: fan out each unassigned item to all paired phones, sharing its `.data` blob.
+    pub(crate) fn migrate_legacy_items(&self, paired_device_ids: &[String]) -> Result<usize> {
+        let mut state = self.lock();
+        if !state
+            .pending
+            .iter()
+            .any(|entry| entry.item.device_id.is_empty())
+        {
+            return Ok(0);
         }
-        Ok(result?)
+
+        let mut targets: Vec<String> = Vec::new();
+        for id in paired_device_ids {
+            if !id.is_empty() && !targets.contains(id) {
+                targets.push(id.clone());
+            }
+        }
+
+        if targets.is_empty() {
+            let count = state
+                .pending
+                .iter()
+                .filter(|entry| entry.item.device_id.is_empty())
+                .count();
+            self.inner.remove(&mut state, Delivery::Cancelled, |item| {
+                item.device_id.is_empty()
+            })?;
+            return Ok(count);
+        }
+
+        let mut migrated = 0usize;
+        let mut next_pending = Vec::with_capacity(state.pending.len() + targets.len());
+        for entry in state.pending.iter() {
+            if !entry.item.device_id.is_empty() {
+                next_pending.push(entry.clone());
+                continue;
+            }
+            migrated += 1;
+            if targets.len() == 1 {
+                let mut item = entry.item.clone();
+                item.device_id = targets[0].clone();
+                next_pending.push(Pending::new(item));
+            } else {
+                let shared_blob = entry
+                    .item
+                    .uses_blob_copy()
+                    .then(|| entry.item.payload_stem().to_owned());
+                for (idx, dev_id) in targets.iter().enumerate() {
+                    let mut item = entry.item.clone();
+                    if idx > 0 {
+                        item.id = new_id();
+                    }
+                    item.device_id = dev_id.clone();
+                    item.blob_id = shared_blob.clone();
+                    next_pending.push(Pending::new(item));
+                }
+            }
+        }
+        next_pending.sort_by_key(|entry| entry.item.created);
+        self.inner
+            .persist(next_pending.iter().map(|entry| &entry.item))?;
+        state.pending = next_pending;
+        for dev_id in &targets {
+            state.bump_generation(dev_id);
+        }
+        self.inner.ready.notify_all();
+        Ok(migrated)
     }
 
-    fn prepare(&self, outgoing: Outgoing, created: u64) -> Result<Pending> {
-        let id = new_id();
-        let (kind, name, mime, text, size) = match outgoing {
-            Outgoing::File { path, name, mime } => {
-                let size = self.copy_payload(&id, File::open(path)?)?;
-                let name = crate::sync::safe_name(&name);
-                let mime = if mime.contains('/') && mime.bytes().all(|b| b.is_ascii_graphic()) {
-                    mime
-                } else {
-                    "application/octet-stream".into()
-                };
-                (Kind::File, Some(name), Some(mime), None, size)
+    /// Delete all pending and staging outbox items (and unreferenced staged files) for a
+    /// revoked/unpaired phone, abort any in-flight downloads, and wake parked long-polls at once.
+    pub(crate) fn purge_device(&self, device_id: &str) -> Result<usize> {
+        let mut state = self.lock();
+        let mut count = 0usize;
+        state.staging.retain(|entry| {
+            if entry.device_id != device_id {
+                return true;
             }
-            #[cfg(windows)]
-            Outgoing::Png(bytes) => {
-                let size = self.copy_payload(&id, bytes.as_slice())?;
-                (
-                    Kind::File,
-                    Some("image.png".into()),
-                    Some("image/png".into()),
-                    None,
-                    size,
-                )
-            }
-            Outgoing::Text(text) | Outgoing::Link(text) if text.len() > INLINE_LIMIT => {
-                let size = self.copy_payload(&id, text.as_bytes())?;
-                (
-                    Kind::File,
-                    Some("message.txt".into()),
-                    Some("text/plain".into()),
-                    None,
-                    size,
-                )
-            }
-            Outgoing::Text(text) => (Kind::Text, None, None, Some(text), 0),
-            Outgoing::Link(text) => (Kind::Link, None, None, Some(text), 0),
-        };
-        let size = text.as_ref().map_or(size, |text| text.len() as u64);
-        Ok(Pending::new(Item {
-            id,
-            kind,
-            name,
-            size,
-            mime,
-            text,
-            created,
-        }))
+            count += 1;
+            entry.cancelled.store(true, Ordering::Relaxed);
+            let mut p = entry
+                .ticket
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.0 = Delivery::Cancelled;
+            false
+        });
+        count += state
+            .pending
+            .iter()
+            .filter(|entry| entry.item.device_id == device_id)
+            .count();
+        for entry in state.pending.iter().filter(|entry| entry.item.device_id == device_id) {
+            entry.ticket.progress.lock().unwrap_or_else(|e| e.into_inner()).0 = Delivery::Cancelled;
+        }
+        let result = self.inner.remove(&mut state, Delivery::Cancelled, |item| {
+            item.device_id == device_id
+        });
+        state.device_generations.remove(device_id);
+        state.last_outbox_change.remove(device_id);
+        state.revoked_epoch = state.revoked_epoch.wrapping_add(1);
+        self.inner.ready.notify_all();
+        result.map(|_| count)
+    }
+
+    /// Seed the initial shared-category cursor when ShelfSync is attached (does not wake listeners).
+    pub(crate) fn set_shelf_cursor(&self, cursor: String) {
+        let mut state = self.lock();
+        if state.shelf_cursor.is_none() {
+            state.shelf_cursor = Some(cursor);
+        }
+    }
+
+    /// Record a shared-category change from `ShelfSync` and wake parked Instant Receive listeners.
+    pub(crate) fn notify_shelf_changed(&self, cursor: String) {
+        let mut state = self.lock();
+        if state.shelf_cursor.as_deref() == Some(cursor.as_str()) {
+            return;
+        }
+        state.shelf_cursor = Some(cursor);
+        state.shelf_generation = state.shelf_generation.wrapping_add(1);
+        state.last_shelf_change = Some(Instant::now());
+        self.inner.ready.notify_all();
     }
 
     #[cfg(test)]
@@ -396,34 +1293,323 @@ impl Outbox {
         self.lock().event_devices.len()
     }
 
-    pub(crate) fn event(&self, device: &str, after: Option<u64>, wait: Duration) -> Option<u64> {
+    /// Combined Instant Receive long-poll covering both per-device outbox enqueues and PC shared
+    /// category changes, with trailing burst coalescing (150 ms trailing, 1 s max).
+    pub(crate) fn event(
+        &self,
+        device: &str,
+        after: Option<u64>,
+        after_outbox: Option<u64>,
+        since_shelf: Option<&str>,
+        wait: Duration,
+        is_active: impl Fn() -> bool,
+    ) -> Option<EventReply> {
         let mut state = self.lock();
         if state.event_devices.len() >= EVENT_LIMIT || state.event_devices.contains(device) {
             return None;
         }
         state.event_devices.insert(device.to_owned());
-        let (mut state, _) = self
-            .ready
-            .wait_timeout_while(state, wait, |s| after == Some(s.generation))
-            .unwrap_or_else(|e| e.into_inner());
+        let start_revoked = state.revoked_epoch;
+        let start_outbox_gen = state.outbox_generation_for(device);
+        let start_shelf_gen = state.shelf_generation;
+        let is_snapshot = after.is_none() && after_outbox.is_none() && since_shelf.is_none();
+
+        let has_changed = |s: &State| -> bool {
+            let outbox_changed = after_outbox.map_or_else(
+                || after.is_some_and(|a| s.generation_for(device) != a),
+                |a| s.generation_seed.wrapping_add(s.outbox_generation_for(device)) != a,
+            );
+            outbox_changed
+                || since_shelf
+                    .is_some_and(|c| s.shelf_cursor.as_deref().is_some_and(|cur| cur != c))
+        };
+
+        let already_changed = !is_snapshot && has_changed(&state);
+        if !is_snapshot && !already_changed && !wait.is_zero() {
+            let (s, _) = self
+                .inner
+                .ready
+                .wait_timeout_while(state, wait, |s| {
+                    !has_changed(s)
+                        && is_active()
+                        && s.revoked_epoch == start_revoked
+                        && !self.inner.stop.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            state = s;
+        }
+
+        let changed_now = !is_snapshot
+            && state.revoked_epoch == start_revoked
+            && !self.inner.stop.load(Ordering::Acquire)
+            && has_changed(&state);
+
+        // Coalesce bursts (150 ms trailing quiet window, capped at 1 s from first wake)
+        // so 50 rapid adds produce a single wake without extra threads.
+        if changed_now && !wait.is_zero() {
+            let hard_deadline = Instant::now() + COALESCE_MAX;
+            loop {
+                if state.revoked_epoch != start_revoked || self.inner.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(latest) = state.latest_change_at(device) else {
+                    break;
+                };
+                let target = (latest + COALESCE_TRAILING).min(hard_deadline);
+                let now = Instant::now();
+                if now >= target {
+                    break;
+                }
+                let (s, _) = self
+                    .inner
+                    .ready
+                    .wait_timeout(state, target - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = s;
+            }
+        }
+
         state.event_devices.remove(device);
-        Some(state.generation)
+
+        let generation = state.generation_for(device);
+        let outbox_generation = state.outbox_generation_for(device);
+        let outbox_token = state.generation_seed.wrapping_add(outbox_generation);
+        let shelf_cursor = state.shelf_cursor.clone();
+
+        let (kind, kinds) = if !changed_now {
+            ("none", Vec::new())
+        } else {
+            let mut outbox_changed = after_outbox
+                .map_or(outbox_generation != start_outbox_gen, |a| a != outbox_token);
+            let mut shelf_changed = since_shelf.map_or(
+                state.shelf_generation != start_shelf_gen,
+                |c| shelf_cursor.as_deref().is_some_and(|cur| cur != c),
+            );
+            // If the change already occurred before we entered `event()` and `since_shelf` wasn't
+            // supplied, attribute using the most recent plane timestamps / pending queue state.
+            if !outbox_changed && !shelf_changed {
+                match (
+                    state.last_outbox_change.get(device).copied(),
+                    state.last_shelf_change,
+                ) {
+                    (Some(oa), Some(sa)) => {
+                        if oa >= sa {
+                            outbox_changed = true;
+                        }
+                        if sa >= oa {
+                            shelf_changed = true;
+                        }
+                    }
+                    (Some(_), None) => outbox_changed = true,
+                    (None, Some(_)) => shelf_changed = true,
+                    (None, None) => {
+                        if state.has_pending_for(device) {
+                            outbox_changed = true;
+                        } else if shelf_cursor.is_some() {
+                            shelf_changed = true;
+                        } else {
+                            outbox_changed = true;
+                        }
+                    }
+                }
+            }
+            match (outbox_changed, shelf_changed) {
+                (true, true) => ("both", vec!["outbox", "shelf"]),
+                (true, false) => ("outbox", vec!["outbox"]),
+                (false, true) => ("shelf", vec!["shelf"]),
+                (false, false) => ("none", Vec::new()),
+            }
+        };
+
+        Some(EventReply {
+            v: 1,
+            generation: generation.to_string(),
+            kind,
+            kinds,
+            outbox_generation: outbox_token.to_string(),
+            shelf_cursor,
+        })
     }
 
-    pub(crate) fn enqueue(&self, items: Vec<Outgoing>) -> Result<String> {
-        self.enqueue_at(items, now_secs())
+    pub(crate) fn enqueue_for(&self, device_ids: &[String], items: Vec<Outgoing>) -> Result<String> {
+        self.enqueue_for_at(device_ids, items, now_secs())
     }
 
-    fn enqueue_at(&self, items: Vec<Outgoing>, created: u64) -> Result<String> {
+    fn enqueue_for_at(
+        &self,
+        device_ids: &[String],
+        items: Vec<Outgoing>,
+        created: u64,
+    ) -> Result<String> {
         if items.is_empty() {
             bail!("Nothing to send");
         }
-        let mut prepared = Vec::with_capacity(items.len());
-        let result = (|| {
-            for item in items {
-                prepared.push(self.prepare(item, created)?);
+        let mut targets: Vec<String> = Vec::with_capacity(device_ids.len());
+        for dev in device_ids {
+            if !dev.is_empty() && !targets.contains(dev) {
+                targets.push(dev.clone());
             }
-            let mut state = self.lock();
+        }
+        if targets.is_empty() {
+            bail!("No target phone selected");
+        }
+
+        // Expire stale items before enforcing per-device caps.
+        let _ = self.sweep(now_secs());
+
+        // Validate inputs and measure sizes synchronously (metadata only, zero file copies).
+        let ref_threshold = self.inner.reference_threshold.load(Ordering::Relaxed);
+        let mut needs_worker = false;
+        let mut added_bytes = 0u64;
+        let added_count = items.len();
+
+        struct Validated {
+            payload: StagedPayload,
+            kind: Kind,
+            name: Option<String>,
+            mime: Option<String>,
+            size: u64,
+        }
+
+        let mut validated = Vec::with_capacity(items.len());
+        for outgoing in items {
+            match outgoing {
+                Outgoing::File { path, name, mime } => {
+                    let meta = fs::metadata(&path)?;
+                    if !meta.is_file() {
+                        bail!("Selected file is not accessible");
+                    }
+                    let size = meta.len();
+                    let name = crate::sync::safe_name(&name);
+                    let mime = clean_mime(mime);
+                    let payload = if size > ref_threshold && !is_temp_path(&path) {
+                        StagedPayload::FileRef {
+                            path,
+                            mtime: mtime_secs(&meta),
+                        }
+                    } else {
+                        StagedPayload::FileCopy { path }
+                    };
+                    needs_worker = true;
+                    added_bytes = added_bytes.saturating_add(size);
+                    validated.push(Validated {
+                        payload,
+                        kind: Kind::File,
+                        name: Some(name),
+                        mime: Some(mime),
+                        size,
+                    });
+                }
+                #[cfg(windows)]
+                Outgoing::Png(bytes) => {
+                    let size = bytes.len() as u64;
+                    needs_worker = true;
+                    added_bytes = added_bytes.saturating_add(size);
+                    validated.push(Validated {
+                        payload: StagedPayload::Bytes(bytes),
+                        kind: Kind::File,
+                        name: Some("image.png".into()),
+                        mime: Some("image/png".into()),
+                        size,
+                    });
+                }
+                Outgoing::Text(text) | Outgoing::Link(text) if text.len() > INLINE_LIMIT => {
+                    let bytes = text.into_bytes();
+                    let size = bytes.len() as u64;
+                    needs_worker = true;
+                    added_bytes = added_bytes.saturating_add(size);
+                    validated.push(Validated {
+                        payload: StagedPayload::Bytes(bytes),
+                        kind: Kind::File,
+                        name: Some("message.txt".into()),
+                        mime: Some("text/plain".into()),
+                        size,
+                    });
+                }
+                Outgoing::Text(text) => {
+                    let size = text.len() as u64;
+                    added_bytes = added_bytes.saturating_add(size);
+                    validated.push(Validated {
+                        payload: StagedPayload::InlineText {
+                            kind: Kind::Text,
+                            text,
+                        },
+                        kind: Kind::Text,
+                        name: None,
+                        mime: None,
+                        size,
+                    });
+                }
+                Outgoing::Link(text) => {
+                    let size = text.len() as u64;
+                    added_bytes = added_bytes.saturating_add(size);
+                    validated.push(Validated {
+                        payload: StagedPayload::InlineText {
+                            kind: Kind::Link,
+                            text,
+                        },
+                        kind: Kind::Link,
+                        name: None,
+                        mime: None,
+                        size,
+                    });
+                }
+            }
+        }
+
+        let mut state = self.lock();
+        if self.inner.stop.load(Ordering::Acquire) {
+            bail!("Phone outbox is shutting down");
+        }
+        let max_items = state.max_items_per_device;
+        let max_bytes = state.max_bytes_per_device;
+        for dev_id in &targets {
+            let (cur_items, cur_bytes) = state.device_usage(dev_id);
+            if cur_items.saturating_add(added_count) > max_items {
+                bail!(
+                    "Outbox limit reached for this phone (max {max_items} pending items). \
+                     Wait for pending items to deliver or cancel some first."
+                );
+            }
+            if added_bytes > max_bytes {
+                bail!(
+                    "Selection exceeds the {} per-device outbox limit.",
+                    format_cap_bytes(max_bytes)
+                );
+            }
+            if cur_bytes.saturating_add(added_bytes) > max_bytes {
+                bail!(
+                    "Outbox storage limit reached for this phone (max {} queued). \
+                     Wait for pending items to deliver or cancel some first.",
+                    format_cap_bytes(max_bytes)
+                );
+            }
+        }
+
+        // Fast path: inline-only batches require zero file I/O and commit immediately.
+        if !needs_worker {
+            let mut prepared = Vec::with_capacity(validated.len() * targets.len());
+            for v in validated {
+                let StagedPayload::InlineText { kind, text } = v.payload else {
+                    unreachable!()
+                };
+                for dev_id in &targets {
+                    prepared.push(Pending::new(Item {
+                        id: new_id(),
+                        device_id: dev_id.clone(),
+                        blob_id: None,
+                        source_path: None,
+                        source_mtime: None,
+                        sha256: None,
+                        kind,
+                        name: None,
+                        size: text.len() as u64,
+                        mime: None,
+                        text: Some(text.clone()),
+                        created,
+                    }));
+                }
+            }
             let mut ordered: Vec<_> = state
                 .pending
                 .iter()
@@ -431,93 +1617,114 @@ impl Outbox {
                 .map(|entry| &entry.item)
                 .collect();
             ordered.sort_by_key(|item| item.created);
-            self.persist(ordered.into_iter())?;
-            let id = new_id();
+            self.inner.persist(ordered.into_iter())?;
+            let batch_id = new_id();
             let tickets = prepared.iter().map(|entry| entry.ticket.clone()).collect();
             state.pending.append(&mut prepared);
             state.pending.sort_by_key(|entry| entry.item.created);
-            // Keep current batches and a bounded history for a Shelf status panel still showing one.
-            let mut finished = 0;
-            let mut i = state.batches.len();
-            while i > 0 {
-                i -= 1;
-                if state.batches[i].progress().state.is_finished() {
-                    finished += 1;
-                    if finished > 128 {
-                        state.batches.remove(i);
-                    }
-                }
-            }
+            Inner::trim_finished_batches(&mut state);
             state.batches.push_back(Batch {
-                id: id.clone(),
+                id: batch_id.clone(),
                 tickets,
             });
-            state.generation = state.generation.wrapping_add(1);
-            self.ready.notify_all();
-            Ok(id)
-        })();
-        for entry in prepared {
-            if entry.item.kind == Kind::File {
-                let _ = delete_copy(&self.data_path(&entry.item.id));
+            for dev_id in &targets {
+                state.bump_generation(dev_id);
             }
+            self.inner.ready.notify_all();
+            return Ok(batch_id);
         }
-        result
-    }
 
-    fn remove(
-        &self,
-        state: &mut State,
-        delivery: Delivery,
-        matches: impl Fn(&Item) -> bool,
-    ) -> Result<bool> {
-        if !state.pending.iter().any(|entry| matches(&entry.item)) {
-            return Ok(false);
+        let memory = validated.iter()
+            .filter(|v| matches!(v.payload, StagedPayload::Bytes(_) | StagedPayload::InlineText { .. }))
+            .map(|v| v.size)
+            .sum::<u64>();
+        if state.staging_memory.saturating_add(memory) > MAX_STAGING_MEMORY {
+            bail!("Outbox is busy preparing in-memory content. Wait a moment and try again.");
         }
-        self.persist(
-            state
-                .pending
-                .iter()
-                .filter(|entry| !matches(&entry.item))
-                .map(|entry| &entry.item),
-        )?;
-        state.pending.retain(|entry| {
-            if !matches(&entry.item) {
-                return true;
+        if state.jobs.len() >= MAX_STAGING_JOBS {
+            bail!(
+                "Outbox is busy preparing too many files ({MAX_STAGING_JOBS} queued). \
+                 Wait a moment and try again."
+            );
+        }
+
+        let batch_id = new_id();
+        let mut all_tickets = Vec::with_capacity(validated.len() * targets.len());
+        let mut specs = Vec::with_capacity(validated.len());
+        for v in validated {
+            let mut spec_targets = Vec::with_capacity(targets.len());
+            for dev_id in &targets {
+                let id = new_id();
+                let ticket = Ticket::new(id.clone(), v.size, Delivery::Staging);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                state.staging.push(StagingEntry {
+                    id: id.clone(),
+                    device_id: dev_id.clone(),
+                    kind: v.kind,
+                    name: v.name.clone(),
+                    size: v.size,
+                    created,
+                    ticket: ticket.clone(),
+                    cancelled: cancelled.clone(),
+                });
+                all_tickets.push(ticket.clone());
+                spec_targets.push((id, dev_id.clone(), ticket, cancelled));
             }
-            let mut progress = entry.ticket.progress.lock().unwrap();
-            progress.0 = delivery;
-            if delivery == Delivery::Delivered {
-                progress.1 = entry.item.size;
-            }
-            if entry.item.kind == Kind::File {
-                let path = self.data_path(&entry.item.id);
-                if !delete_copy(&path) {
-                    state.garbage.push(path);
-                }
-            }
-            false
+            specs.push(StagedSourceSpec {
+                payload: v.payload,
+                name: v.name,
+                mime: v.mime,
+                size: v.size,
+                targets: spec_targets,
+            });
+        }
+        Inner::trim_finished_batches(&mut state);
+        state.batches.push_back(Batch {
+            id: batch_id.clone(),
+            tickets: all_tickets,
         });
-        Ok(true)
+        state.staging_memory += memory;
+        state.jobs.push_back(StagingJob { memory, created, specs });
+        self.inner.worker_cv.notify_one();
+        Ok(batch_id)
     }
 
     pub(crate) fn sweep(&self, now: u64) -> Result<()> {
         let mut state = self.lock();
         state.garbage.retain(|path| !delete_copy(path));
-        self.remove(&mut state, Delivery::Expired, |item| {
+        self.inner.remove(&mut state, Delivery::Expired, |item| {
             now >= item.created.saturating_add(TTL)
         })?;
         Ok(())
     }
 
-    pub(crate) fn ack(&self, id: &str) -> Result<()> {
+    pub(crate) fn ack(&self, device_id: &str, id: &str) -> Result<()> {
         self.sweep(now_secs())?;
-        self.remove(&mut self.lock(), Delivery::Delivered, |item| item.id == id)?;
+        self.inner
+            .remove(&mut self.lock(), Delivery::Delivered, |item| {
+                item.id == id && item.device_id == device_id
+            })?;
         Ok(())
     }
 
     pub(crate) fn cancel_item(&self, id: &str) -> Result<()> {
         self.sweep(now_secs())?;
-        self.remove(&mut self.lock(), Delivery::Cancelled, |item| item.id == id)?;
+        let mut state = self.lock();
+        state.staging.retain(|entry| {
+            if entry.id != id {
+                return true;
+            }
+            entry.cancelled.store(true, Ordering::Relaxed);
+            let mut p = entry
+                .ticket
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.0 = Delivery::Cancelled;
+            false
+        });
+        self.inner
+            .remove(&mut state, Delivery::Cancelled, |item| item.id == id)?;
         Ok(())
     }
 
@@ -540,24 +1747,73 @@ impl Outbox {
             .iter()
             .map(|ticket| ticket.id.clone())
             .collect();
-        self.remove(&mut state, Delivery::Cancelled, |item| {
-            ids.contains(&item.id)
-        })
+        let mut cancelled_any = false;
+        state.staging.retain(|entry| {
+            if !ids.contains(&entry.id) {
+                return true;
+            }
+            cancelled_any = true;
+            entry.cancelled.store(true, Ordering::Relaxed);
+            let mut p = entry
+                .ticket
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.0 = Delivery::Cancelled;
+            false
+        });
+        let removed_pending = self
+            .inner
+            .remove(&mut state, Delivery::Cancelled, |item| {
+                ids.contains(&item.id)
+            })?;
+        Ok(cancelled_any || removed_pending)
     }
 
-    pub(crate) fn list(&self, wait: Duration) -> Result<Listing> {
+    #[cfg(test)]
+    pub(crate) fn list(&self, device_id: &str, wait: Duration) -> Result<Listing> {
+        self.list_while_active(device_id, wait, || true)
+    }
+
+    pub(crate) fn list_while_active(
+        &self,
+        device_id: &str,
+        wait: Duration,
+        is_active: impl Fn() -> bool,
+    ) -> Result<Listing> {
         self.sweep(now_secs())?;
         let mut state = self.lock();
-        if !wait.is_zero() && state.pending.is_empty() && state.waiters < POLL_LIMIT {
+        let start_revoked = state.revoked_epoch;
+        if !wait.is_zero() && !state.has_pending_for(device_id) && state.waiters < POLL_LIMIT {
             state.waiters += 1;
             (state, _) = self
+                .inner
                 .ready
-                .wait_timeout_while(state, wait, |s| s.pending.is_empty())
-                .unwrap();
+                .wait_timeout_while(state, wait, |s| {
+                    !s.has_pending_for(device_id)
+                        && is_active()
+                        && s.revoked_epoch == start_revoked
+                        && !self.inner.stop.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(|e| e.into_inner());
             state.waiters -= 1;
         }
-        let items = state.pending.iter().take(LIST_LIMIT).cloned().collect();
-        Ok(Listing { v: 1, items })
+        let mut items = Vec::new();
+        let mut tickets = Vec::new();
+        for entry in state
+            .pending
+            .iter()
+            .filter(|entry| entry.item.device_id == device_id)
+            .take(LIST_LIMIT)
+        {
+            items.push(entry.item.wire());
+            tickets.push((entry.item.kind, entry.item.size, entry.ticket.clone()));
+        }
+        Ok(Listing {
+            v: 1,
+            items,
+            tickets,
+        })
     }
 
     #[cfg(test)]
@@ -567,28 +1823,70 @@ impl Outbox {
 
     pub(crate) fn summaries(&self) -> Result<Vec<Summary>> {
         self.sweep(now_secs())?;
-        Ok(self
-            .lock()
+        let state = self.lock();
+        let mut out: Vec<Summary> = state
             .pending
             .iter()
             .map(|entry| {
-                let (delivery, bytes) = *entry.ticket.progress.lock().unwrap();
+                let (delivery, bytes) = entry
+                    .ticket
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let is_sending = delivery == Delivery::Sending;
                 Summary {
                     id: entry.item.id.clone(),
+                    device_id: entry.item.device_id.clone(),
                     kind: entry.item.kind,
                     name: entry.item.name.clone(),
                     size: entry.item.size,
-                    bytes_served: (delivery == Delivery::Sending).then_some(bytes),
+                    bytes_served: is_sending.then_some(bytes),
+                    bytes_staged: None,
+                    state: if is_sending { "sending" } else { "queued" },
                     created: entry.item.created,
                 }
             })
-            .collect())
+            .collect();
+        for entry in &state.staging {
+            if entry.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let (_, bytes) = entry
+                .ticket
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            out.push(Summary {
+                id: entry.id.clone(),
+                device_id: entry.device_id.clone(),
+                kind: entry.kind,
+                name: entry.name.clone(),
+                size: entry.size,
+                bytes_served: None,
+                bytes_staged: Some(bytes),
+                state: "staging",
+                created: entry.created,
+            });
+        }
+        Ok(out)
     }
 
-    pub(crate) fn download(&self, id: &str, range: Option<&str>) -> Result<Download> {
+    pub(crate) fn download(
+        &self,
+        device_id: &str,
+        id: &str,
+        range: Option<&str>,
+    ) -> Result<Download> {
         self.sweep(now_secs())?;
-        let state = self.lock();
-        let Some(entry) = state.pending.iter().find(|entry| entry.item.id == id) else {
+        let mut state = self.lock();
+        let Some(entry) = state
+            .pending
+            .iter()
+            .find(|entry| entry.item.id == id && entry.item.device_id == device_id)
+            .cloned()
+        else {
             return Ok(Download::Missing);
         };
         let size = entry.item.size;
@@ -608,11 +1906,35 @@ impl Outbox {
             },
         };
         let reader: Box<dyn Read + Send> = if entry.item.kind == Kind::File {
-            let mut file = match File::open(self.data_path(id)) {
+            let file_path = match &entry.item.source_path {
+                Some(src) => src.clone(),
+                None => self.data_path(entry.item.payload_stem()),
+            };
+            let mut file = match File::open(&file_path) {
                 Ok(file) => file,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Download::Missing),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if entry.item.source_path.is_some() {
+                        let _ = self.inner.remove(
+                            &mut state,
+                            Delivery::Failed("Source file is no longer available".into()),
+                            |item| item.id == id && item.device_id == device_id,
+                        );
+                    }
+                    return Ok(Download::Missing);
+                }
                 Err(err) => return Err(err.into()),
             };
+            if entry.item.source_path.is_some() {
+                let meta = file.metadata()?;
+                if meta.len() != size || mtime_secs(&meta) != entry.item.source_mtime {
+                    let _ = self.inner.remove(
+                        &mut state,
+                        Delivery::Failed("Source file changed before delivery".into()),
+                        |item| item.id == id && item.device_id == device_id,
+                    );
+                    return Ok(Download::Missing);
+                }
+            }
             file.seek(SeekFrom::Start(offset))?;
             Box::new(file.take(size - offset))
         } else {
@@ -626,6 +1948,7 @@ impl Outbox {
             .mime
             .clone()
             .unwrap_or_else(|| "text/plain; charset=utf-8".into());
+        let sha256 = entry.item.sha256.clone();
         drop(state);
         ticket.served(offset);
         let body = DownloadReader {
@@ -638,7 +1961,20 @@ impl Outbox {
             size,
             offset,
             mime,
+            sha256,
         })
+    }
+}
+
+fn format_cap_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else if bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -650,8 +1986,17 @@ pub(crate) struct DownloadReader {
 
 impl Read for DownloadReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let delivery = self.ticket.progress.lock().unwrap().0;
-        if matches!(delivery, Delivery::Cancelled | Delivery::Expired) {
+        let delivery = self
+            .ticket
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone();
+        if matches!(
+            delivery,
+            Delivery::Cancelled | Delivery::Expired | Delivery::Failed(_)
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Phone send ended",
@@ -672,6 +2017,7 @@ pub(crate) enum Download {
         size: u64,
         offset: u64,
         mime: String,
+        sha256: Option<String>,
     },
 }
 
@@ -689,6 +2035,14 @@ mod tests {
         }
     }
 
+    fn dev(id: &str) -> Vec<String> {
+        vec![id.to_owned()]
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        hex_lower(&Sha256::digest(bytes))
+    }
+
     #[test]
     fn copies_survive_source_deletion_and_restart_and_expire_at_seven_days() {
         let dir = tempfile::tempdir().unwrap();
@@ -697,10 +2051,10 @@ mod tests {
         let created = now_secs();
         let outbox = Outbox::open(dir.path()).unwrap();
         outbox
-            .enqueue_at(vec![file(&path, "photo.jpg")], created)
+            .enqueue_for_at(&dev("dev-a"), vec![file(&path, "photo.jpg")], created)
             .unwrap();
-        let id = outbox.list(Duration::ZERO).unwrap().items[0]
-            .item
+        outbox.wait_staging_idle();
+        let id = outbox.list("dev-a", Duration::ZERO).unwrap().items[0]
             .id
             .clone();
         let copy = outbox.data_path(&id);
@@ -713,9 +2067,11 @@ mod tests {
         let outbox = Outbox::open(dir.path()).unwrap();
         assert!(!orphan.exists());
         outbox.sweep(created + TTL - 1).unwrap();
-        let Download::Body { mut body, .. } = outbox.download(&id, None).unwrap() else {
+        let Download::Body { mut body, sha256, .. } = outbox.download("dev-a", &id, None).unwrap()
+        else {
             panic!("queued copy should survive");
         };
+        assert_eq!(sha256.as_deref(), Some(sha_hex(b"photo").as_str()));
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"photo");
@@ -723,12 +2079,12 @@ mod tests {
         outbox.sweep(created + TTL).unwrap();
         assert!(!copy.exists());
         assert!(matches!(
-            outbox.download(&id, None).unwrap(),
+            outbox.download("dev-a", &id, None).unwrap(),
             Download::Missing
         ));
         assert!(Outbox::open(dir.path())
             .unwrap()
-            .list(Duration::ZERO)
+            .list("dev-a", Duration::ZERO)
             .unwrap()
             .items
             .is_empty());
@@ -741,18 +2097,19 @@ mod tests {
         fs::write(&path, b"photo").unwrap();
         let outbox = Outbox::open(dir.path()).unwrap();
         let batch = outbox
-            .enqueue(vec![file(&path, "a.jpg"), file(&path, "b.jpg")])
+            .enqueue_for(&dev("dev-a"), vec![file(&path, "a.jpg"), file(&path, "b.jpg")])
             .unwrap();
-        let list = outbox.list(Duration::ZERO).unwrap();
+        outbox.wait_staging_idle();
+        let list = outbox.list("dev-a", Duration::ZERO).unwrap();
         let [a, b] = list.items.as_slice() else {
             panic!("two items expected")
         };
-        outbox.ack(&a.item.id).unwrap();
-        outbox.ack(&a.item.id).unwrap();
-        assert!(!outbox.data_path(&a.item.id).exists());
+        outbox.ack("dev-a", &a.id).unwrap();
+        outbox.ack("dev-a", &a.id).unwrap();
+        assert!(!outbox.data_path(&a.id).exists());
         assert_eq!(outbox.progress(&batch).unwrap().items_done, 1);
         assert_eq!(outbox.progress(&batch).unwrap().state, SendState::Queued);
-        let Download::Body { mut body, .. } = outbox.download(&b.item.id, None).unwrap() else {
+        let Download::Body { mut body, .. } = outbox.download("dev-a", &b.id, None).unwrap() else {
             panic!("queued copy should be readable");
         };
         let mut first_byte = [0; 1];
@@ -765,17 +2122,17 @@ mod tests {
         );
         drop(body);
         outbox.sweep(now_secs()).unwrap();
-        assert!(!outbox.data_path(&b.item.id).exists());
-        outbox.ack(&b.item.id).unwrap();
+        assert!(!outbox.data_path(&b.id).exists());
+        outbox.ack("dev-a", &b.id).unwrap();
         assert_eq!(outbox.progress(&batch).unwrap().state, SendState::Cancelled);
         assert!(matches!(
-            outbox.download(&b.item.id, None).unwrap(),
+            outbox.download("dev-a", &b.id, None).unwrap(),
             Download::Missing
         ));
 
         let now = now_secs();
         let batch = outbox
-            .enqueue_at(vec![Outgoing::Text("test".into())], now)
+            .enqueue_for_at(&dev("dev-a"), vec![Outgoing::Text("test".into())], now)
             .unwrap();
         outbox.sweep(now + TTL).unwrap();
         assert_eq!(outbox.progress(&batch).unwrap().state, SendState::Expired);
@@ -788,13 +2145,17 @@ mod tests {
         fs::write(&path, b"photo").unwrap();
         let outbox = Outbox::open(dir.path()).unwrap();
         assert!(outbox
-            .enqueue(vec![
-                file(&path, "ok.jpg"),
-                file(&dir.path().join("missing"), "gone.jpg")
-            ])
+            .enqueue_for(
+                &dev("dev-a"),
+                vec![
+                    file(&path, "ok.jpg"),
+                    file(&dir.path().join("missing"), "gone.jpg")
+                ],
+            )
             .is_err());
-        assert_eq!(fs::read_dir(&outbox.dir).unwrap().count(), 0);
-        assert!(outbox.list(Duration::ZERO).unwrap().items.is_empty());
+        outbox.wait_staging_idle();
+        assert_eq!(fs::read_dir(&outbox.inner.dir).unwrap().count(), 0);
+        assert!(outbox.list("dev-a", Duration::ZERO).unwrap().items.is_empty());
     }
 
     #[test]
@@ -805,7 +2166,8 @@ mod tests {
         let outbox = Outbox::open(dir.path()).unwrap();
         let now = now_secs();
         outbox
-            .enqueue_at(
+            .enqueue_for_at(
+                &dev("dev-a"),
                 vec![
                     Outgoing::Text("å🙂".into()),
                     Outgoing::Link("https://example.com".into()),
@@ -814,42 +2176,44 @@ mod tests {
             )
             .unwrap();
         outbox
-            .enqueue_at(vec![file(&path, "a/with\\bad\tname.jpg")], now - 1)
+            .enqueue_for_at(&dev("dev-a"), vec![file(&path, "a/with\\bad\tname.jpg")], now - 1)
             .unwrap();
         let large = "å".repeat(INLINE_LIMIT / 2 + 1);
         outbox
-            .enqueue_at(vec![Outgoing::Text(large.clone())], now)
+            .enqueue_for_at(&dev("dev-a"), vec![Outgoing::Text(large.clone())], now)
             .unwrap();
-        let listing = outbox.list(Duration::ZERO).unwrap();
+        outbox.wait_staging_idle();
+        let listing = outbox.list("dev-a", Duration::ZERO).unwrap();
         let [photo, text, link, message] = listing.items.as_slice() else {
             panic!("four items expected")
         };
-        assert!(listing.items.iter().all(|p| valid_id(&p.item.id)));
+        assert!(listing.items.iter().all(|p| valid_id(&p.id)));
         assert_eq!(
             serde_json::to_value(&listing).unwrap(),
             json!({
                 "v": 1, "items": [
-                    {"id": photo.item.id, "kind": "file", "name": "bad_name.jpg", "size": 3, "mime": "image/jpeg", "text": null, "created": now - 1},
-                    {"id": text.item.id, "kind": "text", "name": null, "size": 6, "mime": null, "text": "å🙂", "created": now},
-                    {"id": link.item.id, "kind": "link", "name": null, "size": 19, "mime": null, "text": "https://example.com", "created": now},
-                    {"id": message.item.id, "kind": "file", "name": "message.txt", "size": large.len(), "mime": "text/plain", "text": null, "created": now}
+                    {"id": photo.id, "kind": "file", "name": "bad_name.jpg", "size": 3, "mime": "image/jpeg", "text": null, "sha256": sha_hex(b"123"), "created": now - 1},
+                    {"id": text.id, "kind": "text", "name": null, "size": 6, "mime": null, "text": "å🙂", "created": now},
+                    {"id": link.id, "kind": "link", "name": null, "size": 19, "mime": null, "text": "https://example.com", "created": now},
+                    {"id": message.id, "kind": "file", "name": "message.txt", "size": large.len(), "mime": "text/plain", "text": null, "sha256": sha_hex(large.as_bytes()), "created": now}
                 ]
             })
         );
         assert_eq!(
-            fs::read(outbox.data_path(&message.item.id)).unwrap(),
+            fs::read(outbox.data_path(&message.id)).unwrap(),
             large.as_bytes()
         );
         outbox
-            .enqueue_at(
+            .enqueue_for_at(
+                &dev("dev-a"),
                 (0..100).map(|i| Outgoing::Text(i.to_string())).collect(),
                 now,
             )
             .unwrap();
-        let listing = outbox.list(Duration::ZERO).unwrap();
+        let listing = outbox.list("dev-a", Duration::ZERO).unwrap();
         assert_eq!(listing.items.len(), 100);
         assert_eq!(
-            listing.items.last().unwrap().item.text.as_deref(),
+            listing.items.last().unwrap().text.as_deref(),
             Some("95")
         );
     }
@@ -873,22 +2237,311 @@ mod tests {
         let outbox = Arc::new(Outbox::open(dir.path()).unwrap());
         let wait = Duration::from_millis(45);
         let start = Instant::now();
-        assert!(outbox.list(wait).unwrap().items.is_empty());
+        assert!(outbox.list("dev-a", wait).unwrap().items.is_empty());
         assert!(start.elapsed() >= wait);
 
         let thread = {
             let outbox = outbox.clone();
-            thread::spawn(move || outbox.list(Duration::from_secs(5)).unwrap())
+            thread::spawn(move || outbox.list("dev-a", Duration::from_secs(5)).unwrap())
         };
         let start = Instant::now();
         while outbox.waiters() != 1 {
             assert!(start.elapsed() < Duration::from_secs(2));
             thread::sleep(Duration::from_millis(5));
         }
-        outbox.enqueue(vec![Outgoing::Text("wake".into())]).unwrap();
+        // Enqueue for another device must NOT wake dev-a's list or give it dev-b's item.
+        outbox
+            .enqueue_for(&dev("dev-b"), vec![Outgoing::Text("for-b".into())])
+            .unwrap();
+        outbox
+            .enqueue_for(&dev("dev-a"), vec![Outgoing::Text("wake".into())])
+            .unwrap();
         let listing = thread.join().unwrap();
-        assert_eq!(listing.items[0].item.text.as_deref(), Some("wake"));
+        assert_eq!(listing.items.len(), 1);
+        assert_eq!(listing.items[0].text.as_deref(), Some("wake"));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(outbox.waiters(), 0);
+    }
+
+    #[test]
+    fn per_device_isolation_fanout_and_purge_on_unpair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.bin");
+        fs::write(&path, b"fanout-bytes").unwrap();
+        let outbox = Outbox::open(dir.path()).unwrap();
+
+        let targets = vec!["dev-a".to_string(), "dev-b".to_string()];
+        let batch = outbox
+            .enqueue_for(&targets, vec![file(&path, "shared.bin")])
+            .unwrap();
+        outbox.wait_staging_idle();
+
+        let list_a = outbox.list("dev-a", Duration::ZERO).unwrap();
+        let list_b = outbox.list("dev-b", Duration::ZERO).unwrap();
+        assert_eq!(list_a.items.len(), 1);
+        assert_eq!(list_b.items.len(), 1);
+        let id_a = list_a.items[0].id.clone();
+        let id_b = list_b.items[0].id.clone();
+        assert_ne!(id_a, id_b);
+
+        // Only ONE .data blob should exist on disk for both phones.
+        let data_files: Vec<_> = fs::read_dir(&outbox.inner.dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".data"))
+            .collect();
+        assert_eq!(data_files.len(), 1);
+
+        // Phone A cannot download or ack Phone B's item.
+        assert!(matches!(
+            outbox.download("dev-a", &id_b, None).unwrap(),
+            Download::Missing
+        ));
+        outbox.ack("dev-a", &id_b).unwrap();
+        assert_eq!(outbox.list("dev-b", Duration::ZERO).unwrap().items.len(), 1);
+
+        // Phone A acks its own item: blob must STAY on disk for Phone B.
+        outbox.ack("dev-a", &id_a).unwrap();
+        assert!(outbox.list("dev-a", Duration::ZERO).unwrap().items.is_empty());
+        assert_eq!(outbox.progress(&batch).unwrap().items_done, 1);
+        assert_eq!(outbox.progress(&batch).unwrap().state, SendState::Queued);
+
+        let Download::Body { mut body, .. } = outbox.download("dev-b", &id_b, None).unwrap() else {
+            panic!("Phone B should still be able to download shared blob after Phone A acks");
+        };
+        let mut got = Vec::new();
+        body.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"fanout-bytes");
+        drop(body);
+
+        // Unpairing/purging Phone B deletes its item and removes the shared .data blob.
+        assert_eq!(outbox.purge_device("dev-b").unwrap(), 1);
+        assert!(outbox.list("dev-b", Duration::ZERO).unwrap().items.is_empty());
+        let data_files_after: Vec<_> = fs::read_dir(&outbox.inner.dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".data"))
+            .collect();
+        assert!(data_files_after.is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_unassigned_items_for_zero_one_and_multiple_phones() {
+        let now = now_secs();
+        let legacy_id = "1".repeat(32);
+        let write_legacy = |root: &Path| {
+            let dir = root.join("outbox");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{legacy_id}.data")), b"legacy-payload").unwrap();
+            let manifest = json!([{
+                "id": legacy_id,
+                "kind": "file",
+                "name": "old.bin",
+                "size": 14,
+                "mime": "application/octet-stream",
+                "text": null,
+                "created": now
+            }]);
+            fs::write(dir.join("queue.json"), manifest.to_string()).unwrap();
+        };
+
+        // Case 0: zero paired phones -> deletes legacy item and staged file so nothing leaks.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            write_legacy(dir.path());
+            let outbox = Outbox::open(dir.path()).unwrap();
+            assert_eq!(outbox.migrate_legacy_items(&[]).unwrap(), 1);
+            assert!(outbox.summaries().unwrap().is_empty());
+            assert!(!outbox.data_path(&legacy_id).exists());
+        }
+
+        // Case 1: one paired phone -> assigns in place keeping original ID and blob.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            write_legacy(dir.path());
+            let outbox = Outbox::open(dir.path()).unwrap();
+            assert_eq!(outbox.migrate_legacy_items(&dev("dev-only")).unwrap(), 1);
+            let list = outbox.list("dev-only", Duration::ZERO).unwrap();
+            assert_eq!(list.items.len(), 1);
+            assert_eq!(list.items[0].id, legacy_id);
+            let Download::Body { mut body, .. } =
+                outbox.download("dev-only", &legacy_id, None).unwrap()
+            else {
+                panic!("migrated item should be downloadable");
+            };
+            let mut got = Vec::new();
+            body.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"legacy-payload");
+        }
+
+        // Case 2: multiple paired phones -> fans out to all phones sharing the original blob.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            write_legacy(dir.path());
+            let outbox = Outbox::open(dir.path()).unwrap();
+            let ids = vec!["dev-1".to_string(), "dev-2".to_string()];
+            assert_eq!(outbox.migrate_legacy_items(&ids).unwrap(), 1);
+            let l1 = outbox.list("dev-1", Duration::ZERO).unwrap();
+            let l2 = outbox.list("dev-2", Duration::ZERO).unwrap();
+            assert_eq!(l1.items.len(), 1);
+            assert_eq!(l2.items.len(), 1);
+            assert_ne!(l1.items[0].id, l2.items[0].id);
+            outbox.ack("dev-1", &l1.items[0].id).unwrap();
+            let Download::Body { mut body, .. } =
+                outbox.download("dev-2", &l2.items[0].id, None).unwrap()
+            else {
+                panic!("second phone should still download after first acks");
+            };
+            let mut got = Vec::new();
+            body.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"legacy-payload");
+            drop(body);
+            outbox.ack("dev-2", &l2.items[0].id).unwrap();
+            assert!(!outbox.data_path(&legacy_id).exists());
+        }
+    }
+
+    #[test]
+    fn enforces_per_device_item_and_byte_caps_with_clear_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::open(dir.path()).unwrap();
+
+        // 1. Item cap (200 items per device): 200 succeed, 201st fails with clear message,
+        //    while another device still has its own 200-item quota.
+        let batch_200: Vec<Outgoing> = (0..MAX_ITEMS_PER_DEVICE)
+            .map(|i| Outgoing::Text(format!("m{i}")))
+            .collect();
+        outbox.enqueue_for(&dev("dev-a"), batch_200).unwrap();
+        let err = outbox
+            .enqueue_for(&dev("dev-a"), vec![Outgoing::Text("overflow".into())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("200") && err.contains("Outbox limit"),
+            "unexpected cap error: {err}"
+        );
+        // Independent per-device cap: dev-b can still enqueue.
+        outbox
+            .enqueue_for(&dev("dev-b"), vec![Outgoing::Text("ok-for-b".into())])
+            .unwrap();
+
+        // 2. Byte cap enforcement (using a lowered test cap to avoid writing 2 GiB on disk).
+        outbox.set_caps(MAX_ITEMS_PER_DEVICE, 1024);
+        let big = dir.path().join("big.bin");
+        fs::write(&big, vec![1u8; 600]).unwrap();
+        outbox
+            .enqueue_for(&dev("dev-c"), vec![file(&big, "big1.bin")])
+            .unwrap();
+        // Even while big1 is staging or queued, adding another 600 bytes exceeds 1024 B!
+        let err = outbox
+            .enqueue_for(&dev("dev-c"), vec![file(&big, "big2.bin")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("storage limit") || err.contains("outbox limit"),
+            "unexpected byte cap error: {err}"
+        );
+        outbox.wait_staging_idle();
+    }
+
+    #[test]
+    fn references_large_non_temp_files_without_copying_and_detects_source_mutation() {
+        // Place the source outside std::env::temp_dir() so is_temp_path() returns false.
+        let cwd_tmp = std::env::current_dir().unwrap().join("target").join("outbox-ref-test");
+        let _ = fs::remove_dir_all(&cwd_tmp);
+        fs::create_dir_all(&cwd_tmp).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(cwd_tmp.clone());
+
+        let state_dir = cwd_tmp.join("state");
+        let source = cwd_tmp.join("movie.bin");
+        let payload: Vec<u8> = (0..128_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&source, &payload).unwrap();
+
+        let outbox = Outbox::open(&state_dir).unwrap();
+        outbox.set_reference_threshold(1024); // lower threshold for unit test
+        let batch = outbox
+            .enqueue_for(&dev("dev-a"), vec![file(&source, "movie.bin")])
+            .unwrap();
+        outbox.wait_staging_idle();
+
+        // Zero .data copies created in state/outbox/!
+        let data_files: Vec<_> = fs::read_dir(&outbox.inner.dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".data"))
+            .collect();
+        assert!(data_files.is_empty(), "large non-temp file should be referenced, not copied");
+
+        let list = outbox.list("dev-a", Duration::ZERO).unwrap();
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].sha256.as_deref(), Some(sha_hex(&payload).as_str()));
+        let id = list.items[0].id.clone();
+
+        // Downloads cleanly directly from source path.
+        let Download::Body { mut body, .. } = outbox.download("dev-a", &id, None).unwrap() else {
+            panic!("referenced file should be downloadable");
+        };
+        let mut got = Vec::new();
+        body.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+        drop(body);
+
+        // If the original file changes size before a subsequent download, refuse to serve corrupted bytes.
+        fs::write(&source, b"mutated").unwrap();
+        assert!(matches!(
+            outbox.download("dev-a", &id, None).unwrap(),
+            Download::Missing
+        ));
+        assert!(matches!(
+            outbox.progress(&batch).unwrap().state,
+            SendState::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn shutdown_joins_worker_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::open(dir.path()).unwrap();
+        outbox.shutdown();
+        // Enqueue after shutdown fails cleanly without hanging.
+        assert!(outbox
+            .enqueue_for(&dev("dev-a"), vec![Outgoing::Text("after".into())])
+            .is_err());
+    }
+
+    #[test]
+    fn event_does_not_spin_when_since_shelf_sent_without_shelf_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::open(dir.path()).unwrap();
+        let snap = outbox
+            .event("dev-a", None, None, None, Duration::ZERO, || true)
+            .unwrap();
+        assert!(snap.shelf_cursor.is_none());
+        let outbox_gen: u64 = snap.outbox_generation.parse().unwrap();
+
+        let started = Instant::now();
+        let reply = outbox
+            .event(
+                "dev-a",
+                None,
+                Some(outbox_gen),
+                Some("stale.42"),
+                Duration::from_millis(80),
+                || true,
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "should wait until timeout instead of spinning when shelf_cursor is unavailable"
+        );
+        assert_eq!(reply.kind, "none");
+        assert!(reply.kinds.is_empty());
+        assert!(reply.shelf_cursor.is_none());
     }
 }

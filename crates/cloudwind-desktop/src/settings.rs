@@ -17,6 +17,7 @@ const ACTIVITY_ROWS: usize = 8;
 
 #[derive(Deserialize, Default)]
 struct SettingsPayload {
+    firewall_warning: Option<String>,
     #[serde(default)]
     start_on_login: bool,
     #[serde(default)]
@@ -325,10 +326,14 @@ pub fn attach(window: &MainWindow, api: Api) {
                     api2.post("/api/install", &serde_json::json!({}));
                 let _ = slint::invoke_from_event_loop(move || match res {
                     Ok(snap) => {
+                        let warning = snap.firewall_warning.clone();
                         if let Some(w) = weak2.upgrade() {
                             apply_settings(&w, snap);
                         }
-                        set_feedback(&weak2, "Installed Cloudwind to Windows Apps", false);
+                        match warning {
+                            Some(message) => set_feedback(&weak2, &message, true),
+                            None => set_feedback(&weak2, "Installed Cloudwind to Windows Apps", false),
+                        }
                     }
                     Err(err) => set_feedback(&weak2, &format!("Install failed: {err}"), true),
                 });

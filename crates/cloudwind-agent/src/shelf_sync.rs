@@ -7,10 +7,10 @@
 
 use std::{
     fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{self, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -19,7 +19,7 @@ use std::{
 use cloudwind_shelf_core::{
     normalize_hex,
     sqlite::{SqliteStore, SyncCategory, SyncItem},
-    CategoryId, Item, ItemId, ItemStore, Kind, Lane, NewItem, Origin, Payload, ShelfApi,
+    CategoryId, Item, ItemId, Kind, Lane, NewItem, Origin, Payload, ShelfApi,
     ShelfError, DEFAULT_COPY_FILES_UP_TO_BYTES, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TEXT_BYTES,
 };
 use serde::Serialize;
@@ -61,6 +61,8 @@ pub(crate) struct SyncRequest<'a> {
     pub range: Option<&'a str>,
     /// Optional authenticated device display name override for `Origin`.
     pub device_name: Option<&'a str>,
+    /// Optional liveness check returning `false` once the authenticated device is revoked.
+    pub is_active: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub body: &'a mut dyn Read,
 }
 
@@ -244,9 +246,14 @@ struct WireChanges {
 
 /// Wakes long-polls on any store change (one pump thread per process, not one subscriber per
 /// poll, so idle polls leave nothing behind in the store's subscriber list).
+type SharedChangeHook = Box<dyn Fn(String) + Send + Sync>;
+
 struct Wake {
     generation: Mutex<u64>,
     cv: Condvar,
+    /// Optional listener notified only when `store.sync_cursor()` advances (a shared category
+    /// or item in a shared category changed — never for private categories or clipboard History).
+    shared_change_hook: Mutex<Option<SharedChangeHook>>,
 }
 
 pub(crate) struct ShelfSync {
@@ -392,17 +399,34 @@ impl ShelfSync {
         let wake = Arc::new(Wake {
             generation: Mutex::new(0),
             cv: Condvar::new(),
+            shared_change_hook: Mutex::new(None),
         });
-        let events = store.subscribe();
+        let (events, _overflow) = store.subscribe_bounded_with_wake(|| {});
         let pump = Arc::downgrade(&wake);
+        let pump_store = Arc::downgrade(&store);
+        let initial_cursor = store.sync_cursor();
         let _ = std::thread::Builder::new()
             .name("shelf-sync-wake".into())
             .stack_size(64 * 1024)
             .spawn(move || {
+                let mut last_cursor = initial_cursor;
                 for _ in events {
                     let Some(w) = pump.upgrade() else { return };
                     *w.generation.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                     w.cv.notify_all();
+                    if let Some(st) = pump_store.upgrade() {
+                        let cur = st.sync_cursor();
+                        if cur != last_cursor {
+                            last_cursor = cur.clone();
+                            let hook = w
+                                .shared_change_hook
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref f) = *hook {
+                                f(cur);
+                            }
+                        }
+                    }
                 }
             });
         let device_name = store.meta(DEVICE_NAME_META);
@@ -437,6 +461,31 @@ impl ShelfSync {
             .clone()
     }
 
+    /// Current shared-category sync cursor (`<epoch>.<rev>`).
+    pub(crate) fn current_cursor(&self) -> String {
+        self.store.sync_cursor()
+    }
+
+    /// Register a callback invoked by the existing `shelf-sync-wake` pump thread whenever a
+    /// shared category (or an item in a shared category) changes. Zero extra threads.
+    pub(crate) fn on_shared_change(&self, hook: impl Fn(String) + Send + Sync + 'static) {
+        *self
+            .wake
+            .shared_change_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Immediately wake all parked `/lan/v1/shelf/changes` long-polls (e.g. after device revocation).
+    pub(crate) fn wake_all(&self) {
+        *self
+            .wake
+            .generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
+        self.wake.cv.notify_all();
+    }
+
     #[cfg(test)]
     pub(crate) fn waiters(&self) -> usize {
         self.waiters.load(Ordering::Acquire)
@@ -449,7 +498,7 @@ impl ShelfSync {
             .split('/')
             .collect();
         match (req.method, segs.as_slice()) {
-            ("GET", ["changes"]) => self.changes(req.query),
+            ("GET", ["changes"]) => self.changes(req.query, req.is_active),
             ("GET", ["items", id, "file"]) => self.file(&percent_decode(id), req.range),
             ("GET", ["items", id, "thumb"]) => self.thumb(&percent_decode(id)),
             ("POST", ["items"]) => self.add_item(&mut req),
@@ -479,7 +528,7 @@ impl ShelfSync {
 
     // ---- reads -------------------------------------------------------------------------------
 
-    fn changes(&self, query: &str) -> SyncReply {
+    fn changes(&self, query: &str, is_active: Option<&(dyn Fn() -> bool + Sync)>) -> SyncReply {
         let since = query_get(query, "since").filter(|s| !s.is_empty());
         let wait = wait_of(query);
         let deadline = Instant::now() + wait;
@@ -491,6 +540,9 @@ impl ShelfSync {
             })
             .flatten();
         loop {
+            if is_active.is_some_and(|check| !check()) {
+                return SyncReply::error(401, "device_revoked");
+            }
             let seen = *self
                 .wake
                 .generation
@@ -502,6 +554,9 @@ impl ShelfSync {
             };
             let now = Instant::now();
             if !page.is_empty() || slot.is_none() || now >= deadline {
+                if is_active.is_some_and(|check| !check()) {
+                    return SyncReply::error(401, "device_revoked");
+                }
                 return SyncReply::json(&WireChanges {
                     v: 1,
                     cursor: page.cursor,
@@ -914,6 +969,25 @@ fn file_reply(path: &Path, mime: String, range: Option<&str>) -> SyncReply {
 
 // ---- LAN server adapter (the only HTTP-specific code) ----------------------------------------
 
+struct RevokeGuardReader<'a, R> {
+    inner: R,
+    is_active: &'a (dyn Fn() -> bool + Sync),
+    revoked: &'a AtomicBool,
+}
+
+impl<R: Read> Read for RevokeGuardReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !(self.is_active)() {
+            self.revoked.store(true, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "device_revoked",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// Serve one `/lan/v1/shelf/...` request (`suffix` = path after `/lan/v1/shelf`). The caller has
 /// already checked the `Authorization` token.
 pub(crate) fn serve_lan(
@@ -921,6 +995,7 @@ pub(crate) fn serve_lan(
     req: &mut crate::lan_http::Request<'_>,
     suffix: &str,
     device_name: Option<&str>,
+    is_active: &(dyn Fn() -> bool + Sync),
 ) {
     let method = req.method.to_ascii_uppercase();
     let query = req.query.clone();
@@ -929,18 +1004,37 @@ pub(crate) fn serve_lan(
     let content_length = req
         .header("Content-Length")
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let reply = sync.handle(SyncRequest {
-        method: &method,
-        path: suffix,
-        query: &query,
-        content_type: content_type.as_deref(),
-        content_length,
-        range: range.as_deref(),
-        device_name,
-        body: req,
-    });
+    let revoked_during_read = AtomicBool::new(false);
+    let reply = {
+        let mut guarded_body = RevokeGuardReader {
+            inner: &mut *req,
+            is_active,
+            revoked: &revoked_during_read,
+        };
+        sync.handle(SyncRequest {
+            method: &method,
+            path: suffix,
+            query: &query,
+            content_type: content_type.as_deref(),
+            content_length,
+            range: range.as_deref(),
+            device_name,
+            is_active: Some(is_active),
+            body: &mut guarded_body,
+        })
+    };
+    if revoked_during_read.load(Ordering::Acquire) || !is_active() {
+        req.close_after();
+        req.respond_json(401, r#"{"error":"device_revoked"}"#);
+        return;
+    }
     match reply {
-        SyncReply::Json(status, body) => req.respond_json(status, &body),
+        SyncReply::Json(status, body) => {
+            if status == 401 || status == 413 {
+                req.close_after();
+            }
+            req.respond_json(status, &body);
+        }
         SyncReply::NoContent => req.respond_empty(204, &[]),
         SyncReply::Unsatisfiable(size) => {
             let cr = format!("bytes */{size}");
@@ -951,13 +1045,19 @@ pub(crate) fn serve_lan(
             mime,
             len,
             content_range,
-            mut body,
+            body,
         } => {
             let mut headers = vec![("Content-Type", mime.as_str()), ("Accept-Ranges", "bytes")];
             if let Some(cr) = &content_range {
                 headers.push(("Content-Range", cr.as_str()));
             }
-            req.respond_stream(status, &headers, len, &mut body);
+            let revoked_during_write = AtomicBool::new(false);
+            let mut guarded = RevokeGuardReader {
+                inner: body,
+                is_active,
+                revoked: &revoked_during_write,
+            };
+            req.respond_stream(status, &headers, len, &mut guarded);
         }
     }
 }

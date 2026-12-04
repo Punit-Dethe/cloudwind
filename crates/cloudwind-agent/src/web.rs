@@ -227,7 +227,10 @@ fn build_devices_response(runtime: &Runtime) -> DevicesResponse {
             .or_else(|| outbox.and_then(|o| o.phone_name()))
             .unwrap_or_else(|| "Your phone".to_string());
         let phone = PairedPhoneInfo {
-            id: crate::outbox::PHONE_ID.to_string(),
+            id: paired_records
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| crate::outbox::LEGACY_TARGET_ID.to_string()),
             name: phone_name,
             paired: has_records || runtime.has_pairing_code(),
             known: has_records || phone_online_opt.is_some() || last_seen.is_some(),
@@ -769,8 +772,9 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                     runtime.record_info("Unpaired a phone and revoked its LAN access".into());
                     #[cfg(feature = "shelf")]
                     {
-                        if pd.is_empty() {
-                            if let Some(outbox) = runtime.outbox.get() {
+                        if let Some(outbox) = runtime.outbox.get() {
+                            let _ = outbox.purge_device(id);
+                            if pd.is_empty() {
                                 outbox.clear_phone_seen();
                             }
                         }
@@ -793,7 +797,8 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
         }
         #[cfg(feature = "shelf")]
         ("POST", "/api/send") => {
-            use crate::outbox::{Outgoing, PHONE_ID};
+            use crate::outbox::{Outgoing, ALL_PHONES_ID, LEGACY_TARGET_ID};
+            use crate::paired_devices::LEGACY_DEVICE_ID;
             use cloudwind_shelf_core::{detect_kind, DeviceId, Kind};
 
             if content_len > MAX_SEND_BODY {
@@ -836,14 +841,35 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
                 api.send_items(&DeviceId(req.device_id.clone()), outgoing)
                     .map(|h| h.0)
                     .map_err(|e| e.to_string())
-            } else if req.device_id == PHONE_ID {
-                match runtime.outbox.get().filter(|o| o.phone_at(crate::outbox::now_secs()).is_some()) {
-                    Some(outbox) => outbox
-                        .enqueue(outgoing)
+            } else if let Some(outbox) = runtime.outbox.get() {
+                let targets: Result<Vec<String>, String> = if let Some(pd) = runtime.paired_devices() {
+                    let records = pd.list();
+                    if records.is_empty() {
+                        Err("No paired phone".into())
+                    } else if req.device_id == ALL_PHONES_ID {
+                        Ok(records.into_iter().map(|d| d.id).collect())
+                    } else if req.device_id == LEGACY_TARGET_ID && records.len() == 1 {
+                        Ok(vec![records[0].id.clone()])
+                    } else if records.iter().any(|d| d.id == req.device_id) {
+                        Ok(vec![req.device_id.clone()])
+                    } else {
+                        Err("Target phone not found".into())
+                    }
+                } else if outbox.phone_at(crate::outbox::now_secs()).is_some()
+                    && (req.device_id == LEGACY_DEVICE_ID
+                        || req.device_id == LEGACY_TARGET_ID
+                        || req.device_id == ALL_PHONES_ID)
+                {
+                    Ok(vec![LEGACY_DEVICE_ID.to_string()])
+                } else {
+                    Err("Phone has not checked in yet".into())
+                };
+                targets.and_then(|ids| {
+                    outbox
+                        .enqueue_for(&ids, outgoing)
                         .map(|id| format!("outbox:{id}"))
-                        .map_err(|e| format!("{e:#}")),
-                    None => Err("Phone has not checked in yet".into()),
-                }
+                        .map_err(|e| format!("{e:#}"))
+                })
             } else {
                 Err("Sending is unavailable".into())
             };
@@ -901,10 +927,13 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("POST", "/api/install") => {
-            match crate::install::install(false) {
-                Ok(()) => {
-                    let snap = runtime.settings_snapshot();
-                    let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            match crate::install::install(false, runtime.lan_port) {
+                Ok(warning) => {
+                    let mut snap = serde_json::to_value(runtime.settings_snapshot()).unwrap_or_default();
+                    if let Some(warning) = warning {
+                        snap["firewall_warning"] = serde_json::Value::String(warning);
+                    }
+                    let out = snap.to_string().into_bytes();
                     write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
                 }
                 Err(e) => {
