@@ -17,10 +17,7 @@ use cloudwind_platform::{
 };
 use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle};
 use cloudwind_shelf_ui::{
-    slint::{
-        self, platform::WindowEvent, winit_030::WinitWindowAccessor, ComponentHandle,
-        LogicalPosition, Timer, TimerMode,
-    },
+    slint::{self, platform::WindowEvent, ComponentHandle, LogicalPosition, Timer, TimerMode},
     windows::{select_notch_backend, NotchSurface},
     NotchMotion, ShelfController, ShelfMode, ShelfWindow, UiShelfMode,
 };
@@ -32,9 +29,7 @@ use windows_sys::Win32::{
             GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetForegroundWindow, IsWindow, SetForegroundWindow, SetWindowPos,
-            WindowFromPoint, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SWP_SHOWWINDOW,
+            GetCursorPos, GetForegroundWindow, IsWindow, SetForegroundWindow, WindowFromPoint,
         },
     },
 };
@@ -279,7 +274,6 @@ struct DesktopWindow {
     controller: ShelfController,
     api: Arc<AgentShelfApi>,
     native: ShelfWindowHandle,
-    started: Cell<bool>,
     mapped: Cell<bool>,
     shown: Cell<bool>,
     previous: Cell<HWND>,
@@ -301,9 +295,8 @@ impl DesktopWindow {
         ui.window()
             .set_size(slint::LogicalSize::new(ui.get_shelf_canvas_width(), height));
         ui.set_native_host(true);
-        let winit = ui.window().winit_window().await?;
-        let native = ShelfWindowHandle::from_window(winit.as_ref())?;
-        let surface = NotchSurface::attach(&ui, winit.as_ref(), &native, |error| {
+        let native = ShelfWindowHandle::from_window(&ui.window().window_handle())?;
+        let surface = NotchSurface::attach(&ui, &native, |error| {
             with_host(|host| {
                 host.runtime
                     .record_error(format!("Shelf rendering failed: {error:#}"))
@@ -320,7 +313,6 @@ impl DesktopWindow {
             controller: ShelfController::attach(ui, api.clone()),
             api,
             native,
-            started: Cell::new(false),
             mapped: Cell::new(false),
             shown: Cell::new(false),
             previous: Cell::new(ptr::null_mut()),
@@ -356,7 +348,7 @@ impl DesktopWindow {
     fn hwnd(&self) -> HWND {
         self.native
             .hwnd()
-            .expect("the winit window has a Win32 HWND") as HWND
+            .expect("the shelf window has a Win32 HWND") as HWND
     }
 
     fn open(self: &Rc<Self>, reason: Reveal) -> Result<()> {
@@ -417,15 +409,11 @@ impl DesktopWindow {
         self.motion.open(reduced);
         if !self.mapped.replace(true) {
             with_host(Host::refresh_inputs);
-            // Install the alpha mask before making the HWND visible, including on reopen.
-            let opened = self
-                .surface
-                .present(self.ui())
-                .and_then(|()| self.show_native());
-            if let Err(error) = opened {
+            // The backend installs the alpha mask before showing the HWND.
+            if let Err(error) = self.ui().show() {
                 self.motion.stop();
                 self.finish_hide();
-                return Err(error);
+                return Err(error.into());
             }
         }
         self.shown.set(true);
@@ -449,16 +437,6 @@ impl DesktopWindow {
         Ok(())
     }
 
-    fn show_native(&self) -> Result<()> {
-        if !self.started.get() {
-            // winit's first show with active=false uses SW_SHOWNOACTIVATE. Subsequent
-            // visibility changes bypass winit's activating show path.
-            self.ui().show()?;
-            self.started.set(true);
-        }
-        self.set_visible(true)
-    }
-
     fn animate_arrival(&self, id: ItemId) {
         let ui = self.ui();
         ui.set_show_about(false);
@@ -474,29 +452,6 @@ impl DesktopWindow {
                 }
             }
         });
-    }
-
-    fn set_visible(&self, visible: bool) -> Result<()> {
-        let flags = if visible {
-            SWP_SHOWWINDOW
-        } else {
-            SWP_HIDEWINDOW
-        };
-        let result = unsafe {
-            SetWindowPos(
-                self.hwnd(),
-                ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                flags | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-            )
-        };
-        if result == 0 {
-            return Err(std::io::Error::last_os_error()).context("setting shelf visibility");
-        }
-        Ok(())
     }
 
     fn hide(&self) {
@@ -527,7 +482,7 @@ impl DesktopWindow {
         if !self.mapped.replace(false) {
             return;
         }
-        if let Err(error) = self.set_visible(false) {
+        if let Err(error) = self.ui().hide() {
             with_host(|host| {
                 host.runtime
                     .record_error(format!("Shelf could not hide: {error:#}"))

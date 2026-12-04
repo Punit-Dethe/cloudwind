@@ -1,6 +1,6 @@
 // Cloudwind Shelf main window (WP-E, black notch restyle WP-V2).
 
-import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { ShelfCursor, ShelfTouchArea } from "cursor.slint";
 import { Notch } from "notch.slint";
 import {
     ShelfTheme,
@@ -62,7 +62,7 @@ component IconChip inherits Rectangle {
 
     animate background { duration: Theme.anim-fast; }
 
-    ta := TouchArea {
+    ta := ShelfTouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -101,7 +101,7 @@ component TextTabChip inherits Rectangle {
 
     animate background { duration: Theme.anim-fast; }
 
-    ta := TouchArea {
+    ta := ShelfTouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(tab.id); }
     }
@@ -146,7 +146,7 @@ component MenuRow inherits Rectangle {
     border-radius: 7px;
     background: enabled && ta.has-hover ? (danger ? Theme.red-tint : Theme.popup-hover) : transparent;
 
-    ta := TouchArea {
+    ta := ShelfTouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
@@ -359,13 +359,22 @@ export component ShelfWindow inherits Window {
     callback store-refresh();
 
     public function sync-palette() {
-        Palette.color-scheme = Theme.is-light ? ColorScheme.light : ColorScheme.dark;
+        // Every theme renders the black notch palette; kept for API compatibility.
     }
 
     public function focus-search() {
         if root.mode == UiShelfMode.normal && !root.show-about && !root.send-status.needs-pin {
             search-input.focus();
         }
+    }
+
+    public function search_cursor_at(x: length, y: length) -> bool {
+        return root.mode == UiShelfMode.normal && !root.show-about && !root.category-menu-open
+            && !root.send-status.needs-pin
+            && x >= search-input.absolute-position.x
+            && x < search-input.absolute-position.x + search-input.width
+            && y >= search-input.absolute-position.y
+            && y < search-input.absolute-position.y + search-input.height;
     }
 
     public function focus-cards() {
@@ -585,7 +594,7 @@ export component ShelfWindow inherits Window {
                                 border-radius: 9px;
                                 background: clear-search-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
 
-                                clear-search-ta := TouchArea {
+                                clear-search-ta := ShelfTouchArea {
                                     mouse-cursor: pointer;
                                     clicked => {
                                         root.search-query = "";
@@ -616,7 +625,7 @@ export component ShelfWindow inherits Window {
                             animate opacity { duration: Theme.anim-fast; }
                         }
 
-                        if root.native-host && !root.keyboard-active : TouchArea {
+                        if root.native-host && !root.keyboard-active : ShelfTouchArea {
                             mouse-cursor: text;
                             clicked => {
                                 root.request-text-focus();
@@ -678,7 +687,7 @@ export component ShelfWindow inherits Window {
                                 border-radius: 10px;
                                 background: send-pill-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
 
-                                send-pill-ta := TouchArea {
+                                send-pill-ta := ShelfTouchArea {
                                     mouse-cursor: pointer;
                                     clicked => { root.dismiss-send-status(); }
                                 }
@@ -704,7 +713,7 @@ export component ShelfWindow inherits Window {
                         width: 26px;
                         height: 26px;
 
-                        about-ta := TouchArea {
+                        about-ta := ShelfTouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.show-about = true; }
                         }
@@ -888,7 +897,7 @@ export component ShelfWindow inherits Window {
                                         border-radius: 10px;
                                         background: confirm-cat-ta.has-hover ? Theme.accent : Theme.accent-tint;
 
-                                        confirm-cat-ta := TouchArea {
+                                        confirm-cat-ta := ShelfTouchArea {
                                             mouse-cursor: pointer;
                                             clicked => {
                                                 if root.new-category-name != "" {
@@ -916,7 +925,7 @@ export component ShelfWindow inherits Window {
                                         border-radius: 10px;
                                         background: cancel-cat-ta.has-hover ? Theme.chip-hover : transparent;
 
-                                        cancel-cat-ta := TouchArea {
+                                        cancel-cat-ta := ShelfTouchArea {
                                             mouse-cursor: pointer;
                                             clicked => {
                                                 root.adding-category = false;
@@ -1134,13 +1143,43 @@ export component ShelfWindow inherits Window {
                     }
                     Rectangle {
                         height: 32px;
-                        pin := LineEdit {
+                        border-radius: Theme.radius-input;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: pin.has-focus ? Theme.accent : Theme.card-border;
+                        clip: true;
+
+                        if pin.text == "" : Text {
+                            x: 10px;
+                            width: parent.width - 20px;
                             height: 100%;
-                            placeholder-text: "Receiver PIN";
-                            input-type: password;
-                            accepted => { root.submit-pin(self.text); self.text = ""; }
+                            text: "Receiver PIN";
+                            color: Theme.ink-3;
+                            font-family: Theme.font-sans;
+                            font-size: 12px;
+                            vertical-alignment: center;
                         }
-                        if root.native-host && !root.keyboard-active : TouchArea {
+
+                        pin := TextInput {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: 100%;
+                            color: Theme.ink;
+                            selection-background-color: Theme.accent-tint;
+                            font-family: Theme.font-sans;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            single-line: true;
+                            input-type: password;
+                            accepted => {
+                                if self.text != "" {
+                                    root.submit-pin(self.text);
+                                    self.text = "";
+                                }
+                            }
+                        }
+
+                        if root.native-host && !root.keyboard-active : ShelfTouchArea {
                             mouse-cursor: text;
                             clicked => { root.request-text-focus(); pin.focus(); }
                         }
@@ -1148,14 +1187,64 @@ export component ShelfWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
-                        Button {
-                            text: "Cancel transfer";
-                            clicked => { root.dismiss-send-status(); }
+
+                        Rectangle {
+                            height: 28px;
+                            width: cancel-pin-row.preferred-width;
+                            border-radius: 14px;
+                            background: cancel-pin-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+
+                            cancel-pin-ta := ShelfTouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss-send-status(); }
+                            }
+
+                            cancel-pin-row := HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                alignment: center;
+                                Text {
+                                    text: "Cancel transfer";
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
-                        Button {
-                            text: "Send PIN";
-                            enabled: pin.text != "";
-                            clicked => { root.submit-pin(pin.text); pin.text = ""; }
+
+                        Rectangle {
+                            height: 28px;
+                            width: send-pin-row.preferred-width;
+                            border-radius: 14px;
+                            opacity: pin.text != "" ? 1.0 : 0.45;
+                            background: pin.text != "" && send-pin-ta.has-hover ? #2b94ff : Theme.accent;
+
+                            send-pin-ta := ShelfTouchArea {
+                                enabled: pin.text != "";
+                                mouse-cursor: pin.text != "" ? pointer : default;
+                                clicked => {
+                                    root.submit-pin(pin.text);
+                                    pin.text = "";
+                                }
+                            }
+
+                            send-pin-row := HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                alignment: center;
+                                Text {
+                                    text: "Send PIN";
+                                    color: #ffffff;
+                                    font-family: Theme.font-sans;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
                     }
                 }
@@ -1343,3 +1432,5 @@ export component ShelfWindow inherits Window {
         }
     }
 }
+
+export { ShelfCursor }

@@ -3,6 +3,7 @@
 // Right: fixed Quick Send box with device chips, send-progress state, and disabled state when
 // no device is online.
 
+import { ShelfTouchArea } from "cursor.slint";
 import { CategoryOption, DeviceChipData, SendStatusData } from "types.slint";
 import { Theme } from "theme.slint";
 import {
@@ -37,7 +38,7 @@ component DropTargetSlot inherits Rectangle {
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
-    ta := TouchArea {
+    ta := ShelfTouchArea {
         mouse-cursor: pointer;
         clicked => { root.slot-clicked(slot-id); }
     }
@@ -145,7 +146,7 @@ component DeviceChip inherits Rectangle {
     border-width: device.selected && device.sendable ? 0px : 1px;
     border-color: Theme.card-border;
 
-    ta := TouchArea {
+    ta := ShelfTouchArea {
         enabled: device.sendable;
         mouse-cursor: device.sendable ? pointer : default;
         clicked => { root.clicked(device.id); }
@@ -290,7 +291,7 @@ export component DragModeView inherits VerticalLayout {
             border-radius: 11px;
             background: cancel-ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
 
-            cancel-ta := TouchArea {
+            cancel-ta := ShelfTouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.cancel-drag-mode(); }
             }
@@ -462,7 +463,7 @@ export component DragModeView inherits VerticalLayout {
             animate background { duration: Theme.anim-fast; }
             animate border-color { duration: Theme.anim-fast; }
 
-            qs-ta := TouchArea {
+            qs-ta := ShelfTouchArea {
                 enabled: has-sendable-device && !send-status.active;
                 mouse-cursor: has-sendable-device && !send-status.active ? pointer : default;
                 clicked => { root.drop-on-quick-send(); }
@@ -523,7 +524,7 @@ export component DragModeView inherits VerticalLayout {
                         border-radius: 10px;
                         background: dismiss-ta.has-hover ? Theme.chip-hover : transparent;
 
-                        dismiss-ta := TouchArea {
+                        dismiss-ta := ShelfTouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.dismiss-send-status(); }
                         }

@@ -101,9 +101,13 @@ impl NotchMotion {
         self.surface.request_frame();
     }
 
-    pub(crate) fn advance_frame(&self, now: Instant) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
+        self.last_frame.get().is_some()
+    }
+
+    pub(crate) fn advance_frame(&self, now: Instant) {
         let (Some(ui), Some(last)) = (self.ui.upgrade(), self.last_frame.get()) else {
-            return false;
+            return;
         };
         // A compositor tick can already be queued when an idle spring retargets.
         let dt = now.saturating_duration_since(last).as_secs_f32();
@@ -117,7 +121,6 @@ impl NotchMotion {
             self.stop();
             (self.on_closed)();
         }
-        !settled
     }
 }
 

@@ -89,7 +89,6 @@ pub fn wait_for_compositor_frame() -> Instant {
 pub struct LayeredSurface {
     hwnd: HWND,
     dib: Option<Dib>,
-    last_bounds: Option<Rect>,
     trace: Option<FrameTrace>,
 }
 
@@ -100,77 +99,35 @@ impl LayeredSurface {
         Ok(Self {
             hwnd,
             dib: None,
-            last_bounds: None,
             trace: FrameTrace::open(),
         })
     }
 
     pub fn release_buffer(&mut self) {
         self.dib = None;
-        self.last_bounds = None;
         if let Some(trace) = &mut self.trace {
             let _ = trace.file.flush();
         }
     }
 
-    /// Present a frame whose nontransparent pixels are contained in `bounds`.
-    pub fn present_rgba(&mut self, size: Size, rgba: &[u8], bounds: Rect) -> Result<()> {
+    pub fn present_rgba(&mut self, size: Size, rgba: &[u8]) -> Result<()> {
         let len = (size.width as usize)
             .checked_mul(size.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .filter(|len| *len == rgba.len() && *len > 0 && *len <= isize::MAX as usize);
-        let (Some(len), Ok(width), Ok(height)) =
-            (len, i32::try_from(size.width), i32::try_from(size.height))
-        else {
+        if len.is_none() {
             return Err(PlatformError::InvalidArgument(
                 "invalid layered window frame".into(),
             ));
-        };
-        if self.dib.as_ref().is_none_or(|dib| dib.size != size) {
-            self.dib = Some(Dib::new(size, width, height)?);
-            self.last_bounds = None;
         }
-        // Include the old bounds to clear pixels exposed by a shrinking notch. On
-        // resize, submit the whole new surface so no old alpha mask survives.
-        let dirty = if let Some(last) = self.last_bounds {
-            RECT {
-                left: bounds.x.min(last.x).clamp(0, width),
-                top: bounds.y.min(last.y).clamp(0, height),
-                right: bounds.right().max(last.right()).clamp(0, i64::from(width)) as i32,
-                bottom: bounds
-                    .bottom()
-                    .max(last.bottom())
-                    .clamp(0, i64::from(height)) as i32,
-            }
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            }
-        };
-        let dib = self.dib.as_mut().expect("frame size allocated");
-        let pixels = unsafe { slice::from_raw_parts_mut(dib.pixels, len) };
-        let stride = size.width as usize * 4;
-        for (src, dst) in rgba
-            .chunks_exact(stride)
-            .zip(pixels.chunks_exact_mut(stride))
-            .take(dirty.bottom as usize)
-            .skip(dirty.top as usize)
-        {
-            let columns = dirty.left as usize * 4..dirty.right as usize * 4;
-            for (src, dst) in src[columns.clone()]
-                .chunks_exact(4)
-                .zip(dst[columns].chunks_exact_mut(4))
-            {
+        self.present_premultiplied_bgra_with(size, |pixels, _| {
+            for (src, dst) in rgba.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
                 let [red, green, blue, alpha] = [src[0], src[1], src[2], src[3]];
-                if alpha == 0 {
-                    dst.fill(0);
-                } else if alpha == 255 {
+                if alpha == 255 {
                     dst.copy_from_slice(&[blue, green, red, alpha]);
                 } else {
-                    let premultiply = |c: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
+                    let premultiply =
+                        |c: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
                     dst.copy_from_slice(&[
                         premultiply(blue),
                         premultiply(green),
@@ -179,6 +136,48 @@ impl LayeredSurface {
                     ]);
                 }
             }
+            Rect::new(0, 0, size.width, size.height)
+        })
+    }
+
+    /// Render directly into the persistent premultiplied BGRA8 DIB. On a fresh
+    /// allocation the renderer must draw the entire frame. Otherwise it returns
+    /// the bounds changed since the last submission.
+    pub fn present_premultiplied_bgra_with(
+        &mut self,
+        size: Size,
+        draw: impl FnOnce(&mut [u8], bool) -> Rect,
+    ) -> Result<()> {
+        let len = (size.width as usize)
+            .checked_mul(size.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|len| *len > 0 && *len <= isize::MAX as usize);
+        let (Some(len), Ok(width), Ok(height)) =
+            (len, i32::try_from(size.width), i32::try_from(size.height))
+        else {
+            return Err(PlatformError::InvalidArgument(
+                "invalid layered window frame".into(),
+            ));
+        };
+        let fresh = self.dib.as_ref().is_none_or(|dib| dib.size != size);
+        if fresh {
+            self.dib = Some(Dib::new(size, width, height)?);
+        }
+        let dib = self.dib.as_mut().expect("frame size allocated");
+        let pixels = unsafe { slice::from_raw_parts_mut(dib.pixels, len) };
+        let changed = draw(pixels, fresh);
+        let dirty = if fresh {
+            RECT { left: 0, top: 0, right: width, bottom: height }
+        } else {
+            RECT {
+                left: changed.x.clamp(0, width),
+                top: changed.y.clamp(0, height),
+                right: changed.right().clamp(0, i64::from(width)) as i32,
+                bottom: changed.bottom().clamp(0, i64::from(height)) as i32,
+            }
+        };
+        if dirty.right <= dirty.left || dirty.bottom <= dirty.top {
+            return Ok(());
         }
         let physical = SIZE {
             cx: width,
@@ -192,21 +191,22 @@ impl LayeredSurface {
         };
         // Passing no destination point keeps the HWND's origin. Windows uses the DIB's
         // alpha channel for native hit testing, including against other processes.
-        let submitted = self.trace.as_ref().map(|trace| trace.start.elapsed());
+        let origin = POINT::default();
         let info = UPDATELAYEREDWINDOWINFO {
             cbSize: mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
             psize: &physical,
             hdcSrc: dib.dc,
-            pptSrc: &POINT::default(),
+            pptSrc: &origin,
             pblend: &blend,
             dwFlags: ULW_ALPHA,
             prcDirty: &dirty,
             ..Default::default()
         };
+        let submitted = self.trace.as_ref().map(|trace| trace.start.elapsed());
         if unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) } == 0 {
+            self.dib = None;
             return Err(last_error("UpdateLayeredWindowIndirect"));
         }
-        self.last_bounds = Some(bounds);
         if let (Some(trace), Some(submitted)) = (&mut self.trace, submitted) {
             let _ = writeln!(trace.file, "{}", submitted.as_nanos());
         }
@@ -294,3 +294,4 @@ impl Drop for Dib {
         }
     }
 }
+

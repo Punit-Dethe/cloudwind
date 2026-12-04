@@ -151,13 +151,11 @@ fn run_gallery(controller: &ShelfController) -> anyhow::Result<()> {
 async fn show_notch(ui: &ShelfWindow, reduced: bool) -> anyhow::Result<()> {
     use cloudwind_platform::{place_notch_top_center, MonitorChoice, ShelfWindowHandle, Size};
     use cloudwind_shelf_ui::{windows::NotchSurface, NotchMotion};
-    use slint::winit_030::WinitWindowAccessor;
     use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
 
     let window = ui.window();
-    let winit = window.winit_window().await?;
-    let native = ShelfWindowHandle::from_window(winit.as_ref())?;
-    let surface = NotchSurface::attach(ui, winit.as_ref(), &native, |err| eprintln!("{err:#}"))?;
+    let native = ShelfWindowHandle::from_window(&window.window_handle())?;
+    let surface = NotchSurface::attach(ui, &native, |err| eprintln!("{err:#}"))?;
     let close_surface = surface.clone();
     let motion = NotchMotion::new(ui, surface.clone(), move || {
         close_surface.release_buffer();
@@ -179,7 +177,6 @@ async fn show_notch(ui: &ShelfWindow, reduced: bool) -> anyhow::Result<()> {
         MonitorChoice::UnderCursor,
     )?;
     motion.open(reduced);
-    surface.present(ui)?;
     ui.show()?;
     // The standalone gallery is an interactive preview. Follow the launch
     // with an explicit focus request so its keyboard shortcuts work.

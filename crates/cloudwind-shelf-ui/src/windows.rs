@@ -1,207 +1,1289 @@
-//! Keep winit in charge of window events and use Win32 per-pixel alpha for presentation.
+//! Native Win32 layered-window Slint platform and software renderer (no winit).
+//!
+//! Renders Slint's software renderer directly into `LayeredSurface`'s premultiplied BGRA DIB and
+//! presents with `UpdateLayeredWindow`, while running a standard Win32 message loop so the tray,
+//! global hotkeys, hot zone, OLE drag-and-drop, and the shelf HWND share one UI thread.
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
+    ffi::OsStr,
+    mem,
+    num::NonZeroIsize,
+    os::windows::ffi::OsStrExt,
+    ptr,
     rc::{Rc, Weak},
-    sync::mpsc::{self, SyncSender},
+    slice,
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        mpsc::{self, SyncSender},
+        Arc, Mutex, Once,
+    },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use cloudwind_platform::{
-    wait_for_compositor_frame, LayeredSurface, Rect, ShelfWindowHandle, Size,
+use anyhow::{anyhow, Context};
+use cloudwind_platform::{wait_for_compositor_frame, LayeredSurface, Rect, ShelfWindowHandle, Size};
+use raw_window_handle::{
+    DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, Win32WindowHandle,
+    WindowHandle, WindowsDisplayHandle,
 };
 use slint::{
-    winit_030::{
-        winit::{
-            event::WindowEvent,
-            event_loop::ActiveEventLoop,
-            platform::windows::WindowAttributesExtWindows,
-            window::{Window as WinitWindow, WindowId},
+    platform::{
+        software_renderer::{
+            PremultipliedRgbaColor, RepaintBufferType, SoftwareRenderer, TargetPixel,
         },
-        CustomApplicationHandler, EventResult, WinitWindowAccessor,
+        Clipboard, EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, WindowAdapter,
+        WindowEvent,
     },
-    ComponentHandle, Window,
+    ComponentHandle, EventLoopError, LogicalPosition, PhysicalPosition, PhysicalSize, SharedString, Window,
+    WindowPosition, WindowSize,
+};
+use windows_sys::Win32::{
+    Foundation::{GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::ScreenToClient,
+    System::{
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        },
+        LibraryLoader::GetModuleHandleW,
+        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+    },
+    UI::{
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::{
+            GetCapture, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, TrackMouseEvent,
+            MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
+            VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F13, VK_F14,
+            VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23, VK_F24,
+            VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
+            VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
+            VK_UP,
+        },
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+            GetWindowRect, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+            PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, SetWindowTextW, SystemParametersInfoW,
+            TranslateMessage, CW_USEDEFAULT, HWND_MESSAGE, HWND_TOPMOST, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG,
+            MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SPI_GETWHEELSCROLLLINES, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNORMAL,
+            WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_IME_CHAR, WM_KEYDOWN, WM_KEYUP,
+            WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+            WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+            WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        },
+    },
 };
 
-use crate::{NotchMotion, ShelfWindow};
+use crate::{NotchMotion, ShelfCursor, ShelfWindow};
 
+const WM_APP_WAKE: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const CF_UNICODETEXT: u32 = 13;
+const WHEEL_DELTA: f32 = 120.0;
+const PIXELS_PER_SCROLL_LINE: f32 = 60.0;
+
+const MOD_SHIFT_L: u8 = 1 << 0;
+const MOD_SHIFT_R: u8 = 1 << 1;
+const MOD_CTRL_L: u8 = 1 << 2;
+const MOD_CTRL_R: u8 = 1 << 3;
+const MOD_ALT_L: u8 = 1 << 4;
+const MOD_ALT_GR: u8 = 1 << 5;
+const MOD_META_L: u8 = 1 << 6;
+const MOD_META_R: u8 = 1 << 7;
+
+static REGISTER_CLASSES: Once = Once::new();
+
+thread_local! {
+    static WINDOWS: RefCell<Vec<Weak<Win32WindowAdapter>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Install the native Win32 layered-window Slint platform.
 pub fn select_notch_backend() -> anyhow::Result<()> {
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .with_winit_window_attributes_hook(|attrs| {
-            attrs
-                .with_visible(false)
-                .with_active(false)
-                .with_transparent(false)
-                .with_skip_taskbar(true)
-                .with_drag_and_drop(false)
-        })
-        .with_winit_custom_application_handler(LayeredRedraw)
-        .select()?;
+    let platform = Win32Platform::new()?;
+    slint::platform::set_platform(Box::new(platform))
+        .map_err(|err| anyhow!("failed to install Win32 Slint platform: {err}"))?;
     Ok(())
 }
 
-thread_local! {
-    static NOTCH: RefCell<Weak<NotchSurface>> = const { RefCell::new(Weak::new()) };
+/// Premultiplied BGRA8 pixel matching Win32 `DIB_RGB_COLORS` + `AC_SRC_ALPHA` layout directly.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PremultipliedBgra {
+    blue: u8,
+    green: u8,
+    red: u8,
+    alpha: u8,
 }
 
+impl TargetPixel for PremultipliedBgra {
+    #[inline]
+    fn blend(&mut self, color: PremultipliedRgbaColor) {
+        let a = (u8::MAX - color.alpha) as u16;
+        self.blue = (self.blue as u16 * a / 255) as u8 + color.blue;
+        self.green = (self.green as u16 * a / 255) as u8 + color.green;
+        self.red = (self.red as u16 * a / 255) as u8 + color.red;
+        self.alpha = (self.alpha as u16 + color.alpha as u16
+            - (self.alpha as u16 * color.alpha as u16) / 255) as u8;
+    }
+
+    #[inline]
+    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self {
+            blue: b,
+            green: g,
+            red: r,
+            alpha: 255,
+        }
+    }
+
+    #[inline]
+    fn background() -> Self {
+        Self {
+            blue: 0,
+            green: 0,
+            red: 0,
+            alpha: 0,
+        }
+    }
+}
+
+/// Handle to the Win32 layered surface backing a Slint `ShelfWindow`.
 pub struct NotchSurface {
-    id: WindowId,
-    ui: slint::Weak<ShelfWindow>,
-    surface: RefCell<LayeredSurface>,
-    motion: RefCell<Weak<NotchMotion>>,
-    frame_pending: Cell<bool>,
-    clock: Option<SyncSender<()>>,
-    clock_thread: Option<JoinHandle<()>>,
-    on_error: Box<dyn Fn(anyhow::Error)>,
+    adapter: Weak<Win32WindowAdapter>,
 }
 
 impl NotchSurface {
     pub fn attach(
         ui: &ShelfWindow,
-        winit: &WinitWindow,
         native: &ShelfWindowHandle,
         on_error: impl Fn(anyhow::Error) + 'static,
     ) -> anyhow::Result<Rc<Self>> {
+        let target_hwnd = native
+            .hwnd()
+            .ok_or_else(|| anyhow!("expected a Win32 HWND for NotchSurface"))?
+            as HWND;
+        let adapter = find_window(target_hwnd)
+            .ok_or_else(|| anyhow!("no Win32 Slint window registered for HWND"))?;
         let surface = LayeredSurface::new(native)?;
-        let id = winit.id();
-        let (clock, requests) = mpsc::sync_channel(1);
-        let clock_thread = thread::Builder::new()
-            .name("shelf-compositor".into())
-            .spawn(move || {
-                while requests.recv().is_ok() {
-                    let frame = wait_for_compositor_frame();
-                    if slint::invoke_from_event_loop(move || {
-                        if let Some(notch) = notch_for(id) {
-                            notch.frame(frame);
-                        }
-                    })
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
-        let notch = Rc::new(Self {
-            id,
-            ui: ui.as_weak(),
-            surface: RefCell::new(surface),
-            motion: RefCell::new(Weak::new()),
-            frame_pending: Cell::new(false),
-            clock: Some(clock),
-            clock_thread: Some(clock_thread),
-            on_error: Box::new(on_error),
-        });
-        NOTCH.with_borrow_mut(|slot| *slot = Rc::downgrade(&notch));
-        Ok(notch)
+        *adapter.surface.borrow_mut() = Some(surface);
+        adapter.ui.replace(ui.as_weak());
+        *adapter.on_error.borrow_mut() = Some(Box::new(on_error));
+        Ok(Rc::new(Self {
+            adapter: Rc::downgrade(&adapter),
+        }))
+    }
+
+    pub fn present(&self, _window: &Window) -> anyhow::Result<()> {
+        if let Some(adapter) = self.adapter.upgrade() {
+            adapter.present()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn set_motion(&self, motion: Weak<NotchMotion>) {
-        self.motion.replace(motion);
+        if let Some(adapter) = self.adapter.upgrade() {
+            adapter.motion.replace(motion);
+        }
     }
 
     pub(crate) fn request_frame(&self) {
-        if !self.frame_pending.replace(true) {
-            if let Some(clock) = &self.clock {
-                let _ = clock.try_send(());
+        if let Some(adapter) = self.adapter.upgrade() {
+            adapter.request_redraw();
+        }
+    }
+
+    pub fn release_buffer(&self) {
+        if let Some(adapter) = self.adapter.upgrade() {
+            if let Some(surface) = adapter.surface.borrow_mut().as_mut() {
+                surface.release_buffer();
+            }
+        }
+    }
+}
+
+struct EventLoopShared {
+    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    quit: AtomicBool,
+    wake_hwnd: AtomicIsize,
+    frame: Mutex<Option<Instant>>,
+}
+
+impl EventLoopShared {
+    fn wake(&self) {
+        let hwnd = self.wake_hwnd.load(Ordering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_APP_WAKE, 0, 0) };
+        }
+    }
+}
+
+struct Win32EventLoopProxy {
+    shared: Arc<EventLoopShared>,
+}
+
+impl EventLoopProxy for Win32EventLoopProxy {
+    fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+        self.shared.quit.store(true, Ordering::Release);
+        self.shared.wake();
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(
+        &self,
+        event: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), EventLoopError> {
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(event);
+        self.shared.wake();
+        Ok(())
+    }
+}
+
+struct Win32Platform {
+    shared: Arc<EventLoopShared>,
+    hinstance: HINSTANCE,
+    wake_hwnd: HWND,
+    frame_pending: Cell<bool>,
+    clock: Option<SyncSender<()>>,
+    clock_thread: Option<JoinHandle<()>>,
+}
+
+impl Win32Platform {
+    fn new() -> anyhow::Result<Self> {
+        let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+        register_window_classes(hinstance)?;
+        let wake_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                wake_class_name().as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                hinstance,
+                ptr::null(),
+            )
+        };
+        if wake_hwnd.is_null() {
+            return Err(std::io::Error::last_os_error()).context("CreateWindowExW (message wake)");
+        }
+        let shared = Arc::new(EventLoopShared {
+            queue: Mutex::new(VecDeque::new()),
+            quit: AtomicBool::new(false),
+            wake_hwnd: AtomicIsize::new(wake_hwnd as isize),
+            frame: Mutex::new(None),
+        });
+        let (clock, requests) = mpsc::sync_channel(1);
+        let frame_loop = Arc::clone(&shared);
+        let clock_thread = match thread::Builder::new()
+            .name("shelf-compositor".into())
+            .spawn(move || {
+                while requests.recv().is_ok() {
+                    let now = wait_for_compositor_frame();
+                    *frame_loop.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+                    frame_loop.wake();
+                }
+            })
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                unsafe { DestroyWindow(wake_hwnd) };
+                return Err(error).context("starting shelf compositor clock");
+            }
+        };
+        Ok(Self {
+            shared,
+            hinstance,
+            wake_hwnd,
+            frame_pending: Cell::new(false),
+            clock: Some(clock),
+            clock_thread: Some(clock_thread),
+        })
+    }
+
+    fn drain_callbacks(&self) {
+        loop {
+            let task = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            match task {
+                Some(cb) => cb(),
+                None => break,
             }
         }
     }
 
-    fn frame(&self, now: Instant) {
+    fn update_frames(&self) {
+        let frame = self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if frame.is_none() && self.frame_pending.get() {
+            return;
+        }
         self.frame_pending.set(false);
-        let motion = self.motion.borrow().upgrade();
-        let animate = motion.is_some_and(|motion| motion.advance_frame(now));
-        if let Some(ui) = self.ui.upgrade() {
-            let visible = ui.window().with_winit_window(WinitWindow::is_visible);
-            if visible == Some(Some(true)) {
-                if let Err(error) = self.present(&ui) {
-                    (self.on_error)(error);
+        let windows: Vec<Rc<Win32WindowAdapter>> = WINDOWS.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        });
+        if let Some(now) = frame {
+            for win in &windows {
+                if win.needs_frame() {
+                    let motion = win.motion.borrow().upgrade();
+                    if let Some(motion) = motion {
+                        motion.advance_frame(now);
+                    }
+                    if win.is_visible() {
+                        if let Err(err) = win.present() {
+                            if let Some(on_error) = win.on_error.borrow().as_ref() {
+                                on_error(err);
+                            }
+                        }
+                    }
                 }
             }
         }
-        if animate {
-            self.request_frame();
+        if windows.iter().any(|win| win.needs_frame()) {
+            if let Some(clock) = &self.clock {
+                self.frame_pending.set(clock.try_send(()).is_ok());
+            }
+        }
+    }
+}
+
+impl Drop for Win32Platform {
+    fn drop(&mut self) {
+        self.shared.wake_hwnd.store(0, Ordering::Release);
+        self.clock.take();
+        if let Some(thread) = self.clock_thread.take() {
+            let _ = thread.join();
+        }
+        if !self.wake_hwnd.is_null() {
+            unsafe { DestroyWindow(self.wake_hwnd) };
+        }
+    }
+}
+
+impl Platform for Win32Platform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        let adapter = Win32WindowAdapter::new(self.hinstance, Arc::clone(&self.shared))
+            .map_err(|err| PlatformError::Other(format!("{err:#}")))?;
+        WINDOWS.with(|list| list.borrow_mut().push(Rc::downgrade(&adapter)));
+        Ok(adapter)
+    }
+
+    fn run_event_loop(&self) -> Result<(), PlatformError> {
+        self.shared.quit.store(false, Ordering::Release);
+        loop {
+            self.drain_callbacks();
+            if self.shared.quit.load(Ordering::Acquire) {
+                break;
+            }
+
+            slint::platform::update_timers_and_animations();
+            self.update_frames();
+
+            let mut msg: MSG = unsafe { mem::zeroed() };
+            let mut got_quit = false;
+            while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if msg.message == WM_QUIT {
+                    got_quit = true;
+                    break;
+                }
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if self.shared.quit.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if got_quit || self.shared.quit.load(Ordering::Acquire) {
+                break;
+            }
+
+            self.drain_callbacks();
+            if self.shared.quit.load(Ordering::Acquire) {
+                break;
+            }
+            slint::platform::update_timers_and_animations();
+            self.update_frames();
+
+            let has_queued = !self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if has_queued {
+                continue;
+            }
+
+            let timeout_ms = match slint::platform::duration_until_next_timer_update() {
+                Some(dur) => dur.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128 - 1) as u32,
+                None => u32::MAX, // INFINITE
+            };
+            unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    0,
+                    ptr::null(),
+                    timeout_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(Win32EventLoopProxy {
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
+    fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
+        if clipboard == Clipboard::DefaultClipboard {
+            write_win32_clipboard(text);
         }
     }
 
-    pub fn present(&self, ui: &ShelfWindow) -> anyhow::Result<()> {
-        let window = ui.window();
-        let size = window.size();
-        let current_geometry = window.with_winit_window(|winit| {
-            let physical = winit.inner_size();
-            physical.width == size.width && physical.height == size.height
+    fn clipboard_text(&self, clipboard: Clipboard) -> Option<String> {
+        if clipboard == Clipboard::DefaultClipboard {
+            read_win32_clipboard()
+        } else {
+            None
+        }
+    }
+
+    fn open_url(&self, url: &str) -> Result<(), PlatformError> {
+        let verb = wide("open");
+        let target = wide(url);
+        let res = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err(PlatformError::Other(format!("ShellExecuteW failed for {url}")));
+        }
+        Ok(())
+    }
+
+    fn click_interval(&self) -> Duration {
+        Duration::from_millis(500)
+    }
+}
+
+type ErrorHandler = Box<dyn Fn(anyhow::Error)>;
+
+struct Win32WindowAdapter {
+    window: Window,
+    renderer: SoftwareRenderer,
+    hwnd: HWND,
+    hinstance: HINSTANCE,
+    shared: Arc<EventLoopShared>,
+    size: Cell<PhysicalSize>,
+    scale: Cell<f32>,
+    redraw_needed: Cell<bool>,
+    motion: RefCell<Weak<NotchMotion>>,
+    ui: RefCell<slint::Weak<ShelfWindow>>,
+    cursor_hint: Cell<i32>,
+    tracking_mouse: Cell<bool>,
+    high_surrogate: Cell<u16>,
+    pressed_modifiers: Cell<u8>,
+    surface: RefCell<Option<LayeredSurface>>,
+    on_error: RefCell<Option<ErrorHandler>>,
+}
+
+impl Win32WindowAdapter {
+    fn new(hinstance: HINSTANCE, shared: Arc<EventLoopShared>) -> anyhow::Result<Rc<Self>> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                shelf_class_name().as_ptr(),
+                wide("Cloudwind Shelf").as_ptr(),
+                WS_POPUP,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                992,
+                238,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinstance,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(std::io::Error::last_os_error()).context("CreateWindowExW (shelf window)");
+        }
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rect) };
+        let width = (rect.right - rect.left).max(1) as u32;
+        let height = (rect.bottom - rect.top).max(1) as u32;
+
+        let adapter = Rc::new_cyclic(|weak| Self {
+            window: Window::new(weak.clone() as Weak<dyn WindowAdapter>),
+            renderer: SoftwareRenderer::new_with_repaint_buffer_type(RepaintBufferType::ReusedBuffer),
+            hwnd,
+            hinstance,
+            shared,
+            size: Cell::new(PhysicalSize::new(width, height)),
+            scale: Cell::new(scale),
+            redraw_needed: Cell::new(true),
+            motion: RefCell::new(Weak::new()),
+            ui: RefCell::new(slint::Weak::default()),
+            cursor_hint: Cell::new(0),
+            tracking_mouse: Cell::new(false),
+            high_surrogate: Cell::new(0),
+            pressed_modifiers: Cell::new(0),
+            surface: RefCell::new(None),
+            on_error: RefCell::new(None),
         });
-        if current_geometry != Some(true) {
-            // Winit dispatches resize and DPI events after a native monitor move.
-            // Wait for those events instead of resizing the HWND with an old frame.
+        adapter
+            .window
+            .dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+        adapter.window.dispatch_event(WindowEvent::Resized {
+            size: PhysicalSize::new(width, height).to_logical(scale),
+        });
+        Ok(adapter)
+    }
+
+    fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) != 0 }
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.is_visible()
+            && (self.redraw_needed.get()
+                || self.window.has_active_animations()
+                || self.motion.borrow().upgrade().is_some_and(|motion| motion.is_running()))
+    }
+
+    fn sync_client_geometry(&self) -> PhysicalSize {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        if dpi > 0 {
+            let new_scale = dpi as f32 / 96.0;
+            if (new_scale - self.scale.get()).abs() > f32::EPSILON {
+                self.scale.set(new_scale);
+                self.window
+                    .dispatch_event(WindowEvent::ScaleFactorChanged {
+                        scale_factor: new_scale,
+                    });
+            }
+        }
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rect) };
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        let current = PhysicalSize::new(width, height);
+        if width > 0 && height > 0 && current != self.size.get() {
+            self.size.set(current);
+            self.window.dispatch_event(WindowEvent::Resized {
+                size: current.to_logical(self.scale.get()),
+            });
+        }
+        self.size.get()
+    }
+
+    fn present(&self) -> anyhow::Result<()> {
+        let phys = self.sync_client_geometry();
+        if phys.width == 0 || phys.height == 0 {
             return Ok(());
         }
-        let Ok(mut surface) = self.surface.try_borrow_mut() else {
-            return Ok(()); // A synchronous window notification during presentation.
+        let Ok(mut slot) = self.surface.try_borrow_mut() else {
+            return Ok(());
         };
-        let scale = window.scale_factor();
-        // Include the antialiased fringe. All shelf contents are clipped inside
-        // the notch, including menus and the toast.
-        let half_width = ui.get_visible_notch_width() * scale / 2.0;
-        let center = size.width as f32 / 2.0;
-        let left = (center - half_width).floor() as i32 - 2;
-        let right = (center + half_width).ceil() as i32 + 2;
-        let bottom = (ui.get_visible_notch_height() * scale).ceil() as u32 + 2;
-        let frame = window.take_snapshot()?;
-        surface.present_rgba(
+        if slot.is_none() {
+            let handle = ShelfWindowHandle::from_window(&self.window.window_handle())?;
+            *slot = Some(LayeredSurface::new(&handle)?);
+        }
+        let Some(surface) = slot.as_mut() else {
+            return Ok(());
+        };
+        self.redraw_needed.set(false);
+        let width = phys.width as usize;
+        surface.present_premultiplied_bgra_with(
             Size {
-                width: frame.width(),
-                height: frame.height(),
+                width: phys.width,
+                height: phys.height,
             },
-            frame.as_bytes(),
-            Rect::new(left, 0, (right - left) as u32, bottom),
+            |bytes, fresh| {
+                if fresh {
+                    self.renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+                }
+                // Safety: `PremultipliedBgra` is #[repr(C)] with 4 u8 fields, align 1, size 4,
+                // and `bytes.len() == width * height * 4`.
+                let pixels = unsafe {
+                    slice::from_raw_parts_mut(
+                        bytes.as_mut_ptr().cast::<PremultipliedBgra>(),
+                        bytes.len() / 4,
+                    )
+                };
+                let dirty = self.renderer.render(pixels, width);
+                if fresh {
+                    self.renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+                }
+                let origin = dirty.bounding_box_origin();
+                let size = dirty.bounding_box_size();
+                Rect::new(origin.x, origin.y, size.width, size.height)
+            },
         )?;
         Ok(())
     }
 
-    pub fn release_buffer(&self) {
-        self.surface.borrow_mut().release_buffer();
+    fn logical_pos(&self, x: i32, y: i32) -> LogicalPosition {
+        let scale = self.scale.get();
+        LogicalPosition::new(x as f32 / scale, y as f32 / scale)
     }
-}
 
-impl Drop for NotchSurface {
-    fn drop(&mut self) {
-        self.clock.take();
-        if let Some(clock_thread) = self.clock_thread.take() {
-            let _ = clock_thread.join();
+    fn pointer_moved(&self, position: LogicalPosition) {
+        let ui = self.ui.borrow().upgrade();
+        if let Some(ui) = &ui {
+            ui.global::<ShelfCursor>().set_hint(0);
         }
+        self.window.dispatch_event(WindowEvent::PointerMoved { position });
+        let hint = ui.map_or(0, |ui| {
+            let hint = ui.global::<ShelfCursor>().get_hint();
+            if hint == 0 && ui.invoke_search_cursor_at(position.x, position.y) { 2 } else { hint }
+        });
+        self.cursor_hint.set(hint);
+        self.set_cursor();
     }
-}
 
-fn notch_for(id: WindowId) -> Option<Rc<NotchSurface>> {
-    NOTCH
-        .with_borrow(Weak::upgrade)
-        .filter(|notch| notch.id == id)
-}
+    fn set_cursor(&self) {
+        let id = match self.cursor_hint.get() {
+            1 => IDC_HAND,
+            2 => IDC_IBEAM,
+            _ => IDC_ARROW,
+        };
+        unsafe { SetCursor(LoadCursorW(ptr::null_mut(), id)) };
+    }
 
-struct LayeredRedraw;
-
-impl CustomApplicationHandler for LayeredRedraw {
-    fn window_event(
-        &mut self,
-        _: &ActiveEventLoop,
-        id: WindowId,
-        winit: Option<&WinitWindow>,
-        _: Option<&Window>,
-        event: &WindowEvent,
-    ) -> EventResult {
-        if matches!(event, WindowEvent::RedrawRequested)
-            && winit.is_some_and(|window| window.is_visible() == Some(true))
-        {
-            if let Some(notch) = notch_for(id) {
-                notch.request_frame();
+    fn set_modifier(&self, bit: u8, key: Key, down: bool) {
+        let prev = self.pressed_modifiers.get();
+        if down {
+            self.pressed_modifiers.set(prev | bit);
+            if prev & bit == 0 {
+                self.window.dispatch_event(WindowEvent::KeyPressed {
+                    text: key.into(),
+                });
+            }
+        } else {
+            self.pressed_modifiers.set(prev & !bit);
+            if prev & bit != 0 {
+                self.window.dispatch_event(WindowEvent::KeyReleased {
+                    text: key.into(),
+                });
             }
         }
-        // Slint still clears its pending-redraw flag and tracks dirty properties.
-        // Softbuffer writes to the HWND's GDI DC, while DWM shows the layered bitmap.
-        EventResult::Propagate
+    }
+
+    fn release_all_modifiers(&self) {
+        for (bit, key) in [
+            (MOD_SHIFT_L, Key::Shift),
+            (MOD_SHIFT_R, Key::ShiftR),
+            (MOD_CTRL_L, Key::Control),
+            (MOD_CTRL_R, Key::ControlR),
+            (MOD_ALT_L, Key::Alt),
+            (MOD_ALT_GR, Key::AltGr),
+            (MOD_META_L, Key::Meta),
+            (MOD_META_R, Key::MetaR),
+        ] {
+            self.set_modifier(bit, key, false);
+        }
+    }
+
+    fn handle_key(&self, wparam: WPARAM, lparam: LPARAM, down: bool) {
+        let vk = wparam as u16;
+        let extended = (lparam & (1 << 24)) != 0;
+        let repeated = down && (lparam & (1 << 30)) != 0;
+
+        match vk {
+            VK_SHIFT => {
+                let scancode = ((lparam >> 16) & 0xFF) as u32;
+                let exact = unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) } as u16;
+                if exact == VK_RSHIFT {
+                    self.set_modifier(MOD_SHIFT_R, Key::ShiftR, down);
+                } else {
+                    self.set_modifier(MOD_SHIFT_L, Key::Shift, down);
+                }
+                return;
+            }
+            VK_CONTROL => {
+                if extended {
+                    self.set_modifier(MOD_CTRL_R, Key::ControlR, down);
+                } else {
+                    self.set_modifier(MOD_CTRL_L, Key::Control, down);
+                }
+                return;
+            }
+            VK_MENU => {
+                if extended {
+                    self.set_modifier(MOD_ALT_GR, Key::AltGr, down);
+                } else {
+                    self.set_modifier(MOD_ALT_L, Key::Alt, down);
+                }
+                return;
+            }
+            VK_LWIN => {
+                self.set_modifier(MOD_META_L, Key::Meta, down);
+                return;
+            }
+            VK_RWIN => {
+                self.set_modifier(MOD_META_R, Key::MetaR, down);
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(key) = map_special_vk(vk) {
+            let text: SharedString = key.into();
+            let event = if !down {
+                WindowEvent::KeyReleased { text }
+            } else if repeated {
+                WindowEvent::KeyPressRepeated { text }
+            } else {
+                WindowEvent::KeyPressed { text }
+            };
+            self.window.dispatch_event(event);
+            return;
+        }
+
+        // Shortcuts with Ctrl or Alt (without AltGr) do not produce printable WM_CHAR values.
+        let modifiers = self.pressed_modifiers.get();
+        let ctrl = modifiers & (MOD_CTRL_L | MOD_CTRL_R) != 0;
+        let alt = modifiers & (MOD_ALT_L | MOD_ALT_GR) != 0;
+        let altgr = ctrl && alt;
+        if (ctrl || alt) && !altgr {
+            let mapped = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_CHAR) } & 0xFFFF;
+            if let Some(ch) = char::from_u32(mapped) {
+                if !ch.is_control() {
+                    let shift = modifiers & (MOD_SHIFT_L | MOD_SHIFT_R) != 0;
+                    let text: SharedString = if shift {
+                        ch.to_uppercase().to_string().into()
+                    } else {
+                        ch.to_lowercase().to_string().into()
+                    };
+                    let event = if !down {
+                        WindowEvent::KeyReleased { text }
+                    } else if repeated {
+                        WindowEvent::KeyPressRepeated { text }
+                    } else {
+                        WindowEvent::KeyPressed { text }
+                    };
+                    self.window.dispatch_event(event);
+                }
+            }
+        }
+    }
+
+    fn handle_char(&self, wparam: WPARAM, lparam: LPARAM) {
+        let unit = (wparam & 0xFFFF) as u16;
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.high_surrogate.set(unit);
+            return;
+        }
+        let ch = if (0xDC00..=0xDFFF).contains(&unit) {
+            let high = self.high_surrogate.replace(0);
+            if high == 0 {
+                return;
+            }
+            let codepoint =
+                0x10000 + (((u32::from(high) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
+            match char::from_u32(codepoint) {
+                Some(c) => c,
+                None => return,
+            }
+        } else {
+            self.high_surrogate.set(0);
+            match char::from_u32(u32::from(unit)) {
+                Some(c) => c,
+                None => return,
+            }
+        };
+        if ch.is_control() {
+            return;
+        }
+        let repeated = (lparam & (1 << 30)) != 0;
+        let text: SharedString = ch.to_string().into();
+        if repeated {
+            self.window
+                .dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+        } else {
+            self.window
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        }
+        self.window.dispatch_event(WindowEvent::KeyReleased { text });
+    }
+}
+
+impl Drop for Win32WindowAdapter {
+    fn drop(&mut self) {
+        self.surface.borrow_mut().take();
+        if !self.hwnd.is_null() {
+            unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+}
+
+impl WindowAdapter for Win32WindowAdapter {
+    fn window(&self) -> &Window {
+        &self.window
+    }
+
+    fn set_visible(&self, visible: bool) -> Result<(), PlatformError> {
+        if visible {
+            self.present().map_err(|err| PlatformError::Other(format!("{err:#}")))?;
+        }
+        let flag = if visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                flag | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+        Ok(())
+    }
+
+    fn position(&self) -> Option<PhysicalPosition> {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) } != 0 {
+            Some(PhysicalPosition::new(rect.left, rect.top))
+        } else {
+            None
+        }
+    }
+
+    fn set_position(&self, position: WindowPosition) {
+        let phys = position.to_physical(self.scale.get());
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                ptr::null_mut(),
+                phys.x,
+                phys.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn set_size(&self, size: WindowSize) {
+        let phys = size.to_physical(self.scale.get());
+        if phys.width == 0 || phys.height == 0 {
+            return;
+        }
+        self.size.set(phys);
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                phys.width as i32,
+                phys.height as i32,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        self.window.dispatch_event(WindowEvent::Resized {
+            size: phys.to_logical(self.scale.get()),
+        });
+        self.request_redraw();
+    }
+
+    fn size(&self) -> PhysicalSize {
+        self.size.get()
+    }
+
+    fn request_redraw(&self) {
+        if !self.redraw_needed.replace(true) {
+            self.shared.wake();
+        }
+    }
+
+    fn renderer(&self) -> &dyn slint::platform::Renderer {
+        &self.renderer
+    }
+
+    fn update_window_properties(&self, properties: slint::platform::WindowProperties<'_>) {
+        let title = wide(&properties.title());
+        unsafe { SetWindowTextW(self.hwnd, title.as_ptr()) };
+    }
+
+    fn window_handle_06(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let hwnd = NonZeroIsize::new(self.hwnd as isize).ok_or(HandleError::Unavailable)?;
+        let mut handle = Win32WindowHandle::new(hwnd);
+        handle.hinstance = NonZeroIsize::new(self.hinstance as isize);
+        // Safety: `self.hwnd` stays valid for the lifetime of `&self`.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+    }
+
+    fn display_handle_06(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        // Safety: Windows display handle has no OS lifetime constraints.
+        Ok(unsafe {
+            DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
+        })
+    }
+}
+
+fn find_window(hwnd: HWND) -> Option<Rc<Win32WindowAdapter>> {
+    WINDOWS.with(|list| {
+        list.borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|w| w.hwnd == hwnd)
+    })
+}
+
+fn shelf_class_name() -> Vec<u16> {
+    wide("CloudwindShelfWindowClass")
+}
+
+fn wake_class_name() -> Vec<u16> {
+    wide("CloudwindShelfWakeClass")
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn register_window_classes(hinstance: HINSTANCE) -> anyhow::Result<()> {
+    let mut err: Option<std::io::Error> = None;
+    REGISTER_CLASSES.call_once(|| {
+        let shelf_name = shelf_class_name();
+        let shelf_cls = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(shelf_wnd_proc),
+            hInstance: hinstance,
+            hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+            lpszClassName: shelf_name.as_ptr(),
+            ..unsafe { mem::zeroed() }
+        };
+        if unsafe { RegisterClassExW(&shelf_cls) } == 0 {
+            err = Some(std::io::Error::last_os_error());
+            return;
+        }
+        let wake_name = wake_class_name();
+        let wake_cls = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: hinstance,
+            lpszClassName: wake_name.as_ptr(),
+            ..unsafe { mem::zeroed() }
+        };
+        if unsafe { RegisterClassExW(&wake_cls) } == 0 {
+            err = Some(std::io::Error::last_os_error());
+        }
+    });
+    if let Some(e) = err {
+        return Err(e).context("RegisterClassExW");
+    }
+    Ok(())
+}
+
+fn wheel_scroll_lines() -> f32 {
+    let mut lines: u32 = 3;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            (&raw mut lines).cast(),
+            0,
+        );
+    }
+    if lines == u32::MAX {
+        3.0
+    } else {
+        lines.max(1) as f32
+    }
+}
+
+fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam & 0xFFFF) as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+unsafe extern "system" fn shelf_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let Some(win) = find_window(hwnd) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+
+    match msg {
+        WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
+            win.set_cursor();
+            return 1;
+        }
+        WM_MOUSEMOVE => {
+            if !win.tracking_mouse.replace(true) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe { TrackMouseEvent(&mut tme) };
+            }
+            let (x, y) = lparam_point(lparam);
+            win.pointer_moved(win.logical_pos(x, y));
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            win.tracking_mouse.set(false);
+            win.cursor_hint.set(0);
+            win.window.dispatch_event(WindowEvent::PointerExited);
+            return 0;
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            unsafe { SetCapture(hwnd) };
+            let (x, y) = lparam_point(lparam);
+            let button = match msg {
+                WM_LBUTTONDOWN => PointerEventButton::Left,
+                WM_RBUTTONDOWN => PointerEventButton::Right,
+                _ => PointerEventButton::Middle,
+            };
+            win.window.dispatch_event(WindowEvent::PointerPressed {
+                position: win.logical_pos(x, y),
+                button,
+            });
+            return 0;
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            if unsafe { GetCapture() } == hwnd {
+                unsafe { ReleaseCapture() };
+            }
+            let (x, y) = lparam_point(lparam);
+            let button = match msg {
+                WM_LBUTTONUP => PointerEventButton::Left,
+                WM_RBUTTONUP => PointerEventButton::Right,
+                _ => PointerEventButton::Middle,
+            };
+            win.window.dispatch_event(WindowEvent::PointerReleased {
+                position: win.logical_pos(x, y),
+                button,
+            });
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            // OLE DoDragDrop takes capture during drag-out; ShelfController explicitly releases
+            // Slint's pointer state after DoDragDrop finishes.
+            return 0;
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let (sx, sy) = lparam_point(lparam);
+            let mut pt = POINT { x: sx, y: sy };
+            unsafe { ScreenToClient(hwnd, &mut pt) };
+            let raw = ((wparam >> 16) & 0xFFFF) as i16 as f32;
+            let notches = raw / WHEEL_DELTA;
+            let step = notches * wheel_scroll_lines() * PIXELS_PER_SCROLL_LINE;
+            let (delta_x, delta_y) = if msg == WM_MOUSEWHEEL {
+                (0.0, step)
+            } else {
+                (-step, 0.0)
+            };
+            win.window.dispatch_event(WindowEvent::PointerScrolled {
+                position: win.logical_pos(pt.x, pt.y),
+                delta_x,
+                delta_y,
+            });
+            return 0;
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            win.handle_key(wparam, lparam, true);
+            if msg == WM_KEYDOWN {
+                return 0;
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            win.handle_key(wparam, lparam, false);
+            if msg == WM_KEYUP {
+                return 0;
+            }
+        }
+        // DefWindowProc keeps the native IME composition and candidate UI. Treat
+        // its committed Unicode units like WM_CHAR, including surrogate pairs.
+        WM_CHAR | WM_IME_CHAR => {
+            win.handle_char(wparam, lparam);
+            return 0;
+        }
+        WM_SETFOCUS => {
+            win.window
+                .dispatch_event(WindowEvent::WindowActiveChanged(true));
+            return 0;
+        }
+        WM_KILLFOCUS => {
+            win.high_surrogate.set(0);
+            win.release_all_modifiers();
+            win.window
+                .dispatch_event(WindowEvent::WindowActiveChanged(false));
+            return 0;
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam & 0xFFFF) as u32;
+            if dpi > 0 {
+                let scale = dpi as f32 / 96.0;
+                win.scale.set(scale);
+                win.window
+                    .dispatch_event(WindowEvent::ScaleFactorChanged {
+                        scale_factor: scale,
+                    });
+                win.request_redraw();
+            }
+            return 0;
+        }
+        WM_SIZE => {
+            let width = (lparam & 0xFFFF) as u32;
+            let height = ((lparam >> 16) & 0xFFFF) as u32;
+            if width > 0 && height > 0 {
+                let phys = PhysicalSize::new(width, height);
+                win.size.set(phys);
+                win.window.dispatch_event(WindowEvent::Resized {
+                    size: phys.to_logical(win.scale.get()),
+                });
+                win.request_redraw();
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            win.window.dispatch_event(WindowEvent::CloseRequested);
+            return 0;
+        }
+        _ => {}
+    }
+
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn map_special_vk(vk: u16) -> Option<Key> {
+    Some(match vk {
+        VK_BACK => Key::Backspace,
+        VK_TAB => Key::Tab,
+        VK_RETURN => Key::Return,
+        VK_ESCAPE => Key::Escape,
+        VK_DELETE => Key::Delete,
+        VK_LEFT => Key::LeftArrow,
+        VK_RIGHT => Key::RightArrow,
+        VK_UP => Key::UpArrow,
+        VK_DOWN => Key::DownArrow,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_PRIOR => Key::PageUp,
+        VK_NEXT => Key::PageDown,
+        VK_INSERT => Key::Insert,
+        VK_F1 => Key::F1,
+        VK_F2 => Key::F2,
+        VK_F3 => Key::F3,
+        VK_F4 => Key::F4,
+        VK_F5 => Key::F5,
+        VK_F6 => Key::F6,
+        VK_F7 => Key::F7,
+        VK_F8 => Key::F8,
+        VK_F9 => Key::F9,
+        VK_F10 => Key::F10,
+        VK_F11 => Key::F11,
+        VK_F12 => Key::F12,
+        VK_F13 => Key::F13,
+        VK_F14 => Key::F14,
+        VK_F15 => Key::F15,
+        VK_F16 => Key::F16,
+        VK_F17 => Key::F17,
+        VK_F18 => Key::F18,
+        VK_F19 => Key::F19,
+        VK_F20 => Key::F20,
+        VK_F21 => Key::F21,
+        VK_F22 => Key::F22,
+        VK_F23 => Key::F23,
+        VK_F24 => Key::F24,
+        _ => return None,
+    })
+}
+
+fn read_win32_clipboard() -> Option<String> {
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(slice::from_raw_parts(ptr, len));
+            GlobalUnlock(handle);
+            Some(text)
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+fn write_win32_clipboard(text: &str) {
+    let utf16: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0)).collect();
+    let bytes = utf16.len() * mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return;
+        }
+        if EmptyClipboard() != 0 {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !mem.is_null() {
+                let dst = GlobalLock(mem) as *mut u16;
+                if !dst.is_null() {
+                    ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+                    GlobalUnlock(mem);
+                    if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                        GlobalFree(mem);
+                    }
+                } else {
+                    GlobalFree(mem);
+                }
+            }
+        }
+        CloseClipboard();
     }
 }
