@@ -544,13 +544,10 @@ fn audit_deleting_promoted_quick_send_in_shared_category_returns_204() {
     assert_eq!(status, 204, "deleting a promoted Quick Send item from a shared category must return 204");
 }
 
-/// Regression (audit P0): when an authenticated request is rejected without reading its body
-/// (e.g., `413 too_large` on a >50 MiB upload to `/lan/v1/shelf/items`), `lan_http.rs:140`
-/// skips the `DRAIN_LIMIT` guard because `req.trust()` was already called, causing the server
-/// thread to block in `drain(&mut conn, left)` for up to 120s (or until the client finishes
-/// uploading gigabytes) instead of closing the connection promptly.
+/// Regression (audit P0-4): when an authenticated request is rejected without reading its body
+/// (e.g., `413 too_large` on a >50 MiB upload to `/lan/v1/shelf/items`), `lan_http.rs` must close
+/// the connection promptly via `lingering_close` instead of draining unbounded gigabytes.
 #[test]
-#[ignore = "AUDIT P0: lan_http drains unbounded rejected body for authenticated 413 instead of closing"]
 fn audit_trusted_413_closes_connection_instead_of_draining_oversized_body() {
     use std::io::{Read, Write};
 

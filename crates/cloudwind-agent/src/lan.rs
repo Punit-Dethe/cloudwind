@@ -584,7 +584,6 @@ impl Lan {
         let now = crate::paired_devices::now_secs();
         match pd.redeem_offer(&parsed.pair_token, reported_name, now) {
             Ok(Some((dev, lan_token))) => {
-                req.trust();
                 let pc_name = self.pc_name();
                 req.set_response_header("X-Cloudwind-Pc-Name", percent_encode_header(&pc_name));
                 #[cfg(feature = "shelf")]
@@ -640,7 +639,6 @@ impl Lan {
                 return;
             }
         };
-        req.trust();
         if let Some(rt) = &self.runtime {
             req.set_response_header("X-Cloudwind-Pc-Name", percent_encode_header(&rt.device_name()));
         }
@@ -1144,14 +1142,16 @@ mod tests {
         // 1. hello
         write!(c.get_mut(), "GET /lan/v1/hello HTTP/1.1\r\nHost: x\r\n{auth}\r\n").unwrap();
         assert_eq!(response(&mut c).0, 200);
-        // 2. a PUT at the wrong offset with a 3 MB body: answered 409, the body is drained.
-        let data = vec![7u8; 3_000_000];
-        let s = sha(&data);
-        write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=3000000&offset=5&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 2999995\r\n\r\n").unwrap();
-        c.get_mut().write_all(&data[5..]).unwrap();
+        // 2. a PUT at the wrong offset with a <= 1 MiB body: answered 409, the body is drained and connection stays alive.
+        let small = vec![7u8; 512 * 1024];
+        let s_small = sha(&small);
+        write!(c.get_mut(), "PUT /lan/v1/file/{s_small}?size=524288&offset=5&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 524283\r\n\r\n").unwrap();
+        c.get_mut().write_all(&small[5..]).unwrap();
         let (status, body, close) = response(&mut c);
         assert_eq!((status, close), (409, false), "{body}");
         // 3. the real upload with Expect: 100-continue, still on the same connection.
+        let data = vec![7u8; 3_000_000];
+        let s = sha(&data);
         write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=3000000&offset=0&name=a.bin&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Expect: 100-continue\r\nContent-Length: 3000000\r\n\r\n").unwrap();
         c.get_mut().flush().unwrap();
         let mut line = String::new();
@@ -1162,7 +1162,13 @@ mod tests {
         let (status, body, _) = response(&mut c);
         assert_eq!(status, 200, "{body}");
         assert_eq!(fs::read(recv.join("a.bin")).unwrap(), data);
-        // 4. a wrong token is answered and the connection closed.
+        // 4. a rejected authenticated PUT with an unread body > 1 MiB closes instead of draining unbounded bytes.
+        write!(c.get_mut(), "PUT /lan/v1/file/{s}?size=104857600&offset=5&delivery=save HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 104857595\r\n\r\n").unwrap();
+        c.get_mut().flush().unwrap();
+        let (status, body, close) = response(&mut c);
+        assert_eq!((status, close), (409, true), "{body}");
+        // 5. a wrong token is answered and the connection closed.
+        let mut c = connect();
         write!(c.get_mut(), "GET /lan/v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\n\r\n").unwrap();
         let (status, _, close) = response(&mut c);
         assert_eq!((status, close), (401, true));
