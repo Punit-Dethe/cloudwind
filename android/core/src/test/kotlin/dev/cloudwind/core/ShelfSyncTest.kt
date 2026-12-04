@@ -156,7 +156,7 @@ class ShelfSyncClientTest {
         requests.clear()
     }
 
-    private fun startPc(handler: (HttpExchange, ByteArray) -> Unit): Pc {
+    private fun startPc(checkAuth: Boolean = true, handler: (HttpExchange, ByteArray) -> Unit): Pc {
         val dir = File.createTempFile("cwsh", "").also { it.delete(); it.mkdirs() }
         val ks = File(dir, "k.p12")
         val keytool = File(
@@ -187,7 +187,7 @@ class ShelfSyncClientTest {
                     range = ex.requestHeaders.getFirst("Range"),
                     body = reqBody,
                 )
-                if (ex.requestHeaders.getFirst("Authorization") != "Bearer $token") {
+                if (checkAuth && ex.requestHeaders.getFirst("Authorization") != "Bearer $token") {
                     ex.sendResponseHeaders(401, -1)
                     return@createContext
                 }
@@ -345,6 +345,87 @@ class ShelfSyncClientTest {
         }
         LanClient("127.0.0.1", pc.port, "00".repeat(32), token).use { lan ->
             assertFailsWith<LanUnavailable> { lan.shelfChanges(null, 0) }
+        }
+    }
+
+    @Test
+    fun pair_pc_name_propagation_and_revoked_throws_lan_revoked_everywhere() {
+        var revoked = false
+        var currentPcName = "Studio PC"
+        val observedNames = mutableListOf<String>()
+        val pc = startPc(checkAuth = false) { ex, body ->
+            val path = ex.requestURI.path
+            if (path == "/lan/v1/pair") {
+                val req = String(body)
+                if (req.contains("good-offer")) {
+                    ex.responseHeaders.add("X-Cloudwind-Pc-Name", "Studio%20PC")
+                    ex.reply(
+                        200,
+                        """{"v":1,"device_id":"dev-42","lan_token":"tok-42","pc_name":"$currentPcName"}""".toByteArray(),
+                    )
+                } else {
+                    ex.reply(401, """{"error":"invalid_pair_token"}""".toByteArray())
+                }
+                return@startPc
+            }
+            if (ex.requestHeaders.getFirst("Authorization") != "Bearer tok-42") {
+                ex.reply(401, """{"error":"unauthorized"}""".toByteArray())
+                return@startPc
+            }
+            if (revoked) {
+                ex.reply(401, """{"error":"device_revoked"}""".toByteArray())
+                return@startPc
+            }
+            ex.responseHeaders.add("X-Cloudwind-Pc-Name", ShelfSync.encodeDeviceName(currentPcName))
+            when (path) {
+                "/lan/v1/hello" -> ex.reply(200, """{"v":2,"service":"cloudwind","keepalive":true,"pc_name":"$currentPcName","device_id":"dev-42"}""".toByteArray())
+                "/lan/v1/shelf/changes" -> ex.reply(200, """{"v":1,"cursor":"c1","full":false,"more":false,"categories":[],"items":[],"deleted":{"categories":[],"items":[]}}""".toByteArray())
+                else -> ex.reply(200, "{}".toByteArray())
+            }
+        }
+
+        // 1. Pair with single-use offer -> receives per-device credentials + PC name
+        val pairReply = LanClient("127.0.0.1", pc.port, pc.pin, "", deviceName = "Pixel 9", onPcName = { observedNames += it }).use { probe ->
+            probe.pair("good-offer", "Pixel 9")
+        }
+        assertEquals("dev-42", pairReply.device_id)
+        assertEquals("tok-42", pairReply.lan_token)
+        assertEquals("Studio PC", pairReply.pc_name)
+        assertEquals(listOf("Studio PC"), observedNames)
+
+        // Expired / reused offer throws LanRevoked
+        LanClient("127.0.0.1", pc.port, pc.pin, "").use { probe ->
+            assertFailsWith<LanRevoked> { probe.pair("bad-offer", "Pixel 9") }
+        }
+
+        // 2. Authenticated requests pick up renamed PC name via X-Cloudwind-Pc-Name header
+        LanClient("127.0.0.1", pc.port, pc.pin, pairReply.lan_token, deviceName = "Pixel 9", onPcName = { observedNames += it }).use { lan ->
+            val info = lan.helloInfo()
+            assertEquals("Studio PC", info?.pc_name)
+            currentPcName = "Living Room PC"
+            lan.shelfChanges(null, 0)
+            assertEquals("Living Room PC", lan.lastPcName)
+            assertTrue("Living Room PC" in observedNames)
+
+            // 3. Once PC revokes this phone, every LAN call throws LanRevoked
+            revoked = true
+            assertFailsWith<LanRevoked> { lan.hello() }
+            assertFailsWith<LanRevoked> { lan.plan(listOf(LanPlanItem("1", "a".repeat(64), 3))) }
+            assertFailsWith<LanRevoked> {
+                lan.send("a".repeat(64), 3, 0, "a.txt", null, null, { ByteArrayInputStream("abc".toByteArray()) })
+            }
+            assertFailsWith<LanRevoked> { lan.outbox(0) }
+            assertFailsWith<LanRevoked> { lan.fetchOutbox("1".repeat(32), 0, { ByteArrayOutputStream() }) }
+            assertFailsWith<LanRevoked> { lan.ackOutbox("1".repeat(32)) }
+            assertFailsWith<LanRevoked> { lan.shelfChanges(null, 0) }
+            assertFailsWith<LanRevoked> { lan.fetchShelfThumb("it1") }
+            assertFailsWith<LanRevoked> { lan.fetchShelfFile("it1", 0, { ByteArrayOutputStream() }) }
+            assertFailsWith<LanRevoked> { lan.addShelfTextItem("c1", "cat1", "text", "hi") }
+            assertFailsWith<LanRevoked> { lan.updateShelfItem("it1", favorite = true) }
+            assertFailsWith<LanRevoked> { lan.deleteShelfItem("it1") }
+            assertFailsWith<LanRevoked> { lan.createShelfCategory("c2", "New") }
+            assertFailsWith<LanRevoked> { lan.updateShelfCategory("cat1", name = "Renamed") }
+            assertFailsWith<LanRevoked> { lan.deleteShelfCategory("cat1") }
         }
     }
 }

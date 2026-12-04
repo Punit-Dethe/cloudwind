@@ -151,7 +151,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             Settings(ctx).lastError = "Unexpected error: ${e.javaClass.simpleName}${e.message?.let { ": $it" } ?: ""}"
             Result.retry()
         } finally {
-            Scheduler.armTrigger(ctx, fromTriggerJob = fromTrigger)
+            if (SecureStore(ctx).hasPairing()) {
+                Scheduler.armTrigger(ctx, fromTriggerJob = fromTrigger)
+            }
         }
     }
 

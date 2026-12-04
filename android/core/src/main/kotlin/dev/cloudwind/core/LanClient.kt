@@ -3,6 +3,7 @@ package dev.cloudwind.core
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -27,6 +28,10 @@ fun lanAuthToken(key: ByteArray): String {
 @Serializable data class LanPlanItem(val id: String, val sha256: String, val size: Long, val object_id: String? = null, val delivery: String? = null)
 @Serializable data class LanWant(val id: String, val offset: Long = 0)
 @Serializable data class LanPlan(val have: List<String> = emptyList(), val cloud: List<String> = emptyList(), val want: List<LanWant> = emptyList())
+@Serializable data class LanHelloInfo(val v: Int = 1, val pc_name: String? = null, val device_id: String? = null)
+@Serializable data class LanPairReply(val v: Int = 1, val device_id: String, val lan_token: String, val pc_name: String? = null)
+@Serializable private data class LanPairRequest(val pair_token: String, val device_name: String? = null)
+@Serializable private data class LanErrorBody(val error: String? = null)
 @Serializable private data class LanPlanRequest(val items: List<LanPlanItem>)
 @Serializable private data class HaveBody(val have: Long = 0)
 
@@ -42,6 +47,9 @@ sealed interface LanSend {
 /** The PC can't be reached or authenticated on this network. */
 class LanUnavailable(message: String, cause: Throwable? = null) : IOException(message, cause)
 
+/** The paired PC explicitly revoked this phone's credential (HTTP 401 `device_revoked`). */
+class LanRevoked(message: String = "This phone was unpaired from the PC") : IOException(message)
+
 /**
  * Talks to the PC over HTTPS, trusting exactly one certificate: the one whose SHA-256 fingerprint was in the
  * pairing QR. No certificate authority is involved, so a look-alike PC on the same Wi-Fi is rejected.
@@ -54,6 +62,7 @@ class LanClient(
     private val connectTimeoutMs: Int = 1500,
     internal val readTimeoutMs: Int = 30_000,
     val deviceName: String? = null,
+    private val onPcName: ((String) -> Unit)? = null,
 ) : java.io.Closeable {
     private val json = Json { ignoreUnknownKeys = true }
     internal val http = LanHttp(host, port, pinnedFactory(pinSha256Hex.lowercase()), connectTimeoutMs, readTimeoutMs)
@@ -64,21 +73,105 @@ class LanClient(
         }
     }
 
+    /** Most recent PC display name observed from `hello`, `pair`, or `X-Cloudwind-Pc-Name`. */
+    @Volatile
+    var lastPcName: String? = null
+        private set
+
+    internal fun recordPcName(raw: String?) {
+        val clean = raw?.trim()?.take(64)?.takeIf { it.isNotEmpty() } ?: return
+        if (clean != lastPcName) {
+            lastPcName = clean
+            onPcName?.invoke(clean)
+        }
+    }
+
+    internal fun observePcNameHeader(r: LanHttp.Response) {
+        val raw = r.header(HEADER_PC_NAME) ?: return
+        val decoded = try { URLDecoder.decode(raw, "UTF-8") } catch (_: Exception) { raw }
+        recordPcName(decoded)
+    }
+
+    internal fun isRevokedBody(code: Int, body: String): Boolean {
+        if (code != 401) return false
+        val err = try { json.decodeFromString(LanErrorBody.serializer(), body).error } catch (_: Exception) { null }
+        return err == "device_revoked"
+    }
+
+    internal fun throwAuthError(code: Int, body: String): Nothing {
+        if (isRevokedBody(code, body)) throw LanRevoked()
+        throw LanUnavailable("PC rejected this phone")
+    }
+
     /** Drop idle connections (they also expire on their own). */
     override fun close() = http.close()
 
-    /** True if the PC at this address presents the pinned certificate and accepts our token. */
-    fun hello(): Boolean = try {
-        http.exchange("GET", "/lan/v1/hello", auth).use { it.code == 200 }
-    } catch (e: IOException) {
-        false
+    /**
+     * Contacts `GET /lan/v1/hello`. Returns [LanHelloInfo] if the PC presents the pinned certificate and
+     * accepts our token; returns null on network errors; throws [LanRevoked] if the PC explicitly revoked us.
+     */
+    fun helloInfo(): LanHelloInfo? = try {
+        val r = http.exchange("GET", "/lan/v1/hello", auth)
+        val text = r.text()
+        when (r.code) {
+            200 -> {
+                observePcNameHeader(r)
+                val info = try { json.decodeFromString(LanHelloInfo.serializer(), text) } catch (_: Exception) { LanHelloInfo() }
+                recordPcName(info.pc_name)
+                info
+            }
+            401 -> {
+                if (isRevokedBody(r.code, text)) throw LanRevoked()
+                null
+            }
+            else -> null
+        }
+    } catch (e: LanRevoked) {
+        throw e
+    } catch (_: IOException) {
+        null
+    }
+
+    /** True if the PC at this address presents the pinned certificate and accepts our token. Throws [LanRevoked] if revoked. */
+    fun hello(): Boolean = helloInfo() != null
+
+    /**
+     * Redeems a single-use pairing token from the QR code (`POST /lan/v1/pair`) over pinned TLS,
+     * obtaining this phone's dedicated `device_id` and `lan_token`.
+     */
+    fun pair(pairToken: String, name: String? = deviceName): LanPairReply {
+        val cleanName = name?.trim()?.take(64)?.takeIf { it.isNotEmpty() }
+        val payload = json.encodeToString(
+            LanPairRequest.serializer(),
+            LanPairRequest(pair_token = pairToken, device_name = cleanName),
+        ).toByteArray(Charsets.UTF_8)
+        val headers = buildList {
+            add("Content-Type" to "application/json")
+            cleanName?.let { ShelfSync.encodeDeviceName(it) }?.takeIf { it.isNotEmpty() }?.let {
+                add(ShelfSync.HEADER_DEVICE_NAME to it)
+            }
+        }
+        val r = http.exchange("POST", "/lan/v1/pair", headers, payload.size.toLong()) { it.write(payload) }
+        val text = r.text()
+        return when (r.code) {
+            200 -> {
+                observePcNameHeader(r)
+                val reply = json.decodeFromString(LanPairReply.serializer(), text)
+                recordPcName(reply.pc_name)
+                reply
+            }
+            401 -> throw LanRevoked("Pairing code expired or already used")
+            else -> throw IOException("PC refused pairing: HTTP ${r.code}")
+        }
     }
 
     fun plan(items: List<LanPlanItem>): LanPlan {
         val body = json.encodeToString(LanPlanRequest.serializer(), LanPlanRequest(items)).toByteArray()
         val r = http.exchange("POST", "/lan/v1/plan", auth + ("Content-Type" to "application/json"), body.size.toLong()) { it.write(body) }
         val text = r.text()
+        if (r.code == 401 || r.code == 403) throwAuthError(r.code, text)
         if (r.code != 200) throw LanUnavailable("PC refused the plan: HTTP ${r.code}")
+        observePcNameHeader(r)
         return json.decodeFromString(LanPlan.serializer(), text)
     }
 
@@ -116,6 +209,7 @@ class LanClient(
         }
         val code = r.code
         val text = r.text()
+        if (code in 200..299) observePcNameHeader(r)
         fun have() = try { json.decodeFromString(HaveBody.serializer(), text).have } catch (e: Exception) { 0L }
         return when (code) {
             200 -> LanSend.Stored(duplicate = text.contains("\"stored\":false"))
@@ -123,7 +217,7 @@ class LanClient(
             409 -> LanSend.Conflict(have())
             422 -> LanSend.BadHash
             423 -> LanSend.Busy
-            401, 403 -> throw LanUnavailable("PC rejected this phone")
+            401, 403 -> throwAuthError(code, text)
             else -> throw IOException("PC replied HTTP $code")
         }
     }
@@ -137,9 +231,9 @@ class LanClient(
         val r = http.exchange("GET", "/lan/v1/outbox?wait=$w", auth, readTimeoutMs = maxOf(readTimeoutMs, (w + 15) * 1000))
         val text = r.text()
         return when (val code = r.code) {
-            200 -> Outbox.parse(text)
+            200 -> { observePcNameHeader(r); Outbox.parse(text) }
             404 -> throw OutboxUnsupported()
-            401, 403 -> throw LanUnavailable("PC rejected this phone")
+            401, 403 -> throwAuthError(code, text)
             else -> throw IOException("PC replied HTTP $code")
         }
     }
@@ -164,13 +258,14 @@ class LanClient(
         r.use {
             val append = when (val code = r.code) {
                 206 -> {
+                    observePcNameHeader(r)
                     if (Outbox.contentRangeStart(r.header("content-range")) != offset) return OutboxFetch.RangeRejected
                     true
                 }
-                200 -> false
+                200 -> { observePcNameHeader(r); false }
                 404, 410 -> return OutboxFetch.Gone
                 416 -> return OutboxFetch.RangeRejected
-                401, 403 -> throw LanUnavailable("PC rejected this phone")
+                401, 403 -> throwAuthError(code, r.text())
                 else -> throw IOException("PC replied HTTP $code")
             }
             var total = if (append) offset else 0L
@@ -193,10 +288,11 @@ class LanClient(
     fun ackOutbox(id: String): Boolean {
         require(Outbox.isValidId(id)) { "bad outbox id" }
         val r = http.exchange("POST", "/lan/v1/outbox/$id/ack", auth, 0)
-        r.close()
-        return when (val code = r.code) {
-            200, 204, 404 -> true
-            401, 403 -> throw LanUnavailable("PC rejected this phone")
+        val code = r.code
+        val text = if (code == 401 || code == 403) r.text() else { r.close(); "" }
+        return when (code) {
+            200, 204, 404 -> { observePcNameHeader(r); true }
+            401, 403 -> throwAuthError(code, text)
             else -> throw IOException("PC replied HTTP $code")
         }
     }
@@ -215,8 +311,9 @@ class LanClient(
         return ctx.socketFactory
     }
 
-    private companion object {
-        const val BUF = 256 * 1024
+    companion object {
+        const val HEADER_PC_NAME = "x-cloudwind-pc-name"
+        private const val BUF = 256 * 1024
     }
 }
 
@@ -224,10 +321,12 @@ class LanClient(
 @Serializable
 data class LanHint(val addrs: List<String> = emptyList(), val port: Int = 0, val at: Long = 0) {
     companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
         fun decode(payload: String, key: ByteArray): LanHint? = try {
             val out = java.io.ByteArrayOutputStream()
             Crypto.decrypt(key, Base64.getUrlDecoder().decode(payload).inputStream(), out)
-            Json { ignoreUnknownKeys = true }.decodeFromString(serializer(), out.toString(Charsets.UTF_8))
+            json.decodeFromString(serializer(), out.toString(Charsets.UTF_8))
         } catch (e: Exception) {
             null
         }

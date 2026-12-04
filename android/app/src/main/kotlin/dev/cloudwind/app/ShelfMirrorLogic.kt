@@ -1,5 +1,6 @@
 package dev.cloudwind.app
 
+import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfCategoryNotFound
@@ -274,6 +275,7 @@ data class ReplaySummary(
     val dropped: Int = 0,
     val remaining: Int = 0,
     val stoppedByNetwork: Boolean = false,
+    val revoked: Boolean = false,
 )
 
 /**
@@ -381,6 +383,8 @@ object ShelfOpReplayer {
                 cleanupStagedFile(op)
                 store.removePendingOp(op.opId)
                 dropped++
+            } catch (_: LanRevoked) {
+                return ReplaySummary(applied, dropped, store.listPendingOps().size, stoppedByNetwork = false, revoked = true)
             } catch (_: LanUnavailable) {
                 return ReplaySummary(applied, dropped, store.listPendingOps().size, stoppedByNetwork = true)
             } catch (_: IOException) {

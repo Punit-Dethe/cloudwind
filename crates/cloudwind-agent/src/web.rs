@@ -196,14 +196,33 @@ struct TrustedDeviceView {
 }
 
 #[derive(serde::Serialize)]
+struct PairedPhoneRecordView {
+    id: String,
+    name: String,
+    reported_name: Option<String>,
+    label: Option<String>,
+    legacy: bool,
+    paired_at: u64,
+    last_seen: Option<u64>,
+    online: bool,
+}
+
+#[derive(serde::Serialize)]
 struct DevicesResponse {
     this_pc: ThisPcInfo,
     phone: PairedPhoneInfo,
+    paired_phones: Vec<PairedPhoneRecordView>,
     shelf_available: bool,
     localsend_enabled: bool,
     localsend_pin_set: bool,
     localsend_devices: Vec<LocalSendPeerView>,
     trusted_devices: Vec<TrustedDeviceView>,
+}
+
+#[derive(serde::Deserialize)]
+struct RenamePhoneReq {
+    #[serde(default)]
+    label: Option<String>,
 }
 
 #[cfg(feature = "shelf")]
@@ -255,6 +274,7 @@ fn guess_mime_for_path(path: &std::path::Path) -> &'static str {
 }
 
 fn build_devices_response(runtime: &Runtime) -> DevicesResponse {
+    let now = crate::paired_devices::now_secs();
     let this_pc = ThisPcInfo {
         name: runtime.device_name(),
         default_name: crate::runtime::default_device_name(),
@@ -263,27 +283,48 @@ fn build_devices_response(runtime: &Runtime) -> DevicesResponse {
         cert_fingerprint: runtime.cert_fingerprint.clone(),
     };
 
+    let paired_records = runtime.paired_devices().map(|pd| pd.list()).unwrap_or_default();
+    let paired_phones: Vec<PairedPhoneRecordView> = paired_records
+        .iter()
+        .map(|d| PairedPhoneRecordView {
+            id: d.id.clone(),
+            name: d.display_name(),
+            reported_name: d.reported_name.clone(),
+            label: d.label.clone(),
+            legacy: d.legacy,
+            paired_at: d.paired_at,
+            last_seen: d.last_seen,
+            online: d.is_online(now),
+        })
+        .collect();
+    let records_primary_name = paired_records.first().map(|d| d.display_name());
+    let records_last_seen = paired_records.iter().filter_map(|d| d.last_seen).max();
+    let records_any_online = paired_records.iter().any(|d| d.is_online(now));
+    let has_records = !paired_records.is_empty();
+    let unpair_supported = runtime.paired_devices().is_some();
+
     #[cfg(feature = "shelf")]
     let (phone, shelf_available, localsend_enabled, localsend_pin_set, localsend_devices, trusted_devices) = {
         use cloudwind_shelf_core::{DeviceType, ShelfApi};
         let outbox = runtime.outbox.get();
         let phone_online_opt = outbox.and_then(|o| o.phone_at(crate::outbox::now_secs()));
-        let last_seen = outbox
-            .and_then(|o| o.last_seen())
+        let last_seen = records_last_seen
+            .or_else(|| outbox.and_then(|o| o.last_seen()))
             .or_else(|| runtime.health_phone_last_seen());
-        let phone_name = outbox
-            .and_then(|o| o.phone_name())
+        let phone_name = records_primary_name
+            .clone()
+            .or_else(|| outbox.and_then(|o| o.phone_name()))
             .unwrap_or_else(|| "Your phone".to_string());
         let phone = PairedPhoneInfo {
             id: crate::outbox::PHONE_ID.to_string(),
             name: phone_name,
-            paired: runtime.pairing_code.is_some(),
-            known: phone_online_opt.is_some() || last_seen.is_some(),
-            online: phone_online_opt == Some(true),
+            paired: has_records || runtime.has_pairing_code(),
+            known: has_records || phone_online_opt.is_some() || last_seen.is_some(),
+            online: records_any_online || phone_online_opt == Some(true),
             queues_offline: true,
             last_seen,
-            can_send: phone_online_opt.is_some(),
-            unpair_supported: false,
+            can_send: has_records || phone_online_opt.is_some(),
+            unpair_supported,
         };
         let snap = runtime.settings_snapshot();
         let localsend_enabled = snap.shelf.localsend_enabled;
@@ -333,17 +374,17 @@ fn build_devices_response(runtime: &Runtime) -> DevicesResponse {
 
     #[cfg(not(feature = "shelf"))]
     let (phone, shelf_available, localsend_enabled, localsend_pin_set, localsend_devices, trusted_devices) = {
-        let last_seen = runtime.health_phone_last_seen();
+        let last_seen = records_last_seen.or_else(|| runtime.health_phone_last_seen());
         let phone = PairedPhoneInfo {
             id: "cloudwind-phone".to_string(),
-            name: "Your phone".to_string(),
-            paired: runtime.pairing_code.is_some(),
-            known: last_seen.is_some(),
-            online: false,
+            name: records_primary_name.unwrap_or_else(|| "Your phone".to_string()),
+            paired: has_records || runtime.has_pairing_code(),
+            known: has_records || last_seen.is_some(),
+            online: records_any_online,
             queues_offline: true,
             last_seen,
             can_send: false,
-            unpair_supported: false,
+            unpair_supported,
         };
         (phone, false, false, false, Vec::new(), Vec::new())
     };
@@ -351,6 +392,7 @@ fn build_devices_response(runtime: &Runtime) -> DevicesResponse {
     DevicesResponse {
         this_pc,
         phone,
+        paired_phones,
         shelf_available,
         localsend_enabled,
         localsend_pin_set,
@@ -868,6 +910,90 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
         }
+        ("POST", p) if p.starts_with("/api/devices/phones/") && p.ends_with("/rename") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let Some(id) = p
+                .strip_prefix("/api/devices/phones/")
+                .and_then(|s| s.strip_suffix("/rename"))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"not_found"}"#);
+                return;
+            };
+            let Some(pd) = runtime.paired_devices() else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"pairing_store_unavailable"}"#);
+                return;
+            };
+            let Ok(req) = serde_json::from_slice::<RenamePhoneReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            match pd.rename(id, req.label.as_deref()) {
+                Ok(Some(_)) => {
+                    #[cfg(feature = "shelf")]
+                    if let Some(api) = runtime.shelf_api() {
+                        api.notify_devices();
+                    }
+                    let resp = build_devices_response(runtime);
+                    let out = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
+                }
+                Ok(None) => {
+                    write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"device_not_found"}"#);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/api/devices/phones/") && p.ends_with("/unpair") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let Some(id) = p
+                .strip_prefix("/api/devices/phones/")
+                .and_then(|s| s.strip_suffix("/unpair"))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"not_found"}"#);
+                return;
+            };
+            let Some(pd) = runtime.paired_devices() else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"pairing_store_unavailable"}"#);
+                return;
+            };
+            match pd.revoke(id) {
+                Ok(true) => {
+                    runtime.record_info("Unpaired a phone and revoked its LAN access".into());
+                    #[cfg(feature = "shelf")]
+                    {
+                        if pd.is_empty() {
+                            if let Some(outbox) = runtime.outbox.get() {
+                                outbox.clear_phone_seen();
+                            }
+                        }
+                        if let Some(api) = runtime.shelf_api() {
+                            api.notify_devices();
+                        }
+                    }
+                    let resp = build_devices_response(runtime);
+                    let out = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
+                }
+                Ok(false) => {
+                    write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"device_not_found"}"#);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
         #[cfg(feature = "shelf")]
         ("POST", "/api/devices/scan") => {
             if let Some(api) = runtime.shelf_api() {
@@ -1003,7 +1129,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("GET", "/api/pair") => {
-            let Some(code) = &runtime.pairing_code else {
+            let Some(code) = runtime.generate_pairing_code() else {
                 write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", br#"{"error":"no_pairing_code"}"#);
                 return;
             };
@@ -1490,6 +1616,49 @@ mod tests {
         let (reloaded, _) = crate::load(&config).unwrap();
         assert_eq!(reloaded.device_name.as_deref(), Some("Studio Workstation"));
         assert_eq!(reloaded.theme.as_deref(), Some("dark"));
+
+        // Attach paired_devices store and test rename + unpair endpoints + origin guards
+        let pd = Arc::new(crate::paired_devices::PairedDevices::load(d.path(), None).unwrap());
+        let offer = pd.create_offer(crate::paired_devices::now_secs()).unwrap();
+        let (dev, tok) = pd.redeem_offer(&offer, Some("Pixel 9"), crate::paired_devices::now_secs()).unwrap().unwrap();
+        rt.set_paired_devices(pd.clone());
+
+        let with_phone: serde_json::Value = ureq::get(&format!("{base}/api/devices"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(with_phone["phone"]["unpair_supported"], true);
+        assert_eq!(with_phone["paired_phones"].as_array().unwrap().len(), 1);
+        assert_eq!(with_phone["paired_phones"][0]["name"], "Pixel 9");
+
+        let bad_rename_origin = ureq::post(&format!("{base}/api/devices/phones/{}/rename", dev.id))
+            .set("Origin", "https://evil.example")
+            .send_json(serde_json::json!({ "label": "Nope" }));
+        assert!(matches!(bad_rename_origin, Err(ureq::Error::Status(403, _))));
+
+        let renamed: serde_json::Value = ureq::post(&format!("{base}/api/devices/phones/{}/rename", dev.id))
+            .send_json(serde_json::json!({ "label": "My Pixel" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(renamed["paired_phones"][0]["name"], "My Pixel");
+
+        let bad_unpair_origin = ureq::post(&format!("{base}/api/devices/phones/{}/unpair", dev.id))
+            .set("Origin", "https://evil.example")
+            .call();
+        assert!(matches!(bad_unpair_origin, Err(ureq::Error::Status(403, _))));
+
+        let unpaired: serde_json::Value = ureq::post(&format!("{base}/api/devices/phones/{}/unpair", dev.id))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(unpaired["paired_phones"].as_array().unwrap().is_empty());
+        assert_eq!(
+            pd.authenticate(&tok, "legacy", crate::paired_devices::now_secs()),
+            crate::paired_devices::AuthOutcome::Revoked
+        );
 
         rt.request_shutdown();
         server.unblock();

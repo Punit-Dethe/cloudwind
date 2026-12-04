@@ -53,6 +53,11 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn fill_random(buf: &mut [u8]) {
+    rand::rngs::OsRng.fill_bytes(buf);
+}
+
 /// The 32-byte library key shared by phone and PC.
 #[derive(Clone)]
 pub struct LibraryKey([u8; 32]);

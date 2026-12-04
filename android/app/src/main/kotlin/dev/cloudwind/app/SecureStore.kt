@@ -56,6 +56,15 @@ class SecureStore(context: Context) {
         put("token", p.token.toByteArray())
         p.lanFingerprint?.let { put("lan_fp", it.toByteArray()) } ?: sp.edit().remove("lan_fp").apply()
         p.lanPort?.let { put("lan_port", it.toString().toByteArray()) } ?: sp.edit().remove("lan_port").apply()
+        p.pairToken?.let { put("pair_token", it.toByteArray()) } ?: sp.edit().remove("pair_token").apply()
+        p.deviceId?.let { put("device_id", it.toByteArray()) } ?: sp.edit().remove("device_id").apply()
+        p.lanToken?.let { put("lan_token", it.toByteArray()) } ?: sp.edit().remove("lan_token").apply()
+        p.pcName?.let { put("pc_name", it.toByteArray()) } ?: sp.edit().remove("pc_name").apply()
+        if (p.lanAddrs.isNotEmpty()) {
+            put("lan_addrs", p.lanAddrs.joinToString("\n").toByteArray())
+        } else {
+            sp.edit().remove("lan_addrs").apply()
+        }
     }
 
     /** Fast check (no Keystore RPC) for whether pairing credentials exist on disk. */
@@ -65,10 +74,21 @@ class SecureStore(context: Context) {
         val key = get("key") ?: return null
         val url = get("url")?.toString(Charsets.UTF_8) ?: return null
         val token = get("token")?.toString(Charsets.UTF_8) ?: return null
+        val addrs = get("lan_addrs")?.toString(Charsets.UTF_8)
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toList()
+            .orEmpty()
         return Pairing(
             key, url, token,
             lanFingerprint = get("lan_fp")?.toString(Charsets.UTF_8),
             lanPort = get("lan_port")?.toString(Charsets.UTF_8)?.toIntOrNull(),
+            pairToken = get("pair_token")?.toString(Charsets.UTF_8),
+            deviceId = get("device_id")?.toString(Charsets.UTF_8),
+            lanToken = get("lan_token")?.toString(Charsets.UTF_8),
+            pcName = get("pc_name")?.toString(Charsets.UTF_8),
+            lanAddrs = addrs,
         )
     }
 

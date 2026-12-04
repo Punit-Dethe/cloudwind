@@ -12,14 +12,18 @@ straight across: faster, no size/quota limits, and nothing leaves the house.
 4. **Gates only restrain big files.** Small files always go (within cloud limits).
 
 ## Protocol (LAN, v1) — HTTPS, pinned self-signed certificate
-- The PC generates a certificate once; the pairing QR carries its SHA-256 fingerprint and port. The phone pins it.
-  No CA, no trust-on-first-use over the air.
-- Auth: `Authorization: Bearer HMAC-SHA256(library_key, "cloudwind/lan-auth/v1")`. Only paired phones have the key.
+- The PC generates a certificate once; the pairing QR carries its SHA-256 fingerprint, port, current PC name (`pc_name`), candidate LAN IPs (`addrs`), and a single-use `pair_token`. The phone pins the certificate. No CA, no trust-on-first-use over the air.
+- **Per-phone enrollment (`POST /lan/v1/pair`)**: over the pinned TLS connection, a newly paired phone redeems the QR's single-use `pair_token` (along with its `device_name`). The PC mints a stable `device_id` (`dev-<16 hex>`) and a random 32-byte `lan_token`, stores only its SHA-256 hash in `state/paired_devices.json` (mode `0600` on Unix), and returns `{v, device_id, lan_token, pc_name}`. If the phone scans the QR while away from home Wi-Fi, it keeps `pair_token` encrypted in `SecureStore` and redeems it on first LAN contact.
+- **Auth**: `Authorization: Bearer <lan_token>` on every LAN request (in-memory constant-time lookup against active hashes, no extra round trips). Revoked phones receive `401 {"error":"device_revoked"}` on every LAN route (`/hello`, `/plan`, `/file/*`, `/outbox*`, `/shelf/*`).
+- **Migration from legacy shared-key pairing**: older phones authenticate with `Authorization: Bearer HMAC-SHA256(library_key, "cloudwind/lan-auth/v1")`. On upgrade (before `paired_devices.json` exists), the PC represents the existing pairing as one `"legacy"` device record so already-paired phones keep working uninterrupted. Unpairing `"legacy"` disables the shared-key LAN token without affecting phones paired with per-device tokens. On a fresh PC where no legacy phone exists, pairing a phone via `POST /lan/v1/pair` automatically disables the legacy shared-key LAN fallback so a revoked phone can never fall back to `HMAC(library_key)`.
+- **Device names**: the phone sends `X-Cloudwind-Device-Name` on every LAN request (the PC also supports a PC-side label override via the Devices page). The PC advertises its name in the pairing QR, `POST /lan/v1/pair`, `GET /lan/v1/hello` (`pc_name`), and the `X-Cloudwind-Pc-Name` response header on authenticated LAN replies.
+- **Cloud fallback gap**: per-device credentials and revocation currently apply to the **LAN link** only. The Cloudflare Worker inbox still authenticates phones with one shared `PHONE_TOKEN` and decrypts `.cwnd` backups with the shared `LibraryKey`. Revoking a phone on the PC immediately blocks all LAN access (outbox, shelf sync, direct uploads) and instructs the Cloudwind Android app to clear its stored credentials and stop background sync, but a malicious or modified client that kept a copy of `PHONE_TOKEN`/`LibraryKey` could still reach the cloud Worker until `PHONE_TOKEN` and `LibraryKey` are rotated.
 - Files go raw over TLS (the LAN is not an untrusted store, so no `.cwnd` wrapping); the SHA-256 is verified on arrival.
 
 | Call | Purpose |
 | --- | --- |
-| `GET /lan/v1/hello` | liveness + protocol version |
+| `POST /lan/v1/pair` | redeem single-use `pair_token` from QR for per-phone `{device_id, lan_token, pc_name}` |
+| `GET /lan/v1/hello` | liveness + protocol version + `pc_name` + `device_id` |
 | `POST /lan/v1/plan` | phone sends `[{id, sha256, size, name, modified, object_id?}]`; PC replies `have[]`, `cloud[]` (PC will pull these), `want[{id, offset}]` (send me these, resume at `offset`) |
 | `PUT /lan/v1/file/<sha256>?offset=N&size=S&name=…&modified=…&object=…` | append bytes; PC verifies hash at the end, places the file atomically, marks the cloud object synced |
 

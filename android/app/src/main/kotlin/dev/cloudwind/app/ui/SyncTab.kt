@@ -56,6 +56,8 @@ fun SyncTab(
         else -> "All safe"
     }
 
+    val pcDisplay = ui.pcName.ifBlank { "Home PC" }
+    val pcShort = ui.pcName.ifBlank { "PC" }
     val (statusTitle, isWarn) = when {
         ui.access == MediaAccess.NONE && !filesOnlyMode -> "Photo Access Needed" to true
         ui.access == MediaAccess.PARTIAL -> {
@@ -63,8 +65,8 @@ fun SyncTab(
             label to true
         }
         stale -> "Paused" to true
-        directActive -> "Direct to Home PC" to false
-        ui.directAvailable && ui.directEnabled -> "Via Cloud · PC Offline" to false
+        directActive -> "Direct to $pcDisplay" to false
+        ui.directAvailable && ui.directEnabled -> "Via Cloud · $pcShort Offline" to false
         else -> "Syncing via Cloud" to false
     }
 
@@ -133,7 +135,7 @@ fun SyncTab(
 
         // ---- Card 1: 3-Row Legend ----
         InsetCard {
-            LegendRow("On Your PC", counts.synced, col.ringPc)
+            LegendRow(if (ui.pcName.isNotBlank()) "On ${ui.pcName}" else "On Your PC", counts.synced, col.ringPc)
             Hairline(indent = 40.dp)
             LegendRow("In Cloud", counts.uploaded, col.ringCloud)
             Hairline(indent = 40.dp)

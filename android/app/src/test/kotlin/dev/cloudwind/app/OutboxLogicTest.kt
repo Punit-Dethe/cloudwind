@@ -118,5 +118,6 @@ class OutboxLogicTest {
         assertEquals(120 * s, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.PcNotFound, 100 * s, 0))
         assertTrue(OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.OffNetwork, 0, 0) >= 10 * s)
         assertTrue(OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Unsupported, 0, 0) >= 5 * 60 * s)
+        assertEquals(0L, OutboxPolling.nextDelayMs(OutboxReceiver.Outcome.Revoked, 10 * s, 0))
     }
 }

@@ -199,6 +199,29 @@ class ShelfMirrorLogicTest {
         assertEquals(10 * 60 * s, ShelfPolling.nextDelayMs(ShelfSyncManager.Outcome.Unsupported, 0L, 0L))
         assertEquals(20 * s, ShelfPolling.nextDelayMs(ShelfSyncManager.Outcome.PcNotFound, 10 * s, 0L))
         assertEquals(120 * s, ShelfPolling.nextDelayMs(ShelfSyncManager.Outcome.PcNotFound, 100 * s, 0L))
+        assertEquals(0L, ShelfPolling.nextDelayMs(ShelfSyncManager.Outcome.Revoked, 10 * s, 0L))
+    }
+
+    @Test
+    fun replay_stops_on_revoked_without_dropping_local_ops() {
+        val store = FakeOpStore()
+        store.enqueue(PendingShelfOp.AddTextItem(1L, "cid-keep", "shared-cat", ShelfSync.KIND_TEXT, "keep me", 10L))
+        val transport = object : ShelfOpTransport {
+            override fun addTextItem(clientId: String, categoryId: String, kind: String, text: String): ShelfItem =
+                throw dev.cloudwind.core.LanRevoked()
+            override fun addFileItem(clientId: String, categoryId: String, kind: String, name: String, mime: String, size: Long, file: File): ShelfItem = error("unused")
+            override fun updateItem(id: String, favorite: Boolean?, categoryId: String?) = error("unused")
+            override fun deleteItem(id: String) = true
+            override fun createCategory(clientId: String, name: String, color: String?) = error("unused")
+            override fun updateCategory(id: String, name: String?, color: String?) = error("unused")
+            override fun deleteCategory(id: String) = true
+        }
+        val summary = ShelfOpReplayer.replayAll(store, transport)
+        assertTrue(summary.revoked)
+        assertEquals(0, summary.applied)
+        assertEquals(0, summary.dropped)
+        assertEquals(1, summary.remaining)
+        assertEquals(1, store.listPendingOps().size)
     }
 
     @Test

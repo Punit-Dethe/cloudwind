@@ -368,14 +368,15 @@ impl ShelfApi for AgentShelfApi {
         let settings = self.settings();
         let mut devices = Vec::new();
         if let Some(online) = self.phone_online() {
+            let alias = self
+                .runtime
+                .paired_devices()
+                .and_then(|pd| pd.primary_name())
+                .or_else(|| self.bridge.store().meta(crate::shelf_sync::DEVICE_NAME_META))
+                .unwrap_or_else(|| "Your phone (Cloudwind)".into());
             devices.push(Device {
                 id: DeviceId(PHONE_ID.into()),
-                // The name the phone sends in `X-Cloudwind-Device-Name` (shelf_sync.rs).
-                alias: self
-                    .bridge
-                    .store()
-                    .meta(crate::shelf_sync::DEVICE_NAME_META)
-                    .unwrap_or_else(|| "Your phone (Cloudwind)".into()),
+                alias,
                 device_type: DeviceType::Mobile,
                 model: None,
                 online,

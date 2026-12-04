@@ -3,14 +3,16 @@ package dev.cloudwind.app
 import android.content.Context
 import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanHint
+import dev.cloudwind.core.LanRevoked
+import dev.cloudwind.core.Pairing
 import dev.cloudwind.core.WorkerClient
-import dev.cloudwind.core.lanAuthToken
 import java.io.IOException
 
 /**
  * Shared PC-finding logic and single cached keep-alive [LanClient] for the whole process.
  * Outbox polling, shelf sync, pending-op replay, and lazy thumbnail loads all reuse the same
- * pinned TLS connection pool, carrying `X-Cloudwind-Device-Name` on every request.
+ * pinned TLS connection pool, carrying `X-Cloudwind-Device-Name` on every request and updating
+ * `Settings.pcName` from `hello` / `X-Cloudwind-Pc-Name`.
  */
 object LanSession {
     private const val HINT_EVERY_MS = 10 * 60_000L
@@ -20,7 +22,66 @@ object LanSession {
     @Volatile private var cachedDeviceName: String? = null
     @Volatile private var lastHintAt = 0L
 
-    /** Returns the cached [LanClient], or locates the PC over LAN (with throttled cloud hint fallback). */
+    /**
+     * Best-effort immediate per-device enrollment right when a QR code is scanned on home Wi-Fi.
+     * Returns the updated [Pairing] (with `deviceId` + `lanToken` and `pairToken = null`) if the
+     * PC was reachable, or the original [pairing] (keeping `pairToken` for deferred enrollment on
+     * first LAN contact) if the PC was unreachable.
+     */
+    fun tryEnrollAtPair(ctx: Context, pairing: Pairing, deviceName: String): Pairing {
+        val app = ctx.applicationContext
+        val fp = pairing.lanFingerprint ?: return pairing
+        val port = pairing.lanPort ?: return pairing
+        val pairToken = pairing.pairToken ?: return pairing
+        if (!Device.onLocalNetwork(app)) return pairing
+
+        val settings = Settings(app)
+        val outboxStore = OutboxStore(app)
+        val candidates = LinkedHashSet<String>().apply {
+            addAll(pairing.lanAddrs)
+        }
+        var hintPort: Int? = null
+        if (candidates.isEmpty() && Device.conditions(app, false).internet) {
+            try {
+                WorkerClient(pairing.url, pairing.token).lanHint()
+                    ?.let { LanHint.decode(it, pairing.key) }
+                    ?.let { h ->
+                        candidates.addAll(h.addrs)
+                        hintPort = h.port.takeIf { it > 0 }
+                    }
+            } catch (_: IOException) {}
+        }
+        val usePort = hintPort ?: port
+        for (host in candidates) {
+            val probe = LanClient(host, usePort, fp, "", deviceName = deviceName, onPcName = { settings.pcName = it })
+            try {
+                val reply = probe.pair(pairToken, deviceName)
+                probe.close()
+                val resolvedPcName = reply.pc_name?.trim()?.takeIf { it.isNotEmpty() } ?: pairing.pcName
+                settings.lastLanHost = host
+                outboxStore.lastPort = usePort
+                settings.pcOnNetwork = true
+                if (resolvedPcName != null) settings.pcName = resolvedPcName
+                return pairing.copy(
+                    pairToken = null,
+                    deviceId = reply.device_id,
+                    lanToken = reply.lan_token,
+                    pcName = resolvedPcName,
+                )
+            } catch (e: LanRevoked) {
+                probe.close()
+                throw e
+            } catch (_: IOException) {
+                probe.close()
+            }
+        }
+        return pairing
+    }
+
+    /**
+     * Returns the cached [LanClient], or locates the PC over LAN (with throttled cloud hint fallback).
+     * Throws [LanRevoked] if the pinned PC explicitly reports that this phone was unpaired.
+     */
     fun obtain(ctx: Context): LanClient? {
         val app = ctx.applicationContext
         val secure = SecureStore(app)
@@ -43,18 +104,20 @@ object LanSession {
 
         val pairing = secure.loadPairing() ?: return null
         val fp = pairing.lanFingerprint ?: return null
-        val token = lanAuthToken(pairing.key)
         val outboxStore = OutboxStore(app)
         val port = outboxStore.lastPort.takeIf { it > 0 } ?: pairing.lanPort ?: return null
 
-        // 1. Try last known LAN host first (single handshake).
-        settings.lastLanHost?.let { host ->
-            val c = LanClient(host, port, fp, token, deviceName = wantedName)
-            if (c.hello()) {
+        // 1. Try last known LAN host (and any QR-advertised LAN addresses) first.
+        val directHosts = LinkedHashSet<String>().apply {
+            settings.lastLanHost?.let { add(it) }
+            addAll(pairing.lanAddrs)
+        }
+        for (host in directHosts) {
+            connectOrEnroll(host, port, fp, pairing, wantedName, secure, settings, outboxStore)?.let { c ->
+                settings.lastLanHost = host
                 settings.pcOnNetwork = true
                 return cache(c, wantedName)
             }
-            c.close()
         }
 
         // 2. Ask the cloud Worker for the encrypted LAN hint (throttled to once every 10 minutes).
@@ -76,17 +139,70 @@ object LanSession {
 
         val hintPort = hint.port.takeIf { it > 0 } ?: port
         for (host in hint.addrs.distinct()) {
-            val c = LanClient(host, hintPort, fp, token, deviceName = wantedName)
-            if (c.hello()) {
+            connectOrEnroll(host, hintPort, fp, pairing, wantedName, secure, settings, outboxStore)?.let { c ->
                 settings.lastLanHost = host
                 outboxStore.lastPort = hintPort
                 settings.pcOnNetwork = true
                 return cache(c, wantedName)
             }
-            c.close()
         }
         settings.pcOnNetwork = false
         return null
+    }
+
+    /**
+     * Connects to [host]:[port] over pinned TLS. If this phone holds a deferred `pairToken` from an
+     * offline QR scan, redeems it once for a dedicated `(deviceId, lanToken)` and persists it.
+     * Propagates [LanRevoked] immediately.
+     */
+    private fun connectOrEnroll(
+        host: String,
+        port: Int,
+        fp: String,
+        pairing: Pairing,
+        deviceName: String,
+        secure: SecureStore,
+        settings: Settings,
+        outboxStore: OutboxStore,
+    ): LanClient? {
+        val onPcName: (String) -> Unit = { name -> settings.pcName = name }
+        val pendingOffer = pairing.pairToken?.takeIf { pairing.lanToken.isNullOrEmpty() }
+        if (pendingOffer != null) {
+            val probe = LanClient(host, port, fp, "", deviceName = deviceName, onPcName = onPcName)
+            try {
+                val reply = probe.pair(pendingOffer, deviceName)
+                probe.close()
+                val updated = pairing.copy(
+                    pairToken = null,
+                    deviceId = reply.device_id,
+                    lanToken = reply.lan_token,
+                    pcName = reply.pc_name?.trim()?.takeIf { it.isNotEmpty() } ?: pairing.pcName,
+                )
+                secure.savePairing(updated)
+                updated.pcName?.let { settings.pcName = it }
+                outboxStore.lastPort = port
+                return LanClient(host, port, fp, reply.lan_token, deviceName = deviceName, onPcName = onPcName)
+            } catch (e: LanRevoked) {
+                probe.close()
+                throw e
+            } catch (_: IOException) {
+                probe.close()
+                return null
+            }
+        }
+
+        val c = LanClient(host, port, fp, pairing.effectiveLanToken(), deviceName = deviceName, onPcName = onPcName)
+        return try {
+            if (c.hello()) {
+                c
+            } else {
+                c.close()
+                null
+            }
+        } catch (e: LanRevoked) {
+            c.close()
+            throw e
+        }
     }
 
     /** True if the paired PC advertises direct LAN support (fingerprint present). */

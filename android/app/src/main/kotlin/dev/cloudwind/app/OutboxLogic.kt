@@ -206,6 +206,7 @@ object OutboxPolling {
         OutboxReceiver.Outcome.Unsupported -> 10 * 60 * SEC
         OutboxReceiver.Outcome.Busy -> 5 * SEC
         OutboxReceiver.Outcome.Unpaired -> 10 * SEC
+        OutboxReceiver.Outcome.Revoked -> 0L
         OutboxReceiver.Outcome.Stopped -> 0L
     }
 }

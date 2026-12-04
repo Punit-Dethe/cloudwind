@@ -9,6 +9,7 @@ mod lan_http;
 mod localsend_glue;
 #[cfg(feature = "shelf")]
 mod outbox;
+mod paired_devices;
 mod remote;
 mod runtime;
 #[cfg(feature = "shelf")]
@@ -302,19 +303,62 @@ fn lan_hint(key: &LibraryKey, port: u16) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(ct))
 }
 
-fn pairing_code(cfg: &Config, identity: &lan::Identity) -> Option<String> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_pairing_code(
+    key_b64: &str,
+    fingerprint: &str,
+    port: u16,
+    worker_url: &str,
+    phone_token: &str,
+    pair_token: Option<&str>,
+    pc_name: Option<&str>,
+    addrs: &[String],
+) -> String {
+    let mut payload = serde_json::json!({
+        "v": 1,
+        "key": key_b64,
+        "fp": fingerprint,
+        "port": port,
+        "url": worker_url,
+        "token": phone_token,
+    });
+    if let Some(pt) = pair_token.filter(|s| !s.is_empty()) {
+        payload["pair_token"] = serde_json::Value::String(pt.to_string());
+    }
+    if let Some(name) = pc_name.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["pc_name"] = serde_json::Value::String(name.to_string());
+    }
+    if !addrs.is_empty() {
+        payload["addrs"] = serde_json::json!(addrs);
+    }
+    use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    format!("cloudwind://pair/{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
+}
+
+fn pairing_code_for_cli(
+    cfg: &Config,
+    identity: &lan::Identity,
+    pair_token: Option<&str>,
+) -> Option<String> {
     let w = cfg.worker.as_ref()?;
     let token = w.phone_token.as_ref()?;
-    let payload = serde_json::json!({
-        "v": 1,
-        "key": cfg.key,
-        "fp": identity.fingerprint,
-        "port": cfg.lan_port.unwrap_or(lan::DEFAULT_PORT),
-        "url": &w.url,
-        "token": token,
-    });
-    use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    Some(format!("cloudwind://pair/{}", URL_SAFE_NO_PAD.encode(payload.to_string())))
+    let pc_name = cfg
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(runtime::default_device_name);
+    Some(encode_pairing_code(
+        &cfg.key,
+        &identity.fingerprint,
+        cfg.lan_port.unwrap_or(lan::DEFAULT_PORT),
+        &w.url,
+        token,
+        pair_token,
+        Some(&pc_name),
+        &local_addrs(),
+    ))
 }
 
 /// Holds a named Windows mutex so double-clicking the app while it's already running
@@ -435,10 +479,21 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         cfg.organize_by_folder.unwrap_or(true),
         identity.fingerprint.clone(),
         cfg.worker.as_ref().map(|w| w.url.clone()),
-        pairing_code(&cfg, &identity),
+        None,
         ui_url.clone(),
     ));
     rt.load_identity_prefs(cfg.device_name.clone(), cfg.theme.clone());
+    if let Some(w) = &cfg.worker {
+        if let Some(phone_token) = &w.phone_token {
+            rt.set_pairing_source(runtime::PairingSource {
+                key_b64: cfg.key.clone(),
+                worker_url: w.url.clone(),
+                phone_token: phone_token.clone(),
+                lan_port: cfg.lan_port.unwrap_or(lan::DEFAULT_PORT),
+                cert_fingerprint: identity.fingerprint.clone(),
+            });
+        }
+    }
     rt.record_info(format!("Listening on port {}", addr.port()));
 
     #[cfg(feature = "shelf")]
@@ -476,8 +531,17 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         shelf_ui::DesktopShelf::install(rt.clone(), shelf.api())
     });
 
+    #[cfg(feature = "shelf")]
+    let legacy_phone_name = shelf.as_ref().and_then(|s| s.sync().device_name());
+    #[cfg(not(feature = "shelf"))]
+    let legacy_phone_name: Option<String> = None;
+
+    let paired_devices = Arc::new(paired_devices::PairedDevices::load(&state_dir, legacy_phone_name)?);
+    rt.set_paired_devices(paired_devices.clone());
+
     let receiver = lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
         .with_runtime(rt.clone())
+        .with_paired_devices(paired_devices)
         .with_files_dir(files_dir.clone())
         .with_drops(drop_store.clone(), receive_dir.clone());
     #[cfg(feature = "shelf")]
@@ -731,8 +795,11 @@ pub fn run_cli() -> Result<()> {
         }
         Cmd::Pair { light, svg } => {
             let (cfg, _) = load(&path)?;
-            let identity = lan::load_or_create_identity(&state_dir(&path)?)?;
-            let code = pairing_code(&cfg, &identity)
+            let st_dir = state_dir(&path)?;
+            let identity = lan::load_or_create_identity(&st_dir)?;
+            let paired = paired_devices::PairedDevices::load(&st_dir, None)?;
+            let offer = paired.create_offer(paired_devices::now_secs())?;
+            let code = pairing_code_for_cli(&cfg, &identity, Some(&offer))
                 .context("no phone token in config: re-run init with --phone-token (or CLOUDWIND_PHONE_TOKEN)")?;
             use qrcode::render::unicode::Dense1x2;
             let (dark, bg) = if light { (Dense1x2::Dark, Dense1x2::Light) } else { (Dense1x2::Light, Dense1x2::Dark) };

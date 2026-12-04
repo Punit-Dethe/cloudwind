@@ -13,6 +13,7 @@ import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanFinder
 import dev.cloudwind.core.LanHint
 import dev.cloudwind.core.LanPlanItem
+import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.LanSend
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.Limits
@@ -125,7 +126,14 @@ class SyncRunner(private val context: Context) {
 
         // ---- 1. is the PC on this network? -------------------------------------------------
         var internet = Device.conditions(context, false).internet
-        var lan: LanClient? = if (settings.directEnabled && Device.onLocalNetwork(context)) findPc(pairing, client, internet) else null
+        var lan: LanClient? = if (settings.directEnabled && Device.onLocalNetwork(context)) {
+            try {
+                findPc(pairing, client, internet)
+            } catch (_: LanRevoked) {
+                RevocationHandler.handleRevoked(context)
+                return Outcome.AuthFailed("This phone was unpaired from ${settings.revokedPcName ?: "your PC"}.")
+            }
+        } else null
         settings.pcOnNetwork = lan != null
 
         // ---- 2. direct phase -----------------------------------------------------------------
@@ -134,6 +142,9 @@ class SyncRunner(private val context: Context) {
                 directPhase(lan, client, pass, gates, settlingIds, onProgress, shouldStop)
             } catch (e: UploadInterrupted) {
                 return paused(isStopped, pass)
+            } catch (_: LanRevoked) {
+                RevocationHandler.handleRevoked(context)
+                return Outcome.AuthFailed("This phone was unpaired from ${settings.revokedPcName ?: "your PC"}.")
             } catch (e: SecurityException) {
                 return fail(Outcome.AuthFailed("Photo access was revoked. Grant it again in Settings."))
             } catch (e: IOException) {
@@ -228,9 +239,9 @@ class SyncRunner(private val context: Context) {
     /** Find the PC: last address that worked, then the encrypted address hint the PC publishes to the cloud. */
     private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
         val fp = pairing.lanFingerprint ?: return null
-        val token = dev.cloudwind.core.lanAuthToken(pairing.key)
         val candidates = mutableListOf<String>()
         settings.lastLanHost?.let { candidates += it }
+        candidates += pairing.lanAddrs
         var hintPort: Int? = null
         if (internet) {
             try {
@@ -239,10 +250,41 @@ class SyncRunner(private val context: Context) {
         }
         val port = hintPort ?: pairing.lanPort ?: return null
         val devName = settings.effectiveDeviceName()
+        val onPcName: (String) -> Unit = { name -> settings.pcName = name }
+        val pendingOffer = pairing.pairToken?.takeIf { pairing.lanToken.isNullOrEmpty() }
+        val token = pairing.effectiveLanToken()
         for (host in candidates.distinct()) {
-            val c = LanClient(host, port, fp, token, deviceName = devName)
-            if (c.hello()) { settings.lastLanHost = host; return c }
-            c.close()
+            if (pendingOffer != null) {
+                val probe = LanClient(host, port, fp, "", deviceName = devName, onPcName = onPcName)
+                try {
+                    val reply = probe.pair(pendingOffer, devName)
+                    probe.close()
+                    val updated = pairing.copy(
+                        pairToken = null,
+                        deviceId = reply.device_id,
+                        lanToken = reply.lan_token,
+                        pcName = reply.pc_name?.trim()?.takeIf { it.isNotEmpty() } ?: pairing.pcName,
+                    )
+                    store.savePairing(updated)
+                    updated.pcName?.let { settings.pcName = it }
+                    settings.lastLanHost = host
+                    return LanClient(host, port, fp, reply.lan_token, deviceName = devName, onPcName = onPcName)
+                } catch (e: LanRevoked) {
+                    probe.close()
+                    throw e
+                } catch (_: IOException) {
+                    probe.close()
+                }
+            } else {
+                val c = LanClient(host, port, fp, token, deviceName = devName, onPcName = onPcName)
+                try {
+                    if (c.hello()) { settings.lastLanHost = host; return c }
+                } catch (e: LanRevoked) {
+                    c.close()
+                    throw e
+                }
+                c.close()
+            }
         }
         return null
     }

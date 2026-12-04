@@ -91,7 +91,7 @@ fun ClipsGridScreen(
     val screenTitle = when (filter) {
         ClipsFilter.All -> "All Clips"
         ClipsFilter.Favorites -> "Favorites"
-        ClipsFilter.FromPc -> "From your PC"
+        ClipsFilter.FromPc -> if (ui.pcName.isNotBlank()) "From ${ui.pcName}" else "From your PC"
         is ClipsFilter.Collection -> ui.shelfCategories.firstOrNull { it.id == filter.categoryId }?.name ?: "Collection"
         is ClipsFilter.Type -> kindLabel(filter.kind)
     }
@@ -736,7 +736,7 @@ private fun FromPcFullScreen(
             }
         }
         Text(
-            text = "From your PC",
+            text = if (ui.pcName.isNotBlank()) "From ${ui.pcName}" else "From your PC",
             fontSize = 30.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.9).sp,

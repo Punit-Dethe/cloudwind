@@ -122,7 +122,7 @@ impl Server {
             let mut req = match Request::parse(&head, &mut conn) {
                 Ok(req) => req,
                 Err(status) => {
-                    let _ = write_simple(conn.get_mut(), status, br#"{"error":"bad_request"}"#, false);
+                    let _ = write_simple(conn.get_mut(), status, br#"{"error":"bad_request"}"#, false, &[]);
                     break;
                 }
             };
@@ -232,11 +232,23 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn write_simple(out: &mut Tls, status: u16, json: &[u8], keep_alive: bool) -> io::Result<()> {
-    let mut bytes = Vec::with_capacity(160 + json.len());
+fn write_simple(
+    out: &mut Tls,
+    status: u16,
+    json: &[u8],
+    keep_alive: bool,
+    extra_headers: &[(String, String)],
+) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(192 + json.len());
     write!(bytes, "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\n", reason(status), json.len())?;
     if !json.is_empty() {
         bytes.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    for (k, v) in extra_headers {
+        bytes.extend_from_slice(k.as_bytes());
+        bytes.extend_from_slice(b": ");
+        bytes.extend_from_slice(v.as_bytes());
+        bytes.extend_from_slice(b"\r\n");
     }
     if !keep_alive {
         bytes.extend_from_slice(b"Connection: close\r\n");
@@ -252,6 +264,7 @@ pub struct Request<'a> {
     pub path: String,
     pub query: String,
     headers: Vec<(String, String)>,
+    extra_headers: Vec<(String, String)>,
     conn: &'a mut Conn,
     remaining: u64,
     expect_continue: bool,
@@ -299,6 +312,7 @@ impl<'a> Request<'a> {
             path: path.to_string(),
             query: query.to_string(),
             headers,
+            extra_headers: Vec::new(),
             conn,
             remaining: length.unwrap_or(0),
             expect_continue,
@@ -316,6 +330,15 @@ impl<'a> Request<'a> {
     /// The request is authenticated: an unread body is drained instead of closing the connection.
     pub fn trust(&mut self) {
         self.trusted = true;
+    }
+
+    /// Attach an extra response header emitted on the single reply write.
+    pub fn set_response_header(&mut self, name: &str, value: String) {
+        if let Some(existing) = self.extra_headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            existing.1 = value;
+        } else {
+            self.extra_headers.push((name.to_string(), value));
+        }
     }
 
     /// Answer now and close the connection afterwards (used for unauthenticated requests).
@@ -337,7 +360,8 @@ impl<'a> Request<'a> {
         }
         self.responded = true;
         let keep = self.keep_alive;
-        if write_simple(self.out(), status, body, keep).is_err() {
+        let extra = std::mem::take(&mut self.extra_headers);
+        if write_simple(self.out(), status, body, keep, &extra).is_err() {
             self.failed = true;
         }
     }
@@ -351,6 +375,12 @@ impl<'a> Request<'a> {
         self.responded = true;
         let mut head = format!("HTTP/1.1 {status} {}\r\nContent-Length: {len}\r\n", reason(status));
         for (k, v) in headers {
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+        for (k, v) in &self.extra_headers {
             head.push_str(k);
             head.push_str(": ");
             head.push_str(v);

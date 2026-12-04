@@ -431,7 +431,7 @@ fun RulesTab(
             SettingsNavRow(
                 tileColor = col.slateTile,
                 icon = { PcTileIcon(Color.White) },
-                title = "Home PC",
+                title = ui.pcName.ifBlank { "Home PC" },
                 valueText = pcVal,
                 isBad = false,
                 onClick = onOpenHomePc,

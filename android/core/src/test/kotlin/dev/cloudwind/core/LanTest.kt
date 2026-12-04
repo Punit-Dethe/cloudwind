@@ -38,6 +38,17 @@ class LanBasicsTest {
         assertNull(Pairing.parse(code(""))!!.lanFingerprint)
         assertNull(Pairing.parse(code(""","fp":"not-hex","port":99999"""))!!.lanFingerprint)
         assertNull(Pairing.parse(code(""","fp":"$fp","port":99999"""))!!.lanPort)
+
+        // New per-phone fields: pair_token, pc_name, addrs, and effectiveLanToken().
+        val p2 = Pairing.parse(
+            code(""","fp":"$fp","port":47615,"pair_token":"offer123","pc_name":"Studio PC","addrs":["192.168.1.5","10.0.0.2"]"""),
+        )!!
+        assertEquals("offer123", p2.pairToken)
+        assertEquals("Studio PC", p2.pcName)
+        assertEquals(listOf("192.168.1.5", "10.0.0.2"), p2.lanAddrs)
+        assertEquals(lanAuthToken(key), p2.effectiveLanToken())
+        val enrolled = p2.copy(pairToken = null, deviceId = "dev-1", lanToken = "per-device-secret")
+        assertEquals("per-device-secret", enrolled.effectiveLanToken())
     }
 
     @Test

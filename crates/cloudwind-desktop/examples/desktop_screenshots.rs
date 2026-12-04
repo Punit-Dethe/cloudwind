@@ -247,13 +247,22 @@ fn populate_devices_fake(w: &MainWindow) {
     d.set_pc_lan_info("192.168.1.42 : 47615".into());
     d.set_pc_fingerprint_short("a9f4c12e…83b70d41".into());
 
-    d.set_phone_name("Your phone".into());
+    d.set_phone_name("Pixel 9 Pro".into());
     d.set_phone_paired(true);
     d.set_phone_known(true);
     d.set_phone_online(true);
     d.set_phone_last_seen("Just now".into());
     d.set_phone_channel_note("Direct Wi-Fi ready".into());
-    d.set_unpair_supported(false);
+    d.set_unpair_supported(true);
+    d.set_paired_phones(ModelRc::new(VecModel::from(vec![PairedPhoneView {
+        id: "dev-demo1234".into(),
+        name: "Pixel 9 Pro".into(),
+        reported_name: "Pixel 9 Pro".into(),
+        label: "".into(),
+        legacy: false,
+        online: true,
+        last_seen: "Just now".into(),
+    }])));
 
     let sample_code = "cloudwind://pair/eyJ2IjoxLCJrZXkiOiJkZW1vLXBhaXJpbmcta2V5IiwicG9ydCI6NDc2MTV9";
     d.set_pair_panel_open(true);

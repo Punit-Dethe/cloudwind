@@ -351,3 +351,351 @@ fn phone_outbox_over_pinned_tls() {
     web_thread.join().unwrap();
     lan_thread.join().unwrap();
 }
+
+/// End-to-end per-phone pairing, PC/phone name propagation, rename override, and revocation across
+/// every LAN route (hello, plan, file upload, outbox, shelf sync), verifying two phones paired
+/// simultaneously and revoking one keeps the other working.
+#[test]
+fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
+    use crate::paired_devices::PairedDevices;
+    use crate::runtime::PairingSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let key = LibraryKey::generate();
+    let library = dir.path().join("photos");
+    fs::write(
+        &config,
+        json!({
+            "key": key.to_base64(),
+            "library": library,
+            "device_name": "Studio PC",
+            "worker": {
+                "url": "https://cloudwind.example.workers.dev",
+                "agent_token": "agent-tok",
+                "phone_token": "phone-tok"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (cfg, key) = crate::load(&config).unwrap();
+    let state_dir = crate::state_dir(&config).unwrap();
+    let state = Arc::new(State::load(&state_dir).unwrap());
+    let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+    let identity = load_or_create_identity(&state_dir).unwrap();
+    let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
+    let web_server = web::start(0).unwrap();
+    let dashboard = format!("http://{}", web_server.addr());
+    let runtime = Arc::new(Runtime::new(
+        Some(config),
+        cfg.library.clone(),
+        dir.path().join("files"),
+        dir.path().join("received"),
+        3600,
+        addr.port(),
+        web_server.addr().port(),
+        60,
+        true,
+        identity.fingerprint.clone(),
+        Some("https://cloudwind.example.workers.dev".into()),
+        None,
+        dashboard.clone(),
+    ));
+    runtime.load_identity_prefs(cfg.device_name.clone(), None);
+    runtime.set_pairing_source(PairingSource {
+        key_b64: cfg.key.clone(),
+        worker_url: "https://cloudwind.example.workers.dev".into(),
+        phone_token: "phone-tok".into(),
+        lan_port: addr.port(),
+        cert_fingerprint: identity.fingerprint.clone(),
+    });
+    let paired_devices = Arc::new(PairedDevices::load(&state_dir, None).unwrap());
+    runtime.set_paired_devices(paired_devices.clone());
+
+    let outbox = Arc::new(Outbox::open(&state_dir).unwrap());
+    assert!(runtime.outbox.set(outbox.clone()).is_ok());
+    let shelf = ShelfRuntime::start(
+        &state_dir,
+        runtime.clone(),
+        drops.clone(),
+        Arc::new(LogShelfUi::new(&runtime)),
+    )
+    .unwrap();
+    let api = shelf.api();
+    let receiver = Arc::new(
+        Lan::new(cfg.library, state.clone(), &key, None)
+            .with_runtime(runtime.clone())
+            .with_paired_devices(paired_devices.clone())
+            .with_outbox(Some(outbox.clone()))
+            .with_shelf_sync(Some(shelf.sync())),
+    );
+    let lan_thread = {
+        let server = lan_server.clone();
+        thread::spawn(move || serve(receiver, server))
+    };
+    let web_thread = {
+        let server = web_server.clone();
+        let runtime = runtime.clone();
+        thread::spawn(move || web::serve(runtime, state, drops, server))
+    };
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(pem_to_der(&identity.cert_pem).unwrap().into())
+        .unwrap();
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let lan_client = ureq::AgentBuilder::new()
+        .tls_config(Arc::new(tls))
+        .resolver(move |_: &str| Ok(vec![addr]))
+        .timeout(Duration::from_secs(10))
+        .build();
+    let local = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let lan_base = format!("https://cloudwind.local:{}/lan/v1", addr.port());
+
+    // Helper: mint a pairing QR from GET /api/pair, decode pair_token & pc_name, and redeem via POST /lan/v1/pair.
+    let pair_phone = |phone_name: &str| -> (String, String) {
+        let pair_resp: Value = local
+            .get(&format!("{dashboard}/api/pair"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let code = pair_resp["code"].as_str().unwrap();
+        let b64 = code.strip_prefix("cloudwind://pair/").unwrap();
+        use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let payload: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(b64).unwrap()).unwrap();
+        assert_eq!(payload["pc_name"], "Studio PC");
+        let pair_token = payload["pair_token"].as_str().unwrap().to_string();
+
+        let enrolled: Value = lan_client
+            .post(&format!("{lan_base}/pair"))
+            .send_json(json!({ "pair_token": pair_token, "device_name": phone_name }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(enrolled["pc_name"], "Studio PC");
+        (
+            enrolled["device_id"].as_str().unwrap().to_string(),
+            enrolled["lan_token"].as_str().unwrap().to_string(),
+        )
+    };
+
+    let (id_a, tok_a) = pair_phone("Pixel 8 Pro");
+    let (id_b, tok_b) = pair_phone("Galaxy S24");
+    assert_ne!(id_a, id_b);
+    assert_ne!(tok_a, tok_b);
+
+    // Seed a shared category (via Phone B) and one outbox item so every route has real targets.
+    let cat: Value = lan_client
+        .post(&format!("{lan_base}/shelf/categories"))
+        .set("Authorization", &format!("Bearer {tok_b}"))
+        .send_json(json!({"client_id": "cat-seed", "name": "Shared"}))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let cat_id = cat["id"].as_str().unwrap().to_string();
+    outbox.enqueue(vec![outbox::Outgoing::Text("hello".into())]).unwrap();
+    let outbox_id = outbox.list(Duration::ZERO).unwrap();
+    let outbox_id = serde_json::to_value(&outbox_id).unwrap()["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Check GET /lan/v1/hello returns PC name + X-Cloudwind-Pc-Name header and propagates phone name updates.
+    let hello_resp = lan_client
+        .get(&format!("{lan_base}/hello"))
+        .set("Authorization", &format!("Bearer {tok_a}"))
+        .set("X-Cloudwind-Device-Name", "Pixel%208%20Renamed")
+        .call()
+        .unwrap();
+    assert_eq!(hello_resp.header("X-Cloudwind-Pc-Name"), Some("Studio%20PC"));
+    let hello_json: Value = hello_resp.into_json().unwrap();
+    assert_eq!(hello_json["pc_name"], "Studio PC");
+    assert_eq!(hello_json["device_id"], id_a);
+
+    // GET /api/devices lists both phones with updated reported name.
+    let devices: Value = local
+        .get(&format!("{dashboard}/api/devices"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(devices["phone"]["unpair_supported"], true);
+    let list = devices["paired_phones"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    let phone_a = list.iter().find(|p| p["id"] == id_a).unwrap();
+    assert_eq!(phone_a["name"], "Pixel 8 Renamed");
+    assert_eq!(phone_a["online"], true);
+
+    // Origin guard on rename & unpair
+    assert!(matches!(
+        local
+            .post(&format!("{dashboard}/api/devices/phones/{id_a}/rename"))
+            .set("Origin", "https://evil.example")
+            .send_json(json!({ "label": "Hacked" })),
+        Err(ureq::Error::Status(403, _))
+    ));
+    assert!(matches!(
+        local
+            .post(&format!("{dashboard}/api/devices/phones/{id_a}/unpair"))
+            .set("Origin", "https://evil.example")
+            .call(),
+        Err(ureq::Error::Status(403, _))
+    ));
+
+    // Rename Phone A on the PC (override), then clear override
+    let renamed: Value = local
+        .post(&format!("{dashboard}/api/devices/phones/{id_a}/rename"))
+        .send_json(json!({ "label": "Work Phone" }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let phone_a_after = renamed["paired_phones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id_a)
+        .unwrap();
+    assert_eq!(phone_a_after["name"], "Work Phone");
+    assert_eq!(phone_a_after["reported_name"], "Pixel 8 Renamed");
+
+    // Unpair / revoke Phone A via agent API
+    let after_unpair: Value = local
+        .post(&format!("{dashboard}/api/devices/phones/{id_a}/unpair"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(after_unpair["paired_phones"].as_array().unwrap().len(), 1);
+    assert_eq!(after_unpair["paired_phones"][0]["id"], id_b);
+
+    // Helper: assert a request gets 401 {"error":"device_revoked"}
+    let assert_revoked = |res: std::result::Result<ureq::Response, ureq::Error>, label: &str| {
+        let Err(ureq::Error::Status(401, resp)) = res else {
+            panic!("{label}: expected 401 device_revoked, got {res:?}");
+        };
+        let v: Value = resp.into_json().unwrap();
+        assert_eq!(v["error"], "device_revoked", "{label}: body={v}");
+    };
+
+    // Phone A is rejected on EVERY LAN route
+    let auth_a = format!("Bearer {tok_a}");
+    let sha_a = hash_reader(&b"blocked"[..]).unwrap().0;
+    assert_revoked(
+        lan_client.get(&format!("{lan_base}/hello")).set("Authorization", &auth_a).call(),
+        "GET /hello",
+    );
+    assert_revoked(
+        lan_client
+            .post(&format!("{lan_base}/plan"))
+            .set("Authorization", &auth_a)
+            .send_json(json!({"items": [{"id": "1", "sha256": sha_a, "size": 7}]})),
+        "POST /plan",
+    );
+    assert_revoked(
+        lan_client
+            .put(&format!("{lan_base}/file/{sha_a}?size=7&offset=0&name=a.bin"))
+            .set("Authorization", &auth_a)
+            .send_bytes(b"blocked"),
+        "PUT /file",
+    );
+    assert_revoked(
+        lan_client.get(&format!("{lan_base}/outbox?wait=0")).set("Authorization", &auth_a).call(),
+        "GET /outbox",
+    );
+    assert_revoked(
+        lan_client.get(&format!("{lan_base}/outbox/{outbox_id}")).set("Authorization", &auth_a).call(),
+        "GET /outbox/{id}",
+    );
+    assert_revoked(
+        lan_client.post(&format!("{lan_base}/outbox/{outbox_id}/ack")).set("Authorization", &auth_a).call(),
+        "POST /outbox/{id}/ack",
+    );
+    assert_revoked(
+        lan_client.get(&format!("{lan_base}/shelf/changes?wait=0")).set("Authorization", &auth_a).call(),
+        "GET /shelf/changes",
+    );
+    assert_revoked(
+        lan_client
+            .post(&format!("{lan_base}/shelf/items"))
+            .set("Authorization", &auth_a)
+            .send_json(json!({"client_id": "c-rev", "category": cat_id, "kind": "text", "text": "nope"})),
+        "POST /shelf/items",
+    );
+    assert_revoked(
+        lan_client
+            .post(&format!("{lan_base}/shelf/categories"))
+            .set("Authorization", &auth_a)
+            .send_json(json!({"client_id": "cat-rev", "name": "Nope"})),
+        "POST /shelf/categories",
+    );
+
+    // Phone A cannot bypass revocation by falling back to the legacy shared-key HMAC either!
+    assert_revoked(
+        lan_client
+            .get(&format!("{lan_base}/hello"))
+            .set("Authorization", &format!("Bearer {}", key.lan_auth_token()))
+            .call(),
+        "legacy HMAC fallback",
+    );
+
+    // Meanwhile Phone B keeps working on EVERY route!
+    let auth_b = format!("Bearer {tok_b}");
+    assert_eq!(
+        lan_client.get(&format!("{lan_base}/hello")).set("Authorization", &auth_b).call().unwrap().status(),
+        200
+    );
+    assert_eq!(
+        lan_client
+            .post(&format!("{lan_base}/plan"))
+            .set("Authorization", &auth_b)
+            .send_json(json!({"items": [{"id": "1", "sha256": sha_a, "size": 7}]}))
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        lan_client
+            .put(&format!("{lan_base}/file/{sha_a}?size=7&offset=0&name=ok.bin"))
+            .set("Authorization", &auth_b)
+            .send_bytes(b"blocked")
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        lan_client.get(&format!("{lan_base}/outbox?wait=0")).set("Authorization", &auth_b).call().unwrap().status(),
+        200
+    );
+    assert_eq!(
+        lan_client.get(&format!("{lan_base}/shelf/changes?wait=0")).set("Authorization", &auth_b).call().unwrap().status(),
+        200
+    );
+    let added: Value = lan_client
+        .post(&format!("{lan_base}/shelf/items"))
+        .set("Authorization", &auth_b)
+        .send_json(json!({"client_id": "c-ok", "category": cat_id, "kind": "text", "text": "from B"}))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(added["source"], "Phone (Galaxy S24)");
+
+    // Revoking Phone B removes the last paired phone and clears Shelf phone presence
+    local
+        .post(&format!("{dashboard}/api/devices/phones/{id_b}/unpair"))
+        .call()
+        .unwrap();
+    assert!(api.devices().is_empty());
+
+    runtime.request_shutdown();
+    web_server.unblock();
+    lan_server.unblock();
+    web_thread.join().unwrap();
+    lan_thread.join().unwrap();
+}

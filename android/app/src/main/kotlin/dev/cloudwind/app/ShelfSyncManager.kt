@@ -3,6 +3,7 @@ package dev.cloudwind.app
 import android.content.Context
 import android.util.Log
 import dev.cloudwind.core.LanClient
+import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfItem
@@ -35,6 +36,7 @@ class ShelfSyncManager(context: Context) {
 
     sealed interface Outcome {
         data object Unpaired : Outcome
+        data object Revoked : Outcome
         data object OffNetwork : Outcome
         data object PcNotFound : Outcome
         /** PC returned 404 on `/lan/v1/shelf/changes` (or pairing has no LAN fingerprint). */
@@ -56,9 +58,16 @@ class ShelfSyncManager(context: Context) {
         if (!replayLock.tryLock()) return ReplaySummary(remaining = db.pendingCount())
         try {
             if (db.pendingCount() == 0) return ReplaySummary()
-            val lan = LanSession.obtain(ctx) ?: return ReplaySummary(remaining = db.pendingCount(), stoppedByNetwork = true)
+            val lan = try {
+                LanSession.obtain(ctx) ?: return ReplaySummary(remaining = db.pendingCount(), stoppedByNetwork = true)
+            } catch (_: LanRevoked) {
+                RevocationHandler.handleRevoked(ctx)
+                return ReplaySummary(remaining = db.pendingCount(), revoked = true)
+            }
             val summary = ShelfOpReplayer.replayAll(db, LanTransport(lan, shouldStop), shouldStop)
-            if (summary.stoppedByNetwork) {
+            if (summary.revoked) {
+                RevocationHandler.handleRevoked(ctx)
+            } else if (summary.stoppedByNetwork) {
                 LanSession.invalidate(lan)
             } else if (summary.applied > 0) {
                 Log.d(TAG, "replayed ${summary.applied} shelf edit(s)")
@@ -84,6 +93,10 @@ class ShelfSyncManager(context: Context) {
             }
             var lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
             val replayed = replayLocked(lan, shouldStop)
+            if (replayed.revoked) {
+                RevocationHandler.handleRevoked(ctx)
+                return Outcome.Revoked
+            }
             if (replayed.stoppedByNetwork) {
                 LanSession.invalidate(lan)
                 lan = LanSession.obtain(ctx) ?: return Outcome.PcNotFound
@@ -99,6 +112,8 @@ class ShelfSyncManager(context: Context) {
                 } catch (_: ShelfSyncUnsupported) {
                     db.pcUnsupported = true
                     return Outcome.Unsupported
+                } catch (e: LanRevoked) {
+                    throw e
                 } catch (e: IOException) {
                     LanSession.invalidate(lan)
                     if (pages > 0) {
@@ -116,6 +131,8 @@ class ShelfSyncManager(context: Context) {
                     } catch (_: ShelfSyncUnsupported) {
                         db.pcUnsupported = true
                         return Outcome.Unsupported
+                    } catch (e2: LanRevoked) {
+                        throw e2
                     } catch (_: IOException) {
                         LanSession.invalidate(lan)
                         settings.pcOnNetwork = false
@@ -138,7 +155,12 @@ class ShelfSyncManager(context: Context) {
             }
 
             // If new ops arrived while we were waiting in long-poll, flush them now.
-            val tailReplayed = if (!shouldStop() && db.pendingCount() > 0) replayLocked(lan, shouldStop).applied else 0
+            val tail = if (!shouldStop() && db.pendingCount() > 0) replayLocked(lan, shouldStop) else ReplaySummary()
+            if (tail.revoked) {
+                RevocationHandler.handleRevoked(ctx)
+                return Outcome.Revoked
+            }
+            val tailReplayed = tail.applied
             if (changed) {
                 Log.d(TAG, "shelf synced: pages=$pages replayed=${replayed.applied + tailReplayed}")
             }
@@ -148,6 +170,9 @@ class ShelfSyncManager(context: Context) {
                 replayed = replayed.applied + tailReplayed,
                 pendingRemaining = db.pendingCount(),
             )
+        } catch (_: LanRevoked) {
+            RevocationHandler.handleRevoked(ctx)
+            return Outcome.Revoked
         } catch (e: LanUnavailable) {
             LanSession.invalidate()
             settings.pcOnNetwork = false
@@ -235,5 +260,6 @@ object ShelfPolling {
         ShelfSyncManager.Outcome.Unsupported -> 10 * 60 * SEC
         ShelfSyncManager.Outcome.Busy -> 3 * SEC
         ShelfSyncManager.Outcome.Unpaired -> 10 * SEC
+        ShelfSyncManager.Outcome.Revoked -> 0L
     }
 }

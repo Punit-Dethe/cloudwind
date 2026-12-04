@@ -275,6 +275,31 @@ fun PairingScreen(
             )
         }
 
+        if (ui.revokedByPc) {
+            InsetCard {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val revokedFrom = ui.revokedPcName.ifBlank { "your PC" }
+                    Text(
+                        text = "Unpaired from $revokedFrom",
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = col.amber,
+                    )
+                    Text(
+                        text = "This phone was removed on $revokedFrom. Background sync has stopped and your local clips, downloads, and settings were kept. Scan a new QR code on your PC to pair again.",
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                        color = col.ink2,
+                    )
+                }
+            }
+        }
+
         InsetCard {
             Column(
                 Modifier
@@ -446,7 +471,7 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                 onOpenBackup = { route = MainRoute.Backup },
                 onSyncNow = {
                     vm.syncShelfNow()
-                    showToast("Syncing with PC…")
+                    showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
                 },
             )
 
@@ -470,7 +495,7 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                 },
                 onSyncNow = {
                     vm.syncShelfNow()
-                    showToast("Syncing with PC…")
+                    showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
                 },
                 onOpenHomePc = { homePcSheetOpen = true },
                 onOpenNotifications = homeActions.notificationSettings,
@@ -509,10 +534,11 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                     scope.launch {
                         when (selectedClip.kind) {
                             ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
-                                showToast("Downloading from PC…")
+                                val pcLabel = ui.pcName.ifBlank { "PC" }
+                                showToast("Downloading from $pcLabel…")
                                 val file = vm.downloadClipFile(selectedClip)
                                 if (file == null) {
-                                    showToast("Couldn't reach PC to download file")
+                                    showToast("Couldn't reach $pcLabel to download file")
                                 } else {
                                     val saved = copyFileToDownloads(ctx, file, selectedClip.name ?: file.name, selectedClip.mime)
                                     showToast(if (saved) "Saved to Downloads" else "Downloaded to cache")
@@ -544,10 +570,11 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                                 }
                             }
                         } else {
-                            showToast("Downloading from PC…")
+                            val pcLabel = ui.pcName.ifBlank { "PC" }
+                            showToast("Downloading from $pcLabel…")
                             val file = vm.downloadClipFile(selectedClip)
                             if (file == null) {
-                                showToast("Couldn't reach PC to download file")
+                                showToast("Couldn't reach $pcLabel to download file")
                             } else {
                                 val uri = fileUriFor(ctx, file)
                                 val mime = selectedClip.mime ?: "application/octet-stream"
@@ -567,10 +594,11 @@ fun ClipboardFirstHost(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit
                     scope.launch {
                         when (selectedClip.kind) {
                             ShelfSync.KIND_FILE, ShelfSync.KIND_IMAGE -> {
-                                showToast("Downloading from PC…")
+                                val pcLabel = ui.pcName.ifBlank { "PC" }
+                                showToast("Downloading from $pcLabel…")
                                 val file = vm.downloadClipFile(selectedClip)
                                 if (file == null) {
-                                    showToast("Couldn't reach PC to download file")
+                                    showToast("Couldn't reach $pcLabel to download file")
                                 } else {
                                     val uri = fileUriFor(ctx, file)
                                     val mime = selectedClip.mime ?: "*/*"

@@ -275,6 +275,14 @@ impl Outbox {
         state.last_seen = Some(now);
     }
 
+    /// Clear the remembered phone presence when the last paired phone is unpaired.
+    pub(crate) fn clear_phone_seen(&self) {
+        let mut state = self.lock();
+        state.known_phone = false;
+        state.last_seen = None;
+        let _ = fs::remove_file(self.dir.join("phone-seen"));
+    }
+
     pub(crate) fn phone_at(&self, now: u64) -> Option<bool> {
         let state = self.lock();
         if !state.known_phone && state.last_seen.is_none() {
