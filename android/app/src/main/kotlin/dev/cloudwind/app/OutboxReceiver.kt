@@ -47,6 +47,7 @@ class OutboxStore(context: Context) {
     private val dir = File(context.applicationContext.filesDir, "outbox").apply { mkdirs() }
     private val deliveredFile = File(dir, "delivered.tsv")
     private val receivedFile = File(dir, "received.tsv")
+    private val pendingDownloadsFile = File(dir, "pending_downloads.tsv")
     private val sp = context.applicationContext.getSharedPreferences("cloudwind_outbox", Context.MODE_PRIVATE)
 
     private fun read(f: File) = if (f.exists()) f.readText() else ""
@@ -85,12 +86,52 @@ class OutboxStore(context: Context) {
 
     fun clearPartial(id: String) = sp.edit().remove("partial_$id").remove("partial_etag_$id").apply()
 
-    /** Large (>100 MB) outbox files wait for explicit user tap on the Download notification action. */
+    /** Large (>100 MB) outbox files wait for explicit user tap on the Download notification or in-app list. */
     fun isDownloadApproved(id: String): Boolean = sp.getBoolean("approved_$id", false)
-    fun approveDownload(id: String) = sp.edit().putBoolean("approved_$id", true).apply()
+    fun approveDownload(id: String) {
+        sp.edit().putBoolean("approved_$id", true).apply()
+        synchronized(LOCK) {
+            val existing = PendingOutboxDownload.decode(read(pendingDownloadsFile))
+            if (existing.any { it.id == id && !it.approved }) {
+                write(pendingDownloadsFile, PendingOutboxDownload.encode(existing.map { if (it.id == id) it.copy(approved = true) else it }))
+            }
+        }
+        DataChangeBus.notifyOutboxChanged()
+    }
     fun isLargePrompted(id: String): Boolean = sp.getBoolean("prompted_$id", false)
     fun markLargePrompted(id: String) = sp.edit().putBoolean("prompted_$id", true).apply()
     fun promptedIds(): List<String> = sp.all.keys.filter { it.startsWith("prompted_") }.map { it.removePrefix("prompted_") }
+
+    fun pendingDownloads(): List<PendingOutboxDownload> = synchronized(LOCK) {
+        PendingOutboxDownload.decode(read(pendingDownloadsFile)).map { item ->
+            item.copy(approved = item.approved || isDownloadApproved(item.id))
+        }
+    }
+
+    fun savePendingDownloads(list: List<PendingOutboxDownload>) {
+        var changed = false
+        synchronized(LOCK) {
+            val encoded = PendingOutboxDownload.encode(list)
+            if (encoded != read(pendingDownloadsFile)) {
+                if (encoded.isEmpty()) pendingDownloadsFile.delete() else write(pendingDownloadsFile, encoded)
+                changed = true
+            }
+        }
+        if (changed) DataChangeBus.notifyOutboxChanged()
+    }
+
+    fun removePendingDownload(id: String) {
+        var changed = false
+        synchronized(LOCK) {
+            val current = PendingOutboxDownload.decode(read(pendingDownloadsFile))
+            val next = current.filterNot { it.id == id }
+            if (next.size != current.size) {
+                if (next.isEmpty()) pendingDownloadsFile.delete() else write(pendingDownloadsFile, PendingOutboxDownload.encode(next))
+                changed = true
+            }
+        }
+        if (changed) DataChangeBus.notifyOutboxChanged()
+    }
 
     fun noteFailure(id: String): Int {
         val n = sp.getInt("fail_$id", 0) + 1
@@ -106,14 +147,17 @@ class OutboxStore(context: Context) {
     }
 
     /** Forget in-flight state for an item (done, or gone from the PC). */
-    fun clearWork(id: String) = sp.edit()
-        .remove("partial_$id")
-        .remove("partial_etag_$id")
-        .remove("fail_$id")
-        .remove("failnote_$id")
-        .remove("approved_$id")
-        .remove("prompted_$id")
-        .apply()
+    fun clearWork(id: String) {
+        sp.edit()
+            .remove("partial_$id")
+            .remove("partial_etag_$id")
+            .remove("fail_$id")
+            .remove("failnote_$id")
+            .remove("approved_$id")
+            .remove("prompted_$id")
+            .apply()
+        removePendingDownload(id)
+    }
 
     /** Port the PC was last reached on (the cloud hint can move it away from the pairing port). */
     var lastPort: Int
@@ -137,12 +181,14 @@ class OutboxStore(context: Context) {
             }
         }
         editor.apply()
+        synchronized(LOCK) { pendingDownloadsFile.delete() }
+        DataChangeBus.notifyOutboxChanged()
     }
 
     fun clearAll(context: Context? = null) {
         if (context != null) clearPendingDownloads(context)
         sp.edit().clear().apply()
-        synchronized(LOCK) { deliveredFile.delete(); receivedFile.delete() }
+        synchronized(LOCK) { deliveredFile.delete(); receivedFile.delete(); pendingDownloadsFile.delete() }
         DataChangeBus.notifyOutboxChanged()
     }
 
@@ -336,10 +382,13 @@ class OutboxReceiver(context: Context) {
         var acknowledged = 0
         var deferred = 0
         val shown = mutableListOf<ReceivedEntry>()
+        val deferredEntries = mutableListOf<PendingOutboxDownload>()
+        val doneOrGoneIds = HashSet<String>()
         try {
             for (item in items) {
                 if (shouldStop()) throw UploadInterrupted()
                 if (store.isDelivered(item.id)) {
+                    doneOrGoneIds += item.id
                     if (ack(lan, item.id)) acknowledged++
                     continue
                 }
@@ -348,6 +397,14 @@ class OutboxReceiver(context: Context) {
                     !store.isDownloadApproved(item.id)
                 ) {
                     deferred++
+                    deferredEntries += PendingOutboxDownload(
+                        id = item.id,
+                        name = ReceivedNaming.sanitize(item.name),
+                        size = item.size,
+                        mime = item.mime,
+                        created = item.created,
+                        approved = false,
+                    )
                     if (!store.isLargePrompted(item.id) && FromPcNotifications.showLargeFilePrompt(ctx, item)) {
                         store.markLargePrompted(item.id)
                     }
@@ -377,12 +434,21 @@ class OutboxReceiver(context: Context) {
                     Log.d(TAG, "outbox item failed: ${e.javaClass.simpleName}")
                     null
                 } ?: continue
+                doneOrGoneIds += item.id
                 received++
                 FromPcNotifications.show(ctx, entry, alert = shown.isEmpty())
                 shown += entry
                 if (ack(lan, item.id)) acknowledged++
             }
         } finally {
+            val reconciled = PendingOutboxDownload.reconcile(
+                existing = store.pendingDownloads(),
+                deferred = deferredEntries,
+                listedIds = items.mapTo(HashSet()) { it.id },
+                listingComplete = items.size < Outbox.MAX_LISTED,
+                deliveredOrGoneIds = doneOrGoneIds,
+            )
+            store.savePendingDownloads(reconciled)
             if (shown.isNotEmpty()) FromPcNotifications.updateSummary(ctx)
         }
         if (received > 0) Log.d(TAG, "received $received item(s) from the PC")

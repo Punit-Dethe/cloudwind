@@ -431,6 +431,7 @@ data class HomeActions(
     val phoneSteps: () -> Unit = {},
     val copyFromPc: (ReceivedEntry) -> Unit = {},
     val openFromPc: (ReceivedEntry) -> Unit = {},
+    val downloadFromPc: (PendingOutboxDownload) -> Unit = {},
     val notificationSettings: () -> Unit = {},
     val unpair: () -> Unit = {},
 )
@@ -480,7 +481,7 @@ fun ClipboardFirstHost(
         }
     }
 
-    val homeActions = rememberHomeActions(vm, onToggleTheme)
+    val homeActions = rememberHomeActions(vm, onToggleTheme, onToast = ::showToast)
 
     BackHandler(enabled = route != MainRoute.Home) {
         route = MainRoute.Home
@@ -784,7 +785,11 @@ private suspend fun copyFileToDownloads(ctx: Context, src: java.io.File, rawName
     }
 
 @Composable
-private fun rememberHomeActions(vm: MainViewModel, @Suppress("UNUSED_PARAMETER") onToggleTheme: () -> Unit): HomeActions {
+private fun rememberHomeActions(
+    vm: MainViewModel,
+    @Suppress("UNUSED_PARAMETER") onToggleTheme: () -> Unit,
+    onToast: (String) -> Unit = {},
+): HomeActions {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -837,6 +842,9 @@ private fun rememberHomeActions(vm: MainViewModel, @Suppress("UNUSED_PARAMETER")
                 else -> null
             }
             if (intent != null) try { ctx.startActivity(intent) } catch (_: android.content.ActivityNotFoundException) { vm.message("No app on this phone can open that.") }
+        },
+        downloadFromPc = { item ->
+            vm.downloadPendingFromPc(item) { msg -> onToast(msg) }
         },
         notificationSettings = {
             ctx.startActivity(Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, ctx.packageName))

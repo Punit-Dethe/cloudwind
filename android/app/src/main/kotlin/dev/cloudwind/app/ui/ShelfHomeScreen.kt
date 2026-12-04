@@ -72,7 +72,7 @@ fun ShelfHomeScreen(
     val nowMs = if (ui.nowSecs > 0L) ui.nowSecs * 1000L else System.currentTimeMillis()
     val allCount = ui.shelfItems.size
     val favCount = ui.shelfItems.count { it.favorite }
-    val fromPcCount = ui.fromPc.size
+    val fromPcCount = ui.fromPc.size + ui.pendingFromPc.size
     val countsByCat = ui.shelfItems.groupingBy { it.category }.eachCount()
     val countsByKind = ui.shelfItems.groupingBy { it.kind }.eachCount()
 

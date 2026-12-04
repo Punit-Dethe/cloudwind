@@ -198,4 +198,39 @@ class OutboxLogicTest {
         assertEquals(1, stuckCalls)
         assertEquals(0, resStuck.totalReceived)
     }
+
+    @Test fun pending_large_downloads_round_trip_and_reconcile() {
+        val c = "c".repeat(32)
+        val initial = listOf(
+            PendingOutboxDownload(a, "Movie (4K) ~ final.mkv", 250L shl 20, "video/x-matroska", 1700, approved = false),
+            PendingOutboxDownload(b, "archive.zip", 150L shl 20, null, 1800, approved = true),
+        )
+        assertEquals(initial, PendingOutboxDownload.decode(PendingOutboxDownload.encode(initial)))
+        assertEquals(emptyList<PendingOutboxDownload>(), PendingOutboxDownload.decode("bad-id\tname\t10\t~\t1\t0\n"))
+
+        // Complete listing drops vanished items, drops delivered items, preserves approved flag, and sorts newest first.
+        val reconciled = PendingOutboxDownload.reconcile(
+            existing = initial,
+            deferred = listOf(
+                PendingOutboxDownload(b, "archive.zip", 150L shl 20, "application/zip", 1800, approved = false),
+                PendingOutboxDownload(c, "backup.tar", 300L shl 20, "application/x-tar", 1900, approved = false),
+            ),
+            listedIds = setOf(b, c),
+            listingComplete = true,
+            deliveredOrGoneIds = emptySet(),
+        )
+        assertEquals(listOf(c, b), reconciled.map { it.id })
+        assertTrue("existing approval survives subsequent deferred polls", reconciled.first { it.id == b }.approved)
+        assertFalse(reconciled.first { it.id == c }.approved)
+
+        // Truncated listing (>= 100 items) does not drop previously known pending downloads outside the first page.
+        val partial = PendingOutboxDownload.reconcile(
+            existing = initial,
+            deferred = emptyList(),
+            listedIds = setOf(c),
+            listingComplete = false,
+            deliveredOrGoneIds = setOf(b),
+        )
+        assertEquals(listOf(a), partial.map { it.id })
+    }
 }
