@@ -49,4 +49,15 @@ Cloudwind is turning into a **clipboard-first app with fast two-way phone ↔ PC
   gain is small, keep the previous working version. The desktop app stays a separate on-demand exe so the
   always-running agent never carries its UI.
 
+## Decisions (2026-12-05, from the owner)
+
+- **Reliability before features.** The next phase hardens what exists: clipboard capture, storage,
+  retention and history limits measured against established clipboard managers, and the LAN sync /
+  Quick Send / pairing path (when to sync, bursts, size limits, offline). Audits:
+  docs/audit/CLIPBOARD_AUDIT.md and docs/audit/SYNC_AUDIT.md. Security add-ons (password / API-key
+  handling) are later.
+- **LocalSend interop is removed.** Cloudwind's own phone app and LAN protocol replace it.
+- **The desktop app is the only UI.** The HTML web dashboard is retired; its remaining useful settings
+  move into the desktop app; settings that aren't useful are dropped. Dark only, no light mode.
+
 Not decided yet: private-category UX details. (Shared-category sync is LAN-only, see Decisions.)
