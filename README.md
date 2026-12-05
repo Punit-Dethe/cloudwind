@@ -14,7 +14,7 @@ Slipstream pairs your Windows PC and Android phone once over your local network 
 
 ### Screen-Edge Shelf (Windows)
 
-A pure-black panel that anchors to the **top, bottom, left, or right** edge of your monitor. Hover at the screen edge, press `Ctrl+Shift+V` (customizable), or drag any file, image, text, or link straight to the edge to open it — without stealing focus from the app you're working in.
+A pure-black panel that anchors to the **top, bottom, left, or right** edge of your monitor. Hover at the screen edge, press `Ctrl+Shift+V` (customizable), or drag any file, image, text, or link straight to the edge to open it. Start typing to search right away; when the Shelf closes, your keyboard goes back to the app you were in.
 
 - **Clipboard history & categories:** Opt-in local clipboard history, Favorites, Quick Send arrivals, and custom categories you can mark **shared** (synced with your phone) or **private** (PC-only).
 - **Search & type filters:** Instant search plus filter pills for Text, Code, Links, Images, Files, and Colours.
@@ -30,7 +30,7 @@ A pure-black panel that anchors to the **top, bottom, left, or right** edge of y
 
 ### Instant Preview Panel
 
-Inspect any card right inside the Shelf without opening another app — full-resolution images, SVGs, videos, multi-line text, link previews, and colour swatches with one-click copy in **HEX, RGB, CMYK, and HSL**.
+Inspect any card right inside the Shelf without opening another app — images, SVGs, videos, multi-line text, link previews, and colour swatches with one-click copy in **HEX, RGB, CMYK, and HSL**.
 
 <p>
   <img src="docs/screenshots/shelf/50_preview_image_landscape.png" width="796" alt="Slipstream Shelf Preview Panel showing a landscape image with dimensions, file size, Copy, Open, and folder actions">
