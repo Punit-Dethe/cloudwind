@@ -11,7 +11,7 @@ import {
     DeviceChipData,
     SendStatusData,
 } from "types.slint";
-import { Theme } from "theme.slint";
+import { Theme, CardMetrics } from "theme.slint";
 import {
     SearchIcon,
     StarIcon,
@@ -32,9 +32,11 @@ import { ShelfCard } from "card.slint";
 import { DragDropRow } from "drag_view.slint";
 import { SendStatusPill } from "send_status.slint";
 import { AboutOverlay } from "about.slint";
+import { ShelfToast } from "toast.slint";
 
 export {
     Theme,
+    CardMetrics,
     ShelfTheme,
     UiShelfMode,
     CardKind,
@@ -272,7 +274,8 @@ export component ShelfWindow inherits Window {
     in property <string> app-version: "0.1.1";
     in property <bool> native-host: false;
     in property <bool> layered-preview: false;
-    out property <length> shelf-height: 222px;
+    // 110px of chrome (search, tabs, padding) plus one card row; follows the card size.
+    out property <length> shelf-height: 110px + CardMetrics.height;
     out property <length> shelf-canvas-width: 992px;
     out property <length> shelf-canvas-height: root.shelf-height + 16px;
     out property <length> shelf-extra-spacing: root.shelf-height - 206px;
@@ -353,13 +356,17 @@ export component ShelfWindow inherits Window {
     in property <SendStatusData> send-status;
     in-out property <string> hovered-drop-target: "";
 
-    // Toast feedback
+    // Toast feedback (see toast.slint). `toast-shown` fades it; the text outlives the fade.
     in-out property <string> toast-text: "";
+    in-out property <string> toast-kind: "info";
+    in-out property <string> toast-action: "";
+    in-out property <bool> toast-shown: false;
+    callback toast-action-clicked();
 
     // Geometry constants for horizontal virtualization
-    out property <length> card-width: 148px;
-    out property <length> card-gap: 12px;
-    out property <length> card-stride: 160px;
+    out property <length> card-width: CardMetrics.width;
+    out property <length> card-gap: CardMetrics.gap;
+    out property <length> card-stride: root.card-width + root.card-gap;
     out property <length> list-pad: 0px;
 
     // Smooth wheel scrolling: wheel deltas accumulate into `card-scroll-target`; the rendered
@@ -377,6 +384,11 @@ export component ShelfWindow inherits Window {
     private property <length> tab-max-scroll: max(0px, tab-row.preferred-width - tab-viewport.width);
 
     changed card-scroll-x => { root.emit-visible-range(); }
+    changed card-stride => { root.emit-visible-range(); }
+    // Ctrl+1..9 pick the cards counted from the first fully visible one; the footer hints
+    // show only while the shelf has keyboard focus (the only time the shortcut can arrive).
+    private property <int> first-pick-index: max(0, ceil(root.card-scroll-target / root.card-stride - 0.02));
+    private property <bool> show-pick-hints: root.keyboard-active && root.mode == UiShelfMode.normal && !root.show-about;
     changed card-max-scroll => {
         if root.card-scroll-target > root.card-max-scroll {
             root.card-scroll-target = root.card-max-scroll;
@@ -411,6 +423,8 @@ export component ShelfWindow inherits Window {
     callback key-jump(to-end: bool);
     callback key-enter();
     callback key-delete();
+    // Copy the card at this model index and hand focus back (Ctrl+1..9).
+    callback key-pick(index: int);
     callback request-close();
     callback request-text-focus();
     callback item-picked();
@@ -554,8 +568,23 @@ export component ShelfWindow inherits Window {
                 return accept;
             }
 
+            // Ctrl+1..9 (also while typing in search): pick the Nth visible card.
+            if (ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
+                && ev.text.character-count == 1 && ev.text.is-float()
+                && ev.text.to-float() >= 1 && ev.text.to-float() <= 9 {
+                root.key-pick(root.first-pick-index + ev.text.to-float() - 1);
+                return accept;
+            }
+
             if search-input.has-focus {
                 return reject;
+            }
+
+            // Ctrl+Z: the toast's Undo (search field keeps its own text undo).
+            if (ev.modifiers.control || ev.modifiers.meta) && (ev.text == "z" || ev.text == "Z")
+                && root.toast-shown && root.toast-action != "" {
+                root.toast-action-clicked();
+                return accept;
             }
 
             if ev.text == Key.LeftArrow {
@@ -1050,7 +1079,7 @@ export component ShelfWindow inherits Window {
                 // so dragging a card out in any direction always starts an OLE drag instead.
                 Rectangle {
                     vertical-stretch: 1;
-                    min-height: 112px;
+                    min-height: CardMetrics.height;
 
                     // Drag mode: the dashed drop zone and the Quick Send box replace the cards.
                     drag-row := DragDropRow {
@@ -1129,7 +1158,13 @@ export component ShelfWindow inherits Window {
                                 y: max(0px, (parent.height - self.height) / 2) + (root.arrival-pending && root.arriving-item == card.id ? 11px : 0px);
                                 opacity: root.arrival-pending && root.arriving-item == card.id ? 0 : 1;
                                 animate y, opacity { duration: Theme.anim-med; easing: ease-out; }
+                                width: root.card-width;
+                                height: CardMetrics.height;
                                 data: card;
+                                shortcut-hint: root.show-pick-hints
+                                    && card.model-index >= root.first-pick-index
+                                    && card.model-index < root.first-pick-index + 9
+                                    ? "Ctrl " + (card.model-index - root.first-pick-index + 1) : "";
                                 force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
                                 menu-open: root.category-menu-open && root.category-menu-item-id == card.id;
                                 focus-visible: root.keyboard-nav && card.focused;
@@ -1349,32 +1384,19 @@ export component ShelfWindow inherits Window {
                 }
             }
 
-            // Subtle non-blocking toast pill
-            if root.toast-text != "" : Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: parent.height - self.height - 10px;
-                width: min(toast-row.preferred-width, parent.width - 48px);
-                height: 26px;
-                border-radius: 13px;
-                background: Theme.toast-bg;
-                border-width: 1px;
-                border-color: #ffffff1a;
-
-                toast-row := HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    alignment: center;
-
-                    Text {
-                        text: root.toast-text;
-                        color: Theme.toast-ink;
-                        font-family: Theme.font-sans;
-                        font-size: 11px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
+            // Toast: drops in at the top of the notch, over the search row, so it never covers
+            // or pushes the cards.
+            ShelfToast {
+                // Lives in the notch's content box, which is `shelf-width` wide.
+                x: (root.shelf-width - self.width) / 2;
+                y: root.toast-shown ? 12px : 6px;
+                limit-width: min(360px, root.shelf-width - 96px);
+                text: root.toast-text;
+                kind: root.toast-kind;
+                action: root.toast-action;
+                shown: root.toast-shown;
+                action-clicked => { root.toast-action-clicked(); }
+                animate y { duration: Theme.anim-med; easing: ease-out; }
             }
         }
     }

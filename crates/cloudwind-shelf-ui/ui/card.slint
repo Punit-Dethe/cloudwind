@@ -1,34 +1,48 @@
-// Six card designs (Image, Video, File, Text, Link, Color) with a minimal hover overlay
-// (Delete; Star, Copy), a Quick Send TTL pill in the footer, and a pointer drag-out trigger.
+// Shelf card: one component for every kind (text, link, image, video, file, colour).
 //
-// Hover model: every interactive child (the overlay buttons) is nested INSIDE the card's own
-// TouchArea. Slint keeps `has-hover` on ancestor TouchAreas while the pointer is over a nested
-// one, so moving from the card onto its buttons no longer drops the hover (no flicker).
+// Layout is relative to the card's own width and height, with the type scale taken from
+// `CardMetrics` (Small / Medium / Large), so the same card works in a horizontal row and in a
+// vertical column. Every kind shares one anatomy:
+//   - content starts at the top-left padding (text, hex, link host) or bottom-aligns above the
+//     footer (file name, link title over a preview);
+//   - the footer is always source glyph + time on the left and the Ctrl+N hint (or the size)
+//     on the right;
+//   - the star lives in the top-right corner: an outline on hover, filled in place when the
+//     card is a favorite, over a soft corner shade on artwork;
+//   - hover adds Delete (top-left) and Copy (next to the star).
+//
+// Hover model: every interactive child is nested INSIDE the card's TouchArea. Slint keeps
+// `has-hover` on ancestor TouchAreas while the pointer is over a nested one, so moving from the
+// card onto its buttons never drops the hover (no flicker).
 
 import { CardData, CardKind } from "types.slint";
-import { Theme } from "theme.slint";
+import { Theme, CardMetrics } from "theme.slint";
 import {
     CopyIcon,
     StarIcon,
     PlayIcon,
-    LinkIcon,
     TrashIcon,
+    ClipboardIcon,
+    PhoneIcon,
+    FileGlyph,
 } from "icons.slint";
 
 component OverlayButton inherits Rectangle {
-    in property <bool> active: false;
     in property <string> label;
+    // Draw the hover/press plate (off for the resting favorite star).
+    in property <bool> plate: true;
     callback clicked();
     callback right-clicked(x: length, y: length);
 
-    width: 24px;
-    height: 24px;
-    border-radius: 12px;
-    background: ta.pressed ? Theme.overlay-button-active :
-        (ta.has-hover || active) ? Theme.overlay-button-hover :
+    width: CardMetrics.button;
+    height: CardMetrics.button;
+    border-radius: self.width / 2;
+    background: !root.plate ? transparent :
+        ta.pressed ? Theme.overlay-button-active :
+        ta.has-hover ? Theme.overlay-button-hover :
         transparent;
     accessible-role: button;
-    accessible-label: label;
+    accessible-label: root.label;
 
     animate background { duration: Theme.anim-fast; }
 
@@ -55,6 +69,8 @@ export component ShelfCard inherits Rectangle {
     in property <bool> menu-open: false;
     // Draw the keyboard focus ring (only after arrow-key navigation).
     in property <bool> focus-visible: false;
+    // Quick-pick shortcut shown in the footer ("Ctrl 1"); empty hides it.
+    in property <string> shortcut-hint: "";
 
     callback card-clicked(id: string, index: int, ctrl: bool, shift: bool);
     callback card-double-clicked(id: string);
@@ -68,20 +84,32 @@ export component ShelfCard inherits Rectangle {
 
     out property <bool> hovered: card-ta.has-hover;
     private property <bool> show-actions: root.force-hover || root.menu-open || card-ta.has-hover;
+
     private property <bool> is-media-bg:
         data.kind == CardKind.image
         || data.kind == CardKind.video
         || (data.kind == CardKind.link && data.has-preview-image);
-    private property <bool> is-color-card: data.kind == CardKind.color;
-    // One constant, moderately light meta colour on every card kind; the footer scrim below
-    // keeps it readable over photos, light swatches and text alike.
-    private property <color> footer-ink: #d1d1d6;
-    private property <color> footer-size-ink: #d1d1d6;
+    private property <bool> is-link-preview: data.kind == CardKind.link && data.has-preview-image;
+    private property <bool> is-color: data.kind == CardKind.color;
+    private property <bool> light-swatch: root.is-color && data.swatch-dark-text;
 
-    // Inner padding & footer geometry shared by every kind
-    private property <length> pad: 12px;
-    private property <length> footer-h: 16px;
-    private property <length> footer-y: root.height - pad - footer-h + 2px;
+    // Geometry. The footer sits on the bottom padding; content stops a small gap above it.
+    private property <length> pad: CardMetrics.pad;
+    private property <length> footer-h: CardMetrics.footer-h;
+    private property <length> footer-y: root.height - root.pad - root.footer-h;
+    private property <length> content-bottom: root.footer-y - (CardMetrics.size == 0 ? 6px : 8px);
+    private property <length> content-w: root.width - root.pad * 2;
+    private property <length> line: CardMetrics.body-line;
+    // Top-left text keeps clear of a resting favorite star in the top-right corner.
+    private property <length> star-inset: data.favorite ? CardMetrics.button - 2px : 0px;
+
+    // Surface colours
+    private property <color> surface: root.show-actions ? Theme.card-hover-bg : Theme.card-bg;
+    private property <color> meta-ink:
+        root.is-color ? (root.light-swatch ? #000000a6 : #ffffffd0) :
+        root.is-media-bg ? #ffffffd9 :
+        Theme.card-meta;
+    private property <color> file-accent: Theme.file-color(data.file-family);
 
     // Pointer drag tracking
     private property <bool> pointer-down: false;
@@ -89,63 +117,59 @@ export component ShelfCard inherits Rectangle {
     private property <length> down-x: 0px;
     private property <length> down-y: 0px;
 
-    width: 148px;
-    height: 112px;
+    width: CardMetrics.width;
+    height: CardMetrics.height;
     border-radius: Theme.radius-card;
     clip: true;
-    background:
-        is-color-card ? data.swatch-color :
-        show-actions ? Theme.card-hover-bg :
-        Theme.card-bg;
+    background: root.is-color ? data.swatch-color : root.surface;
 
     animate background { duration: Theme.anim-fast; }
 
-    // 1. IMAGE / VIDEO / LINK-WITH-PREVIEW full-bleed background (clipped to the card radius)
-    if is-media-bg : Image {
+    // ── Artwork: image / video poster / link preview, full bleed ─────────────────────────
+    if root.is-media-bg : Image {
         width: 100%;
         height: 100%;
         source: data.thumbnail;
         image-fit: cover;
     }
 
-    // Bottom gradient scrim for legible footer & link title over artwork
-    if is-media-bg : Rectangle {
+    // Bottom scrim: just enough for the footer on photos; taller and deeper behind a link
+    // title so white text stays legible on bright previews.
+    if root.is-media-bg : Rectangle {
         width: 100%;
         height: 100%;
-        background: @linear-gradient(
-            180deg,
-            #00000000 0%,
-            #00000026 45%,
-            #000000c8 100%
-        );
+        background: root.is-link-preview
+            ? @linear-gradient(180deg, #00000000 0%, #0000001f 16%, #00000080 38%, #000000c2 60%, #000000eb 100%)
+            : @linear-gradient(180deg, #00000000 0%, #00000000 52%, #00000052 74%, #000000b8 100%);
     }
 
-    // 2. VIDEO centered translucent play badge
+    // Video: centred translucent play badge
     if data.kind == CardKind.video : Rectangle {
+        private property <length> d: CardMetrics.size == 0 ? 26px : CardMetrics.size == 2 ? 36px : 30px;
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 - 6px;
-        width: 32px;
-        height: 32px;
-        border-radius: 16px;
-        background: #0000008c;
+        y: (root.footer-y - self.height) / 2 + 2px;
+        width: self.d;
+        height: self.d;
+        border-radius: self.d / 2;
+        background: #00000080;
         border-width: 1px;
-        border-color: #ffffff40;
+        border-color: #ffffff38;
 
         PlayIcon {
-            x: 10px;
-            y: 9px;
-            width: 14px;
-            height: 14px;
+            x: (parent.width - self.width) / 2 + 1px;
+            y: (parent.height - self.height) / 2;
+            width: parent.d * 0.44;
+            height: parent.d * 0.44;
             icon-color: #ffffff;
         }
     }
 
-    // 3. LINK with preview image: title (2 lines max) + domain above the footer
-    if data.kind == CardKind.link && data.has-preview-image : VerticalLayout {
-        x: pad;
-        y: pad;
-        width: parent.width - pad * 2;
-        height: footer-y - pad - 6px;
+    // ── Link with a preview: title (2 lines) + host, bottom-aligned above the footer ─────
+    if root.is-link-preview : VerticalLayout {
+        x: root.pad;
+        y: root.pad;
+        width: root.content-w;
+        height: root.content-bottom - root.pad;
         alignment: end;
         spacing: 1px;
 
@@ -153,188 +177,239 @@ export component ShelfCard inherits Rectangle {
             text: data.title;
             color: #ffffff;
             font-family: Theme.font-sans;
-            font-size: 11.5px;
+            font-size: CardMetrics.body-size;
             font-weight: 600;
             wrap: word-wrap;
             overflow: elide;
-            // At most two lines of 11.5px Segoe UI (~15.3px each), then an ellipsis.
-            height: min(self.preferred-height, 31px);
+            height: min(self.preferred-height, CardMetrics.body-line * 2);
             vertical-alignment: top;
         }
 
-        Text {
+        if data.subtitle != "" : Text {
             text: data.subtitle;
-            color: #ffffffa8;
+            color: #ffffffb3;
             font-family: Theme.font-sans;
-            font-size: 9.5px;
+            font-size: CardMetrics.label-size;
             overflow: elide;
         }
     }
 
-    // 4. LINK domain-only fallback: domain row + URL clamped to 3 lines with an ellipsis
-    if data.kind == CardKind.link && !data.has-preview-image : VerticalLayout {
-        x: pad;
-        y: pad;
-        width: parent.width - pad * 2;
-        height: footer-y - pad - 4px;
-        spacing: 6px;
-        alignment: start;
+    // ── Link without a preview: favicon-style tile + host, then the path ─────────────────
+    if data.kind == CardKind.link && !data.has-preview-image : Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: root.content-w;
+        height: root.content-bottom - root.pad;
 
-        HorizontalLayout {
-            spacing: 6px;
-            height: 18px;
-            alignment: start;
+        private property <length> tile: CardMetrics.size == 0 ? 16px : CardMetrics.size == 2 ? 22px : 18px;
+        private property <length> body-top: self.tile + (CardMetrics.size == 0 ? 6px : 8px);
 
-            Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 9px;
-                background: Theme.accent-tint;
-
-                LinkIcon {
-                    x: 3px;
-                    y: 3px;
-                    width: 12px;
-                    height: 12px;
-                    icon-color: Theme.accent;
-                }
-            }
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.tile;
+            height: parent.tile;
+            border-radius: parent.tile * 0.3;
+            background: data.link-tint.with-alpha(0.2);
+            border-width: 1px;
+            border-color: data.link-tint.with-alpha(0.28);
 
             Text {
-                horizontal-stretch: 1;
-                text: data.title;
-                color: Theme.ink-2;
+                width: 100%;
+                height: 100%;
+                text: data.link-initial;
+                color: data.link-tint.brighter(0.35);
                 font-family: Theme.font-sans;
-                font-size: 10px;
-                font-weight: 600;
+                font-size: parent.height * 0.56;
+                font-weight: 700;
+                horizontal-alignment: center;
                 vertical-alignment: center;
-                overflow: elide;
             }
         }
 
         Text {
-            text: data.subtitle;
-            color: Theme.ink;
+            x: parent.tile + 7px;
+            y: 0px;
+            width: parent.width - self.x - root.star-inset;
+            height: parent.tile;
+            text: data.title;
+            color: Theme.card-ink-2;
             font-family: Theme.font-sans;
-            font-size: 11px;
-            // URLs have no spaces; break anywhere so they wrap instead of eliding at line 1.
-            wrap: char-wrap;
+            font-size: CardMetrics.label-size + 0.5px;
+            font-weight: 600;
+            vertical-alignment: center;
             overflow: elide;
-            // Three lines of 11px Segoe UI (~14.6px each)
-            height: 44px;
+        }
+
+        // The path as breadcrumbs; a bare host reads "Home page".
+        Text {
+            x: 0px;
+            y: parent.body-top;
+            width: parent.width;
+            height: max(0px, floor((parent.height - self.y) / root.line) * root.line);
+            text: data.subtitle != "" ? data.subtitle : "Home page";
+            color: data.subtitle != "" ? Theme.card-ink : Theme.card-ink-2;
+            font-family: Theme.font-sans;
+            font-size: CardMetrics.body-size;
+            wrap: word-wrap;
+            overflow: elide;
             vertical-alignment: top;
         }
     }
 
-    // 5. FILE card: colored extension pill + filename (3 lines max)
-    if data.kind == CardKind.file : VerticalLayout {
-        x: pad;
-        y: pad;
-        width: parent.width - pad * 2;
-        height: footer-y - pad - 4px;
-        spacing: 6px;
-        alignment: start;
+    // ── File: large faint family glyph in the top-right, fading out toward the name ──────
+    if data.kind == CardKind.file : Rectangle {
+        width: 100%;
+        height: 100%;
 
-        HorizontalLayout {
-            alignment: start;
-            Rectangle {
-                height: 18px;
-                border-radius: 9px;
-                background: data.file-ext-color;
+        private property <length> g: CardMetrics.glyph;
 
-                HorizontalLayout {
-                    padding-left: 7px;
-                    padding-right: 7px;
-                    alignment: center;
-                    Text {
-                        text: data.file-ext;
-                        color: #ffffff;
-                        font-family: Theme.font-mono;
-                        font-size: 9px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
+        // A soft wash of the family accent from the top-right corner.
+        Rectangle {
+            x: parent.width - self.width / 2 - 4px;
+            y: -self.height / 2 + 4px;
+            width: parent.g * 2.4;
+            height: parent.g * 2.4;
+            background: @radial-gradient(circle, root.file-accent.with-alpha(0.2) 0%, root.file-accent.with-alpha(0.07) 38%, root.file-accent.with-alpha(0) 70%);
+        }
+
+        glyph := FileGlyph {
+            x: parent.width - parent.g * 0.8;
+            y: -parent.g * 0.2;
+            width: parent.g;
+            height: parent.g;
+            family: data.file-family;
+            icon-color: root.file-accent.with-alpha(0.38);
+            stroke-w: CardMetrics.size == 0 ? 1.5px : CardMetrics.size == 2 ? 2px : 1.75px;
+        }
+
+        // Unknown formats: the extension sits inside the page outline, so the fallback is
+        // as deliberate as the named families.
+        if data.file-family == "" : Text {
+            x: glyph.x + glyph.width * 0.24;
+            y: glyph.y + glyph.height * 0.42;
+            width: glyph.width * 0.52;
+            height: glyph.height * 0.4;
+            text: data.file-ext;
+            color: root.file-accent.with-alpha(0.55);
+            font-family: Theme.font-sans;
+            font-size: glyph.width * (data.file-ext.character-count > 5 ? 0.1 : data.file-ext.character-count > 3 ? 0.13 : 0.17);
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: clip;
+        }
+
+        // Fade the glyph into the card toward the bottom-left, where the name sits.
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: @linear-gradient(196deg, root.surface.with-alpha(0) 0%, root.surface.with-alpha(0) 14%, root.surface.with-alpha(0.6) 36%, root.surface.with-alpha(0.94) 54%, root.surface 70%);
+        }
+
+        VerticalLayout {
+            x: root.pad;
+            y: root.pad;
+            width: root.content-w;
+            height: root.content-bottom - root.pad;
+            alignment: end;
+            spacing: CardMetrics.size == 0 ? 2px : 3px;
+
+            Text {
+                text: data.title;
+                color: Theme.card-ink;
+                font-family: Theme.font-sans;
+                font-size: CardMetrics.body-size;
+                font-weight: 500;
+                wrap: word-wrap;
+                overflow: elide;
+                height: min(self.preferred-height, CardMetrics.body-line * 2);
+                vertical-alignment: top;
+            }
+
+            HorizontalLayout {
+                spacing: 0px;
+                alignment: start;
+
+                Text {
+                    text: data.file-ext;
+                    color: root.file-accent.brighter(0.12);
+                    font-family: Theme.font-sans;
+                    font-size: CardMetrics.label-size;
+                    font-weight: 700;
+                    letter-spacing: 0.3px;
+                }
+
+                if data.size-text != "" : Text {
+                    text: "  ·  " + data.size-text;
+                    color: Theme.card-meta;
+                    font-family: Theme.font-sans;
+                    font-size: CardMetrics.label-size;
+                    font-weight: 500;
+                    overflow: elide;
                 }
             }
         }
-
-        Text {
-            text: data.title;
-            color: Theme.ink;
-            font-family: Theme.font-sans;
-            font-size: 11px;
-            font-weight: 500;
-            wrap: word-wrap;
-            overflow: elide;
-            height: 44px;
-            vertical-alignment: top;
-        }
     }
 
-    // 6. TEXT card: wrapped preview clamped to 3 lines + ellipsis
+    // ── Text: as many whole lines as the card holds, then an ellipsis ───────────────────
     if data.kind == CardKind.text : Text {
-        x: pad;
-        y: pad;
-        width: parent.width - pad * 2;
-        // Three lines of 11.5px Segoe UI (~15.3px each); a 4th line never fits.
-        height: 47px;
+        x: root.pad;
+        y: root.pad;
+        width: root.content-w - root.star-inset;
+        height: max(root.line, floor((root.content-bottom - root.pad) / root.line) * root.line);
         text: data.body-text;
-        color: Theme.ink;
+        color: Theme.card-ink;
         font-family: Theme.font-sans;
-        font-size: 11.5px;
+        font-size: CardMetrics.body-size;
         font-weight: 400;
         wrap: word-wrap;
         overflow: elide;
         vertical-alignment: top;
     }
 
-    // 7. COLOR swatch card: bold hex code with auto-contrast text
-    if is-color-card : Text {
-        x: pad;
-        // Sits clear of the footer scrim so dark hex text never lands on the fade.
-        y: footer-y - self.height - 22px;
-        width: parent.width - pad * 2;
-        text: data.title;
-        color: data.swatch-dark-text ? #111113 : #ffffff;
-        font-family: Theme.font-mono;
-        font-size: 13px;
-        font-weight: 700;
-        overflow: elide;
+    // ── Colour: hex where every other card starts its text, RGB below when there is room ──
+    if root.is-color : VerticalLayout {
+        x: root.pad;
+        y: root.pad - 1px;
+        width: root.content-w - root.star-inset;
+        alignment: start;
+        spacing: 1px;
+
+        Text {
+            text: data.title;
+            color: root.light-swatch ? #111113 : #ffffff;
+            font-family: Theme.font-mono;
+            font-size: CardMetrics.body-size + 1px;
+            font-weight: 700;
+            overflow: elide;
+        }
+
+        if data.subtitle != "" && CardMetrics.size != 0 : Text {
+            text: data.subtitle;
+            color: root.light-swatch ? #0000008c : #ffffffa6;
+            font-family: Theme.font-mono;
+            font-size: CardMetrics.label-size;
+            overflow: elide;
+        }
     }
 
-    // Footer scrim: a short near-black fade (lifted off pure black so it doesn't merge into the
-    // shelf) behind the meta row only, clipped by the card's rounded corners.
-    Rectangle {
-        x: 0px;
-        y: parent.height - self.height;
-        width: 100%;
-        height: 46px;
-        background: @linear-gradient(
-            180deg,
-            #0d0d0f00 0%,
-            #0d0d0f1f 22%,
-            #0d0d0f73 45%,
-            #0d0d0fcc 75%,
-            #0d0d0feb 100%
-        );
-    }
-
-    // Bottom metadata footer: source-app icon + relative time (or Quick Send TTL), size, star
+    // ── Footer: source + time on the left, shortcut hint (or size) on the right ──────────
     HorizontalLayout {
-        x: pad - 2px;
-        y: footer-y;
-        width: parent.width - (pad - 2px) * 2;
-        height: footer-h;
-        spacing: 5px;
+        x: root.pad;
+        y: root.footer-y;
+        width: root.content-w;
+        height: root.footer-h;
+        spacing: CardMetrics.size == 0 ? 5px : 6px;
 
-        // Source app badge (16x16 rounded square)
         Rectangle {
             horizontal-stretch: 0;
-            width: 16px;
-            height: 16px;
-            border-radius: 5px;
+            width: CardMetrics.icon;
+            height: CardMetrics.icon;
+            y: (root.footer-h - self.height) / 2;
+            border-radius: CardMetrics.icon * 0.28;
             clip: true;
-            background: data.has-source-icon ? transparent : data.source-badge-color;
+            background: data.has-source-icon || data.source-glyph != "" ? transparent : data.source-badge-color;
 
             if data.has-source-icon : Image {
                 width: 100%;
@@ -343,97 +418,93 @@ export component ShelfCard inherits Rectangle {
                 image-fit: contain;
             }
 
-            if !data.has-source-icon : Text {
+            if !data.has-source-icon && data.source-glyph == "clipboard" : ClipboardIcon {
+                width: 100%;
+                height: 100%;
+                icon-color: root.meta-ink;
+                stroke-w: CardMetrics.size == 2 ? 1.4px : 1.25px;
+            }
+
+            if !data.has-source-icon && data.source-glyph == "phone" : PhoneIcon {
+                width: 100%;
+                height: 100%;
+                icon-color: root.meta-ink;
+            }
+
+            if !data.has-source-icon && data.source-glyph == "" : Text {
                 width: 100%;
                 height: 100%;
                 text: data.source-monogram;
                 color: #ffffff;
                 font-family: Theme.font-sans;
-                font-size: 7.5px;
+                font-size: CardMetrics.icon * 0.5;
                 font-weight: 700;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
         }
 
-        if root.hovered || root.force-hover : Text {
-            text: data.source-name;
-            color: footer-ink;
-            font-size: 9px;
-            vertical-alignment: center;
-            overflow: elide;
+        // Quick Send shows its countdown in the same muted voice as History's relative time.
+        Text {
             horizontal-stretch: 1;
-        }
-
-        // Quick Send TTL pill replaces the relative time
-        if data.ttl-text != "" : Rectangle {
-            horizontal-stretch: 0;
-            y: 1px;
-            width: ttl-row.preferred-width;
-            height: 14px;
-            border-radius: 7px;
-            background: is-media-bg || is-color-card ? #000000a0 : Theme.orange-tint;
-
-            ttl-row := HorizontalLayout {
-                padding-left: 5px;
-                padding-right: 6px;
-                spacing: 4px;
-                alignment: center;
-
-                Rectangle {
-                    y: 4.5px;
-                    width: 5px;
-                    height: 5px;
-                    border-radius: 2.5px;
-                    background: Theme.orange;
-                }
-
-                Text {
-                    text: data.ttl-text;
-                    color: #ffd58a;
-                    font-family: Theme.font-sans;
-                    font-size: 8.5px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-            }
-        }
-
-        if data.ttl-text == "" : Text {
-            horizontal-stretch: 1;
-            height: 16px;
-            text: data.relative-time;
-            color: footer-ink;
+            height: root.footer-h;
+            text: data.ttl-text != "" ? data.ttl-text : data.relative-time;
+            color: data.ttl-text != "" && data.ttl-urgent && !root.is-color ? Theme.card-meta-urgent : root.meta-ink;
             font-family: Theme.font-sans;
-            font-size: 9.5px;
+            font-size: CardMetrics.meta-size;
             font-weight: 500;
             vertical-alignment: center;
             overflow: elide;
+            accessible-label: data.source-name + ", " + self.text;
         }
 
-        if data.ttl-text != "" : Rectangle { horizontal-stretch: 1; }
-
-        if data.size-text != "" : Text {
+        if root.shortcut-hint != "" : Rectangle {
             horizontal-stretch: 0;
-            height: 16px;
+            y: (root.footer-h - self.height) / 2;
+            width: hint-text.preferred-width + 8px;
+            height: min(root.footer-h, CardMetrics.hint-size + 7px);
+            border-radius: 4px;
+            background: root.is-media-bg || root.is-color
+                ? (root.light-swatch ? #0000001f : #0000006b)
+                : Theme.card-hint-bg;
+
+            hint-text := Text {
+                width: 100%;
+                height: 100%;
+                text: root.shortcut-hint;
+                color: root.light-swatch ? #000000a6 : root.is-media-bg || root.is-color ? #ffffffd0 : Theme.card-hint-ink;
+                font-family: Theme.font-sans;
+                font-size: CardMetrics.hint-size;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.shortcut-hint == "" && data.size-text != "" && data.kind != CardKind.file : Text {
+            horizontal-stretch: 0;
+            height: root.footer-h;
             text: data.size-text;
-            color: footer-size-ink;
+            color: root.meta-ink;
             font-family: Theme.font-sans;
-            font-size: 9.5px;
+            font-size: CardMetrics.meta-size;
             font-weight: 500;
             vertical-alignment: center;
             horizontal-alignment: right;
         }
+    }
 
-        // Favorite indicator lives in the footer so it never collides with content or overlay
-        if data.favorite : StarIcon {
-            horizontal-stretch: 0;
-            y: 2.5px;
-            width: 11px;
-            height: 11px;
-            filled: true;
-            icon-color: Theme.star-gold;
-        }
+    // Corner shade behind a resting favorite star on artwork and swatches.
+    if data.favorite && !root.show-actions && (root.is-media-bg || root.is-color) : Rectangle {
+        private property <length> r: CardMetrics.button * 2.1;
+        x: root.width - self.r;
+        y: -self.r;
+        width: self.r * 2;
+        height: self.r * 2;
+        // Lighter on pale swatches, where a full shade reads as a smudge.
+        background: root.light-swatch
+            ? @radial-gradient(circle, #00000033 0%, #00000010 45%, #00000000 70%)
+            : @radial-gradient(circle, Theme.corner-shade 0%, Theme.corner-shade-mid 45%, #00000000 70%);
     }
 
     // Hairline edge + keyboard focus ring (drawn above content so artwork doesn't hide it)
@@ -441,15 +512,26 @@ export component ShelfCard inherits Rectangle {
         width: 100%;
         height: 100%;
         border-radius: root.border-radius;
-        border-width: root.focus-visible ? 1.5px : 1px;
+        border-width: root.focus-visible ? 2px : 1px;
         border-color:
             root.focus-visible ? Theme.card-focus-border :
-            (is-color-card && data.swatch-dark-text) ? #0000001a :
+            root.light-swatch ? #0000001a :
+            root.show-actions && !root.is-media-bg && !root.is-color ? Theme.card-hover-border :
             Theme.card-border;
         animate border-color { duration: Theme.anim-fast; }
     }
 
-    // Card interaction TouchArea. The hover overlay is nested inside it (see header comment).
+    if root.focus-visible : Rectangle {
+        x: 2px;
+        y: 2px;
+        width: root.width - 4px;
+        height: root.height - 4px;
+        border-radius: root.border-radius - 2px;
+        border-width: 1px;
+        border-color: Theme.card-focus-keyline;
+    }
+
+    // Card interaction TouchArea. The hover controls are nested inside it (see header comment).
     card-ta := TouchArea {
         width: 100%;
         height: 100%;
@@ -492,20 +574,18 @@ export component ShelfCard inherits Rectangle {
             }
         }
 
-        // Minimal hover overlay: soft dark "glass" scrim across the top with Delete on the left
-        // and Star / Copy on the right. The full menu stays on right-click.
+        // Hover band: a soft shade across the top that carries Delete (left) and Copy (right,
+        // beside the star). The full menu stays on right-click.
         overlay := Rectangle {
             x: 0px;
             y: 0px;
             width: root.width;
-            height: 44px;
-            opacity: show-actions ? 1 : 0;
+            height: CardMetrics.button + 20px;
+            opacity: root.show-actions ? 1 : 0;
             visible: self.opacity > 0;
-            // Over artwork: dark glass. Over text cards: a frosted band in the card's own tone so
-            // the content underneath recedes behind the icons instead of clashing with them.
-            background: is-media-bg || is-color-card
+            background: root.is-media-bg || root.is-color
                 ? @linear-gradient(180deg, Theme.overlay-top 0%, Theme.overlay-mid 55%, Theme.overlay-clear 100%)
-                : @linear-gradient(180deg, Theme.overlay-card-top 0%, Theme.overlay-card-mid 62%, Theme.overlay-card-clear 100%);
+                : @linear-gradient(180deg, root.surface 0%, root.surface 70%, root.surface.with-alpha(0) 100%);
 
             animate opacity { duration: Theme.anim-fast; easing: ease-out; }
 
@@ -516,47 +596,51 @@ export component ShelfCard inherits Rectangle {
                 clicked => { root.delete-clicked(data.id); }
                 right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
                 TrashIcon {
-                    x: 5.5px;
-                    y: 5.5px;
-                    width: 13px;
-                    height: 13px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: CardMetrics.button-icon;
+                    height: CardMetrics.button-icon;
                     icon-color: #ffffff;
                 }
             }
 
-            HorizontalLayout {
-                x: parent.width - self.width - 6px;
+            OverlayButton {
+                x: root.width - 6px - CardMetrics.button * 2 - 2px;
                 y: 6px;
-                width: self.preferred-width;
-                height: 24px;
-                spacing: 2px;
-
-                OverlayButton {
-                    label: data.favorite ? "Unstar" : "Star";
-                    clicked => { root.favorite-clicked(data.id); }
-                    right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
-                    StarIcon {
-                        x: 5.5px;
-                        y: 5px;
-                        width: 13px;
-                        height: 13px;
-                        filled: data.favorite;
-                        icon-color: data.favorite ? Theme.star-gold : #ffffff;
-                    }
+                label: "Copy";
+                clicked => { root.copy-clicked(data.id); }
+                right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
+                CopyIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: CardMetrics.button-icon;
+                    height: CardMetrics.button-icon;
+                    icon-color: #ffffff;
                 }
+            }
+        }
 
-                OverlayButton {
-                    label: "Copy";
-                    clicked => { root.copy-clicked(data.id); }
-                    right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
-                    CopyIcon {
-                        x: 5.5px;
-                        y: 5.5px;
-                        width: 13px;
-                        height: 13px;
-                        icon-color: #ffffff;
-                    }
-                }
+        // The star keeps one spot: an outline on hover, filled in place once favorited.
+        star := OverlayButton {
+            x: root.width - 6px - CardMetrics.button;
+            y: 6px;
+            plate: root.show-actions;
+            opacity: root.show-actions || data.favorite ? 1 : 0;
+            visible: self.opacity > 0;
+            label: data.favorite ? "Remove from favorites" : "Add to favorites";
+            clicked => { root.favorite-clicked(data.id); }
+            right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
+
+            animate opacity { duration: Theme.anim-fast; easing: ease-out; }
+
+            StarIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2 - 0.5px;
+                width: CardMetrics.button-icon + 1px;
+                height: CardMetrics.button-icon + 1px;
+                filled: data.favorite;
+                icon-color: data.favorite ? Theme.star-on : Theme.star-off;
+                animate icon-color { duration: Theme.anim-fast; }
             }
         }
     }
