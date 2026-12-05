@@ -322,8 +322,10 @@ See `docs/HOVER_TRIGGER.md` for the adaptive polling design, idle measurements, 
 The integrated shelf opens at the top center of the monitor **under the pointer** for every reveal: hotkey, tray,
 arrival and drag mode. Where an item above says "primary monitor", expect the pointer's monitor instead. See
 `docs/SPIKE_RESULTS.md` → *Shelf integration* for the scripted checks already run.
-- [ ] Open the Shelf with the hotkey while typing in Notepad, then click the search field → the Shelf takes focus and
-  the search caret blinks. Press **Esc** → the Shelf hides and Notepad has focus again with the caret where it was.
+- [ ] With a maximized browser (and, if you have one, an always-on-top window) in front, hover the hot zone → the Shelf
+  appears **on top** of both and Notepad/the browser keeps focus. Press the Shelf hotkey instead → it appears on top
+  **and** takes focus: the arrow keys move between cards, Enter copies and hides, and Ctrl+V in the previous app pastes.
+- [ ] Open the Shelf with the hotkey while typing in Notepad, then click the search field → the search caret blinks. Press **Esc** → the Shelf hides and Notepad has focus again with the caret where it was.
 - [ ] Open the Shelf, then press **Ctrl+F** → the search field takes focus. Press the Shelf hotkey again → it closes and
   Notepad gets focus back. With the Shelf closed, **Ctrl+F** in a browser still opens the browser's Find.
 - [ ] Focus the Shelf (click the search field), open a card's **Move to category** menu and press **Esc** → only the

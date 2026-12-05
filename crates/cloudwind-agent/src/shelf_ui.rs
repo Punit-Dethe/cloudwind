@@ -174,7 +174,11 @@ impl Drop for DesktopShelf {
 }
 
 enum Reveal {
+    /// Tray or programmatic open: shown on top, focus stays with the user's app.
     Browse,
+    /// The shelf hotkey: shown on top and focused for keyboard navigation. `WM_HOTKEY` grants
+    /// this process the foreground right; hiding restores the previously focused window.
+    Hotkey,
     Hover(Point),
     Drag,
     Arrival(ItemId),
@@ -220,7 +224,7 @@ impl Host {
                 HOVER_STATE.set_open(true, false);
                 window.focus_search();
             }
-            _ => self.reveal(Reveal::Browse),
+            _ => self.reveal(Reveal::Hotkey),
         }
     }
 
@@ -385,6 +389,7 @@ impl DesktopWindow {
             return Ok(());
         }
         let drag = matches!(reason, Reveal::Drag);
+        let hotkey = matches!(reason, Reveal::Hotkey);
         // An arrival can update the model while the user is already working in the shelf.
         if matches!(reason, Reveal::Arrival(_))
             && was_shown
@@ -413,7 +418,7 @@ impl DesktopWindow {
                     was_shown && HOVER_STATE.read().opened_by_hover,
                 )
             }
-            Reveal::Browse | Reveal::Drag => {
+            Reveal::Browse | Reveal::Hotkey | Reveal::Drag => {
                 self.arrival_idle.set(None);
                 (MonitorChoice::UnderCursor, false)
             }
@@ -442,6 +447,10 @@ impl DesktopWindow {
                 self.finish_hide();
                 return Err(error.into());
             }
+        } else {
+            // Still mapped (open, or reopened mid-close): an always-on-top window may have been
+            // raised over it since.
+            self.surface.raise();
         }
         self.shown.set(true);
         self.publish_notch_size();
@@ -460,6 +469,9 @@ impl DesktopWindow {
                         window.poll_input();
                     }
                 });
+        }
+        if hotkey {
+            self.activate();
         }
         Ok(())
     }
@@ -525,6 +537,7 @@ impl DesktopWindow {
         if !self.shown.get() {
             return;
         }
+        self.surface.raise();
         let current = foreground();
         if current != self.hwnd() {
             if unsafe { SetForegroundWindow(self.hwnd()) } == 0 {

@@ -243,6 +243,16 @@ impl NotchSurface {
         true
     }
 
+    /// Bring a visible shelf back above every other window, including always-on-top windows
+    /// raised after it was shown. Never activates it. Does nothing while hidden.
+    pub fn raise(&self) {
+        if let Some(adapter) = self.adapter.upgrade() {
+            if adapter.is_visible() {
+                adapter.raise();
+            }
+        }
+    }
+
     pub fn release_buffer(&self) {
         if let Some(adapter) = self.adapter.upgrade() {
             if let Some(surface) = adapter.surface.borrow_mut().as_mut() {
@@ -625,6 +635,21 @@ impl Win32WindowAdapter {
 
     fn is_visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd) != 0 }
+    }
+
+    /// Show the shelf at the top of the topmost band without activating it.
+    fn raise(&self) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
     }
 
     fn needs_frame(&self) -> bool {
@@ -1019,21 +1044,23 @@ impl WindowAdapter for Win32WindowAdapter {
         if visible {
             self.present().map_err(|err| PlatformError::Other(format!("{err:#}")))?;
         }
-        let flag = if visible {
-            SWP_SHOWWINDOW
+        if visible {
+            // Showing must also raise. `WS_EX_TOPMOST` only puts the shelf in the topmost band;
+            // any always-on-top window shown since (another app, an overlay, a shell surface)
+            // stays above it unless the shelf moves to the top of that band.
+            self.raise();
         } else {
-            SWP_HIDEWINDOW
-        };
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                flag | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-            );
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                );
+            }
         }
         Ok(())
     }
