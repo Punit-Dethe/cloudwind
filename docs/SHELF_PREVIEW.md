@@ -20,7 +20,7 @@ geometry, motion, loading), `src/preview_view.rs` (the controller glue and the l
 | Ctrl+1..9 | Copy the Nth card | Unchanged |
 | Space (cards focused, not typing in search) | — | Toggle the focused card's preview |
 | Arrows, Home, End | Move focus | Move focus; an open preview follows the focused card |
-| Esc | Close menus, filter mode, then the Shelf | Menus and the add-category field first, then the **preview**, then filter mode, then the Shelf. Also when the Shelf is not focused (agent key poll) |
+| Esc | Close menus, filter mode, then the Shelf | With focus, close menus and the add-category field first, then the **preview**, then the Shelf. Without focus, close the Shelf and preview together |
 | Header buttons | — | **Copy** (same copy/paste-back path as Enter), **Show in folder** and **Open with default app** (files), **Open in browser** (links), **Close** |
 | Video **Play** | — | Opens the default player |
 
@@ -93,7 +93,9 @@ Driven from Rust (`PreviewMotion`) by a 16 ms timer that runs only while somethi
 decode is in flight.
 
 - Open: 200 ms slide from the Shelf edge (14 px), scale 0.88 → 1 and fade, ease-out.
-- Close: 150 ms back; the body stays until it has slid away, then everything is freed.
+- Close the panel alone: 150 ms back; the body stays until it has slid away, then everything is freed.
+- Hide the Shelf with a panel open: both fade over 120 ms. The canvas stays anchored at its full
+  size until the window hides, then the panel and its raster are freed.
 - Switch: the old body fades out (90 ms), the new one fades in (140 ms) once it has loaded, while
   the panel height animates (200 ms). This "fade through" keeps only one raster installed.
 - Reduced motion (Windows "Animation effects" off): every change snaps.

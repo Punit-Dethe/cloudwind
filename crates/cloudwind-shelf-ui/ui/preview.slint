@@ -50,18 +50,21 @@ export struct PreviewData {
 component HeaderChip inherits Rectangle {
     in property <string> text;
     height: 24px;
-    width: label.preferred-width + 18px;
+    preferred-width: label.preferred-width + 18px;
     border-radius: 12px;
     background: Theme.chip-bg;
     visible: root.text != "";
 
     label := Text {
+        x: 9px;
+        width: max(0px, parent.width - 18px);
         text: root.text;
         color: Theme.ink-2;
         font-size: 11px;
         font-weight: 600;
         vertical-alignment: center;
         horizontal-alignment: center;
+        overflow: elide;
     }
 }
 
@@ -70,7 +73,7 @@ component HeaderButton inherits Rectangle {
     in property <string> text: "";
     callback clicked();
     height: 24px;
-    width: root.text == "" ? 24px : 37px + caption.preferred-width;
+    width: root.text == "" ? 24px : 64px;
     border-radius: 12px;
     background: ta.pressed ? Theme.tab-hover : ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
     accessible-role: button;
@@ -82,16 +85,13 @@ component HeaderButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.text == "" ? 0px : 9px;
-        padding-right: root.text == "" ? 0px : 10px;
         spacing: 5px;
         alignment: center;
         Rectangle {
             width: 13px;
             @children
         }
-        caption := Text {
-            visible: root.text != "";
+        if root.text != "" : Text {
             text: root.text;
             color: Theme.ink;
             font-size: 11px;
@@ -126,7 +126,7 @@ component LinkText inherits VerticalLayout {
     Text {
         height: 16px;
         text: root.data.link-url;
-        color: Theme.ink-3;
+        color: Theme.ink-2;
         font-family: Theme.font-mono;
         font-size: 11px;
         overflow: elide;
@@ -157,47 +157,50 @@ export component PreviewPanel inherits Rectangle {
         spacing: 10px;
 
         // Header: type, size and dimension chips; actions on the right.
-        HorizontalLayout {
-            height: 28px;
-            spacing: 6px;
-            alignment: stretch;
+        Rectangle {
+            private property <bool> stacked: root.width < 480px;
+            height: self.stacked ? 58px : 28px;
 
             HorizontalLayout {
+                x: 0px;
+                y: 2px;
+                width: parent.stacked ? parent.width : max(0px, actions.x - 6px);
+                height: 24px;
                 spacing: 6px;
-                padding-top: 2px;
-                padding-bottom: 2px;
+                alignment: start;
                 HeaderChip { text: root.data.type-label; }
                 if root.data.dims-text != "" : HeaderChip { text: root.data.dims-text; }
                 if root.data.duration-text != "" : HeaderChip { text: root.data.duration-text; }
                 if root.data.size-text != "" : HeaderChip { text: root.data.size-text; }
             }
 
-            Rectangle { horizontal-stretch: 1; }
-
-            HorizontalLayout {
+            actions := HorizontalLayout {
+                x: parent.width - self.width;
+                y: parent.stacked ? 32px : 2px;
+                width: self.preferred-width;
+                height: 24px;
                 spacing: 6px;
-                padding-top: 2px;
-                padding-bottom: 2px;
                 if root.data.can-copy : HeaderButton {
                     label: "Copy";
                     text: "Copy";
                     clicked => { root.copy-clicked(); }
-                    CopyIcon { y: 5.5px; width: 13px; height: 13px; icon-color: Theme.ink; }
+                    CopyIcon { icon-color: Theme.ink; }
+                }
+                if root.data.can-open : HeaderButton {
+                    label: root.data.kind == "link" ? "Open in browser" : "Open with default app";
+                    text: "Open";
+                    clicked => { root.open-clicked(); }
+                    OpenIcon { icon-color: Theme.ink; }
                 }
                 if root.data.can-reveal : HeaderButton {
                     label: "Show in folder";
                     clicked => { root.reveal-clicked(); }
-                    FolderIcon { y: 5.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                }
-                if root.data.can-open : HeaderButton {
-                    label: root.data.kind == "link" ? "Open in browser" : "Open with default app";
-                    clicked => { root.open-clicked(); }
-                    OpenIcon { y: 5.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                    FolderIcon { icon-color: Theme.ink-2; }
                 }
                 HeaderButton {
                     label: "Close preview";
                     clicked => { root.close-clicked(); }
-                    CloseIcon { x: 0.5px; y: 6px; width: 12px; height: 12px; icon-color: Theme.ink-2; }
+                    CloseIcon { icon-color: Theme.ink-2; }
                 }
             }
         }
@@ -229,7 +232,7 @@ export component PreviewPanel inherits Rectangle {
                     border-color: #ffffff2e;
                     accessible-role: button;
                     accessible-label: "Play in the default player";
-                    PlayIcon { x: 18px; y: 15px; width: 22px; height: 22px; icon-color: #ffffff; }
+                    PlayIcon { width: 22px; height: 22px; icon-color: #ffffff; }
                     play-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.open-clicked(); }
@@ -335,7 +338,7 @@ export component PreviewPanel inherits Rectangle {
                 Text {
                     height: 16px;
                     text: root.data.link-url;
-                    color: Theme.ink-3;
+                    color: Theme.ink-2;
                     font-family: Theme.font-mono;
                     font-size: 11px;
                     overflow: elide;
@@ -345,9 +348,10 @@ export component PreviewPanel inherits Rectangle {
 
             // Colour: swatch and the formats.
             if root.data.kind == "color" : VerticalLayout {
+                alignment: start;
                 spacing: 10px;
                 Rectangle {
-                    height: 96px;
+                    height: clamp(body.height - 10px - 20px * root.data.color-rows.length, 0px, 128px);
                     border-radius: 10px;
                     background: root.data.swatch;
                     border-width: 1px;

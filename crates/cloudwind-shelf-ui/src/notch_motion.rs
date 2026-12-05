@@ -50,6 +50,7 @@ impl NotchMotion {
             state.width = Spring::at(ui.get_shelf_along());
         }
         state.open = true;
+        state.closing_fade = false;
         state.mapped = true;
         state.reduced = reduced_motion;
         state.fade_target = 1.0;
@@ -65,10 +66,12 @@ impl NotchMotion {
     }
 
     pub fn close(&self) {
+        self.close_with_preview(false);
+    }
+
+    pub fn close_with_preview(&self, has_preview: bool) {
         let mut state = self.state.borrow_mut();
-        state.open = false;
-        state.reveal.target = 0.0;
-        state.fade_target = 0.0;
+        state.begin_close(has_preview);
         drop(state);
         self.start();
     }
@@ -131,6 +134,7 @@ struct Motion {
     mapped: bool,
     open: bool,
     reduced: bool,
+    closing_fade: bool,
     reveal: Spring,
     width: Spring,
     fade: f32,
@@ -139,8 +143,18 @@ struct Motion {
 
 #[cfg(any(windows, test))]
 impl Motion {
+    fn begin_close(&mut self, has_preview: bool) {
+        self.open = false;
+        self.closing_fade = has_preview;
+        if has_preview && !self.reduced {
+            self.fade = 1.0;
+        }
+        self.reveal.target = 0.0;
+        self.fade_target = 0.0;
+    }
+
     fn advance(&mut self, dt: f32) -> bool {
-        if self.reduced {
+        if self.reduced || self.closing_fade {
             let diff = self.fade_target - self.fade;
             self.fade += diff.clamp(-dt / 0.12, dt / 0.12);
             return self.fade == self.fade_target;
@@ -162,7 +176,11 @@ impl Motion {
     fn apply(&self, ui: &ShelfWindow) {
         ui.set_notch_reveal(self.reveal.value);
         ui.set_notch_width(self.width.value);
-        ui.set_notch_opacity(if self.reduced { self.fade } else { 1.0 });
+        ui.set_notch_opacity(if self.reduced || self.closing_fade {
+            self.fade
+        } else {
+            1.0
+        });
     }
 }
 
@@ -237,8 +255,7 @@ mod tests {
         }
         assert!(done && (1.02..1.04).contains(&peak));
 
-        motion.open = false;
-        motion.reveal.target = 0.0;
+        motion.begin_close(false);
         let mut previous = 1.0;
         for _ in 0..18 {
             done = motion.advance(1.0 / 60.0);
@@ -246,5 +263,22 @@ mod tests {
             previous = motion.reveal.value;
         }
         assert!(done && previous == 0.0);
+    }
+
+    #[test]
+    fn close_with_preview_fades_without_moving_the_notch() {
+        let mut motion = Motion {
+            open: true,
+            reveal: Spring::at(0.9),
+            width: Spring::at(512.0),
+            ..Motion::default()
+        };
+        motion.begin_close(true);
+        assert!(!motion.advance(0.06));
+        assert_eq!(motion.fade, 0.5);
+        assert_eq!(motion.reveal.value, 0.9);
+        assert_eq!(motion.width.value, 512.0);
+        assert!(motion.advance(0.06));
+        assert_eq!(motion.fade, 0.0);
     }
 }

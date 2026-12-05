@@ -241,6 +241,10 @@ fn main() -> anyhow::Result<()> {
     let out_dir = screenshots_dir();
     fs::create_dir_all(&out_dir)?;
 
+    if let Some(scale) = std::env::args().nth(1) {
+        return preview_shots(&out_dir, scale.parse()?);
+    }
+
     let api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
     let window = screenshot_window()?;
     let ctrl =
@@ -1264,7 +1268,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    preview_shots(&out_dir)?;
+    preview_shots(&out_dir, SCALE)?;
 
     Ok(())
 }
@@ -1357,7 +1361,7 @@ fn fit_canvas(ctrl: &ShelfController) {
 /// Set `CLOUDWIND_PREVIEW_VIDEO` to a real video file to show its Shell poster, frame size and
 /// duration (the docs shots use a synthetic 1080p clip); otherwise the "video" is a PNG named
 /// .mp4, which still exercises the poster path.
-fn preview_shots(out_dir: &Path) -> anyhow::Result<()> {
+fn preview_shots(out_dir: &Path, scale: f32) -> anyhow::Result<()> {
     let media = std::env::temp_dir().join(format!("cloudwind-preview-shots-{}", std::process::id()));
     fs::create_dir_all(&media)?;
     let landscape = media.join("rolling-hills-2400x1340.png");
@@ -1456,6 +1460,9 @@ fn preview_shots(out_dir: &Path) -> anyhow::Result<()> {
     }
 
     let ctrl = showcase(store, CardSize::Medium)?;
+    ctrl.window()
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale });
     ctrl.set_preview_double_click_interval(std::time::Duration::ZERO);
     let shots: [(usize, &str); 8] = [
         (0, "50_preview_image_landscape.png"),
@@ -1499,8 +1506,21 @@ fn preview_shots(out_dir: &Path) -> anyhow::Result<()> {
     }
     fit_canvas(&ctrl);
     render_window_to_png(&out_dir.join("58_preview_opening_80ms.png"), false)?;
+    while ctrl.step_preview(std::time::Duration::from_millis(16)) {}
+
+    // Model the shared 120 ms fade at its halfway point on a bottom mount.
     ctrl.set_reduced_motion(true);
-    ctrl.close_preview();
+    mount(&ctrl, ShelfEdge::Bottom, 1920.0, 1032.0);
+    ctrl.click_card(0);
+    fit_canvas(&ctrl);
+    assert!(ctrl.begin_hide());
+    ctrl.window().set_notch_opacity(0.5);
+    render_edge_to_png(
+        &out_dir.join("58b_preview_hiding_60ms.png"),
+        false,
+        ShelfEdge::Bottom,
+    )?;
+    ctrl.suspend();
 
     let _ = fs::remove_dir_all(&media);
     Ok(())

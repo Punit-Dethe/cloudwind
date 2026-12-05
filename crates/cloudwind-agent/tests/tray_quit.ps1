@@ -54,6 +54,12 @@ try {
     $env:RUST_BACKTRACE = '1'
     & $Exe init | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "init failed" }
+    $config = Join-Path $root '.config/cloudwind/config.json'
+    $settings = Get-Content $config -Raw | ConvertFrom-Json
+    # A cursor in the hover band must not focus the test agent's shelf.
+    $settings.shelf.hover_open_enabled = $false
+    $settings | Add-Member -Force NoteProperty receive_dir (Join-Path $root 'received')
+    [IO.File]::WriteAllText($config, ($settings | ConvertTo-Json -Depth 16))
     $db = Join-Path $root '.config/cloudwind/state'
 
     for ($run = 1; $run -le $Runs; $run++) {
@@ -91,7 +97,7 @@ try {
     }
 
     # Settings must still parse; every run above reopened the shelf database, so it opens too.
-    $null = Get-Content (Join-Path $root '.config/cloudwind/config.json') -Raw | ConvertFrom-Json
+    $null = Get-Content $config -Raw | ConvertFrom-Json
     # No leftover hot rollback journal from an abort.
     $wal = Get-ChildItem -Path $db -Recurse -Filter '*.db-journal' -ErrorAction SilentlyContinue
     if ($wal) { Write-Host "FAIL leftover rollback journal: $($wal.FullName)"; $failures++ }
