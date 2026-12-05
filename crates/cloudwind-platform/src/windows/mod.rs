@@ -11,6 +11,8 @@ use std::path::Path;
 use crate::{Image, PlatformError, Result, ShelfWindowHandle};
 use windows_sys::Win32::Foundation::{GetLastError, HWND};
 
+mod app_source;
+pub(crate) use app_source::SourceProcess;
 mod clipboard;
 mod clipboard_write;
 mod hotkey;

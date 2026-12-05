@@ -239,6 +239,8 @@ pub enum DragOutcome {
 /// list `formats` and file paths; text and URL are filled in at least on drop.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncomingDrag {
+    #[cfg(windows)]
+    pub(crate) source: Option<imp::SourceProcess>,
     pub files: Vec<PathBuf>,
     pub text: Option<String>,
     pub url: Option<String>,
@@ -250,6 +252,12 @@ pub struct IncomingDrag {
 }
 
 impl IncomingDrag {
+    /// Resolve the best-effort source on the caller's worker thread.
+    #[cfg(windows)]
+    pub fn take_source_app(&mut self) -> Option<SourceApp> {
+        self.source.take()?.resolve()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.text.is_none() && self.url.is_none() && self.image.is_none()
     }
