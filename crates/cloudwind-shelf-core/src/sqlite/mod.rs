@@ -84,10 +84,26 @@ const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SEARCH_SEP: char = '\u{1f}';
 const FTS_MIN_CHARS: usize = 3;
 
-const COLS: &str = "id, kind, lane, ptype, text, file_path, file_name, file_size, mime, sha256, \
-    origin_device, app_name, (SELECT png FROM source_icons WHERE id = items.source_icon_id), \
-    created_at, expires_at, favorite, category, thumb, \
-    link_present, link_title, link_image, link_fetched_at, app_key, hidden_from_history";
+macro_rules! item_columns {
+    ($text:literal, $icon:literal) => {
+        concat!(
+            "id, kind, lane, ptype, ", $text, ", file_path, file_name, file_size, mime, sha256, ",
+            "origin_device, app_name, ", $icon, ", created_at, expires_at, favorite, category, ",
+            "thumb, link_present, link_title, link_image, link_fetched_at, app_key, hidden_from_history"
+        )
+    };
+}
+const COLS: &str = item_columns!(
+    "text",
+    "(SELECT png FROM source_icons WHERE id = items.source_icon_id)"
+);
+// Use the whitespace that Rust's str::trim removes. Select UTF-8 bytes to retain embedded NULs.
+const CARD_COLS: &str = item_columns!(
+    "CASE WHEN ptype = 'text' THEN substr(CAST(ltrim(text, char(9,10,11,12,13,32,133,160,5760,
+        8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))
+        AS BLOB), 1, 1024) ELSE text END",
+    "source_icon_id"
+);
 
 const ORDER_NEWEST: &str = "ORDER BY created_at DESC, COALESCE(refreshed_order, seq) DESC";
 
@@ -244,10 +260,20 @@ fn row_to_item(r: &Row<'_>) -> rusqlite::Result<Item> {
 
 /// Decode an item whose columns (`COLS` order) start at index `o`.
 fn row_to_item_at(r: &Row<'_>, o: usize) -> rusqlite::Result<Item> {
+    decode_item(r, o, r.get(o + 4)?, || {
+        Ok(r.get::<_, Option<Vec<u8>>>(o + 12)?.map(Into::into))
+    })
+}
+
+fn decode_item(
+    r: &Row<'_>,
+    o: usize,
+    text: Option<String>,
+    icon: impl FnOnce() -> rusqlite::Result<Option<Arc<[u8]>>>,
+) -> rusqlite::Result<Item> {
     let kind: String = r.get(o + 1)?;
     let lane: String = r.get(o + 2)?;
     let ptype: String = r.get(o + 3)?;
-    let text: Option<String> = r.get(o + 4)?;
     let payload = match ptype.as_str() {
         "file" => Payload::File {
             path: PathBuf::from(r.get::<_, Option<String>>(o + 5)?.unwrap_or_default()),
@@ -280,7 +306,7 @@ fn row_to_item_at(r: &Row<'_>, o: usize) -> rusqlite::Result<Item> {
                     Ok(SourceApp {
                         name,
                         key: r.get(o + 22)?,
-                        icon_png: r.get(o + 12)?,
+                        icon_png: icon()?,
                     })
                 })
                 .transpose()?,
@@ -858,15 +884,29 @@ impl SqliteStore {
         // Resolve references before touching disk. The unique directory identity remains
         // the same when a row uses a relative path.
         let mut candidates = std::collections::HashMap::new();
+        let mut flat = std::collections::HashMap::new();
         for _ in 0..GC_BATCH {
-            let Some(entry) = payloads.next().or_else(|| previews.next()) else {
+            let payload = payloads.next();
+            let preview = payload.is_none();
+            let Some(entry) = payload.or_else(|| previews.next()) else {
                 *scan = None;
                 break;
             };
             let entry = entry?;
-            if !entry.file_name().to_string_lossy().starts_with(BLOB_PREFIX)
-                || !entry.file_type()?.is_dir()
-            {
+            let file_type = entry.file_type()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let blob = file_type.is_dir() && name.starts_with(BLOB_PREFIX);
+            let flat_thumb = preview
+                && file_type.is_file()
+                && (name
+                    .strip_suffix(".png")
+                    .is_some_and(crate::model::valid_thumbnail_id)
+                    || name
+                        .strip_prefix("thumb-")
+                        .and_then(|n| n.strip_suffix(".part"))
+                        .is_some_and(crate::model::valid_thumbnail_id));
+            if !blob && !flat_thumb {
                 continue;
             }
             let modified = entry.metadata()?.modified()?;
@@ -876,12 +916,14 @@ impl SqliteStore {
             if !modified.elapsed().is_ok_and(|age| age >= grace) {
                 continue;
             }
-            candidates.insert(
-                entry.file_name().to_string_lossy().to_ascii_lowercase(),
-                entry.path(),
-            );
+            if blob {
+                candidates.insert(name.to_ascii_lowercase(), entry.path());
+            } else {
+                let path = entry.path();
+                flat.insert(fs::canonicalize(&path)?, path);
+            }
         }
-        if candidates.is_empty() {
+        if candidates.is_empty() && flat.is_empty() {
             return Ok(());
         }
         // One query for the entire candidate batch, and no deletion after a failed read.
@@ -894,7 +936,7 @@ impl SqliteStore {
                 .db()?;
             let mut rows = stmt.query([]).db()?;
             while let Some(row) = rows.next().db()? {
-                if candidates.is_empty() {
+                if candidates.is_empty() && flat.is_empty() {
                     return Ok(());
                 }
                 for idx in 0..3 {
@@ -909,8 +951,9 @@ impl SqliteStore {
                                         .remove(&name.to_string_lossy().to_ascii_lowercase())
                                         .is_some()
                                 });
-                        if !protected {
+                        if !protected || !flat.is_empty() {
                             if let Ok(resolved) = fs::canonicalize(path) {
+                                flat.remove(&resolved);
                                 for name in
                                     resolved.ancestors().skip(1).filter_map(Path::file_name)
                                 {
@@ -925,8 +968,22 @@ impl SqliteStore {
             Ok(())
         })();
         self.observe(query_res, false)?;
+        self.ensure_healthy()?;
         for path in candidates.into_values() {
             let _ = fs::remove_dir_all(path);
+        }
+        for path in flat.into_values() {
+            // A worker can replace an old orphan with a fresh PNG before publishing its row.
+            if fs::symlink_metadata(&path).is_ok_and(|meta| {
+                meta.is_file()
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.elapsed().ok())
+                        .is_some_and(|age| age >= grace)
+            }) {
+                let _ = fs::remove_file(path);
+            }
         }
         Ok(())
     }
@@ -1478,7 +1535,7 @@ impl SqliteStore {
                 Ok(SourceApp {
                     name: r.get(0)?,
                     key: r.get(1)?,
-                    icon_png: r.get(2)?,
+                    icon_png: r.get::<_, Option<Vec<u8>>>(2)?.map(Into::into),
                 })
             })?;
             rows.collect()
@@ -1681,7 +1738,7 @@ fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
 
 /// Called in the same write transaction as the referencing item.
 fn source_icon_id(conn: &Connection, app: Option<&SourceApp>) -> Result<Option<i64>> {
-    let Some((name, png)) = app.and_then(|app| Some((&app.name, app.icon_png.as_ref()?))) else {
+    let Some((name, png)) = app.and_then(|app| Some((&app.name, app.icon_png.as_deref()?))) else {
         return Ok(None);
     };
     if let Some(id) = conn.query_row(
@@ -1975,6 +2032,10 @@ impl ItemStore for SqliteStore {
         offset: usize,
     ) -> Result<Vec<Item>> {
         self.library_items(filter, limit, offset)
+    }
+
+    fn try_list_cards(&self, filter: &crate::LibraryFilter) -> Result<Vec<Item>> {
+        self.library_cards(filter)
     }
 
     fn try_present_types(&self, tab: &crate::LibraryTab) -> Result<Vec<crate::TypeFilter>> {

@@ -3,16 +3,17 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     collections::{HashMap, VecDeque},
-    io::Cursor,
+    io::{Cursor, Read},
     path::Path,
 };
 
-use cloudwind_shelf_core::{Item, ItemId, Kind, Payload};
+use cloudwind_shelf_core::{thumbs::MAX_THUMBNAIL_DIMENSION, Item, ItemId, Kind, Payload};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 const THUMB_W: u32 = 288;
 const THUMB_H: u32 = 224;
 const MAX_CACHED_THUMBS: usize = 64;
+const MAX_PREVIEW_PNG_BYTES: usize = 512 * 1024;
 
 /// Bounded LRU-style cache of decoded / generated `slint::Image` thumbnails.
 /// Keeps memory bounded even when the shelf holds 500+ items.
@@ -92,52 +93,46 @@ impl ThumbnailCache {
 
 fn cache_key(item: &Item) -> String {
     let ItemId(id) = &item.id;
-    let thumb_path = item
-        .thumb
-        .as_deref()
-        .or_else(|| item.link_meta.as_ref().and_then(|m| m.image.as_deref()))
-        .map(|p| p.to_string_lossy().into_owned())
+    let thumb_path = preview_path(item)
+        .map(Path::to_string_lossy)
         .unwrap_or_default();
     format!("thumb:{id}:{}:{thumb_path}", item.kind.as_str())
 }
 
-fn load_real_thumb(item: &Item) -> Option<Image> {
-    let candidate: Option<&Path> = match item.kind {
+fn preview_path(item: &Item) -> Option<&Path> {
+    match item.kind {
         Kind::Link => item
             .link_meta
             .as_ref()
-            .and_then(|m| m.image.as_deref())
+            .and_then(|meta| meta.image.as_deref())
             .or(item.thumb.as_deref()),
-        Kind::Image | Kind::Video => item.thumb.as_deref().or_else(|| {
-            if item.kind == Kind::Image {
-                match &item.payload {
-                    Payload::File { path, .. } => Some(path.as_path()),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        }),
+        Kind::Image | Kind::Video => item.thumb.as_deref(),
         _ => None,
-    };
+    }
+}
 
-    let path = candidate?;
+fn load_real_thumb(item: &Item) -> Option<Image> {
+    let preview = preview_path(item);
+    let path = preview.or_else(|| match (&item.kind, &item.payload) {
+        (Kind::Image, Payload::File { path, .. }) => Some(path.as_path()),
+        _ => None,
+    })?;
     if !path.is_file() {
         return None;
     }
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    if preview.is_some()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
     {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Some(img) = decode_png_image(&bytes) {
-                return Some(img);
-            }
+        if let Some(image) = load_small_png(path) {
+            return Some(image);
         }
     }
-    let thumb = cloudwind_shelf_core::thumbs::decode_thumbnail(
+    let thumb = cloudwind_shelf_core::thumbs::decode_bounded_image(
         path,
-        cloudwind_shelf_core::thumbs::MAX_THUMBNAIL_DIMENSION,
+        MAX_THUMBNAIL_DIMENSION,
+        MAX_THUMBNAIL_DIMENSION,
     )
     .ok()?;
     let pixel_buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
@@ -148,9 +143,28 @@ fn load_real_thumb(item: &Item) -> Option<Image> {
     Some(Image::from_rgba8(pixel_buf))
 }
 
+fn load_small_png(path: &Path) -> Option<Image> {
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_PREVIEW_PNG_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PREVIEW_PNG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    decode_png_image(&bytes)
+}
+
 /// Decode in-memory PNG bytes into a `slint::Image`.
 pub fn decode_png_image(bytes: &[u8]) -> Option<Image> {
+    if bytes.len() > MAX_PREVIEW_PNG_BYTES {
+        return None;
+    }
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let header = decoder.read_header_info().ok()?;
+    if header.width.max(header.height) > MAX_THUMBNAIL_DIMENSION {
+        return None;
+    }
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()?];
@@ -491,4 +505,54 @@ pub fn generate_placeholder(item: &Item) -> Image {
 
     let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, THUMB_W, THUMB_H);
     Image::from_rgba8(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloudwind_shelf_core::{Lane, NewItem, Origin};
+
+    fn write_png(path: &Path, width: u32, height: u32) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![42; (width * height * 4) as usize])
+            .unwrap();
+    }
+
+    #[test]
+    fn large_png_fallback_is_bounded_and_refreshes_when_the_thumbnail_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.png");
+        write_png(&original, 3840, 2160);
+        assert!(load_small_png(&original).is_none());
+        let fitted = cloudwind_shelf_core::thumbs::decode_bounded_image(&original, 256, 90).unwrap();
+        assert_eq!(fitted.dimensions(), (160, 90));
+        let mut item = Item::from_new(
+            "screenshot".into(),
+            NewItem::from_file(
+                Lane::Clipboard,
+                original.clone(),
+                original.metadata().unwrap().len(),
+                "image/png",
+                None,
+                Origin::pc(None),
+                1,
+            ),
+        );
+        let mut cache = ThumbnailCache::new();
+        let fallback = cache.get_or_load(&item).unwrap().to_rgba8().unwrap();
+        assert_eq!((fallback.width(), fallback.height()), (256, 144));
+        assert_eq!(fallback.as_bytes().len(), 256 * 144 * 4);
+
+        let generated = dir.path().join("screenshot.png");
+        write_png(&generated, 16, 9);
+        item.thumb = Some(generated);
+        let refreshed = cache.get_or_load(&item).unwrap().to_rgba8().unwrap();
+        assert_eq!((refreshed.width(), refreshed.height()), (16, 9));
+    }
 }

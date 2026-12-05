@@ -1,11 +1,17 @@
 //! Library queries (WP-D1): combined tab + type + search paging.
 //! Kept apart from the core store so other work on `mod.rs` does not collide with it.
 
-use rusqlite::{params, params_from_iter, types::Value};
+use std::{collections::HashMap, sync::Arc};
+
+use rusqlite::{
+    params, params_from_iter,
+    types::{Value, ValueRef},
+    OptionalExtension,
+};
 
 use super::{
-    collect_decoded, fts_phrase, row_to_item, DbResult, SqliteStore, COLS, FTS_MIN_CHARS,
-    ORDER_NEWEST,
+    bad_column, collect_decoded, decode_item, fts_phrase, row_to_item, DbResult, SqliteStore,
+    CARD_COLS, COLS, FTS_MIN_CHARS, ORDER_NEWEST,
 };
 use crate::{
     error::Result,
@@ -206,6 +212,58 @@ impl SqliteStore {
             let mut st = conn.prepare(&sql).db()?;
             let rows = st
                 .query_map(params_from_iter(args.iter()), row_to_item)
+                .db()?;
+            collect_decoded(rows).db()
+        })();
+        self.observe(res, false)
+    }
+
+    /// The shelf's card model carries a text prefix and one encoded allocation per icon ID.
+    pub(super) fn library_cards(&self, filter: &LibraryFilter) -> Result<Vec<crate::Item>> {
+        let (filter_sql, args) = self.build_filter_sql(filter)?;
+        let res = (|| -> Result<_> {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {CARD_COLS} FROM items {filter_sql} {ORDER_NEWEST}"
+                ))
+                .db()?;
+            let mut read_icon = conn
+                .prepare("SELECT png FROM source_icons WHERE id = ?1")
+                .db()?;
+            let mut icons = HashMap::<i64, Option<Arc<[u8]>>>::new();
+            let rows = stmt
+                .query_map(params_from_iter(args.iter()), |row| {
+                    let text = match row.get_ref(4)? {
+                        ValueRef::Blob(bytes) => {
+                            // The byte cap can cut the final UTF-8 character.
+                            let text = match std::str::from_utf8(bytes) {
+                                Ok(text) => text,
+                                Err(err) if err.error_len().is_none() => {
+                                    std::str::from_utf8(&bytes[..err.valid_up_to()])
+                                        .map_err(|_| bad_column(4, "text"))?
+                                }
+                                Err(_) => return Err(bad_column(4, "text")),
+                            };
+                            Some(text.to_owned())
+                        }
+                        _ => row.get(4)?,
+                    };
+                    decode_item(row, 0, text, || {
+                        let Some(id) = row.get::<_, Option<i64>>(12)? else {
+                            return Ok(None);
+                        };
+                        if let Some(icon) = icons.get(&id) {
+                            return Ok(icon.clone());
+                        }
+                        let icon = read_icon
+                            .query_row([id], |r| r.get::<_, Vec<u8>>(0))
+                            .optional()?
+                            .map(Arc::from);
+                        icons.insert(id, icon.clone());
+                        Ok(icon)
+                    })
+                })
                 .db()?;
             collect_decoded(rows).db()
         })();

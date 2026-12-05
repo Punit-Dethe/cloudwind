@@ -19,7 +19,7 @@ thumbnails = ["dep:image", "dep:tempfile"]
 
 [dependencies]
 png = "0.18"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"

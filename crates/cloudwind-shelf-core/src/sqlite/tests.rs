@@ -525,7 +525,11 @@ fn migrates_v6_icons_and_deduplicates_new_writes() {
     let s = on_disk(d.path());
     assert_eq!(schema::user_version(&s.lock()).unwrap(), SCHEMA_VERSION);
     let mut clip = clip("https://example.org", 1002);
-    let source = SourceApp { name: "Notepad".into(), key: None, icon_png: Some(vec![1, 2, 3]) };
+    let source = SourceApp {
+        name: "Notepad".into(),
+        key: None,
+        icon_png: Some(vec![1, 2, 3].into()),
+    };
     clip.origin.app = Some(source.clone());
     let new = s.insert(clip).unwrap();
     let found = s.list(&Query::Search("NOTEPAD".into()), 10, 0);
@@ -568,7 +572,7 @@ fn fts_search() {
     app.origin.app = Some(SourceApp {
         name: "Notepad".into(),
         key: None,
-        icon_png: Some(vec![1, 2, 3]),
+        icon_png: Some(vec![1, 2, 3].into()),
     });
     s.insert(app).unwrap();
     let link = s.insert(clip("https://example.com/page", NOW + 1)).unwrap();
@@ -1059,6 +1063,90 @@ fn owned_writes_are_exclusive_and_gc_requires_verified_references() {
     s.collect_orphan_blobs(std::time::Duration::ZERO).unwrap();
     assert!(a.exists());
     assert!(!b.exists());
+}
+
+#[test]
+fn card_projection_limits_text_and_shares_icons_while_searching_full_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = mem(dir.path());
+    let app = SourceApp {
+        name: "Editor".into(),
+        key: None,
+        icon_png: Some(vec![1, 2, 3].into()),
+    };
+    let full = format!("\u{2003}{}\u{e9} hiddenneedle", "x".repeat(1023));
+    let mut long = clip(&full, NOW);
+    long.origin.app = Some(app.clone());
+    let long = store.insert(long).unwrap();
+    let mut short = clip("short hiddenneedle", NOW);
+    short.origin.app = Some(app);
+    let short = store.insert(short).unwrap();
+
+    let filter = crate::LibraryFilter {
+        search: "hiddenneedle".into(),
+        ..Default::default()
+    };
+    let cards = store.try_list_cards(&filter).unwrap();
+    assert_eq!(cards.len(), 2);
+    let long_card = cards.iter().find(|item| item.id == long.id).unwrap();
+    let short_card = cards.iter().find(|item| item.id == short.id).unwrap();
+    assert_eq!(long_card.payload, Payload::Text("x".repeat(1023)));
+    assert_eq!(short_card.payload, short.payload);
+    assert!(Arc::ptr_eq(
+        long_card
+            .origin
+            .app
+            .as_ref()
+            .unwrap()
+            .icon_png
+            .as_ref()
+            .unwrap(),
+        short_card
+            .origin
+            .app
+            .as_ref()
+            .unwrap()
+            .icon_png
+            .as_ref()
+            .unwrap(),
+    ));
+    assert_eq!(store.get(&long.id).unwrap().payload, Payload::Text(full));
+}
+
+#[test]
+fn orphan_gc_removes_only_aged_unreferenced_thumbnail_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = on_disk(dir.path());
+    let thumbs = store.thumbs_dir();
+    let referenced = thumbs.join("referenced.png");
+    let orphan = thumbs.join("orphan.png");
+    let partial = thumbs.join("thumb-abandoned.part");
+    let fresh = thumbs.join("fresh.png");
+    let fresh_partial = thumbs.join("thumb-active.part");
+    let cutoff = std::time::SystemTime::now() - GC_GRACE * 2;
+    for path in [&referenced, &orphan, &partial] {
+        fs::File::create(path)
+            .unwrap()
+            .set_modified(cutoff)
+            .unwrap();
+    }
+    fs::write(&fresh, []).unwrap();
+    fs::write(&fresh_partial, []).unwrap();
+    let item = store.insert(clip("keep", NOW)).unwrap();
+    store.set_thumb(&item.id, Some(&referenced)).unwrap();
+
+    store.record_storage_error(crate::StorageHealthKind::DiskFull, "disk full", true);
+    assert!(store.collect_orphan_blobs(GC_GRACE).is_err());
+    assert!(orphan.exists());
+    assert!(partial.exists());
+    store.note_success(true);
+
+    store.collect_orphan_blobs(GC_GRACE).unwrap();
+    assert!(referenced.exists());
+    assert!(fresh.exists());
+    assert!(fresh_partial.exists());
+    assert!(!orphan.exists());
+    assert!(!partial.exists());
 }
 
 #[test]
@@ -1732,7 +1820,7 @@ fn hidden_from_history_and_recent_source_apps_persist_and_recover_on_category_de
     routed.origin.app = Some(SourceApp {
         name: "Wispr Flow".into(),
         key: Some(r"exe:c:\apps\wispr.exe".into()),
-        icon_png: Some(vec![0x89, 0x50, 0x4E, 0x47]),
+        icon_png: Some(vec![0x89, 0x50, 0x4E, 0x47].into()),
     });
     let routed = s
         .insert(routed.in_category(Some("cat-stt".into())).hidden_from_history(true))
@@ -1742,7 +1830,7 @@ fn hidden_from_history_and_recent_source_apps_persist_and_recover_on_category_de
     normal.origin.app = Some(SourceApp {
         name: "Zen".into(),
         key: Some(r"exe:c:\program files\zen browser\zen.exe".into()),
-        icon_png: Some(vec![1, 2, 3, 4]),
+        icon_png: Some(vec![1, 2, 3, 4].into()),
     });
     s.insert(normal).unwrap();
 

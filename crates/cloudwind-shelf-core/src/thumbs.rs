@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, BufReader},
+    io::{self, BufReader, Seek},
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
@@ -32,7 +32,23 @@ const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 /// Decode a PNG, JPEG, WebP, GIF, BMP or ICO file, fitting it within `max` pixels per side.
 /// The fallback has file-size and decode limits. GIFs use the first frame.
 pub fn decode_thumbnail(path: &Path, max: u32) -> io::Result<Thumbnail> {
-    if max == 0 {
+    decode_image(path, max, max, false)
+}
+
+/// Decode an image to fit within the given bounds without upscaling.
+/// Non-interlaced still PNGs are sampled by row to avoid a full-size raster.
+/// Other supported formats use the allocation-limited general decoder.
+pub fn decode_bounded_image(path: &Path, max_width: u32, max_height: u32) -> io::Result<Thumbnail> {
+    decode_image(path, max_width, max_height, true)
+}
+
+fn decode_image(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+    sample_png: bool,
+) -> io::Result<Thumbnail> {
+    if max_width == 0 || max_height == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "zero thumbnail size",
@@ -53,7 +69,16 @@ pub fn decode_thumbnail(path: &Path, max: u32) -> io::Result<Thumbnail> {
         ));
     }
 
-    let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    let mut source = BufReader::new(file);
+    let mut reader = ImageReader::new(&mut source).with_guessed_format()?;
+    if sample_png && reader.format() == Some(ImageFormat::Png) {
+        if let Some(thumb) = decode_png_rows(&mut source, max_width, max_height)? {
+            return Ok(thumb);
+        }
+        // Interlaced and animated PNGs use the allocation-limited general decoder.
+        source.rewind()?;
+        reader = ImageReader::with_format(&mut source, ImageFormat::Png);
+    }
     if !matches!(
         reader.format(),
         Some(
@@ -76,15 +101,83 @@ pub fn decode_thumbnail(path: &Path, max: u32) -> io::Result<Thumbnail> {
     limits.max_image_height = Some(16_384);
     reader.limits(limits);
     let image = reader.decode().map_err(invalid_image)?;
-    fit_image(image, max)
+    Ok(fit_image(image, max_width, max_height))
+}
+
+/// Sample large non-interlaced PNGs without allocating a full raster.
+fn decode_png_rows(
+    source: &mut BufReader<File>,
+    max_width: u32,
+    max_height: u32,
+) -> io::Result<Option<Thumbnail>> {
+    let png_error = |err| io::Error::new(io::ErrorKind::InvalidData, err);
+    let mut decoder = png::Decoder::new(source);
+    let header = decoder.read_header_info().map_err(png_error)?;
+    let (width, height) = (header.width, header.height);
+    let longest = width.max(height);
+    if longest > 16_384 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PNG dimensions exceed fallback limits",
+        ));
+    }
+    if header.interlaced || (width <= max_width && height <= max_height) {
+        return Ok(None);
+    }
+
+    let max_width = max_width.min(width);
+    let max_height = max_height.min(height);
+    let round_scale = |side: u32, bound: u32, divisor: u32| {
+        ((side * bound + divisor / 2) / divisor).max(1)
+    };
+    let (out_width, out_height) = if max_width * height <= max_height * width {
+        (max_width, round_scale(height, max_width, width))
+    } else {
+        (round_scale(width, max_height, height), max_height)
+    };
+    if u64::from(out_width) * u64::from(out_height) * 4 > MAX_DECODE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PNG output exceeds fallback allocation limit",
+        ));
+    }
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(png_error)?;
+    if reader.info().animation_control.is_some() {
+        return Ok(None);
+    }
+    let (color, _) = reader.output_color_type();
+    let channels = color.samples();
+    let mut thumb = Thumbnail::new(out_width, out_height);
+    let sample = |pos: u32, input: u32, output: u32| ((pos * input + input / 2) / output) as usize;
+    let mut y = 0;
+    for src_y in 0..height as usize {
+        let row = reader
+            .next_row()
+            .map_err(png_error)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing PNG row"))?;
+        if y >= thumb.height() || src_y != sample(y, height, thumb.height()) {
+            continue;
+        }
+        for x in 0..thumb.width() {
+            let start = sample(x, width, thumb.width()) * channels;
+            let pixel = match &row.data()[start..start + channels] {
+                [g] => [*g, *g, *g, 255],
+                [g, a] => [*g, *g, *g, *a],
+                [r, g, b] => [*r, *g, *b, 255],
+                [r, g, b, a] => [*r, *g, *b, *a],
+                _ => unreachable!("PNG channel count"),
+            };
+            thumb.put_pixel(x, y, image::Rgba(pixel));
+        }
+        y += 1;
+    }
+    reader.finish().map_err(png_error)?;
+    Ok(Some(thumb))
 }
 
 /// Fit RGBA pixels within `max` pixels per side, preserving the aspect ratio without upscaling.
 pub fn fit_thumbnail(image: Thumbnail, max: u32) -> io::Result<Thumbnail> {
-    fit_image(DynamicImage::ImageRgba8(image), max)
-}
-
-fn fit_image(image: DynamicImage, max: u32) -> io::Result<Thumbnail> {
     let (width, height) = (image.width(), image.height());
     if max == 0 || width == 0 || height == 0 {
         return Err(io::Error::new(
@@ -92,12 +185,16 @@ fn fit_image(image: DynamicImage, max: u32) -> io::Result<Thumbnail> {
             "zero thumbnail dimension",
         ));
     }
-    let fitted = if width.max(height) > max {
-        image.thumbnail(max, max)
+    Ok(fit_image(DynamicImage::ImageRgba8(image), max, max))
+}
+
+fn fit_image(image: DynamicImage, max_width: u32, max_height: u32) -> Thumbnail {
+    let fitted = if image.width() > max_width || image.height() > max_height {
+        image.thumbnail(max_width, max_height)
     } else {
         image
     };
-    Ok(fitted.into_rgba8())
+    fitted.into_rgba8()
 }
 
 fn invalid_image(error: image::ImageError) -> io::Error {
@@ -196,12 +293,7 @@ impl ThumbCache {
         }
         if !kind.is_file_backed()
             || source_path.as_os_str().len() > 128 * 1024
-            || item_id.0.len() > 128
-            || item_id.0.is_empty()
-            || !item_id
-                .0
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !crate::model::valid_thumbnail_id(&item_id.0)
         {
             return RequestStatus::Skipped;
         }
