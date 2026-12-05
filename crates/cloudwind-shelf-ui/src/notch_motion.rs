@@ -47,13 +47,13 @@ impl NotchMotion {
         let Some(ui) = self.ui.upgrade() else { return };
         let mut state = self.state.borrow_mut();
         if !state.mapped {
-            state.width = Spring::at(ui.get_shelf_width());
+            state.width = Spring::at(ui.get_shelf_along());
         }
         state.open = true;
         state.mapped = true;
         state.reduced = reduced_motion;
         state.fade_target = 1.0;
-        state.width.target = ui.get_shelf_width();
+        state.width.target = ui.get_shelf_along();
         state.reveal.target = 1.0;
         if reduced_motion {
             state.reveal = Spring::at(1.0);
@@ -84,7 +84,7 @@ impl NotchMotion {
         if !state.open {
             return;
         }
-        state.width.target = ui.get_shelf_width();
+        state.width.target = ui.get_shelf_along();
         if state.reduced {
             state.width = Spring::at(state.width.target);
             state.apply(&ui);

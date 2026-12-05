@@ -8,7 +8,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 use cloudwind_platform::{start_drag, ShelfWindowHandle};
 use cloudwind_shelf_core::{
     Category, CategoryId, DeviceId, Item, ItemId, Kind, Result, SendHandle, SendProgress, ShelfApi,
-    StorageHealth, StorageHealthKind,
+    ShelfEdge, StorageHealth, StorageHealthKind,
 };
 pub use slint;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
@@ -1317,6 +1317,31 @@ impl ShelfController {
         self.window.set_mode(mode.into());
         if mode == ShelfMode::Drag {
             self.state.borrow_mut().sync_devices(&self.window);
+        }
+    }
+
+    /// Mount the shelf on `edge`, sized for a work area of `work_along` x `work_depth` logical
+    /// pixels (along and across that edge; see `cloudwind_platform::work_extent_logical`).
+    /// Read the canvas size afterwards: it always fits that work area. Switching between a row
+    /// (top/bottom) and a column (left/right) resets the card scroll, which changes axis.
+    pub fn set_position(&self, edge: ShelfEdge, work_along: f32, work_depth: f32) {
+        let w = &self.window;
+        let notch_edge = match edge {
+            ShelfEdge::Top => NotchEdge::Top,
+            ShelfEdge::Bottom => NotchEdge::Bottom,
+            ShelfEdge::Left => NotchEdge::Left,
+            ShelfEdge::Right => NotchEdge::Right,
+        };
+        let axis_changed = w.get_vertical() != edge.is_vertical();
+        w.set_edge(notch_edge);
+        if work_along.is_finite() && work_along > 0.0 {
+            w.set_work_along(work_along);
+        }
+        if work_depth.is_finite() && work_depth > 0.0 {
+            w.set_work_depth(work_depth);
+        }
+        if axis_changed {
+            w.invoke_reset_scroll();
         }
     }
 

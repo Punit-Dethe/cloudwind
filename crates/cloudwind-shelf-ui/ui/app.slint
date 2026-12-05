@@ -1,6 +1,6 @@
 // Cloudwind Shelf main window (WP-E, black notch restyle WP-V2).
 
-import { Notch } from "notch.slint";
+import { Notch, NotchEdge } from "notch.slint";
 import {
     ShelfTheme,
     UiShelfMode,
@@ -34,6 +34,7 @@ import { SendStatusPill } from "send_status.slint";
 import { AboutOverlay } from "about.slint";
 
 export {
+    NotchEdge,
     Theme,
     ShelfTheme,
     UiShelfMode,
@@ -260,8 +261,8 @@ export component ShelfWindow inherits Window {
     title: "Cloudwind Shelf";
     preferred-width: root.shelf-canvas-width;
     preferred-height: root.shelf-canvas-height;
-    min-width: 360px;
-    min-height: root.shelf-height;
+    min-width: root.vertical ? root.shelf-canvas-width : 360px;
+    min-height: root.vertical ? 360px : root.shelf-height;
     background: transparent;
     no-frame: root.native-host || root.layered-preview;
     always-on-top: root.native-host || root.layered-preview;
@@ -272,19 +273,45 @@ export component ShelfWindow inherits Window {
     in property <string> app-version: "0.1.1";
     in property <bool> native-host: false;
     in property <bool> layered-preview: false;
+
+    // Mount position. Top and bottom shelves are a wide row; left and right ones a column
+    // (search on top, scrolling tab row, cards stacked one per row). Rust sets `edge` and the
+    // work-area extents of the destination monitor (logical px) before it places the window,
+    // so the canvas below always fits that monitor's work area.
+    in property <NotchEdge> edge: NotchEdge.top;
+    out property <bool> vertical: root.edge == NotchEdge.left || root.edge == NotchEdge.right;
+    in property <length> work-along: 1920px;
+    in property <length> work-depth: 1040px;
+    // Room the canvas keeps around the body along the edge: flares (2 x 16 px) plus the
+    // reveal spring's overshoot. Across the edge: 16 px.
+    private property <length> canvas-slack: 72px;
+    // Top/bottom: the widest body the work area allows (920 px on any normal display).
+    private property <length> row-max-width: clamp(root.work-along - root.canvas-slack, 320px, 920px);
+    // Left/right: the column fills the work area's height minus margins, and is ~312 px wide.
+    out property <length> side-length: clamp(root.work-along - root.canvas-slack, 320px, 1100px);
+    out property <length> side-width: clamp(root.work-depth - 40px, 240px, 312px);
+
     out property <length> shelf-height: 222px;
-    out property <length> shelf-canvas-width: 992px;
-    out property <length> shelf-canvas-height: root.shelf-height + 16px;
+    out property <length> shelf-canvas-width: root.vertical
+        ? root.side-width + 16px : root.row-max-width + root.canvas-slack;
+    out property <length> shelf-canvas-height: root.vertical
+        ? root.side-length + root.canvas-slack : root.shelf-height + 16px;
     out property <length> shelf-extra-spacing: root.shelf-height - 206px;
-    out property <length> shelf-width: root.mode == UiShelfMode.drag || root.total-card-count > 4
-        ? 920px : 4 * root.card-width + 3 * root.card-gap + 2 * root.list-pad + 24px;
+    // Row body width (top/bottom).
+    out property <length> shelf-width: min(root.row-max-width,
+        root.mode == UiShelfMode.drag || root.total-card-count > 4
+        ? 920px : 4 * root.row-card-width + 3 * root.row-card-gap + 2 * root.list-pad + 24px);
+    // Body length along the edge and depth away from it, for any edge.
+    out property <length> shelf-along: root.vertical ? root.side-length : root.shelf-width;
+    out property <length> shelf-depth: root.vertical ? root.side-width : root.shelf-height;
     in property <float> notch-reveal: 1;
     in property <float> notch-opacity: 1;
-    in property <length> notch-width: root.shelf-width;
+    // The springing body length along the edge (NotchMotion drives it toward `shelf-along`).
+    in property <length> notch-width: root.shelf-along;
     out property <length> visible-notch-width: panel.notch-width;
     out property <length> visible-notch-height: panel.notch-height;
     callback shelf-width-changed();
-    changed shelf-width => { root.shelf-width-changed(); }
+    changed shelf-along => { root.shelf-width-changed(); }
     in property <bool> keyboard-active: false;
     in property <string> arriving-item: "";
     in property <bool> arrival-pending: false;
@@ -356,20 +383,26 @@ export component ShelfWindow inherits Window {
     // Toast feedback
     in-out property <string> toast-text: "";
 
-    // Geometry constants for horizontal virtualization
-    out property <length> card-width: 148px;
-    out property <length> card-gap: 12px;
-    out property <length> card-stride: 160px;
+    // Card footprint for virtualization. Cards are size-agnostic: each fills the box the
+    // layout gives it. A row shelf scrolls them horizontally; a column shelf stacks them one per
+    // row at the column's full width and scrolls vertically.
+    private property <length> row-card-width: 148px;
+    private property <length> row-card-gap: 12px;
+    out property <length> card-width: root.vertical ? root.side-width - 24px : root.row-card-width;
+    out property <length> card-height: root.vertical ? 132px : 112px;
+    out property <length> card-gap: root.vertical ? 10px : root.row-card-gap;
+    out property <length> card-stride: (root.vertical ? root.card-height : root.card-width) + root.card-gap;
     out property <length> list-pad: 0px;
 
     // Smooth wheel scrolling: wheel deltas accumulate into `card-scroll-target`; the rendered
-    // offset eases toward it, so consecutive notches glide instead of jumping.
+    // offset (along the scroll axis) eases toward it, so consecutive notches glide.
     in-out property <length> card-scroll-target: 0px;
     private property <length> card-scroll-x: root.card-scroll-target;
     animate card-scroll-x { duration: Theme.anim-scroll; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    private property <length> card-viewport-extent: root.vertical ? cards-viewport.height : cards-viewport.width;
     private property <length> card-content-width:
         max(0px, root.list-pad * 2 + root.total-card-count * root.card-stride - root.card-gap);
-    private property <length> card-max-scroll: max(0px, root.card-content-width - cards-viewport.width);
+    private property <length> card-max-scroll: max(0px, root.card-content-width - root.card-viewport-extent);
 
     private property <length> tab-scroll-target: 0px;
     private property <length> tab-scroll-x: root.tab-scroll-target;
@@ -475,11 +508,11 @@ export component ShelfWindow inherits Window {
             return;
         }
         let left = root.list-pad + index * root.card-stride;
-        let right = left + root.card-width;
+        let right = left + (root.vertical ? root.card-height : root.card-width);
         if left < root.card-scroll-target {
             root.card-scroll-target = max(0px, left);
-        } else if right > root.card-scroll-target + cards-viewport.width {
-            root.card-scroll-target = min(root.card-max-scroll, right - cards-viewport.width);
+        } else if right > root.card-scroll-target + root.card-viewport-extent {
+            root.card-scroll-target = min(root.card-max-scroll, right - root.card-viewport-extent);
         }
         root.emit-visible-range();
     }
@@ -494,7 +527,7 @@ export component ShelfWindow inherits Window {
     function emit-visible-range() {
         root.visible-range-changed(
             max(0, floor(root.card-scroll-x / root.card-stride)),
-            max(1, ceil(cards-viewport.width / root.card-stride) + 2)
+            max(1, ceil(root.card-viewport-extent / root.card-stride) + 2)
         );
     }
 
@@ -558,12 +591,13 @@ export component ShelfWindow inherits Window {
                 return reject;
             }
 
-            if ev.text == Key.LeftArrow {
+            // Arrow keys follow the card axis: left/right in a row, up/down in a column.
+            if ev.text == (root.vertical ? Key.UpArrow : Key.LeftArrow) {
                 root.keyboard-nav = true;
                 root.key-navigate(-1);
                 return accept;
             }
-            if ev.text == Key.RightArrow {
+            if ev.text == (root.vertical ? Key.DownArrow : Key.RightArrow) {
                 root.keyboard-nav = true;
                 root.key-navigate(1);
                 return accept;
@@ -592,9 +626,10 @@ export component ShelfWindow inherits Window {
         panel := Notch {
             width: 100%;
             height: 100%;
-            body-width: root.notch-width;
-            body-height: root.shelf-height;
-            layout-width: root.shelf-width;
+            edge: root.edge;
+            body-along: root.notch-width;
+            body-depth: root.shelf-depth;
+            layout-along: root.shelf-along;
             reveal: root.notch-reveal;
             surface-opacity: root.notch-opacity;
 
@@ -711,8 +746,9 @@ export component ShelfWindow inherits Window {
                     }
 
                     // Compact send status pill in normal mode (fixed width; successes clear
-                    // themselves, errors keep a dismiss control).
-                    if root.send-status.active && root.mode == UiShelfMode.normal : SendStatusPill {
+                    // themselves, errors keep a dismiss control). A column shelf gives it its
+                    // own row below the search field.
+                    if root.send-status.active && root.mode == UiShelfMode.normal && !root.vertical : SendStatusPill {
                         horizontal-stretch: 0;
                         status: root.send-status;
                         dismiss => { root.dismiss-send-status(); }
@@ -736,6 +772,16 @@ export component ShelfWindow inherits Window {
                             icon-color: about-ta.has-hover ? Theme.ink : Theme.ink-3;
                             animate icon-color { duration: Theme.anim-fast; }
                         }
+                    }
+                }
+
+                if root.send-status.active && root.mode == UiShelfMode.normal && root.vertical : HorizontalLayout {
+                    z: 1;
+                    padding-top: 8px;
+                    alignment: start;
+                    SendStatusPill {
+                        status: root.send-status;
+                        dismiss => { root.dismiss-send-status(); }
                     }
                 }
 
@@ -1042,7 +1088,8 @@ export component ShelfWindow inherits Window {
                 // window height (the notch host adds ~12-20px), never below 10px.
                 Rectangle {
                     min-height: root.storage-notice != "" && root.total-card-count > 0 ? 4px : 10px;
-                    vertical-stretch: 1;
+                    max-height: root.vertical ? self.min-height : 1000px;
+                    vertical-stretch: root.vertical ? 0 : 1;
                 }
 
                 // ROW 3: Virtualized horizontal card strip (clipped, edge fades). No Flickable:
@@ -1055,6 +1102,7 @@ export component ShelfWindow inherits Window {
                     // Drag mode: the dashed drop zone and the Quick Send box replace the cards.
                     drag-row := DragDropRow {
                         visible: root.mode == UiShelfMode.drag;
+                        vertical: root.vertical;
                         width: 100%;
                         height: 100%;
                         devices: root.devices;
@@ -1125,10 +1173,18 @@ export component ShelfWindow inherits Window {
                             }
 
                             for card in root.visible-cards : ShelfCard {
-                                x: root.list-pad + card.model-index * root.card-stride - root.card-scroll-x;
-                                y: max(0px, (parent.height - self.height) / 2) + (root.arrival-pending && root.arriving-item == card.id ? 11px : 0px);
+                                private property <length> along: root.list-pad + card.model-index * root.card-stride - root.card-scroll-x;
+                                // An arriving card rises into place from across the scroll axis.
+                                private property <length> arrive: root.arrival-pending && root.arriving-item == card.id ? 11px : 0px;
+                                x: root.vertical ? self.arrive : self.along;
+                                y: root.vertical ? self.along : max(0px, (parent.height - self.height) / 2) + self.arrive;
+                                width: root.card-width;
+                                height: root.card-height;
                                 opacity: root.arrival-pending && root.arriving-item == card.id ? 0 : 1;
-                                animate y, opacity { duration: Theme.anim-med; easing: ease-out; }
+                                // Only the cross-axis offset animates; the scroll axis already eases.
+                                animate x { duration: root.vertical ? Theme.anim-med : 0ms; easing: ease-out; }
+                                animate y { duration: root.vertical ? 0ms : Theme.anim-med; easing: ease-out; }
+                                animate opacity { duration: Theme.anim-med; easing: ease-out; }
                                 data: card;
                                 force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
                                 menu-open: root.category-menu-open && root.category-menu-item-id == card.id;
@@ -1161,7 +1217,7 @@ export component ShelfWindow inherits Window {
                         }
 
                         // Subtle left-edge fade mask when more cards exist to the left
-                        if root.total-card-count > 0 && root.card-scroll-x > 2px : Rectangle {
+                        if !root.vertical && root.total-card-count > 0 && root.card-scroll-x > 2px : Rectangle {
                             x: 0px;
                             y: 0px;
                             width: 44px;
@@ -1177,13 +1233,44 @@ export component ShelfWindow inherits Window {
                         }
 
                         // Subtle right-edge fade mask when more cards exist to the right
-                        if root.total-card-count > 0 && root.card-scroll-x < root.card-max-scroll - 2px : Rectangle {
+                        if !root.vertical && root.total-card-count > 0 && root.card-scroll-x < root.card-max-scroll - 2px : Rectangle {
                             x: parent.width - self.width;
                             y: 0px;
                             width: 48px;
                             height: 100%;
                             background: @linear-gradient(
                                 90deg,
+                                Theme.fade-clear 0%,
+                                Theme.fade-soft 24%,
+                                Theme.fade-mid 54%,
+                                Theme.fade-solid 86%,
+                                Theme.fade-solid 100%
+                            );
+                        }
+
+                        // Column shelf: the same fades on the top and bottom edges.
+                        if root.vertical && root.total-card-count > 0 && root.card-scroll-x > 2px : Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 100%;
+                            height: 36px;
+                            background: @linear-gradient(
+                                180deg,
+                                Theme.fade-solid 0%,
+                                Theme.fade-solid 14%,
+                                Theme.fade-mid 48%,
+                                Theme.fade-soft 76%,
+                                Theme.fade-clear 100%
+                            );
+                        }
+
+                        if root.vertical && root.total-card-count > 0 && root.card-scroll-x < root.card-max-scroll - 2px : Rectangle {
+                            x: 0px;
+                            y: parent.height - self.height;
+                            width: 100%;
+                            height: 40px;
+                            background: @linear-gradient(
+                                180deg,
                                 Theme.fade-clear 0%,
                                 Theme.fade-soft 24%,
                                 Theme.fade-mid 54%,

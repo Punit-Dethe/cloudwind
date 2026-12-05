@@ -1,90 +1,123 @@
+// The black notch body. It hangs from one screen edge (`edge`): top and bottom shelves are
+// wide and shallow, left and right ones tall and narrow. The shape, its flares, the content clip
+// and the reveal are written once in edge-local coordinates (u along the edge, v away from it)
+// and mapped to the window, so every edge animates the same way, sliding out of its own edge.
+
+export enum NotchEdge { top, bottom, left, right }
+
 export component Notch inherits Rectangle {
-    in property <length> body-width;
-    in property <length> body-height;
-    in property <length> layout-width: body-width;
+    in property <NotchEdge> edge: NotchEdge.top;
+    // Body length along the mounted edge (springs with the card count on top/bottom).
+    in property <length> body-along;
+    // Body depth away from the edge.
+    in property <length> body-depth;
+    // The content's layout length along the edge: its destination size while the body springs.
+    in property <length> layout-along: body-along;
     in property <float> reveal: 1;
     in property <float> surface-opacity: 1;
 
-    private property <length> flare: min(16px, notch-height * 0.3);
-    out property <length> notch-width: min(root.width, 88px + (body-width + 32px - 88px) * reveal);
-    out property <length> notch-height: min(root.height, 10px + (body-height - 10px) * reveal);
-    private property <length> corner: min(24px, notch-height * 0.6);
-    private property <float> content-progress: clamp((reveal - 0.68) / 0.31, 0, 1);
-    private property <float> content-opacity: content-progress * content-progress * (3 - 2 * content-progress);
-    opacity: surface-opacity;
+    out property <bool> vertical: root.edge == NotchEdge.left || root.edge == NotchEdge.right;
+    private property <length> canvas-along: root.vertical ? root.height : root.width;
+    private property <length> canvas-depth: root.vertical ? root.width : root.height;
+    out property <length> notch-along: min(root.canvas-along, 88px + (root.body-along + 32px - 88px) * root.reveal);
+    out property <length> notch-depth: min(root.canvas-depth, 10px + (root.body-depth - 10px) * root.reveal);
+    // The visible notch in window axes (the hover watcher's keep-open bounds use these).
+    out property <length> notch-width: root.vertical ? root.notch-depth : root.notch-along;
+    out property <length> notch-height: root.vertical ? root.notch-along : root.notch-depth;
 
-    // The top curves are the reverse of the bottom curves. Their tangents meet
-    // the monitor edge horizontally and the vertical side without a kink.
+    private property <length> flare: min(16px, root.notch-depth * 0.3);
+    private property <length> corner: min(24px, root.notch-depth * 0.6);
+    private property <float> content-progress: clamp((root.reveal - 0.68) / 0.31, 0, 1);
+    private property <float> content-opacity: root.content-progress * root.content-progress * (3 - 2 * root.content-progress);
+    opacity: root.surface-opacity;
+
+    // Edge-local path coordinates (u along the edge, v away from it) to path x / y.
+    private property <float> pd: root.notch-depth / 1px;
+    pure function px(u: float, v: float) -> float {
+        return root.edge == NotchEdge.left ? v : root.edge == NotchEdge.right ? root.pd - v : u;
+    }
+    pure function py(u: float, v: float) -> float {
+        return root.edge == NotchEdge.top ? v : root.edge == NotchEdge.bottom ? root.pd - v : u;
+    }
+
+    // The outer curves are the reverse of the inner corners. Their tangents meet the monitor
+    // edge without a kink.
     Path {
-        x: (root.width - self.width) / 2;
-        y: 0;
+        x: root.edge == NotchEdge.left ? 0px : root.edge == NotchEdge.right ? root.width - self.width : (root.width - self.width) / 2;
+        y: root.edge == NotchEdge.top ? 0px : root.edge == NotchEdge.bottom ? root.height - self.height : (root.height - self.height) / 2;
         width: root.notch-width;
         height: root.notch-height;
         fill: #000;
-        private property <float> w: self.width / 1px;
-        private property <float> h: self.height / 1px;
+        private property <float> w: root.notch-along / 1px;
+        private property <float> h: root.notch-depth / 1px;
         private property <float> f: root.flare / 1px;
         private property <float> r: root.corner / 1px;
         private property <float> k: 0.55228475;
-        MoveTo { x: 0; y: 0; }
-        LineTo { x: w; y: 0; }
+        MoveTo { x: root.px(0, 0); y: root.py(0, 0); }
+        LineTo { x: root.px(w, 0); y: root.py(w, 0); }
         CubicTo {
-            control-1-x: w - f * k;
-            control-1-y: 0;
-            control-2-x: w - f;
-            control-2-y: f * (1 - k);
-            x: w - f;
-            y: f;
+            control-1-x: root.px(w - f * k, 0);
+            control-1-y: root.py(w - f * k, 0);
+            control-2-x: root.px(w - f, f * (1 - k));
+            control-2-y: root.py(w - f, f * (1 - k));
+            x: root.px(w - f, f);
+            y: root.py(w - f, f);
         }
-        LineTo { x: w - f; y: h - r; }
+        LineTo { x: root.px(w - f, h - r); y: root.py(w - f, h - r); }
         CubicTo {
-            control-1-x: w - f;
-            control-1-y: h - r + r * k;
-            control-2-x: w - f - r + r * k;
-            control-2-y: h;
-            x: w - f - r;
-            y: h;
+            control-1-x: root.px(w - f, h - r + r * k);
+            control-1-y: root.py(w - f, h - r + r * k);
+            control-2-x: root.px(w - f - r + r * k, h);
+            control-2-y: root.py(w - f - r + r * k, h);
+            x: root.px(w - f - r, h);
+            y: root.py(w - f - r, h);
         }
-        LineTo { x: f + r; y: h; }
+        LineTo { x: root.px(f + r, h); y: root.py(f + r, h); }
         CubicTo {
-            control-1-x: f + r - r * k;
-            control-1-y: h;
-            control-2-x: f;
-            control-2-y: h - r + r * k;
-            x: f;
-            y: h - r;
+            control-1-x: root.px(f + r - r * k, h);
+            control-1-y: root.py(f + r - r * k, h);
+            control-2-x: root.px(f, h - r + r * k);
+            control-2-y: root.py(f, h - r + r * k);
+            x: root.px(f, h - r);
+            y: root.py(f, h - r);
         }
-        LineTo { x: f; y: f; }
+        LineTo { x: root.px(f, f); y: root.py(f, f); }
         CubicTo {
-            control-1-x: f;
-            control-1-y: f * (1 - k);
-            control-2-x: f * k;
-            control-2-y: 0;
-            x: 0;
-            y: 0;
+            control-1-x: root.px(f, f * (1 - k));
+            control-1-y: root.py(f, f * (1 - k));
+            control-2-x: root.px(f * k, 0);
+            control-2-y: root.py(f * k, 0);
+            x: root.px(0, 0);
+            y: root.py(0, 0);
         }
         Close {}
     }
 
-    // Delay content until the body is large enough to contain it.
-    Rectangle {
-        x: (root.width - self.width) / 2;
-        y: 0;
-        width: min(root.notch-width - 2 * root.flare, root.body-width);
-        height: min(root.notch-height, root.body-height);
-        border-bottom-left-radius: root.corner;
-        border-bottom-right-radius: root.corner;
+    // Delay content until the body is large enough to contain it. The clip hugs the mounted
+    // edge; only its far corners are rounded.
+    clip-box := Rectangle {
+        private property <length> along: min(root.notch-along - 2 * root.flare, root.body-along);
+        private property <length> depth: min(root.notch-depth, root.body-depth);
+        x: root.edge == NotchEdge.left ? 0px : root.edge == NotchEdge.right ? root.width - self.width : (root.width - self.width) / 2;
+        y: root.edge == NotchEdge.top ? 0px : root.edge == NotchEdge.bottom ? root.height - self.height : (root.height - self.height) / 2;
+        width: root.vertical ? self.depth : self.along;
+        height: root.vertical ? self.along : self.depth;
+        border-top-left-radius: root.edge == NotchEdge.bottom || root.edge == NotchEdge.right ? root.corner : 0px;
+        border-top-right-radius: root.edge == NotchEdge.bottom || root.edge == NotchEdge.left ? root.corner : 0px;
+        border-bottom-left-radius: root.edge == NotchEdge.top || root.edge == NotchEdge.right ? root.corner : 0px;
+        border-bottom-right-radius: root.edge == NotchEdge.top || root.edge == NotchEdge.left ? root.corner : 0px;
         opacity: root.content-opacity;
         visible: root.content-opacity > 0;
         clip: true;
 
-        // Keep the controls laid out at their destination size as the shape
-        // grows or shrinks. The parent clips them to the moving outline.
+        // Keep the controls laid out at their destination size as the shape grows or shrinks,
+        // nudged a few px toward the edge until revealed. The parent clips them to the outline.
         Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (root.content-progress - 1) * 4px;
-            width: root.layout-width;
-            height: root.body-height;
+            private property <length> slide: (root.content-progress - 1) * 4px;
+            width: root.vertical ? root.body-depth : root.layout-along;
+            height: root.vertical ? root.layout-along : root.body-depth;
+            x: root.edge == NotchEdge.left ? self.slide : root.edge == NotchEdge.right ? parent.width - self.width - self.slide : (parent.width - self.width) / 2;
+            y: root.edge == NotchEdge.top ? self.slide : root.edge == NotchEdge.bottom ? parent.height - self.height - self.slide : (parent.height - self.height) / 2;
             @children
         }
     }
