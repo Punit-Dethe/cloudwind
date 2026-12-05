@@ -5,7 +5,9 @@
 //!
 //! Options:
 //!   --theme dark|oled|light   Initial theme (all three render the black notch palette)
-//!   --drag                    Start in Drag Mode
+//!   --drag                    Start in Drag Mode (drop zone + Quick Send replace the cards)
+//!   --drag-hover ID           Drag Mode hovering a target: a tab id (e.g. history or a
+//!                             category id), "history-zone" for the dashed zone, or quick-send
 //!   --about                   Open About screen on launch
 //!   --500                     Seed 500 extra clipboard items to test smooth virtualization
 //!   --hover N                 Force the hover overlay on card N (0-based, History tab)
@@ -27,6 +29,7 @@ fn main() -> anyhow::Result<()> {
     let mut hover: Option<usize> = None;
     let mut menu: Option<usize> = None;
     let mut keyboard = false;
+    let mut drag_hover: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -35,6 +38,11 @@ fn main() -> anyhow::Result<()> {
             "--about" => show_about = true,
             "--500" => seed_500 = true,
             "--keyboard" => keyboard = true,
+            "--drag-hover" => {
+                mode = ShelfMode::Drag;
+                drag_hover = args.get(i + 1).cloned();
+                i += 1;
+            }
             "--hover" => {
                 hover = args.get(i + 1).and_then(|v| v.parse().ok());
                 i += 1;
@@ -91,6 +99,11 @@ fn main() -> anyhow::Result<()> {
     let controller = ShelfController::attach(window, api as Arc<dyn ShelfApi>);
     controller.set_theme(theme);
     controller.set_mode(mode);
+    if let Some(target) = &drag_hover {
+        // The zone itself reports "history", the same id as the History pill.
+        let target = if target == "history-zone" { "history" } else { target.as_str() };
+        controller.window().set_hovered_drop_target(target.into());
+    }
     if show_about {
         controller.window().set_show_about(true);
     }

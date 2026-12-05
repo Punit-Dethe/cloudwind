@@ -155,6 +155,10 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
 }
 
 fn screenshots_dir() -> PathBuf {
+    // `CLOUDWIND_SHOTS_DIR` renders somewhere else (e.g. a scratch dir for before/after diffs).
+    if let Some(dir) = std::env::var_os("CLOUDWIND_SHOTS_DIR") {
+        return PathBuf::from(dir);
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
         .parent()
@@ -268,43 +272,53 @@ fn main() -> anyhow::Result<()> {
     ctrl.window().set_adding_category(false);
     ctrl.window().set_new_category_name("".into());
 
-    // 15. Drag mode with online & offline devices (hover on a category)
+    // 15. Drag mode: something dragged in from another app. The search and tab rows stay; the
+    // cards give way to the dashed drop zone, with the Quick Send box on the right.
+    ctrl.select_tab("history");
     ctrl.set_mode(ShelfMode::Drag);
-    ctrl.window().set_hovered_drop_target(CAT_ASSETS.into());
     render_window_to_png(&out_dir.join("15_drag_mode_devices.png"), false)?;
+    // 15a. Hovering a collection pill: the pill lights up, the zone says "Drop to add to collection"
+    ctrl.window().set_hovered_drop_target(CAT_ASSETS.into());
+    render_window_to_png(&out_dir.join("15a_drag_mode_collection_hover.png"), false)?;
+    // 15e. Hovering the drop zone itself (saves to History)
+    ctrl.window().set_hovered_drop_target("history".into());
+    render_window_to_png(&out_dir.join("15e_drag_mode_zone_hover.png"), false)?;
     // 15b. Hovering the square Quick Send box
     ctrl.window().set_hovered_drop_target("quick-send".into());
     render_window_to_png(&out_dir.join("15b_drag_mode_quick_send_hover.png"), false)?;
     ctrl.window().set_hovered_drop_target("".into());
 
-    // 15c/15d. Drag mode with 2 and with 10 categories (the strip scrolls; Quick Send stays put)
+    // 15d. Drag mode with 10 collections: the tab row auto-scrolls near its edges during a
+    // drag so every pill stays reachable; Quick Send stays put.
     {
-        use cloudwind_shelf_ui::{slint::ModelRc, slint::VecModel, CategoryOption};
-        let saved = ctrl.window().get_categories();
-        let cats = |n: usize| {
-            let names = [
-                "Prompts", "Colors", "Assets", "Inspirations", "Invoices", "Recipes", "Snippets",
-                "Travel", "Screenshots", "Reading list",
-            ];
-            let v: Vec<CategoryOption> = names
-                .iter()
-                .take(n)
-                .enumerate()
-                .map(|(i, name)| CategoryOption {
-                    id: format!("cat-shot-{i}").into(),
-                    name: (*name).into(),
-                    count: (i as i32 * 3) % 7 + 1,
-                })
-                .collect();
-            ModelRc::new(VecModel::from(v))
-        };
-        ctrl.window().set_categories(cats(2));
-        render_window_to_png(&out_dir.join("15c_drag_mode_2_categories.png"), false)?;
-        ctrl.window().set_categories(cats(10));
-        ctrl.window().set_hovered_drop_target("cat-shot-1".into());
+        use cloudwind_shelf_ui::{slint::Model, slint::ModelRc, slint::VecModel, TabChipData};
+        let names = [
+            "Prompts", "Colors", "Assets", "Inspirations", "Invoices", "Recipes", "Snippets",
+            "Travel", "Screenshots", "Reading list",
+        ];
+        let saved = ctrl.window().get_tabs();
+        let mut tabs: Vec<TabChipData> = saved.iter().take(1).collect();
+        tabs.extend(names.iter().enumerate().map(|(i, name)| TabChipData {
+            id: format!("cat-shot-{i}").into(),
+            label: (*name).into(),
+            count: (i as i32 * 3) % 7 + 1,
+            active: false,
+            is_category: true,
+        }));
+        ctrl.window().set_tabs(ModelRc::new(VecModel::from(tabs)));
+        // Lay the new pills out once (a throwaway frame) so the row knows it overflows.
+        render_window_to_png(&out_dir.join("15d_drag_mode_10_categories.png"), false)?;
+        // Hold the drag at the right end of the tab row, as the auto-scroll would.
+        for _ in 0..200 {
+            let ui = ctrl.window();
+            let x = ui.get_tab_clip_x() + ui.get_tab_clip_width() - 8.0;
+            ui.invoke_scroll_drop_targets(x, ui.get_tab_row_y() + 10.0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        ctrl.window().set_hovered_drop_target("cat-shot-9".into());
         render_window_to_png(&out_dir.join("15d_drag_mode_10_categories.png"), false)?;
         ctrl.window().set_hovered_drop_target("".into());
-        ctrl.window().set_categories(saved);
+        ctrl.window().set_tabs(saved);
     }
 
     // 16. Drag mode with NO devices online (disabled Quick Send box with reason)
