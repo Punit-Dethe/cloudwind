@@ -649,7 +649,7 @@ fn events(mut stream: TcpStream, store: &Arc<SqliteStore>, query: &str) {
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
-    use crate::{drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge, state::State};
+    use crate::{drops::DropStore, runtime::Runtime, shelf_api::AgentShelfApi, shelf_bridge::ShelfBridge};
     use cloudwind_shelf_core::{sqlite::SqliteStore, ItemStore, Lane, NewItem, Origin, SourceApp};
     use serde_json::{json, Value};
     use std::sync::Arc;
@@ -658,8 +658,8 @@ mod tests {
     fn library_api_lists_filters_changes_and_long_polls() {
         let d = tempfile::tempdir().unwrap();
         let runtime = Arc::new(Runtime::new(
-            None, d.path().join("photos"), d.path().join("files"), d.path().join("received"),
-            3600, 0, 0, 60, true, String::new(), None, None, String::new(),
+            None, d.path().join("received"),
+            3600, 0, 0, String::new(), None, String::new(),
         ));
         let store = Arc::new(SqliteStore::open_in_state_dir(d.path()).unwrap());
         let drops = Arc::new(DropStore::load(d.path()).unwrap());
@@ -682,11 +682,10 @@ mod tests {
             .insert(NewItem::from_file(Lane::QuickSend, image.clone(), 9, "image/png", None, Origin::device("Phone"), 200))
             .unwrap();
 
-        let state = Arc::new(State::load(d.path()).unwrap());
         let server = crate::web::start(0).unwrap();
         let base = format!("http://{}/api/shelf", server.addr());
         let (rt2, srv2) = (runtime.clone(), server.clone());
-        let worker = std::thread::spawn(move || crate::web::serve(rt2, state, drops, srv2));
+        let worker = std::thread::spawn(move || crate::web::serve(rt2, drops, srv2));
         let get = |p: &str| ureq::get(&format!("{base}{p}")).call().unwrap().into_json::<Value>().unwrap();
         let post = |p: &str, body: Value| ureq::post(&format!("{base}{p}")).send_json(body);
 
@@ -790,16 +789,11 @@ mod tests {
         }
         let runtime = Arc::new(Runtime::new(
             None,
-            d.path().join("photos"),
-            d.path().join("files"),
             d.path().join("received"),
             3600,
             0,
             0,
-            60,
-            true,
             String::new(),
-            None,
             None,
             String::new(),
         ));
@@ -807,11 +801,10 @@ mod tests {
         let ui = Arc::new(LogShelfUi::new(&runtime));
         assert!(ShelfRuntime::start(d.path(), runtime.clone(), drops.clone(), ui).is_err());
 
-        let state = Arc::new(State::load(d.path()).unwrap());
         let server = crate::web::start(0).unwrap();
         let root = format!("http://{}", server.addr());
         let (rt2, srv2) = (runtime.clone(), server.clone());
-        let worker = std::thread::spawn(move || crate::web::serve(rt2, state, drops, srv2));
+        let worker = std::thread::spawn(move || crate::web::serve(rt2, drops, srv2));
 
         let ov: Value = ureq::get(&format!("{root}/api/shelf/overview"))
             .call()
@@ -845,16 +838,11 @@ mod tests {
         .unwrap();
         let runtime2 = Arc::new(Runtime::new(
             None,
-            d2.path().join("photos"),
-            d2.path().join("files"),
             d2.path().join("received"),
             3600,
             0,
             0,
-            60,
-            true,
             String::new(),
-            None,
             None,
             String::new(),
         ));
@@ -862,11 +850,10 @@ mod tests {
         let ui2 = Arc::new(LogShelfUi::new(&runtime2));
         let _shelf = ShelfRuntime::start(d2.path(), runtime2.clone(), drops2.clone(), ui2).unwrap();
 
-        let state2 = Arc::new(State::load(d2.path()).unwrap());
         let server2 = crate::web::start(0).unwrap();
         let root2 = format!("http://{}", server2.addr());
         let (rt3, srv3) = (runtime2.clone(), server2.clone());
-        let worker2 = std::thread::spawn(move || crate::web::serve(rt3, state2, drops2, srv3));
+        let worker2 = std::thread::spawn(move || crate::web::serve(rt3, drops2, srv3));
 
         let ov2: Value = ureq::get(&format!("{root2}/api/shelf/overview"))
             .call()

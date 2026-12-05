@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,7 +51,6 @@ sealed interface ClipsFilter {
  *  - All Clips / Favorites / From your PC
  *  - Collections (shared categories with color + count, New Collection)
  *  - Types (Text, Link, Image, File, Color, Code with counts)
- *  - Phone Backup (optional add-on entry)
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -62,7 +60,6 @@ fun ShelfHomeScreen(
     onNewCollection: () -> Unit,
     onEditCollection: (ShelfCategory) -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenBackup: () -> Unit,
     onSyncNow: () -> Unit,
     onMoveQuarantined: (QuarantinedShelfOp) -> Unit = {},
     onQuickSendQuarantined: (QuarantinedShelfOp) -> Unit = {},
@@ -188,7 +185,7 @@ fun ShelfHomeScreen(
                         color = col.ink1,
                     )
                     Text(
-                        text = "Shared categories need a newer Cloudwind agent on your PC. From your PC and Backup still work.",
+                        text = "Shared categories need a newer Cloudwind agent on your PC. From your PC still works.",
                         fontSize = 13.5.sp,
                         lineHeight = 19.sp,
                         color = col.ink2,
@@ -293,78 +290,6 @@ fun ShelfHomeScreen(
                             onClick = { onOpenClips(ClipsFilter.Type(kind)) },
                         )
                     }
-                }
-            }
-        }
-
-        // ---- Optional Add-on: Phone Backup ----
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Add-on",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = col.ink2,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-            InsetCard {
-                val pcShort = ui.pcName.ifBlank { "PC" }
-                val backupSubtitle = when {
-                    ui.counts.pending > 0 -> "${ui.counts.synced} on $pcShort · ${ui.counts.pending} waiting"
-                    ui.counts.synced > 0 -> "${ui.counts.synced} backed up to $pcShort"
-                    else -> "Optional · Back up photos & folders to $pcShort"
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenBackup)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(col.blueTint),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        SyncTabIcon(col.blue, Modifier.size(19.dp))
-                    }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "Phone Backup",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = col.ink1,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(col.pillBg)
-                                    .border(0.5.dp, col.cardBorder, CircleShape)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = "Add-on",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = col.ink2,
-                                )
-                            }
-                        }
-                        Text(
-                            text = backupSubtitle,
-                            fontSize = 13.sp,
-                            color = col.ink2,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    ChevronIcon(col.ink3, Modifier.size(12.dp))
                 }
             }
         }

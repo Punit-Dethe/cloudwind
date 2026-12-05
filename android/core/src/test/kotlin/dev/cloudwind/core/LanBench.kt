@@ -42,18 +42,17 @@ class LanBench {
     private fun startPc(seed: (outboxDir: File) -> Unit = {}): Pc {
         dir = File(File(data).parentFile, "bench-pc").also { it.deleteRecursively(); it.mkdirs() }
         val cfg = File(dir, "c.json")
-        ProcessBuilder(bin, "--config", cfg.path, "init", "--library", File(dir, "photos").path, "--inbox", File(dir, "inbox").also { it.mkdirs() }.path)
+        ProcessBuilder(bin, "--config", cfg.path, "init")
             .redirectErrorStream(true).start().waitFor()
         val recv = File(dir, "received")
         val obj = Json.parseToJsonElement(cfg.readText()).jsonObject.toMutableMap()
         obj["receive_dir"] = JsonPrimitive(recv.path)
-        obj["files_dir"] = JsonPrimitive(File(dir, "files").path)
         cfg.writeText(JsonObject(obj).toString())
         val key = Base64.getUrlDecoder().decode((obj["key"] as JsonPrimitive).content)
         val outbox = File(dir, "state/outbox").also { it.mkdirs() }
         File(outbox, "phone-seen").writeBytes(ByteArray(0))
         seed(outbox)
-        proc = ProcessBuilder(bin, "--config", cfg.path, "run", "--bind", host, "--port", "0", "--interval", "3600", "--no-ui", "--no-tray")
+        proc = ProcessBuilder(bin, "--config", cfg.path, "run", "--bind", host, "--port", "0", "--no-ui", "--no-tray")
             .redirectErrorStream(true).start()
         val reader = proc!!.inputStream.bufferedReader()
         val line = reader.readLine() ?: error("agent printed nothing")
@@ -82,7 +81,7 @@ class LanBench {
             repeat(200) { lan.plan(listOf(LanPlanItem("w", sha, 10, delivery = "save"))) }
             val plan = (System.nanoTime() - t) / 200 / 1e6
             t = System.nanoTime()
-            repeat(200) { i -> lan.send(sha, 10, 0, "w$i.bin", null, null, { tiny.inputStream() }, delivery = "quick") }
+            repeat(200) { i -> lan.send(sha, 10, 0, "w$i.bin", null, { tiny.inputStream() }, delivery = "quick") }
             val put = (System.nanoTime() - t) / 200 / 1e6
             log("request overhead: plan ${"%.2f".format(plan)} ms, 10-byte put ${"%.2f".format(put)} ms")
             pc.recv.deleteRecursively()
@@ -99,7 +98,7 @@ class LanBench {
                 tHash += System.nanoTime() - t; t = System.nanoTime()
                 val off = lan.plan(listOf(LanPlanItem(f.name, sha, size, delivery = "save"))).want.single().offset
                 tPlan += System.nanoTime() - t; t = System.nanoTime()
-                val r = lan.send(sha, size, off, f.name, null, null, { f.inputStream().buffered() }, delivery = "save")
+                val r = lan.send(sha, size, off, f.name, null, { f.inputStream().buffered() }, delivery = "save")
                 tSend += System.nanoTime() - t
                 assertEquals(LanSend.Stored(false), r)
             }
@@ -123,7 +122,7 @@ class LanBench {
                     val i = next.getAndIncrement()
                     if (i >= fs.size) break
                     val f = fs[i]
-                    val r = lan.send(shas[i], f.length(), 0, f.name, null, null, { f.inputStream() }, delivery = "save")
+                    val r = lan.send(shas[i], f.length(), 0, f.name, null, { f.inputStream() }, delivery = "save")
                     check(r == LanSend.Stored(false)) { "$r" }
                 }
             }

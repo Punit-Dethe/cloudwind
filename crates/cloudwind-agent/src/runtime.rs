@@ -1,6 +1,5 @@
-//! Shared live state for the running daemon: recent transfers, cloud health,
-//! live settings, sync triggers, and shutdown coordination between the LAN server,
-//! cloud loop, local API for the desktop app, and system tray.
+//! Live settings, recent activity and shutdown coordination for the LAN server,
+//! maintenance thread, local desktop API and system tray.
 
 use std::{
     collections::VecDeque,
@@ -17,7 +16,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     drops::{temp_dir_for, MAX_QUICK_TTL_SECS, MIN_QUICK_TTL_SECS},
-    remote::Health,
 };
 
 #[cfg(feature = "shelf")]
@@ -37,61 +35,21 @@ type SettingsWatcher = Box<dyn Fn() -> bool + Send + Sync>;
 #[derive(Serialize, Clone, Debug)]
 pub struct ActivityEvent {
     pub at: u64,
-    /// `"direct"`, `"cloud"`, `"error"`, or `"info"`.
+    /// `"quick"`, `"saved"`, `"error"`, or `"info"`.
     pub kind: String,
     pub message: String,
-}
-
-#[derive(Serialize, Clone, Debug)]
-pub struct HealthSnapshot {
-    pub phone_last_seen: Option<u64>,
-    pub pending_count: u64,
-    pub pending_bytes: u64,
-    pub inbox_bytes: u64,
-    pub cap_bytes: u64,
-    pub now: u64,
-    pub phone_stalled: bool,
-    pub phone_description: String,
-}
-
-impl HealthSnapshot {
-    pub fn from_health(h: &Health) -> Self {
-        let (desc, stalled) = crate::describe_phone(h);
-        Self {
-            phone_last_seen: h.phone_last_seen,
-            pending_count: h.pending_count,
-            pending_bytes: h.pending_bytes,
-            inbox_bytes: h.inbox_bytes,
-            cap_bytes: h.cap_bytes,
-            now: h.now,
-            phone_stalled: stalled,
-            phone_description: desc,
-        }
-    }
 }
 
 #[derive(Serialize, Clone, Debug)]
 pub struct StatusSnapshot {
     pub started_at: u64,
     pub now: u64,
-    pub syncing: bool,
-    pub last_check_at: Option<u64>,
-    pub last_sync_error: Option<String>,
-    pub last_hint_error: Option<String>,
-    pub library: String,
-    pub files_dir: String,
     pub receive_dir: String,
     pub quick_send_count: usize,
     pub lan_port: u16,
     pub lan_ips: Vec<String>,
     pub cert_fingerprint: String,
-    pub worker_url: Option<String>,
     pub has_pairing_code: bool,
-    pub total_stored: usize,
-    pub backed_off: usize,
-    pub session_direct: u64,
-    pub session_cloud: u64,
-    pub health: Option<HealthSnapshot>,
     #[cfg(feature = "shelf")]
     pub shelf_health: StorageHealth,
     pub recent: Vec<ActivityEvent>,
@@ -100,10 +58,6 @@ pub struct StatusSnapshot {
 #[derive(Serialize, Clone, Debug)]
 pub struct SettingsSnapshot {
     pub start_on_login: bool,
-    pub sync_interval_secs: u64,
-    pub organize_by_folder: bool,
-    pub library: String,
-    pub files_dir: String,
     pub receive_dir: String,
     pub temp_dir: String,
     pub quick_send_ttl_secs: u64,
@@ -123,10 +77,6 @@ pub struct SettingsSnapshot {
 #[derive(Deserialize, Default, Debug)]
 pub struct SettingsPatch {
     pub start_on_login: Option<bool>,
-    pub sync_interval_secs: Option<u64>,
-    pub organize_by_folder: Option<bool>,
-    pub library: Option<String>,
-    pub files_dir: Option<String>,
     pub receive_dir: Option<String>,
     pub quick_send_ttl_secs: Option<u64>,
     pub ui_port: Option<u16>,
@@ -209,16 +159,7 @@ impl ShelfSettingsPatch {
 }
 
 struct Live {
-    syncing: bool,
-    last_check_at: Option<u64>,
-    last_sync_error: Option<String>,
-    last_hint_error: Option<String>,
-    health: Option<HealthSnapshot>,
-    session_direct: u64,
-    session_cloud: u64,
     recent: VecDeque<ActivityEvent>,
-    library: PathBuf,
-    files_dir: PathBuf,
     receive_dir: PathBuf,
     ui_port: u16,
     device_name: Option<String>,
@@ -230,8 +171,6 @@ struct Live {
 
 #[derive(Clone)]
 pub struct PairingSource {
-    pub key_b64: String,
-    pub backup: Option<(String, String)>,
     pub lan_port: u16,
     pub fingerprint: [u8; 32],
 }
@@ -255,12 +194,6 @@ impl PairingSource {
         if self.lan_port != crate::lan::DEFAULT_PORT {
             payload["p"] = json!(self.lan_port);
         }
-        if let Some((url, token)) = &self.backup {
-            payload["k"] = json!(self.key_b64);
-            payload["u"] = json!(url);
-            payload["b"] = json!(token);
-        }
-
         format!("cloudwind://pair/{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
     }
 }
@@ -270,11 +203,8 @@ pub struct Runtime {
     pub config_path: Option<PathBuf>,
     pub lan_port: u16,
     pub cert_fingerprint: String,
-    pub worker_url: Option<String>,
     pub pairing_code: Option<String>,
     pub ui_url: String,
-    interval_secs: AtomicU64,
-    organize_by_folder: AtomicBool,
     quick_send_ttl_secs: AtomicU64,
     live: Mutex<Live>,
     tray_thread_id: AtomicU32,
@@ -325,16 +255,11 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_path: Option<PathBuf>,
-        library: PathBuf,
-        files_dir: PathBuf,
         receive_dir: PathBuf,
         quick_send_ttl_secs: u64,
         lan_port: u16,
         ui_port: u16,
-        interval_secs: u64,
-        organize_by_folder: bool,
         cert_fingerprint: String,
-        worker_url: Option<String>,
         pairing_code: Option<String>,
         ui_url: String,
     ) -> Self {
@@ -343,23 +268,11 @@ impl Runtime {
             config_path,
             lan_port,
             cert_fingerprint,
-            worker_url,
             pairing_code,
             ui_url,
-            interval_secs: AtomicU64::new(interval_secs.clamp(10, 3600)),
-            organize_by_folder: AtomicBool::new(organize_by_folder),
             quick_send_ttl_secs: AtomicU64::new(quick_send_ttl_secs.clamp(MIN_QUICK_TTL_SECS, MAX_QUICK_TTL_SECS)),
             live: Mutex::new(Live {
-                syncing: false,
-                last_check_at: None,
-                last_sync_error: None,
-                last_hint_error: None,
-                health: None,
-                session_direct: 0,
-                session_cloud: 0,
                 recent: VecDeque::new(),
-                library,
-                files_dir,
                 receive_dir,
                 ui_port,
                 device_name: None,
@@ -456,14 +369,6 @@ impl Runtime {
         self.shelf_api.get().and_then(std::sync::Weak::upgrade)
     }
 
-    pub fn library_path(&self) -> PathBuf {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).library.clone()
-    }
-
-    pub fn files_dir(&self) -> PathBuf {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).files_dir.clone()
-    }
-
     pub fn receive_dir(&self) -> PathBuf {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).receive_dir.clone()
     }
@@ -480,76 +385,12 @@ impl Runtime {
         g.device_name.clone().unwrap_or_else(default_device_name)
     }
 
-    pub fn health_phone_last_seen(&self) -> Option<u64> {
-        self.live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .health
-            .as_ref()
-            .and_then(|h| h.phone_last_seen)
-    }
-
     pub fn quick_send_ttl_secs(&self) -> u64 {
         self.quick_send_ttl_secs.load(Ordering::Relaxed)
     }
 
-    pub fn interval_secs(&self) -> u64 {
-        self.interval_secs.load(Ordering::Relaxed)
-    }
-
-    pub fn organize_by_folder(&self) -> bool {
-        self.organize_by_folder.load(Ordering::Relaxed)
-    }
-
-    pub fn set_syncing(&self, syncing: bool) {
+    pub fn record_drop(&self, name: &str, is_quick: bool) {
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        g.syncing = syncing;
-        if !syncing {
-            g.last_check_at = Some(now_secs());
-        }
-    }
-
-    pub fn set_sync_error(&self, err: Option<String>) {
-        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        g.last_sync_error = err;
-    }
-
-    pub fn set_hint_error(&self, err: Option<String>) {
-        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        g.last_hint_error = err;
-    }
-
-    pub fn set_health(&self, h: Health) {
-        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        g.health = Some(HealthSnapshot::from_health(&h));
-    }
-
-    pub fn record_direct(&self, name: &str, duplicate: bool) {
-        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if !duplicate {
-            g.session_direct += 1;
-        }
-        let msg = if duplicate {
-            format!("{name} (already in library)")
-        } else {
-            name.to_string()
-        };
-        push_event(&mut g.recent, "direct", msg);
-    }
-
-    pub fn record_cloud(&self, name: &str) {
-        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        g.session_cloud += 1;
-        push_event(&mut g.recent, "cloud", name.to_string());
-    }
-
-    pub fn record_drop(&self, name: &str, is_quick: bool, is_direct: bool) {
-        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if is_direct {
-            g.session_direct += 1;
-        } else {
-            g.session_cloud += 1;
-        }
         let kind = if is_quick { "quick" } else { "saved" };
         let prefix = if is_quick { "Quick Send" } else { "Save to PC" };
         push_event(&mut g.recent, kind, format!("{prefix} / {name}"));
@@ -565,35 +406,17 @@ impl Runtime {
         push_event(&mut g.recent, "info", msg);
     }
 
-    pub fn snapshot(
-        &self,
-        total_stored: usize,
-        backed_off: usize,
-        quick_send_count: usize,
-        lan_ips: Vec<String>,
-    ) -> StatusSnapshot {
+    pub fn snapshot(&self, quick_send_count: usize, lan_ips: Vec<String>) -> StatusSnapshot {
         let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
         StatusSnapshot {
             started_at: self.started_at,
             now: now_secs(),
-            syncing: g.syncing,
-            last_check_at: g.last_check_at,
-            last_sync_error: g.last_sync_error.clone(),
-            last_hint_error: g.last_hint_error.clone(),
-            library: g.library.display().to_string(),
-            files_dir: g.files_dir.display().to_string(),
             receive_dir: g.receive_dir.display().to_string(),
             quick_send_count,
             lan_port: self.lan_port,
             lan_ips,
             cert_fingerprint: self.cert_fingerprint.clone(),
-            worker_url: self.worker_url.clone(),
             has_pairing_code: self.has_pairing_code(),
-            total_stored,
-            backed_off,
-            session_direct: g.session_direct,
-            session_cloud: g.session_cloud,
-            health: g.health.clone(),
             #[cfg(feature = "shelf")]
             shelf_health: self
                 .shelf_bridge
@@ -634,10 +457,6 @@ impl Runtime {
         };
         SettingsSnapshot {
             start_on_login: crate::autostart::is_enabled(),
-            sync_interval_secs: self.interval_secs(),
-            organize_by_folder: self.organize_by_folder(),
-            library: g.library.display().to_string(),
-            files_dir: g.files_dir.display().to_string(),
             receive_dir: g.receive_dir.display().to_string(),
             temp_dir: temp_dir_for(&g.receive_dir).display().to_string(),
             quick_send_ttl_secs: self.quick_send_ttl_secs(),
@@ -724,51 +543,10 @@ impl Runtime {
         if new_shelf.is_some() {
             persist_cfg = true;
         }
-        let mut new_interval: Option<u64> = None;
-        let mut new_library: Option<PathBuf> = None;
-        let mut new_files_dir: Option<PathBuf> = None;
         let mut new_receive_dir: Option<PathBuf> = None;
         let mut new_quick_ttl: Option<u64> = None;
         let mut new_ui_port: Option<u16> = None;
-        let mut new_organize: Option<bool> = None;
         let mut new_device_name: Option<Option<String>> = None;
-
-        if let Some(secs) = patch.sync_interval_secs {
-            if !(10..=3600).contains(&secs) {
-                bail!("sync interval must be between 10 and 3600 seconds");
-            }
-            self.interval_secs.store(secs, Ordering::Relaxed);
-            new_interval = Some(secs);
-            persist_cfg = true;
-        }
-
-        if let Some(org) = patch.organize_by_folder {
-            self.organize_by_folder.store(org, Ordering::Relaxed);
-            new_organize = Some(org);
-            persist_cfg = true;
-        }
-
-        if let Some(ref lib) = patch.library {
-            let trimmed = lib.trim();
-            if trimmed.is_empty() {
-                bail!("library folder path cannot be empty");
-            }
-            let p = PathBuf::from(trimmed);
-            std::fs::create_dir_all(&p)?;
-            new_library = Some(p);
-            persist_cfg = true;
-        }
-
-        if let Some(ref files) = patch.files_dir {
-            let trimmed = files.trim();
-            if trimmed.is_empty() {
-                bail!("files backup folder path cannot be empty");
-            }
-            let p = PathBuf::from(trimmed);
-            std::fs::create_dir_all(&p)?;
-            new_files_dir = Some(p);
-            persist_cfg = true;
-        }
 
         if let Some(ref recv) = patch.receive_dir {
             let trimmed = recv.trim();
@@ -816,13 +594,9 @@ impl Runtime {
             if let Some(cfg_path) = &self.config_path {
                 crate::update_config_file(
                     cfg_path,
-                    new_library.as_deref(),
-                    new_files_dir.as_deref(),
                     new_receive_dir.as_deref(),
                     new_quick_ttl,
-                    new_interval,
                     new_ui_port,
-                    new_organize,
                     new_device_name.as_ref().map(|o| o.as_deref()),
                     #[cfg(feature = "shelf")]
                     new_shelf.as_ref(),
@@ -842,12 +616,6 @@ impl Runtime {
             if let Some(shelf) = new_shelf {
                 g.shelf = shelf;
             }
-            if let Some(p) = new_library {
-                g.library = p;
-            }
-            if let Some(p) = new_files_dir {
-                g.files_dir = p;
-            }
             if let Some(p) = new_receive_dir {
                 g.receive_dir = p;
             }
@@ -861,21 +629,10 @@ impl Runtime {
 
         #[cfg(feature = "shelf")]
         self.notify_settings_changed();
-        if new_interval.is_some() {
-            self.trigger_sync();
-        }
-
         Ok(self.settings_snapshot())
     }
 
-    /// Wake the cloud sync loop immediately (e.g. "Sync now" from the tray or the desktop app).
-    pub fn trigger_sync(&self) {
-        let mut w = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-        *w = true;
-        self.wake_cv.notify_all();
-    }
-
-    /// Wait up to `dur` for either a manual sync trigger or shutdown.
+    /// Wait up to `dur` for shutdown.
     /// Returns `false` if shutdown was requested.
     pub fn wait_or_shutdown(&self, dur: Duration) -> bool {
         if self.is_shutdown() {

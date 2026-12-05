@@ -9,17 +9,16 @@ import androidx.core.app.NotificationCompat
 import androidx.work.ForegroundInfo
 
 object Notifications {
-    private const val CHANNEL = "backup"
+    private const val TRANSFER_CHANNEL = "transfer_progress"
     private const val SEND_CHANNEL = "send_to_pc"
-    private const val ID = 1
     private const val SEND_ID = 2
-    /** Foreground notification while a big file arrives from the PC (kept apart from backups' id). */
+    /** Foreground notification while a big file arrives from the PC. */
     const val RECEIVE_FG_ID = 3
     const val SEND_FG_ID = 4
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Backup progress", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(TRANSFER_CHANNEL, "Transfer progress", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(SEND_CHANNEL, "Send to PC", NotificationManager.IMPORTANCE_DEFAULT))
         // High importance = heads-up: what you send from the PC drops down from the top of the screen.
         nm.createNotificationChannel(
@@ -31,7 +30,7 @@ object Notifications {
 
     private fun build(context: Context, text: String, done: Int, total: Int): Notification {
         ensureChannel(context)
-        return NotificationCompat.Builder(context, CHANNEL)
+        return NotificationCompat.Builder(context, TRANSFER_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Cloudwind")
             .setContentText(if (total > 0) "$text (${done + 1}/$total)" else text)
@@ -41,7 +40,7 @@ object Notifications {
             .build()
     }
 
-    fun foreground(context: Context, text: String, done: Int, total: Int, id: Int = ID) =
+    fun foreground(context: Context, text: String, done: Int, total: Int, id: Int) =
         ForegroundInfo(id,build(context, text, done, total), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
 
     fun showSendResult(context: Context, title: String, text: String) {

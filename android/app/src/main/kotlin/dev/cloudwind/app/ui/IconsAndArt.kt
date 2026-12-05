@@ -55,53 +55,6 @@ fun BrandGlyphIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
     }
 }
 
-@Composable
-fun SyncTabIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val stroke = Stroke(width = 1.85f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val cloud = Path().apply {
-            moveTo(7.2f * s, 18.5f * s)
-            lineTo(17.5f * s, 18.5f * s)
-            cubicTo(21.6f * s, 18.5f * s, 21.8f * s, 11.2f * s, 18.0f * s, 10.2f * s)
-            cubicTo(16.8f * s, 4.4f * s, 8.6f * s, 4.2f * s, 6.6f * s, 9.2f * s)
-            cubicTo(2.4f * s, 9.8f * s, 2.5f * s, 18.5f * s, 7.2f * s, 18.5f * s)
-        }
-        drawPath(cloud, tint, style = stroke)
-        drawLine(tint, Offset(12f * s, 11.4f * s), Offset(12f * s, 16.6f * s), strokeWidth = 1.85f * s, cap = StrokeCap.Round)
-        val arrow = Path().apply {
-            moveTo(9.6f * s, 13.7f * s)
-            lineTo(12f * s, 11.2f * s)
-            lineTo(14.4f * s, 13.7f * s)
-        }
-        drawPath(arrow, tint, style = stroke)
-    }
-}
-
-@Composable
-fun FolderTabIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val stroke = Stroke(width = 1.85f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val p = Path().apply {
-            moveTo(5.5f * s, 19f * s)
-            lineTo(18.5f * s, 19f * s)
-            quadraticTo(21f * s, 19f * s, 21f * s, 16.5f * s)
-            lineTo(21f * s, 9.5f * s)
-            quadraticTo(21f * s, 7f * s, 18.5f * s, 7f * s)
-            lineTo(11.3f * s, 7f * s)
-            lineTo(9.9f * s, 5.4f * s)
-            quadraticTo(9.4f * s, 5f * s, 8.7f * s, 5f * s)
-            lineTo(5.5f * s, 5f * s)
-            quadraticTo(3f * s, 5f * s, 3f * s, 7.5f * s)
-            lineTo(3f * s, 16.5f * s)
-            quadraticTo(3f * s, 19f * s, 5.5f * s, 19f * s)
-            close()
-        }
-        drawPath(p, tint, style = stroke)
-    }
-}
-
 /** 4-square photo grid icon for History tab (matches cloudwind_v4.html). */
 @Composable
 fun HistoryGridTabIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
@@ -114,38 +67,6 @@ fun HistoryGridTabIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
         drawRoundRect(tint, Offset(13.5f * s, 3.5f * s), sz, r, style = stroke)
         drawRoundRect(tint, Offset(3.5f * s, 13.5f * s), sz, r, style = stroke)
         drawRoundRect(tint, Offset(13.5f * s, 13.5f * s), sz, r, style = stroke)
-    }
-}
-
-/** Crisp 2-row sliders icon for Settings tab (matches cloudwind_v4.html). */
-@Composable
-fun SlidersTabIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val sw = 1.85f * s
-        val stroke = Stroke(width = sw, cap = StrokeCap.Round)
-        drawLine(tint, Offset(4f * s, 7f * s), Offset(12.6f * s, 7f * s), sw, StrokeCap.Round)
-        drawLine(tint, Offset(17.4f * s, 7f * s), Offset(20f * s, 7f * s), sw, StrokeCap.Round)
-        drawCircle(tint, 2.3f * s, Offset(15f * s, 7f * s), style = stroke)
-
-        drawLine(tint, Offset(4f * s, 17f * s), Offset(6.6f * s, 17f * s), sw, StrokeCap.Round)
-        drawLine(tint, Offset(11.4f * s, 17f * s), Offset(20f * s, 17f * s), sw, StrokeCap.Round)
-        drawCircle(tint, 2.3f * s, Offset(9f * s, 17f * s), style = stroke)
-    }
-}
-
-@Composable
-fun ClockTabIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val stroke = Stroke(width = 2.0f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        drawCircle(tint, radius = 8.5f * s, center = Offset(12f * s, 12f * s), style = stroke)
-        val hands = Path().apply {
-            moveTo(12f * s, 7.5f * s)
-            lineTo(12f * s, 12f * s)
-            lineTo(15.2f * s, 13.8f * s)
-        }
-        drawPath(hands, tint, style = stroke)
     }
 }
 
@@ -208,17 +129,6 @@ fun FilterCircleIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
         drawLine(tint, Offset(7.5f * s, 9.5f * s), Offset(16.5f * s, 9.5f * s), sw, StrokeCap.Round)
         drawLine(tint, Offset(9.5f * s, 12.5f * s), Offset(14.5f * s, 12.5f * s), sw, StrokeCap.Round)
         drawLine(tint, Offset(11f * s, 15.5f * s), Offset(13f * s, 15.5f * s), sw, StrokeCap.Round)
-    }
-}
-
-@Composable
-fun InfoCircleIcon(tint: Color, modifier: Modifier = Modifier.size(18.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val sw = 1.9f * s
-        drawCircle(tint, 9.2f * s, Offset(12f * s, 12f * s), style = Stroke(sw))
-        drawCircle(tint, 1.3f * s, Offset(12f * s, 8.2f * s))
-        drawLine(tint, Offset(12f * s, 11.4f * s), Offset(12f * s, 16.5f * s), sw, StrokeCap.Round)
     }
 }
 
@@ -289,110 +199,12 @@ fun CheckSmallIcon(tint: Color, modifier: Modifier = Modifier.size(15.dp)) {
 }
 
 @Composable
-fun CloudFilledIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val p = Path().apply {
-            moveTo(7.2f * s, 19f * s)
-            lineTo(17.5f * s, 19f * s)
-            cubicTo(21.4f * s, 19f * s, 21.8f * s, 11.5f * s, 18.0f * s, 10.5f * s)
-            cubicTo(16.8f * s, 4.8f * s, 8.8f * s, 4.6f * s, 6.8f * s, 9.8f * s)
-            cubicTo(2.4f * s, 10.4f * s, 2.6f * s, 19f * s, 7.2f * s, 19f * s)
-            close()
-        }
-        drawPath(p, tint)
-    }
-}
-
-@Composable
-fun HouseSmallIcon(tint: Color, modifier: Modifier = Modifier.size(14.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val p = Path().apply {
-            moveTo(12f * s, 3.2f * s)
-            lineTo(3f * s, 10.6f * s)
-            lineTo(3f * s, 20f * s)
-            quadraticTo(3f * s, 21f * s, 4f * s, 21f * s)
-            lineTo(9.5f * s, 21f * s)
-            lineTo(9.5f * s, 15f * s)
-            lineTo(14.5f * s, 15f * s)
-            lineTo(14.5f * s, 21f * s)
-            lineTo(20f * s, 21f * s)
-            quadraticTo(21f * s, 21f * s, 21f * s, 20f * s)
-            lineTo(21f * s, 10.6f * s)
-            close()
-        }
-        drawPath(p, tint)
-    }
-}
-
-@Composable
-fun PauseSmallIcon(tint: Color, modifier: Modifier = Modifier.size(15.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        drawRoundRect(tint, Offset(6f * s, 4.5f * s), Size(4f * s, 15f * s), CornerRadius(1.4f * s, 1.4f * s))
-        drawRoundRect(tint, Offset(14f * s, 4.5f * s), Size(4f * s, 15f * s), CornerRadius(1.4f * s, 1.4f * s))
-    }
-}
-
-@Composable
 fun CloseIcon(tint: Color, modifier: Modifier = Modifier.size(14.dp)) {
     Canvas(modifier) {
         val s = size.minDimension / 24f
         val sw = 2.4f * s
         drawLine(tint, Offset(6f * s, 6f * s), Offset(18f * s, 18f * s), sw, StrokeCap.Round)
         drawLine(tint, Offset(18f * s, 6f * s), Offset(6f * s, 18f * s), sw, StrokeCap.Round)
-    }
-}
-
-@Composable
-fun WifiTileIcon(tint: Color, modifier: Modifier = Modifier.size(17.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val stroke = Stroke(2.2f * s, cap = StrokeCap.Round)
-        drawArc(tint, -140f, 100f, false, Offset(2f * s, 5f * s), Size(20f * s, 20f * s), style = stroke)
-        drawArc(tint, -138f, 96f, false, Offset(6f * s, 9.5f * s), Size(12f * s, 12f * s), style = stroke)
-        drawCircle(tint, 1.5f * s, Offset(12f * s, 19.2f * s))
-    }
-}
-
-@Composable
-fun BoltTileIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val p = Path().apply {
-            moveTo(13.2f * s, 2.5f * s)
-            lineTo(4.5f * s, 13.6f * s)
-            lineTo(10.8f * s, 13.6f * s)
-            lineTo(9.9f * s, 21.5f * s)
-            lineTo(18.6f * s, 10.3f * s)
-            lineTo(12.3f * s, 10.3f * s)
-            close()
-        }
-        drawPath(p, tint)
-    }
-}
-
-@Composable
-fun FileTileIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val stroke = Stroke(2.0f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val p = Path().apply {
-            moveTo(6f * s, 3f * s)
-            lineTo(14f * s, 3f * s)
-            lineTo(18f * s, 7f * s)
-            lineTo(18f * s, 21f * s)
-            lineTo(6f * s, 21f * s)
-            close()
-        }
-        drawPath(p, tint, style = stroke)
-        val fold = Path().apply {
-            moveTo(14f * s, 3f * s)
-            lineTo(14f * s, 7f * s)
-            lineTo(18f * s, 7f * s)
-        }
-        drawPath(fold, tint, style = stroke)
     }
 }
 
@@ -409,17 +221,6 @@ fun PhotoTileIcon(tint: Color, modifier: Modifier = Modifier.size(17.dp)) {
             lineTo(8f * s, 19f * s)
         }
         drawPath(mtn, tint, style = stroke)
-    }
-}
-
-@Composable
-fun BatteryTileIcon(tint: Color, modifier: Modifier = Modifier.size(18.dp)) {
-    Canvas(modifier) {
-        val s = size.minDimension / 24f
-        val stroke = Stroke(2.0f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        drawRoundRect(tint, Offset(2f * s, 7f * s), Size(17f * s, 10f * s), CornerRadius(2.5f * s, 2.5f * s), style = stroke)
-        drawLine(tint, Offset(22f * s, 10.5f * s), Offset(22f * s, 13.5f * s), 2.2f * s, StrokeCap.Round)
-        drawRoundRect(tint, Offset(4.5f * s, 9.5f * s), Size(8f * s, 5f * s), CornerRadius(1f * s, 1f * s))
     }
 }
 

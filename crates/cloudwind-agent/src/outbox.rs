@@ -1480,7 +1480,7 @@ impl Outbox {
                         bail!("Selected file is not accessible");
                     }
                     let size = meta.len();
-                    let name = crate::sync::safe_name(&name);
+                    let name = crate::files::safe_name(&name);
                     let mime = clean_mime(mime);
                     let payload = if size > ref_threshold && !is_temp_path(&path) {
                         StagedPayload::FileRef {

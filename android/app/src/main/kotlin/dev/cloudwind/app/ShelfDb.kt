@@ -14,7 +14,6 @@ import java.util.UUID
 /**
  * Local SQLite mirror of the PC's shared shelf categories & items, FTS4 search index,
  * offline pending-operations queue, and recently-picked categories for the Share sheet.
- * Follows the same zero-dependency [SQLiteOpenHelper] pattern as [PhotoDb].
  */
 class ShelfDb(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "shelf.db", null, 3),

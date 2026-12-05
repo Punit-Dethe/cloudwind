@@ -45,7 +45,7 @@ Wi-Fi reconnect may have to retry. The agent rechecks authorization before reply
 `GET /lan/v1/outbox?wait=N` returns `200` with `Content-Type: application/json`.
 `N` is an integer number of seconds, clamped to 0–25 and defaulting to 0. The PC replies immediately if any item is
 pending. When the queue is empty, up to two requests may wait until new items are queued or the timeout elapses.
-Further polls reply immediately with the current list. Each LAN request has its own handler thread, including backup
+Further polls reply immediately with the current list. Each LAN request has its own handler thread, including transfers
 plans and uploads.
 
 ```json

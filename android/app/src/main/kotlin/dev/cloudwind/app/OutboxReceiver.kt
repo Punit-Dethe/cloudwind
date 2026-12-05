@@ -28,7 +28,6 @@ import dev.cloudwind.core.OutboxFetch
 import dev.cloudwind.core.OutboxItem
 import dev.cloudwind.core.OutboxUnsupported
 import dev.cloudwind.core.UploadInterrupted
-import dev.cloudwind.core.WorkerClient
 import dev.cloudwind.core.lanAuthToken
 import java.io.File
 import java.io.IOException
@@ -159,7 +158,7 @@ class OutboxStore(context: Context) {
         removePendingDownload(id)
     }
 
-    /** Port the PC was last reached on (the cloud hint can move it away from the pairing port). */
+    /** Port the PC was last reached on. */
     var lastPort: Int
         get() = sp.getInt("last_port", 0)
         set(v) = sp.edit().putInt("last_port", v).apply()
@@ -610,7 +609,7 @@ class OutboxReceiver(context: Context) {
 }
 
 /**
- * The background half of receiving: a tiny periodic job, separate from backups so none of the backup rules
+ * The background half of receiving: a tiny periodic job
  * (charging, paused, Wi-Fi-for-big-files) apply. Off Wi-Fi it returns at once; on Wi-Fi it costs one handshake
  * and one `wait=0` request when nothing is waiting.
  */
@@ -669,7 +668,7 @@ class OutboxWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                     waitSecs = 0,
                     shouldStop = { isStopped },
                     onLargeDownload = {
-                        // Big files get a foreground run like backups do, while the daily allowance lasts.
+                        // Big files get a foreground run, while the daily allowance lasts.
                         if (fgStart == 0L && budget.remainingMs() > 20 * 60_000L) {
                             try {
                                 setForegroundAsync(Notifications.foreground(ctx, "Receiving from your PC…", 0, 0, id = Notifications.RECEIVE_FG_ID)).get()

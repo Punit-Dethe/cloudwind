@@ -83,17 +83,16 @@ fn main() -> anyhow::Result<()> {
 
     let dir = folder.parent().unwrap().join("bench-pc-rust");
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("inbox"))?;
+    fs::create_dir_all(&dir)?;
     let cfg = dir.join("c.json");
-    let st = Command::new(&bin).args(["--config", cfg.to_str().unwrap(), "init", "--library"]).arg(dir.join("photos")).arg("--inbox").arg(dir.join("inbox")).stdout(Stdio::null()).status()?;
+    let st = Command::new(&bin).args(["--config", cfg.to_str().unwrap(), "init"]).stdout(Stdio::null()).status()?;
     anyhow::ensure!(st.success(), "init failed");
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&cfg)?)?;
     config["receive_dir"] = dir.join("received").to_string_lossy().into();
-    config["files_dir"] = dir.join("files").to_string_lossy().into();
     fs::write(&cfg, config.to_string())?;
     let key = cloudwind_core::LibraryKey::from_base64(config["key"].as_str().unwrap())?;
     let mut child = Command::new(&bin)
-        .args(["--config", cfg.to_str().unwrap(), "run", "--bind", &ip, "--port", "0", "--interval", "3600", "--no-ui", "--no-tray"])
+        .args(["--config", cfg.to_str().unwrap(), "run", "--bind", &ip, "--port", "0", "--no-ui", "--no-tray"])
         .stdout(Stdio::piped())
         .spawn()?;
     let mut out = BufReader::new(child.stdout.take().unwrap());

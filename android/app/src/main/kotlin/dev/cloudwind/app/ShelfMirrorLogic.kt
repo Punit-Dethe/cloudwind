@@ -25,15 +25,12 @@ import kotlinx.coroutines.flow.asStateFlow
 object DataChangeBus {
     private val shelfSeq = AtomicLong(0L)
     private val outboxSeq = AtomicLong(0L)
-    private val backupSeq = AtomicLong(0L)
 
     private val _shelfVersion = MutableStateFlow(0L)
     private val _outboxVersion = MutableStateFlow(0L)
-    private val _backupVersion = MutableStateFlow(0L)
 
     val shelfVersion: StateFlow<Long> = _shelfVersion.asStateFlow()
     val outboxVersion: StateFlow<Long> = _outboxVersion.asStateFlow()
-    val backupVersion: StateFlow<Long> = _backupVersion.asStateFlow()
 
     fun notifyShelfChanged() {
         _shelfVersion.value = shelfSeq.incrementAndGet()
@@ -43,9 +40,6 @@ object DataChangeBus {
         _outboxVersion.value = outboxSeq.incrementAndGet()
     }
 
-    fun notifyBackupChanged() {
-        _backupVersion.value = backupSeq.incrementAndGet()
-    }
 }
 
 /**

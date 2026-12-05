@@ -605,16 +605,11 @@ mod windows {
             let dir = std::env::temp_dir();
             let rt = Arc::new(Runtime::new(
                 None,
-                dir.clone(),
-                dir.clone(),
                 dir,
                 3600,
                 0,
                 0,
-                60,
-                true,
                 String::new(),
-                None,
                 None,
                 String::new(),
             ));

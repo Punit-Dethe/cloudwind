@@ -485,21 +485,17 @@ class ShelfMirrorLogicTest {
     }
 
     @Test
-    fun data_change_bus_increments_independently_for_shelf_outbox_and_backup() {
+    fun data_change_bus_increments_independently_for_shelf_and_outbox() {
         val s0 = DataChangeBus.shelfVersion.value
         val o0 = DataChangeBus.outboxVersion.value
-        val b0 = DataChangeBus.backupVersion.value
 
         DataChangeBus.notifyShelfChanged()
         assertEquals(s0 + 1L, DataChangeBus.shelfVersion.value)
         assertEquals(o0, DataChangeBus.outboxVersion.value)
-        assertEquals(b0, DataChangeBus.backupVersion.value)
 
         DataChangeBus.notifyOutboxChanged()
         assertEquals(o0 + 1L, DataChangeBus.outboxVersion.value)
 
-        DataChangeBus.notifyBackupChanged()
-        assertEquals(b0 + 1L, DataChangeBus.backupVersion.value)
     }
 
     private class FakeOpStore : ShelfOpStore {

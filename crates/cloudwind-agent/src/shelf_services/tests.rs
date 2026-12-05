@@ -13,16 +13,11 @@ use super::*;
 fn runtime(dir: &Path) -> Arc<Runtime> {
     Arc::new(Runtime::new(
         None,
-        dir.join("photos"),
-        dir.join("files"),
         dir.join("received"),
         3600,
         0,
         0,
-        60,
-        true,
         String::new(),
-        None,
         None,
         String::new(),
     ))
@@ -136,7 +131,7 @@ fn clipboard_capture_follows_settings_and_pause() {
     assert_eq!(store.list(&Query::Lane(Lane::Clipboard), 10, 0).len(), 3);
 
     // Activity events never carry clipboard content.
-    let feed = serde_json::to_string(&rt.snapshot(0, 0, 0, Vec::new()).recent).unwrap();
+    let feed = serde_json::to_string(&rt.snapshot(0, Vec::new()).recent).unwrap();
     for secret in ["hello from notepad", "hunter2", "secret", "example.com"] {
         assert!(
             !feed.contains(secret),

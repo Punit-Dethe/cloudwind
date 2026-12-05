@@ -406,7 +406,7 @@ class ShelfSyncClientTest {
             val err = assertFailsWith<LanUnauthorized> { bad.shelfChanges(null, 0) }
             assertEquals("unauthorized", err.errorCode)
             assertFailsWith<LanUnauthorized> { bad.outbox(0) }
-            assertFailsWith<LanUnauthorized> { bad.plan(listOf(LanPlanItem("1", "a".repeat(64), 3))) }
+            assertFailsWith<LanUnauthorized> { bad.plan(listOf(LanPlanItem("1", "a".repeat(64), 3, delivery = "quick"))) }
         }
 
         // 2. Authenticated requests pick up renamed PC name via X-Cloudwind-Pc-Name header
@@ -421,9 +421,9 @@ class ShelfSyncClientTest {
             // 3. Once PC revokes this phone, every LAN call throws LanRevoked
             revoked = true
             assertFailsWith<LanRevoked> { lan.hello() }
-            assertFailsWith<LanRevoked> { lan.plan(listOf(LanPlanItem("1", "a".repeat(64), 3))) }
+            assertFailsWith<LanRevoked> { lan.plan(listOf(LanPlanItem("1", "a".repeat(64), 3, delivery = "quick"))) }
             assertFailsWith<LanRevoked> {
-                lan.send("a".repeat(64), 3, 0, "a.txt", null, null, { ByteArrayInputStream("abc".toByteArray()) })
+                lan.send("a".repeat(64), 3, 0, "a.txt", null, { ByteArrayInputStream("abc".toByteArray()) }, delivery = "quick")
             }
             assertFailsWith<LanRevoked> { lan.outbox(0) }
             assertFailsWith<LanRevoked> { lan.fetchOutbox("1".repeat(32), 0, { ByteArrayOutputStream() }) }
@@ -473,7 +473,7 @@ class ShelfSyncClientTest {
             outboxDown = false
             val payload = ByteArray(128 * 1024) { it.toByte() }
             assertFailsWith<LanRevoked> {
-                lan.send(sha, payload.size.toLong(), 0, "big.bin", null, null, { ByteArrayInputStream(payload) }, delivery = "quick", clientId = "cid-rev")
+                lan.send(sha, payload.size.toLong(), 0, "big.bin", null, { ByteArrayInputStream(payload) }, delivery = "quick", clientId = "cid-rev")
             }
             assertFailsWith<LanRevoked> {
                 lan.addShelfFileItem("cid-srev", "cat1", "file", "big.bin", "application/octet-stream", payload.size.toLong(), { ByteArrayInputStream(payload) })

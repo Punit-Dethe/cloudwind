@@ -1,6 +1,6 @@
 # Product direction
 
-Last updated: 2026-12-04. Read this before making design decisions; prefer choices that keep these doors open.
+Last updated: 2026-12-05. Read this before making design decisions; prefer choices that keep these doors open.
 
 ## What Cloudwind is becoming
 
@@ -14,13 +14,10 @@ Cloudwind is turning into a **clipboard-first app with fast two-way phone ↔ PC
    ways: adding to it on the phone adds it on the PC and vice versa. Sharing will likely be on by default for
    categories, with **private categories** that stay on the PC. History (the raw clipboard stream) probably stays
    PC-only or separate.
-4. **Phone backup becomes an optional add-on.** The original Cloudwind feature (back up the whole phone to a folder on
-   the PC, with the cloud inbox as fallback) stays, but as an extra on top of the two-way link, not the core.
 
 ## Implications for current work
 
-- Treat the paired phone ↔ PC link as a general **two-way channel** (items, later category sync), not a one-way backup
-  pipe. New endpoints and on-disk formats should be versioned and extensible.
+- Treat the paired phone ↔ PC link as a general **two-way channel** for items and category sync. New endpoints and on-disk formats should be versioned and extensible.
 - Speed on the LAN matters as much as LocalSend's. Don't add per-item round trips or double encryption on the LAN
   path without a reason.
 - Don't build features that assume categories are PC-only or that the phone is upload-only.
@@ -29,10 +26,6 @@ Cloudwind is turning into a **clipboard-first app with fast two-way phone ↔ PC
 
 ## Decisions (2026-12-04, from the owner)
 
-- **The cloud is for backup only.** The cloud worker / encrypted cloud inbox carries phone backup (photos and
-  files) and nothing else. Clipboard, Shelf categories, shared-category sync, Quick Send, Send to PC and
-  PC → phone sends are **LAN-only**: if the PC isn't reachable on the local network they wait (queued) or
-  fail with a clear message; they never fall back to the cloud.
 - **No phone keyboard and no phone clipboard capture.** Don't build an IME or read the phone's clipboard to
   collect items. (Copy *to* the clipboard from a received item is fine.) Things get onto the phone side
   through the Android **share sheet**, with exactly two outcomes:
@@ -51,6 +44,7 @@ Cloudwind is turning into a **clipboard-first app with fast two-way phone ↔ PC
 
 ## Decisions (2026-12-05, from the owner)
 
+- phone → PC photo/folder backup retired
 - **Reliability before features.** The next phase hardens what exists: clipboard capture, storage,
   retention and history limits measured against established clipboard managers, and the LAN sync /
   Quick Send / pairing path (when to sync, bursts, size limits, offline). Audits:
@@ -64,4 +58,4 @@ Cloudwind is turning into a **clipboard-first app with fast two-way phone ↔ PC
   at 50 MB with a one-tap "Quick Send instead"; PC → phone sends auto-download up to 100 MB and ask above
   that; the outbox is per paired phone; data stays in `%USERPROFILE%\.config\cloudwind` for now.
 
-Not decided yet: private-category UX details. (Shared-category sync is LAN-only, see Decisions.)
+Not decided yet: private-category UX details. Clipboard, shared categories and paired-device transfers use the LAN.

@@ -237,7 +237,7 @@ function Close-Browse {
 $temp = Join-Path $env:TEMP ("cloudwind-shelf-ole-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path "$temp/inbox" | Out-Null
 $config = "$temp/config.json"
-& $Exe --config $config init --library "$temp/photos" --inbox "$temp/inbox" | Out-Null
+& $Exe --config $config init | Out-Null
 Assert-Live ($LASTEXITCODE -eq 0) 'Could not initialize the disposable agent'
 $settings = Get-Content $config -Raw | ConvertFrom-Json
 $settings | Add-Member -Force NoteProperty files_dir "$temp/files"

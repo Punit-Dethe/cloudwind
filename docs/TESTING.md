@@ -4,60 +4,19 @@ You need: the Windows PC on your home Wi-Fi (or wired), and the Android phone (A
 
 ## LAN-only pairing and transfer
 
-- [ ] Create a disposable config with `cloudwind init --library <test-folder>`. Start the agent and open
-  **Devices → Pair phone / QR**, or generate the code with `cloudwind pair --svg pair.svg`.
+- [ ] Create a disposable config with `cloudwind --config <test-folder>\config.json init`. Start the agent and open
+  **Devices → Pair phone / QR**, or generate the code with `cloudwind --config <test-folder>\config.json pair --svg pair.svg`.
 - [ ] With the PC and phone on the same Wi-Fi and internet disconnected, scan the QR or paste the code.
   Confirm that the phone appears under **Paired Cloudwind phones**. Test Quick Send, a shared-category edit,
   and a PC-to-phone send.
-- [ ] Open **Settings → Backup (add-on)**. Confirm it says **Backup needs cloud setup on the PC** and offers no backup actions.
-- [ ] Upgrade an already-paired Android installation and confirm its existing LAN and backup credentials still work.
-
-## Backup setup
-
-Use a configured Worker and phone token for the backup checks below.
-
-### 1. PC
-1. Make a folder, e.g. `C:\Cloudwind`, and put `cloudwind.exe` and `setup.ps1` in it.
-2. Open PowerShell in that folder and run:
-   `powershell -ExecutionPolicy Bypass -File .\setup.ps1`
-   It creates the config (photos land in `Pictures\Cloudwind`) and shows the pairing QR. It also writes
-   `pair.svg`: open it in a browser if the QR in the console looks garbled.
-3. Start the agent and leave the window open:
-   `.\cloudwind.exe run`
-   When Windows Firewall asks, allow **Private networks** (that's how the phone reaches the PC directly).
-
-## 2. Phone
-1. Install `Cloudwind.apk` (allow "install unknown apps" for your browser/file manager when asked).
-2. Open it, tap **Scan QR code**, scan the code. Allow photos/videos and notifications.
-3. Tap **Battery settings** and set Cloudwind to *Unrestricted* (or "Don't optimise").
-
-## 3. Things to try (and what should happen)
-| Try | Expect |
-| --- | --- |
-| On home Wi-Fi with `cloudwind run` open, take a photo | Within about a minute it appears in `Pictures\Cloudwind`; the app says "PC found on your home network" and the last pass shows "sent directly". Tap **Back up now** to skip the wait. |
-| Turn the phone's Wi-Fi off (mobile data), take a photo | Small photos still upload to the cloud; the PC window prints `synced …` within ~60 s. |
-| On mobile data, record a video bigger than 50 MB | Held back: "waiting for Wi-Fi". Back on Wi-Fi it goes (directly if the PC is on). |
-| Turn on **Include all folders**, take a screenshot, on mobile data | Screenshots are Home-only: "waiting for your home network". On home Wi-Fi it goes straight to the PC and never touches the cloud. |
-| Close `cloudwind run`, take photos on Wi-Fi | They go to the cloud. Start `cloudwind run` again: it pulls them. |
-| Tap **Free up space** | Android asks once; photos move to the phone's trash (restorable ~30 days). |
-| On the PC: `.\cloudwind.exe status` | What's waiting, inbox use, and when the phone last checked in. |
-
-## 4. What to send back if something is off
-- A screenshot of the app's home screen (the "Last problem" / "Held back" lines matter most).
-- The text in the `cloudwind run` window.
-- What you did just before.
-
-## Known gaps for this first test
-- The Windows build is cross-compiled and was not run on Windows before you (it builds cleanly; the same code passes all tests on Linux).
-- Pairing uses the LAN addresses in the QR. Generate a fresh QR and pair again if the PC changes addresses and the phone cannot reconnect.
-- Photos edited after backup are kept on the phone (not offered for deletion) and backed up again; they arrive on the PC as a second file.
+- [ ] Upgrade an already-paired Android installation and confirm its existing LAN credentials still work.
 
 ## Developer checks (run before merging any change)
 From the repository root:
 
 | Command | What it proves |
 | --- | --- |
-| `cargo test --workspace` | All unit tests, including the shelf crates (`cloudwind-shelf-core`, `cloudwind-platform`, `cloudwind-shelf-ui`). |
+| `cargo test --workspace --features cloudwind-agent/shelf` | All unit tests, including the shelf crates (`cloudwind-shelf-core`, `cloudwind-platform`, `cloudwind-shelf-ui`). |
 | `cargo build -p cloudwind-agent --no-default-features` | The agent still builds without the shelf. |
 | `cargo build -p cloudwind-agent --features shelf` | The agent builds with the Shelf backend. |
 | `cargo build --release -p cloudwind-desktop` | The on-demand native desktop UI builds cleanly. |
@@ -94,11 +53,10 @@ Use a throwaway config and state folder, never your real one. Pick other ports i
 
 ```powershell
 $shelfTest = Join-Path $env:TEMP ("cloudwind-shelf-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path "$shelfTest\inbox" | Out-Null
-cargo run -p cloudwind-agent --features shelf --bin cloudwind -- --config "$shelfTest\config.json" init --library "$shelfTest\photos" --inbox "$shelfTest\inbox"
+cargo run -p cloudwind-agent --features shelf --bin cloudwind -- --config "$shelfTest\config.json" init
 ```
 
-In that config, set `files_dir` and `receive_dir` to folders inside `$shelfTest` (double backslashes in JSON). The agent
+In that config, set `receive_dir` to a folder inside `$shelfTest` (double backslashes in JSON). The agent
 keeps its state (`shelf.db`, `shelf\`, `shelf\thumbs\`) next to the config. Leave the desktop app's Windows startup and
 install settings alone during the test.
 
@@ -154,7 +112,7 @@ powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File crates/cloudwind-ag
 ### Send to your phone (Cloudwind app)
 
 Use the Android build with outbox support and a disposable PC config. Initialize it for LAN-only use with the
-throwaway config path and photo folder above. Open the pairing QR from the running agent or pass the same LAN
+throwaway config path above. Open the pairing QR from the running agent or pass the same LAN
 port to `cloudwind pair --port` and `cloudwind run --port`. Bind the test LAN listener to `0.0.0.0` so the
 phone can reach it. If the real agent owns the Shelf hotkey, use a different hotkey in the test
 config or open the test Shelf with its tray menu.
@@ -162,7 +120,7 @@ config or open the test Shelf with its tray menu.
 - [ ] Before pairing and the first LAN check-in, confirm **Your phone (Cloudwind)** is absent. Open the paired Android
   app on home Wi-Fi and confirm the device appears with an online indicator.
 - [ ] With the phone app open, drop a photo on the phone chip. Confirm a **Saved to Downloads** notification within
-  about two seconds, an entry under **Sync → From your PC**, and removal from the desktop app's **Send** page after delivery.
+  about two seconds, an entry under **From your PC**, and removal from the desktop app's **Send** page after delivery.
 - [ ] Drop three files together. Confirm one grouped notification, original contents and names in **Downloads**, and
   a numbered suffix such as `name (1).ext` if a name is taken. **View** opens the file or the Downloads screen.
 - [ ] Drop non-ASCII text and a link. Confirm **Copy** preserves the exact text and **Open** launches the link. Send
@@ -176,7 +134,7 @@ config or open the test Shelf with its tray menu.
 - [ ] Queue a file while offline, then cancel it from the desktop app's **Send** page before reconnecting.
   Confirm the row disappears and the phone never receives it.
 - [ ] Start a large file download, briefly disconnect Wi-Fi, and reconnect. Confirm the file resumes and becomes
-  visible in **Downloads** once complete. While the app is polling, confirm an ordinary backup still uploads.
+  visible in **Downloads** once complete.
 - [ ] Cancel a large file from the desktop app's **Send** page while the phone is still downloading it. Confirm the row disappears
   on the PC and no completed file or success notification appears on the phone.
 - [ ] Stop the PC agent after the phone publishes a file and before the acknowledgement reaches the PC. Restart the
@@ -238,7 +196,7 @@ concurrent writers).
 ### Android clipboard-first shelf sync (WP-A1 + WP-S2)
 
 - [ ] Open the paired Android app on home Wi-Fi → Home shows **All Clips**, **Favorites**, **From your PC**,
-  shared **Collections** with colors and counts, **Types**, the PC connection status row, and **Phone Backup (Add-on)**.
+  shared **Collections** with colors and counts, **Types**, and the PC connection status row.
 - [ ] Set a custom **Device Name** in **Settings** → confirm the PC shows the new phone name (`X-Cloudwind-Device-Name`).
 - [ ] Copy text in another app on the phone, return to Cloudwind, and tap **Paste** → pick a collection (or tap Paste
   inside a collection) → clip appears immediately and shows up on the PC shelf.
@@ -250,9 +208,7 @@ concurrent writers).
 - [ ] Verify an image card loads its thumbnail lazily when visible and a >64 KiB text or file clip downloads its full
   payload only when opened/copied/shared.
 - [ ] Against an older PC without `/lan/v1/shelf/changes` (404), confirm shelf sync features hide quietly with the
-  **"Update Cloudwind on your PC"** hint while **From your PC** and **Phone Backup (Add-on)** keep working.
-- [ ] Open **Phone Backup (Add-on)** from Home or Settings → confirm existing Sync / Folders / History / Rules tabs
-  continue working normally.
+  **"Update Cloudwind on your PC"** hint while **From your PC** keeps working.
 - [ ] Run `cd android && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug` (all tests and APK build pass).
 
 ### Thumbnails
@@ -347,5 +303,5 @@ arrival and drag mode. Where an item above says "primary monitor", expect the po
 - [ ] Remove/rename `cloudwind-desktop.exe` and click **Open Cloudwind** → a Cloudwind message box says the desktop app is missing (no browser opens; the agent keeps running).
 - [ ] Open `http://127.0.0.1:<ui_port>/` in a browser → a one-line plain-text note (no dashboard). A browser page calling `/api/*` with an `Origin` header gets `403`.
 - [ ] **Send page:** drag-and-drop files, text, or a URL onto the drop zone, use **Choose files…**, and **Paste & send**; confirm outgoing queue shows progress/cancel and **Received** lists Quick Send / Saved drops with Save / Open / Show in folder / Delete.
-- [ ] **Devices page:** rename this PC and confirm the paired Android app displays the new PC name (Home pill, Settings, From `<PC>`, Sync tab, notifications); toggle **Pair phone / QR** and confirm QR + copy pairing code + **New QR**; pair a phone and confirm it appears in **Paired Cloudwind phones** with name and last-seen; change **Device Name** in Android Settings and confirm the PC updates immediately; use **Rename** on the PC to set a label override (and clear it to revert to the phone's name); pair a second phone, click **Unpair → Confirm Unpair** on the first phone, and confirm the revoked phone stops background sync, keeps its local clips/downloads/settings, and shows the unpaired re-pair banner while the second phone continues syncing normally.
-- [ ] **Settings page:** update Shelf hotkey, hot-zone edge, hover-open delay, clipboard capture/retention, Received/Files folders, Start with Windows, Install App, and inspect the **Phone backup (Optional add-on)** status (cloud inbox host, last check, sync errors) & settings and **Recent activity**. There is no theme switch (dark only).
+- [ ] **Devices page:** rename this PC and confirm the paired Android app displays the new PC name (Home pill, Settings, From `<PC>`, notifications); toggle **Pair phone / QR** and confirm QR + copy pairing code + **New QR**; pair a phone and confirm it appears in **Paired Cloudwind phones** with name and last-seen; change **Device Name** in Android Settings and confirm the PC updates immediately; use **Rename** on the PC to set a label override (and clear it to revert to the phone's name); pair a second phone, click **Unpair → Confirm Unpair** on the first phone, and confirm the revoked phone stops background sync, keeps its local clips/downloads/settings, and shows the unpaired re-pair banner while the second phone continues syncing normally.
+- [ ] **Settings page:** update Shelf hotkey, hot-zone edge, hover-open delay, clipboard capture/retention, the Received folder, Start with Windows, and Install App. Check **Recent activity**. There is no theme switch (dark only).

@@ -352,7 +352,7 @@ mod tests {
         let rx = bridge.store().subscribe();
 
         let q = drops
-            .place_at(&e.recv, &e.tmp("a", b"img"), "IMG_1.JPG", DropMode::Quick, "direct", None, "ABCD", None, 1000)
+            .place_at(&e.recv, &e.tmp("a", b"img"), "IMG_1.JPG", DropMode::Quick, "direct", None, "ABCD", 1000)
             .unwrap();
         let item = bridge.item_for_drop(&q.id).expect("placed -> item");
         assert_eq!(item.lane, Lane::QuickSend);
@@ -386,7 +386,7 @@ mod tests {
 
         // Save mode from the start is permanent too; a video and a generic file get their kinds.
         let s = drops
-            .place_at(&e.recv, &e.tmp("b", b"vid"), "clip.mp4", DropMode::Save, "cloud", None, "", Some("c1"), 1200)
+            .place_at(&e.recv, &e.tmp("b", b"vid"), "clip.mp4", DropMode::Save, "cloud", None, "", 1200)
             .unwrap();
         let si = bridge.item_for_drop(&s.id).unwrap();
         assert_eq!((si.kind, si.expires_at), (Kind::Video, None));
@@ -398,7 +398,7 @@ mod tests {
             sha256: None,
         });
         let f = drops
-            .place_at(&e.recv, &e.tmp("c", b"doc"), "notes.txt", DropMode::Quick, "localsend", None, "ff", None, 1300)
+            .place_at(&e.recv, &e.tmp("c", b"doc"), "notes.txt", DropMode::Quick, "localsend", None, "ff", 1300)
             .unwrap();
         let fi = bridge.item_for_drop(&f.id).unwrap();
         assert_eq!((fi.kind, fi.origin.device.as_str()), (Kind::File, "LAN"));
@@ -410,7 +410,7 @@ mod tests {
 
         // DropStore expiry removes the item.
         let g = drops
-            .place_at(&e.recv, &e.tmp("d", b"gone"), "g.png", DropMode::Quick, "direct", None, "aa", None, 2000)
+            .place_at(&e.recv, &e.tmp("d", b"gone"), "g.png", DropMode::Quick, "direct", None, "aa", 2000)
             .unwrap();
         assert!(bridge.item_for_drop(&g.id).is_some());
         assert_eq!(drops.sweep_expired(TTL, 2000 + TTL), 1);
@@ -434,10 +434,10 @@ mod tests {
         let bridge = e.bridge();
         drops.set_observer(bridge.clone());
         let a = drops
-            .place_at(&e.recv, &e.tmp("a", b"x"), "x.png", DropMode::Quick, "direct", None, "same", None, 1)
+            .place_at(&e.recv, &e.tmp("a", b"x"), "x.png", DropMode::Quick, "direct", None, "same", 1)
             .unwrap();
         let b = drops
-            .place_at(&e.recv, &e.tmp("b", b"x"), "x.png", DropMode::Quick, "direct", None, "same", None, 1)
+            .place_at(&e.recv, &e.tmp("b", b"x"), "x.png", DropMode::Quick, "direct", None, "same", 1)
             .unwrap();
         assert_ne!(
             bridge.item_for_drop(&a.id).unwrap().id,
@@ -453,10 +453,10 @@ mod tests {
         let bridge = e.bridge();
         drops.set_observer(bridge.clone());
         let q = drops
-            .place_at(&e.recv, &e.tmp("a", b"x"), "a.png", DropMode::Quick, "direct", None, "1", None, 100)
+            .place_at(&e.recv, &e.tmp("a", b"x"), "a.png", DropMode::Quick, "direct", None, "1", 100)
             .unwrap();
         let s = drops
-            .place_at(&e.recv, &e.tmp("b", b"y"), "b.png", DropMode::Save, "direct", None, "2", None, 100)
+            .place_at(&e.recv, &e.tmp("b", b"y"), "b.png", DropMode::Save, "direct", None, "2", 100)
             .unwrap();
         let text = bridge.store().insert(
             NewItem::from_text(Lane::QuickSend, "message", Origin::device("Phone"), 100)
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(bridge.set_quick_ttl(600).unwrap(), 0);
         // New drops use the new TTL.
         let q2 = drops
-            .place_at(&e.recv, &e.tmp("c", b"z"), "c.png", DropMode::Quick, "direct", None, "3", None, 200)
+            .place_at(&e.recv, &e.tmp("c", b"z"), "c.png", DropMode::Quick, "direct", None, "3", 200)
             .unwrap();
         assert_eq!(bridge.item_for_drop(&q2.id).unwrap().expires_at, Some(800));
     }
@@ -479,17 +479,17 @@ mod tests {
     fn legacy_install(e: &Env) -> Vec<DropItem> {
         let drops = DropStore::load(&e.state).unwrap();
         let q = drops
-            .place_at(&e.recv, &e.tmp("q", b"quick"), "receipt.jpg", DropMode::Quick, "cloud", Some(1_700_000_000), "AA11", Some("cloud-7"), 5000)
+            .place_at(&e.recv, &e.tmp("q", b"quick"), "receipt.jpg", DropMode::Quick, "cloud", Some(1_700_000_000), "AA11", 5000)
             .unwrap();
         let s = drops
-            .place_at(&e.recv, &e.tmp("s", b"saved"), "report.pdf", DropMode::Save, "direct", None, "bb22", None, 4000)
+            .place_at(&e.recv, &e.tmp("s", b"saved"), "report.pdf", DropMode::Save, "direct", None, "bb22", 4000)
             .unwrap();
         let p = drops
-            .place_at(&e.recv, &e.tmp("p", b"promo"), "song.mp4", DropMode::Quick, "direct", None, "cc33", None, 3000)
+            .place_at(&e.recv, &e.tmp("p", b"promo"), "song.mp4", DropMode::Quick, "direct", None, "cc33", 3000)
             .unwrap();
         let p = drops.promote_at(&p.id, &e.recv, 3500).unwrap();
         let gone = drops
-            .place_at(&e.recv, &e.tmp("g", b"gone"), "gone.png", DropMode::Quick, "direct", None, "dd44", None, 2000)
+            .place_at(&e.recv, &e.tmp("g", b"gone"), "gone.png", DropMode::Quick, "direct", None, "dd44", 2000)
             .unwrap();
         fs::remove_file(&gone.path).unwrap();
         vec![q, s, p]
@@ -500,8 +500,8 @@ mod tests {
         let e = env();
         let expected = legacy_install(&e);
         let json = fs::read_to_string(e.state.join("drops.json")).unwrap();
-        // The fixture really is DropStore's format (pretty JSON with saved_at / cloud_id).
-        assert!(json.contains("\"cloud_id\": \"cloud-7\"") && json.contains("\"saved_at\": 3500"));
+        // The fixture really is DropStore's format (pretty JSON with saved_at).
+        assert!(json.contains("\"saved_at\": 3500"));
 
         let bridge = e.bridge();
         assert_eq!(bridge.import_drops_json(&e.state).unwrap(), 3, "missing file skipped");
@@ -590,15 +590,15 @@ mod tests {
         let bridge = e.bridge();
         drops.set_observer(bridge.clone());
         let keep = drops
-            .place_at(&e.recv, &e.tmp("a", b"a"), "a.png", DropMode::Quick, "direct", None, "1", None, 1)
+            .place_at(&e.recv, &e.tmp("a", b"a"), "a.png", DropMode::Quick, "direct", None, "1", 1)
             .unwrap();
         let stale = drops
-            .place_at(&e.recv, &e.tmp("b", b"b"), "b.png", DropMode::Quick, "direct", None, "2", None, 1)
+            .place_at(&e.recv, &e.tmp("b", b"b"), "b.png", DropMode::Quick, "direct", None, "2", 1)
             .unwrap();
         // Changes the observer missed (e.g. a crash between the two writes).
         drops.clear_observer();
         let missed = drops
-            .place_at(&e.recv, &e.tmp("c", b"c"), "c.png", DropMode::Quick, "direct", None, "3", None, 2)
+            .place_at(&e.recv, &e.tmp("c", b"c"), "c.png", DropMode::Quick, "direct", None, "3", 2)
             .unwrap();
         drops.delete_quick(&stale.id).unwrap();
         let promoted = drops.promote_at(&keep.id, &e.recv, 3).unwrap();

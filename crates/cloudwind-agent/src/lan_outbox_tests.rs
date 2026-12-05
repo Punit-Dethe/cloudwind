@@ -37,7 +37,7 @@ fn phone_outbox_over_pinned_tls() {
         json!({ "key": key.to_base64(), "library": library }).to_string(),
     )
     .unwrap();
-    let (cfg, key) = crate::load(&config).unwrap();
+    let (_cfg, key) = crate::load(&config).unwrap();
     let state_dir = crate::state_dir(&config).unwrap();
     let state = Arc::new(State::load(&state_dir).unwrap());
     let drops = Arc::new(DropStore::load(&state_dir).unwrap());
@@ -47,16 +47,11 @@ fn phone_outbox_over_pinned_tls() {
     let local_api = format!("http://{}", web_server.addr());
     let runtime = Arc::new(Runtime::new(
         Some(config),
-        cfg.library.clone(),
-        dir.path().join("files"),
         dir.path().join("received"),
         3600,
         addr.port(),
         web_server.addr().port(),
-        60,
-        true,
         identity.fingerprint.clone(),
-        None,
         None,
         local_api.clone(),
     ));
@@ -71,7 +66,9 @@ fn phone_outbox_over_pinned_tls() {
     .unwrap();
     let api = shelf.api();
     let receiver = Arc::new(
-        Lan::new(cfg.library, state.clone(), &key, None).with_outbox(Some(outbox.clone())),
+        Lan::new(state, &key)
+            .with_drops(drops.clone(), dir.path().join("received"))
+            .with_outbox(Some(outbox.clone())),
     );
     let lan_thread = {
         let server = lan_server.clone();
@@ -80,7 +77,7 @@ fn phone_outbox_over_pinned_tls() {
     let web_thread = {
         let server = web_server.clone();
         let runtime = runtime.clone();
-        thread::spawn(move || web::serve(runtime, state, drops, server))
+        thread::spawn(move || web::serve(runtime, drops, server))
     };
 
     // Trust only the isolated identity and resolve its certificate name to the loopback listener.
@@ -203,7 +200,7 @@ fn phone_outbox_over_pinned_tls() {
     }
     assert!(matches!(request("GET", &event_path).call(), Err(ureq::Error::Status(409, _))));
 
-    // While the two polls are held, the third responds promptly and both backup routes work.
+    // While the two polls are held, the third responds promptly and Send to PC still works.
     let start = Instant::now();
     assert_eq!(
         request("GET", "/outbox?wait=25")
@@ -213,23 +210,37 @@ fn phone_outbox_over_pinned_tls() {
             .unwrap(),
         json!({"v":1,"items":[]})
     );
-    let sha = hash_reader(&b"backup"[..]).unwrap().0;
+    let sha = hash_reader(&b"upload"[..]).unwrap().0;
+    // Old photo and folder clients receive a clean response without storing a file.
+    for delivery in [Value::Null, json!("files")] {
+        assert!(matches!(
+            request("POST", "/plan").send_json(json!({
+                "items": [{"id":"old","sha256":sha,"size":6,"delivery":delivery}]
+            })),
+            Err(ureq::Error::Status(404, _))
+        ));
+        let mode = delivery.as_str().map_or_else(String::new, |mode| format!("&delivery={mode}"));
+        assert!(matches!(
+            request("PUT", &format!("/file/{sha}?size=6&offset=0{mode}")).send_bytes(b"upload"),
+            Err(ureq::Error::Status(404, _))
+        ));
+    }
     let plan = request("POST", "/plan")
         .send_json(json!({
-            "items": [{"id": "backup", "sha256": sha, "size": 6}]
+            "items": [{"id": "upload", "sha256": sha, "size": 6, "delivery": "save"}]
         }))
         .unwrap()
         .into_json::<Value>()
         .unwrap();
     assert_eq!(
         plan,
-        json!({"have":[],"cloud":[],"want":[{"id":"backup","offset":0}]})
+        json!({"have":[],"want":[{"id":"upload","offset":0}]})
     );
     let upload = request(
         "PUT",
-        &format!("/file/{sha}?size=6&offset=0&name=backup.jpg"),
+        &format!("/file/{sha}?size=6&offset=0&name=upload.jpg&delivery=save"),
     )
-    .send_bytes(b"backup")
+    .send_bytes(b"upload")
     .unwrap();
     assert_eq!(upload.status(), 200);
     assert!(start.elapsed() < Duration::from_secs(5));
@@ -410,16 +421,11 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     let local_api = format!("http://{}", web_server.addr());
     let runtime = Arc::new(Runtime::new(
         Some(config),
-        cfg.library.clone(),
-        dir.path().join("files"),
         dir.path().join("received"),
         3600,
         addr.port(),
         web_server.addr().port(),
-        60,
-        true,
         identity.fingerprint.clone(),
-        None,
         None,
         local_api.clone(),
     ));
@@ -439,7 +445,8 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     .unwrap();
     let api = shelf.api();
     let receiver = Arc::new(
-        Lan::new(cfg.library, state.clone(), &key, None)
+        Lan::new(state, &key)
+            .with_drops(drops.clone(), dir.path().join("received"))
             .with_runtime(runtime.clone())
             .with_paired_devices(paired_devices.clone())
             .with_outbox(Some(outbox.clone()))
@@ -452,7 +459,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
     let web_thread = {
         let server = web_server.clone();
         let runtime = runtime.clone();
-        thread::spawn(move || web::serve(runtime, state, drops, server))
+        thread::spawn(move || web::serve(runtime, drops, server))
     };
 
     let mut roots = rustls::RootCertStore::empty();
@@ -677,7 +684,7 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         lan_client
             .post(&format!("{lan_base}/plan"))
             .set("Authorization", &auth_a)
-            .send_json(json!({"items": [{"id": "1", "sha256": sha_a, "size": 7}]})),
+            .send_json(json!({"items": [{"id": "1", "sha256": sha_a, "size": 7, "delivery": "save"}]})),
         "POST /plan",
     );
     assert_revoked(
@@ -741,14 +748,14 @@ fn per_phone_pairing_rename_and_revocation_across_all_lan_routes() {
         lan_client
             .post(&format!("{lan_base}/plan"))
             .set("Authorization", &auth_b)
-            .send_json(json!({"items": [{"id": "1", "sha256": sha_a, "size": 7}]}))
+            .send_json(json!({"items": [{"id": "1", "sha256": sha_a, "size": 7, "delivery": "save"}]}))
             .unwrap()
             .status(),
         200
     );
     assert_eq!(
         lan_client
-            .put(&format!("{lan_base}/file/{sha_a}?size=7&offset=0&name=ok.bin"))
+            .put(&format!("{lan_base}/file/{sha_a}?size=7&offset=0&name=ok.bin&delivery=save"))
             .set("Authorization", &auth_b)
             .send_bytes(b"blocked")
             .unwrap()
@@ -813,16 +820,11 @@ fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
     let recv_dir = dir.path().join("received");
     let runtime = Arc::new(Runtime::new(
         Some(config),
-        cfg.library.clone(),
-        dir.path().join("files"),
         recv_dir.clone(),
         3600,
         addr.port(),
         web_server.addr().port(),
-        60,
-        true,
         identity.fingerprint.clone(),
-        None,
         None,
         dashboard.clone(),
     ));
@@ -840,7 +842,7 @@ fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
     )
     .unwrap();
     let receiver = Arc::new(
-        Lan::new(cfg.library, state.clone(), &key, None)
+        Lan::new(state.clone(), &key)
             .with_runtime(runtime.clone())
             .with_drops(drops.clone(), recv_dir.clone())
             .with_paired_devices(paired_devices.clone())
@@ -855,7 +857,7 @@ fn revoking_device_immediately_wakes_long_polls_and_aborts_active_upload() {
         let server = web_server.clone();
         let runtime = runtime.clone();
         let drops = drops.clone();
-        thread::spawn(move || web::serve(runtime, state, drops, server))
+        thread::spawn(move || web::serve(runtime, drops, server))
     };
 
     let mut roots = rustls::RootCertStore::empty();
@@ -1041,7 +1043,7 @@ fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() 
         json!({ "key": key.to_base64(), "library": library }).to_string(),
     )
     .unwrap();
-    let (cfg, key) = crate::load(&config).unwrap();
+    let (_cfg, key) = crate::load(&config).unwrap();
     let state_dir = crate::state_dir(&config).unwrap();
     let state = Arc::new(State::load(&state_dir).unwrap());
     let drops = Arc::new(DropStore::load(&state_dir).unwrap());
@@ -1049,16 +1051,11 @@ fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() 
     let (lan_server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
     let runtime = Arc::new(Runtime::new(
         Some(config),
-        cfg.library.clone(),
-        dir.path().join("files"),
         dir.path().join("received"),
         3600,
         addr.port(),
         0,
-        60,
-        true,
         identity.fingerprint.clone(),
-        None,
         None,
         String::new(),
     ));
@@ -1073,7 +1070,7 @@ fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() 
     .unwrap();
     let api = shelf.api();
     let receiver = Arc::new(
-        Lan::new(cfg.library, state, &key, None)
+        Lan::new(state, &key)
             .with_outbox(Some(outbox.clone()))
             .with_shelf_sync(Some(shelf.sync())),
     );

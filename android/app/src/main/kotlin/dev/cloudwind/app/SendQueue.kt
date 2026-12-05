@@ -612,7 +612,6 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
                         offset = offset,
                         name = job.name,
                         modified = job.createdAt,
-                        objectId = null,
                         open = { file.inputStream() },
                         shouldStop = shouldStop,
                         delivery = job.delivery.wire,
