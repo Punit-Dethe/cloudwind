@@ -212,30 +212,145 @@ object ShelfSync {
     }
 
     private val HEX_COLOR = Regex("^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+    private const val MAX_SHARED_URL_SURROUNDING_CHARS = 300
+    private const val MAX_SHARED_URL_SURROUNDING_LINES = 3
+
+    /**
+     * Extracts a single `http://` or `https://` URL from text shared by a mobile browser or app
+     * (such as Chrome's `"Page Title\nhttps://example.com"`). Returns null when there are zero or
+     * multiple URLs, when the text looks like code, or when surrounding text exceeds short
+     * share-wrapper limits (3 non-empty lines / 300 characters).
+     */
+    fun extractSharedUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (isValidHttpUrl(trimmed)) return trimmed
+
+        var foundStart = -1
+        var foundEnd = -1
+        var foundUrl: String? = null
+        var i = 0
+        while (i < raw.length) {
+            val schemeLen = when {
+                raw.regionMatches(i, "https://", 0, 8, ignoreCase = true) -> 8
+                raw.regionMatches(i, "http://", 0, 7, ignoreCase = true) -> 7
+                else -> {
+                    i++
+                    continue
+                }
+            }
+            if (i > 0 && raw[i - 1].isLetterOrDigit()) {
+                i += schemeLen
+                continue
+            }
+            var end = i + schemeLen
+            while (end < raw.length && !isUrlStop(raw[end])) {
+                end++
+            }
+            val candidate = trimTrailingUrlPunct(raw.substring(i, end))
+            if (isValidHttpUrl(candidate)) {
+                if (foundUrl != null) return null // Multiple URLs: keep as plain text.
+                foundStart = i
+                foundEnd = i + candidate.length
+                foundUrl = candidate
+            }
+            i = maxOf(end, i + schemeLen)
+        }
+
+        val url = foundUrl ?: return null
+        val before = raw.substring(0, foundStart).trim()
+        val after = raw.substring(foundEnd).trim()
+        if (isSimpleUrlWrapper(before, after)) return url
+        if (looksLikeCode(raw.trim())) return null
+        val nonEmptyLines = (before.lineSequence() + after.lineSequence()).count { it.isNotBlank() }
+        val surroundingChars = before.length + after.length
+        return if (nonEmptyLines <= MAX_SHARED_URL_SURROUNDING_LINES && surroundingChars <= MAX_SHARED_URL_SURROUNDING_CHARS) {
+            url
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Classifies shared text and normalizes the payload:
+     * - hex color -> `(KIND_COLOR, trimmed)`
+     * - single shared URL (including `"Title\nhttps://…"`) -> `(KIND_LINK, extractedUrl)`
+     * - code -> `(KIND_CODE, raw)`
+     * - plain text -> `(KIND_TEXT, raw)`
+     */
+    fun normalizeSharedText(raw: String): Pair<String, String> {
+        val t = raw.trim()
+        if (t.isEmpty()) return KIND_TEXT to raw
+        if (HEX_COLOR.matches(t)) return KIND_COLOR to t
+        val url = extractSharedUrl(raw)
+        if (url != null) return KIND_LINK to url
+        if (looksLikeCode(t)) return KIND_CODE to raw
+        return KIND_TEXT to raw
+    }
 
     /** Classifies pasted or shared text into `link`, `color`, `code`, or `text`. */
-    fun classifyTextKind(raw: String): String {
-        val t = raw.trim()
-        if (t.isEmpty()) return KIND_TEXT
-        if (HEX_COLOR.matches(t)) return KIND_COLOR
-        if (!t.any { it.isWhitespace() }) {
-            val isUrl = try {
-                val u = URI(t)
-                (u.scheme.equals("http", true) || u.scheme.equals("https", true)) && !u.host.isNullOrEmpty()
-            } catch (_: Exception) {
-                false
+    fun classifyTextKind(raw: String): String = normalizeSharedText(raw).first
+
+    private fun isUrlStop(ch: Char): Boolean =
+        ch.isWhitespace() ||
+            ch.isISOControl() ||
+            ch == '<' || ch == '>' || ch == '"' || ch == '`' ||
+            ch == '{' || ch == '}' || ch == '|' || ch == '^' || ch == '\\'
+
+    private fun trimTrailingUrlPunct(raw: String): String {
+        var s = raw
+        while (s.isNotEmpty()) {
+            val last = s.last()
+            val strip = when (last) {
+                '.', ',', ';', ':', '!', '?', '\'', '"', '>', '}', '…', '”', '’', '»', '›' -> true
+                ')' -> s.count { it == ')' } > s.count { it == '(' }
+                ']' -> s.count { it == ']' } > s.count { it == '[' }
+                else -> false
             }
-            if (isUrl) return KIND_LINK
+            if (strip) s = s.dropLast(1) else break
         }
-        if (looksLikeCode(t)) return KIND_CODE
-        return KIND_TEXT
+        return s
+    }
+
+    private fun isSimpleUrlWrapper(before: String, after: String): Boolean =
+        (before.isEmpty() && after.isEmpty()) ||
+            (before == "<" && after == ">") ||
+            (before == "(" && after == ")") ||
+            (before == "[" && after == "]") ||
+            (before == "\"" && after == "\"") ||
+            (before == "'" && after == "'") ||
+            (before == "“" && after == "”")
+
+    private fun isValidHttpUrl(t: String): Boolean {
+        if (t.isEmpty() || t.any { it.isWhitespace() || it.isISOControl() }) return false
+        val rest = when {
+            t.regionMatches(0, "https://", 0, 8, ignoreCase = true) -> t.substring(8)
+            t.regionMatches(0, "http://", 0, 7, ignoreCase = true) -> t.substring(7)
+            else -> return false
+        }
+        val authority = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+        val hostPort = authority.substringAfterLast('@')
+        val host = if (hostPort.startsWith("[")) {
+            hostPort.substringBefore(']').removePrefix("[")
+        } else {
+            hostPort.substringBefore(':')
+        }
+        if (host.isEmpty() || host.startsWith('.') || host.endsWith('.')) return false
+        if (!host.any { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' }) return false
+        return try {
+            val u = URI(t)
+            (u.scheme.equals("http", true) || u.scheme.equals("https", true)) && !u.host.isNullOrEmpty()
+        } catch (_: Exception) {
+            true
+        }
     }
 
     private fun looksLikeCode(text: String): Boolean {
         val lines = text.lines()
         if (lines.size < 2) {
             return (text.contains("{") && text.contains("}") && text.contains(";")) ||
-                text.startsWith("import ") || text.startsWith("SELECT ") || text.startsWith("curl ")
+                text.startsWith("import ") || text.startsWith("SELECT ") ||
+                text.startsWith("curl ") || text.startsWith("git ")
         }
         var score = 0
         if (lines.any { it.startsWith("  ") || it.startsWith("\t") }) score++
