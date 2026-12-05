@@ -424,13 +424,32 @@ class SendQueue(private val dir: File) {
                 }
             }
             val clip = intent.clipData
-            if (clip != null) {
+            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
+            if (clip != null && !clipDataIsSharePreview(intent.action, out.isNotEmpty(), intent.type, text)) {
                 for (i in 0 until clip.itemCount) {
                     clip.getItemAt(i).uri?.let { out += it }
                 }
             }
             return out.toList()
         }
+
+        /**
+         * Browsers share a link as `ACTION_SEND` + `text/plain` + `EXTRA_TEXT`, and attach the page's
+         * favicon or preview image as a `ClipData` URI only so the system share sheet can draw a
+         * thumbnail. That URI is not the shared content: treating it as a file sent the favicon to
+         * the PC instead of the link. ClipData URIs are therefore ignored for a single text share
+         * that has no `EXTRA_STREAM`.
+         */
+        internal fun clipDataIsSharePreview(
+            action: String?,
+            hasStream: Boolean,
+            mimeType: String?,
+            text: CharSequence?,
+        ): Boolean =
+            action == Intent.ACTION_SEND &&
+                !hasStream &&
+                !text.isNullOrBlank() &&
+                (mimeType == null || mimeType.startsWith("text/"))
     }
 }
 

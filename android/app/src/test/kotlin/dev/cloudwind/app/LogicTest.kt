@@ -229,6 +229,17 @@ class LogicTest {
         assertEquals(null, ShareDestination.forComponent("dev.cloudwind.app.SaveToPcAlias"))
     }
 
+    @Test fun browser_link_share_ignores_favicon_clip_preview() {
+        val send = "android.intent.action.SEND"
+        // Chrome: text/plain + EXTRA_TEXT link + favicon in ClipData -> send the link, not the icon.
+        assertTrue(SendQueue.clipDataIsSharePreview(send, false, "text/plain", "https://example.com"))
+        // Real file shares keep their ClipData URIs.
+        assertFalse(SendQueue.clipDataIsSharePreview(send, true, "text/plain", "https://example.com"))
+        assertFalse(SendQueue.clipDataIsSharePreview(send, false, "image/png", "caption"))
+        assertFalse(SendQueue.clipDataIsSharePreview(send, false, "text/plain", null))
+        assertFalse(SendQueue.clipDataIsSharePreview("android.intent.action.SEND_MULTIPLE", false, "text/plain", "x"))
+    }
+
     @Test fun quick_send_keeps_staged_share_when_lan_is_unreachable() {
         val dir = java.nio.file.Files.createTempDirectory("send-offline").toFile()
         try {
