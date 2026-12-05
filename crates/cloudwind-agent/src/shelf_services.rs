@@ -30,9 +30,7 @@ use std::{
 
 use cloudwind_platform::ClipboardSnapshot;
 use cloudwind_shelf_core::{
-    capture::{
-        execute_owned_capture_with_rules, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome,
-    },
+    capture::{execute_owned_capture, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome},
     linkmeta::{log_host, sqlite_image_writer, LinkEvent, LinkPreviewConfig, LinkPreviewer},
     now_secs,
     sqlite::{SqliteStore, ThumbnailJob},
@@ -377,19 +375,10 @@ fn unpreviewed_url(item: &Item) -> Option<&str> {
 }
 
 impl Shared {
-    /// Store a clipboard update (applying per-app routing rules) and retry missing previews when
-    /// History reuses a row. Never logs content; errors are reported without details.
+    /// Store a clipboard update and retry missing previews when History reuses a row.
+    /// Never logs content; errors are reported without details.
     fn capture(&self, input: CaptureInput, policy: &CapturePolicy) -> Option<CaptureOutcome> {
-        let rules = self.runtime.capture_rules();
-        match execute_owned_capture_with_rules(
-            &*self.store,
-            &*self.store,
-            input,
-            policy,
-            &rules,
-            now_secs(),
-            |missing| self.runtime.disable_capture_rules_for_category(missing),
-        ) {
+        match execute_owned_capture(&*self.store, &*self.store, input, policy, now_secs()) {
             Ok(outcome) => {
                 match &outcome {
                     CaptureOutcome::Stored(items) => {

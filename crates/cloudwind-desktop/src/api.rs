@@ -31,25 +31,6 @@ impl Api {
         }
     }
 
-    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        use std::io::Read;
-        let resp = ureq::get(&format!("{}{path}", self.base))
-            .timeout(std::time::Duration::from_secs(5))
-            .call();
-        match resp {
-            Ok(ok) => {
-                let mut buf = Vec::new();
-                ok.into_reader()
-                    .take(2 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .with_context(|| format!("reading {path}"))?;
-                Ok(buf)
-            }
-            Err(ureq::Error::Status(code, resp)) => Err(extract_error(path, code, resp)),
-            Err(e) => Err(anyhow::Error::new(e)).with_context(|| format!("GET {path}")),
-        }
-    }
-
     pub fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
         let resp = ureq::post(&format!("{}{path}", self.base))
             .timeout(std::time::Duration::from_secs(10))

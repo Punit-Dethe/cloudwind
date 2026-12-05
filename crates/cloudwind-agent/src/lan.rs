@@ -1219,7 +1219,6 @@ impl Lan {
             expires_at: Some(quick_send_expires_at(now, &policy)),
             favorite: false,
             category: None,
-            hidden_from_history: false,
             thumb: None,
         };
         Ok(store.insert_external(external_id, new_item)?)

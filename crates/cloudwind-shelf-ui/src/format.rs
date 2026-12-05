@@ -184,7 +184,7 @@ pub fn is_neutral_clipboard_origin(origin: &Origin) -> bool {
     if app
         .key
         .as_deref()
-        .is_some_and(|k| k.trim().eq_ignore_ascii_case(cloudwind_shelf_core::UNKNOWN_CLIPBOARD_KEY))
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case("clipboard:unknown"))
     {
         return true;
     }
@@ -192,7 +192,7 @@ pub fn is_neutral_clipboard_origin(origin: &Origin) -> bool {
     name.is_empty()
         || (app.key.is_none()
             && (name.eq_ignore_ascii_case("clipboard")
-                || name.eq_ignore_ascii_case(cloudwind_shelf_core::UNKNOWN_CLIPBOARD_NAME)))
+                || name.eq_ignore_ascii_case("clipboard (unknown app)")))
         || (app.icon_png.is_none() && name.eq_ignore_ascii_case("clipboard"))
 }
 
@@ -547,7 +547,7 @@ mod card_format_tests {
             })),
             Origin::pc(Some(cloudwind_shelf_core::SourceApp {
                 name: "Unknown".into(),
-                key: Some(cloudwind_shelf_core::UNKNOWN_CLIPBOARD_KEY.into()),
+                key: Some("clipboard:unknown".into()),
                 icon_png: None,
             })),
             Origin::pc(Some(cloudwind_shelf_core::SourceApp {

@@ -174,7 +174,7 @@ pub(super) fn normalize_exe_path(path: &Path) -> String {
     stripped.replace('/', "\\").to_ascii_lowercase()
 }
 
-/// Stable app identity key stored alongside [`SourceApp`] for capture routing rules.
+/// Stable app identity key stored alongside [`SourceApp`].
 pub(super) fn stable_app_key(path: &Path, aumid: Option<&str>) -> String {
     if let Some(aumid) = aumid.map(str::trim).filter(|id| !id.is_empty()) {
         format!("aumid:{}", aumid.to_ascii_lowercase())

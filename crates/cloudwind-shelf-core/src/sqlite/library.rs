@@ -82,9 +82,7 @@ impl SqliteStore {
 
     fn build_tab_clause(tab: &LibraryTab, clauses: &mut Vec<String>, args: &mut Vec<Value>) {
         match tab {
-            LibraryTab::History => {
-                clauses.push("lane = 'clipboard' AND hidden_from_history = 0".into())
-            }
+            LibraryTab::History => clauses.push("lane = 'clipboard'".into()),
             LibraryTab::QuickSend => clauses.push("lane = 'quick_send'".into()),
             LibraryTab::Favorites => clauses.push("favorite = 1".into()),
             LibraryTab::All => {}
@@ -457,8 +455,8 @@ mod tests {
                     40,
                 ))
                 .unwrap();
-            // Code item in category c-code, hidden from History!
-            let code_hidden = store
+            // Code item in category c-code.
+            let code_item = store
                 .insert(
                     NewItem::from_text(
                         Lane::Clipboard,
@@ -466,8 +464,7 @@ mod tests {
                         Origin::pc(None),
                         50,
                     )
-                    .in_category(Some("c-code".into()))
-                    .hidden_from_history(true),
+                    .in_category(Some("c-code".into())),
                 )
                 .unwrap();
             // Quick Send: file + code only (no link, no color, no image)
@@ -494,7 +491,7 @@ mod tests {
             store.set_favorite(&l.id, true).unwrap();
             store.set_favorite(&col.id, true).unwrap();
             store.set_category(&vid.id, Some("c-media".into())).unwrap();
-            let _ = (t, code_hidden, qs_file);
+            let _ = (t, code_item, qs_file);
         };
 
         setup(&sqlite);
@@ -508,6 +505,7 @@ mod tests {
                     TypeFilter::Link,
                     TypeFilter::Image,
                     TypeFilter::Color,
+                    TypeFilter::Code,
                 ],
             ),
             (
@@ -578,9 +576,8 @@ mod tests {
                     .prepare(
                         "INSERT INTO items (
                             id, kind, lane, ptype, text, file_path, file_name, file_size, mime,
-                            origin_device, created_at, favorite, category, search_body, is_code,
-                            hidden_from_history
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pc', ?10, ?11, ?12, ?13, ?14, 0)",
+                            origin_device, created_at, favorite, category, search_body, is_code
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pc', ?10, ?11, ?12, ?13, ?14)",
                     )
                     .unwrap();
                 for i in 0..total {
