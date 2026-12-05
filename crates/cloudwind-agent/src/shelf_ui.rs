@@ -15,11 +15,12 @@ use cloudwind_platform::{
     shelf_monitor, DropGuard, DropSink, Edge, HotkeyGuard, HoverWindowState, IncomingDrag,
     MonitorChoice, MonitorMetrics, Point, ShelfWindowHandle, Size,
 };
-use cloudwind_shelf_core::{CardSize, CategoryId, ItemId, SendHandle, ShelfEdge};
+use cloudwind_shelf_core::{CardSize, CategoryId, ItemId, SendHandle, ShelfApi, ShelfEdge};
 use cloudwind_shelf_ui::{
+    configure_status_notch,
     slint::{self, platform::WindowEvent, ComponentHandle, LogicalPosition, Timer, TimerMode},
     windows::{select_notch_backend, NotchSurface},
-    NotchMotion, ShelfController, ShelfMode, ShelfWindow, UiShelfMode,
+    NotchMotion, ShelfController, ShelfMode, ShelfWindow, StatusNotch, StatusNotice, UiShelfMode,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
@@ -38,12 +39,17 @@ use windows_sys::Win32::{
 
 use crate::{
     outbox::Outgoing,
-    runtime::{trim_memory, Runtime},
+    runtime::{trim_memory, trim_memory_when_idle, Runtime},
     shelf_api::AgentShelfApi,
-    shelf_runtime::{HoverStateSnapshot, NativeInputs, ShelfUiHandle, ShowReason},
+    shelf_runtime::{arrival_suppressed, HoverStateSnapshot, NativeInputs, ShelfUiHandle, ShowReason},
 };
 
 const ARRIVAL_IDLE: Duration = Duration::from_secs(5);
+/// How long the status notch stays down before it retracts (longer while the pointer is on it).
+const NOTCH_HOLD: Duration = Duration::from_millis(2600);
+const NOTCH_HOVER_RECHECK: Duration = Duration::from_millis(600);
+/// The retract animation (status_notch.slint), after which the notch window is destroyed.
+const NOTCH_RETRACT: Duration = Duration::from_millis(280);
 const DROP_GRACE: Duration = Duration::from_millis(180);
 const DRAG_EXIT_GRACE: Duration = Duration::from_millis(450);
 
@@ -82,7 +88,7 @@ impl ShelfUiHandle for SlintShelfUi {
         queue(move |host| match reason {
             ShowReason::Hotkey => host.hotkey(),
             ShowReason::Hover(point) => host.hover_open(point),
-            ShowReason::Arrival(id) => host.reveal(Reveal::Arrival(id)),
+            ShowReason::Arrival(id) => host.arrival(id),
         });
     }
 
@@ -131,6 +137,8 @@ impl DesktopShelf {
                 pending: RefCell::new(None),
                 creating: Cell::new(false),
                 inputs: RefCell::new(NativeInputs::default()),
+                notch: RefCell::new(None),
+                notch_generation: Cell::new(0),
             }));
         });
         let ui: Arc<dyn ShelfUiHandle> = Arc::new(SlintShelfUi);
@@ -163,6 +171,7 @@ impl Drop for DesktopShelf {
         HOVER_STATE.set_hwnd(None);
         let host = HOST.with_borrow_mut(Option::take);
         if let Some(host) = host {
+            host.notch.borrow_mut().take();
             host.hide();
             if let Some(window) = host.window.borrow().as_ref() {
                 window.motion.stop();
@@ -184,6 +193,17 @@ enum Reveal {
     Hover(Point),
     Drag,
     Arrival(ItemId),
+    /// A click on the status notch: like `Browse`, and a "Received from" notch also shows the
+    /// item that arrived.
+    Notch(Option<ItemId>),
+}
+
+/// The small "Received from" / "Sent to" notch shown while the shelf is closed. Its own
+/// no-activate window (it never takes focus); destroyed, raster and all, once it retracts.
+struct StatusNotchWindow {
+    ui: StatusNotch,
+    /// The arrived item a click should show in the shelf.
+    item: RefCell<Option<ItemId>>,
 }
 
 struct Host {
@@ -193,6 +213,9 @@ struct Host {
     pending: RefCell<Option<Reveal>>,
     creating: Cell<bool>,
     inputs: RefCell<NativeInputs>,
+    notch: RefCell<Option<Rc<StatusNotchWindow>>>,
+    /// Bumped on every notch show or dismissal; stale hold/retract timers see a newer value.
+    notch_generation: Cell<u64>,
 }
 
 impl Host {
@@ -258,6 +281,8 @@ impl Host {
         if !self.runtime.with_shelf_settings(|s| s.enabled) {
             return;
         }
+        // The shelf takes the notch's place at the same edge.
+        self.dismiss_notch();
         if let Some(window) = self.window.borrow().clone() {
             if let Err(error) = window.open(reason) {
                 self.runtime
@@ -302,6 +327,148 @@ impl Host {
         if let Some(window) = self.window.borrow().as_ref() {
             window.hide();
         }
+    }
+
+    /// Something arrived in Quick Send. An open shelf shows the new card itself; a closed one
+    /// stays closed and the "Received from" notch drops down instead.
+    fn arrival(&self, id: ItemId) {
+        if self.is_shown() || self.pending.borrow().is_some() {
+            self.reveal(Reveal::Arrival(id));
+            return;
+        }
+        let device = ShelfApi::store(&*self.api)
+            .get(&id)
+            .map(|item| item.origin.device)
+            .unwrap_or_default();
+        self.show_notch(StatusNotice::Received, &device, Some(id));
+    }
+
+    /// A Quick Send finished. With the shelf open its own status pill says so.
+    fn sent(&self, alias: &str) {
+        if self.is_shown() || self.pending.borrow().is_some() {
+            return;
+        }
+        self.show_notch(StatusNotice::Sent, alias, None);
+    }
+
+    fn show_notch(&self, notice: StatusNotice, device: &str, item: Option<ItemId>) {
+        let (enabled, edge) = self.runtime.with_shelf_settings(|s| (s.enabled, s.position));
+        if !enabled || arrival_suppressed() {
+            return;
+        }
+        let reduced = !client_area_animations();
+        let existing = self.notch.borrow().clone();
+        let notch = match existing {
+            // Already down (or retracting): retarget its text and hold it again.
+            Some(notch) => {
+                configure_status_notch(&notch.ui, notice, device, edge, reduced);
+                notch
+            }
+            None => match StatusNotchWindow::create(notice, device, edge, reduced) {
+                Ok(notch) => {
+                    self.notch.replace(Some(notch.clone()));
+                    notch
+                }
+                Err(error) => {
+                    self.runtime
+                        .record_error(format!("Shelf notch unavailable: {error:#}"));
+                    return;
+                }
+            },
+        };
+        notch.item.replace(item);
+        notch.ui.set_shown(true);
+        self.hold_notch(NOTCH_HOLD);
+    }
+
+    fn hold_notch(&self, delay: Duration) {
+        let generation = self.notch_generation.get() + 1;
+        self.notch_generation.set(generation);
+        Timer::single_shot(delay, move || {
+            with_host(|host| {
+                if host.notch_generation.get() != generation {
+                    return;
+                }
+                let Some(notch) = host.notch.borrow().clone() else {
+                    return;
+                };
+                if notch.ui.get_hovered() {
+                    // Don't pull it away from under the pointer.
+                    host.hold_notch(NOTCH_HOVER_RECHECK);
+                    return;
+                }
+                notch.ui.set_shown(false);
+                Timer::single_shot(NOTCH_RETRACT, move || {
+                    with_host(|host| {
+                        if host.notch_generation.get() != generation {
+                            return;
+                        }
+                        host.dismiss_notch();
+                        let shelf_mapped = host
+                            .window
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|window| window.mapped.get());
+                        if !shelf_mapped {
+                            trim_memory_when_idle();
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    /// Destroy the notch window now (no animation): its HWND, layered DIB and Slint tree.
+    fn dismiss_notch(&self) {
+        self.notch_generation.set(self.notch_generation.get() + 1);
+        let notch = self.notch.borrow_mut().take();
+        if let Some(notch) = notch {
+            let _ = notch.ui.hide();
+        }
+    }
+
+    /// The notch was clicked: open the full shelf in its place.
+    fn notch_clicked(&self) {
+        let item = self
+            .notch
+            .borrow()
+            .as_ref()
+            .and_then(|notch| notch.item.borrow().clone());
+        self.reveal(Reveal::Notch(item));
+    }
+}
+
+impl StatusNotchWindow {
+    fn create(
+        notice: StatusNotice,
+        device: &str,
+        edge: ShelfEdge,
+        reduced: bool,
+    ) -> Result<Rc<Self>> {
+        let ui = StatusNotch::new()?;
+        configure_status_notch(&ui, notice, device, edge, reduced);
+        let (width, height) = (ui.get_canvas_width(), ui.get_canvas_height());
+        ui.window().set_size(slint::LogicalSize::new(width, height));
+        let native = ShelfWindowHandle::from_window(&ui.window().window_handle())?;
+        // The monitor the user is on, like an arrival reveal of the shelf.
+        let metrics = shelf_monitor(MonitorChoice::UnderCursor)?;
+        place_notch(
+            &native,
+            Size {
+                width: width.ceil() as u32,
+                height: height.ceil() as u32,
+            },
+            &metrics,
+            platform_edge(edge),
+        )?;
+        // Queued: the click handler must not destroy the window it is running in.
+        ui.on_clicked(|| queue(Host::notch_clicked));
+        // Shown without activation (WS_EX_NOACTIVATE, SWP_NOACTIVATE): focus stays put.
+        ui.show()?;
+        Ok(Rc::new(Self {
+            ui,
+            item: RefCell::new(None),
+        }))
     }
 }
 
@@ -388,6 +555,12 @@ impl DesktopWindow {
             });
         });
 
+        // A send the user closed the shelf on still finishes: say so with the "Sent to" notch.
+        window.controller.on_send_succeeded(|alias| {
+            let alias = alias.to_owned();
+            queue(move |host| host.sent(&alias));
+        });
+
         // The preview panel grows or shrinks the canvas. Resize after the current event (a click
         // or key) has been dispatched; the move lands with the next frame (`fit_canvas`).
         window.controller.on_preview_canvas_changed(|| {
@@ -468,6 +641,14 @@ impl DesktopWindow {
                     MonitorChoice::UnderCursor,
                     was_shown && HOVER_STATE.read().opened_by_hover,
                 )
+            }
+            Reveal::Notch(item) => {
+                // Clicked on purpose: no idle auto-hide, unlike an arrival reveal.
+                self.arrival_idle.set(None);
+                if let Some(id) = item {
+                    self.animate_arrival(id);
+                }
+                (MonitorChoice::UnderCursor, false)
             }
             Reveal::Browse | Reveal::Hotkey | Reveal::Drag => {
                 self.arrival_idle.set(None);
@@ -703,12 +884,13 @@ impl DesktopWindow {
     fn is_engaged(&self) -> bool {
         let ui = self.ui();
         // Hover grants keyboard focus automatically. The pointer can still dismiss the shelf.
+        // A Quick Send in flight does not hold the shelf open: it carries on after the shelf
+        // closes and the "Sent to" notch reports the result.
         (ui.get_keyboard_active() && !HOVER_STATE.read().opened_by_hover)
             || ui.get_category_menu_open()
             || ui.get_adding_category()
             || ui.get_show_about()
             || ui.get_mode() == UiShelfMode::Drag
-            || ui.get_send_status().active
             || self.controller.is_dragging()
             || self.outside_press.get()
             || self.drop_pending.get()
@@ -804,7 +986,11 @@ impl DesktopWindow {
                 self.hide();
             }
         }
-        if drag && !self.drop_pending.get() && !self.ui().get_send_status().active {
+        if drag && !self.drop_pending.get() {
+            // After a drop on Quick Send the drag view shows that send's progress. It stays
+            // while the pointer rests on the shelf; moving away closes it like any drag, and the
+            // send carries on in the background (the "Sent to" notch reports it).
+            let showing_send = input.mouse == 0 && self.ui().get_send_status().active;
             let in_strip = cursor.is_some_and(|point| {
                 with_host(|host| {
                     host.inputs.borrow().drag_zone_contains(Point {
@@ -813,7 +999,9 @@ impl DesktopWindow {
                     })
                 }) == Some(true)
             });
-            if input.mouse != 0 && (inside || in_strip) {
+            if showing_send && inside {
+                self.drag_exit.set(None);
+            } else if input.mouse != 0 && (inside || in_strip) {
                 self.drag_exit.set(None);
                 if let Some(point) = self.drag_position.get() {
                     let pos = self.logical_point(point);
@@ -821,7 +1009,7 @@ impl DesktopWindow {
                     self.update_drop_hover(point);
                 }
             } else if let Some(left) = self.drag_exit.get() {
-                let grace = if input.mouse == 0 {
+                let grace = if input.mouse == 0 && !showing_send {
                     DROP_GRACE
                 } else {
                     DRAG_EXIT_GRACE

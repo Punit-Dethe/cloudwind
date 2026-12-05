@@ -81,8 +81,17 @@ show / toggle / enter drag mode** entries in the desktop app's **Settings → Re
 - [ ] Tray → **Open shelf** twice → opens, then closes.
 - [ ] Display scaling 125%, 150%, 200% and a second monitor → hotkey Shelf stays top center of the primary work area;
   drag mode opens on the monitor under the pointer.
-- [ ] Send a Quick Send item from the phone → the Shelf slides in with the new card. Repeat during fullscreen video → it
-  does not appear.
+- [ ] With the caret in Notepad and the Shelf closed, send a Quick Send item from the phone → a small notch drops from
+  the Shelf's edge: "Received from <phone name>" with a tick drawing itself, then it slides away after about 2.5 s.
+  Typing keeps going into Notepad the whole time. Rest the pointer on the notch → it stays until the pointer leaves.
+  Click it → the full Shelf opens on Quick Send with the new card. Repeat during fullscreen video → no notch.
+- [ ] With the Shelf open, send from the phone → no notch; the card slides into the open Shelf as before.
+- [ ] Right-click a card → send to the phone, then close the Shelf at once (Esc, click outside, or move the pointer
+  away from a hover-opened Shelf) → it closes. The phone still receives the item, and a "Sent to <phone name>" notch
+  drops down when it finishes. Reopen the Shelf → no send status left over (or the error, if it failed).
+- [ ] Drag a file onto Quick Send in drag mode → the box shows the progress while the pointer stays on the Shelf; move
+  the pointer away → the Shelf closes, the send carries on and ends with the "Sent to" notch. With the Shelf left
+  open until it finishes, the in-Shelf "Sent to" status is the only feedback (no notch).
 - [ ] Quit from the tray and restart → the hotkey is released on quit and works again after restart.
 
 ### Drag out, drag in and hot zone (from SPIKE_RESULTS_DRAG.md)
