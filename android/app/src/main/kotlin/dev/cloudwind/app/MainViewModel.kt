@@ -52,7 +52,6 @@ data class UiState(
     val shelfThumbPaths: Map<String, String> = emptyMap(),
     val recentCategoryIds: Map<String, Long> = emptyMap(),
     val deviceName: String = "",
-    val darkTheme: Boolean = true,
     val pcHost: String? = null,
     val pcName: String = "",
     val revokedByPc: Boolean = false,
@@ -196,7 +195,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 shelfThumbPaths = if (thumbs.isEmpty()) it.shelfThumbPaths else it.shelfThumbPaths + thumbs,
                 recentCategoryIds = recents,
                 deviceName = curDeviceName,
-                darkTheme = settings.darkTheme,
                 pcHost = curHost,
                 pcName = curPcName,
                 pcOnNetwork = curPcOnNetwork,
@@ -376,10 +374,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setDarkTheme(dark: Boolean) {
-        settings.darkTheme = dark
-        _state.update { it.copy(darkTheme = dark) }
-    }
 
     fun toggleFavorite(item: ShelfItem) {
         viewModelScope.launch(Dispatchers.IO) {

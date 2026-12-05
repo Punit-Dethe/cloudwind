@@ -136,10 +136,6 @@ class Settings(context: Context) {
             else sp.edit().putString("revoked_pc_name", clean).apply()
         }
 
-    /** Dark OLED shelf theme by default; user can switch to Light in Settings. */
-    var darkTheme: Boolean
-        get() = sp.getBoolean("dark_theme", true)
-        set(v) = sp.edit().putBoolean("dark_theme", v).apply()
 
     fun clear() = sp.edit().clear().apply()
 }

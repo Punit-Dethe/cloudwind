@@ -107,7 +107,7 @@ class SendToPcActivity : ComponentActivity() {
                 finish()
             }
             ShareDestination.CATEGORY -> setContent {
-                CloudwindDesignTheme(dark = Settings(applicationContext).darkTheme) {
+                CloudwindDesignTheme(dark = true) {
                     AddToCategorySheetHost(
                         uris = uris,
                         mimeHint = mimeHint,

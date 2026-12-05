@@ -51,7 +51,7 @@ class ScreenshotTest {
 
     @Test
     fun pairing() = paparazzi.snapshot {
-        CloudwindTheme(dark = false, dynamic = false) { Surface(Modifier.fillMaxSize()) { PairingScreen(UiState(), {}, {}) } }
+        CloudwindTheme(dark = true, dynamic = false) { Surface(Modifier.fillMaxSize()) { PairingScreen(UiState(), {}, {}) } }
     }
 
     @Test
@@ -136,7 +136,6 @@ class ScreenshotTest {
             shelfItems = items,
             shelfLastSyncedAtMs = nowMs - 30_000L,
             deviceName = "Pixel 8 Pro",
-            darkTheme = true,
         )
     }
 
@@ -306,7 +305,6 @@ class ScreenshotTest {
                     onSyncNow = {},
                     onOpenHomePc = {},
                     onOpenNotifications = {},
-                    onToggleDarkTheme = {},
                 )
             }
         }

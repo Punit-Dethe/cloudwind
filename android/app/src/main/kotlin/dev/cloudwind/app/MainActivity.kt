@@ -26,7 +26,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -88,7 +87,6 @@ import dev.cloudwind.app.ui.PillPrimaryButton
 import dev.cloudwind.app.ui.PillSecondaryButton
 import dev.cloudwind.app.ui.SettingsScreen
 import dev.cloudwind.app.ui.ShelfHomeScreen
-import dev.cloudwind.app.ui.ThemeToggleIcon
 import dev.cloudwind.app.ui.springClickable
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfSync
@@ -140,21 +138,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         setContent {
-            val ui by vm.state.collectAsState()
-            val isDark = ui.darkTheme
-
-            LaunchedEffect(isDark) {
-                enableEdgeToEdge(
-                    statusBarStyle = if (isDark) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-                    else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-                    navigationBarStyle = if (isDark) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-                    else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-                )
-            }
-
-            CloudwindTheme(dark = isDark, dynamic = false) {
+            CloudwindTheme(dark = true, dynamic = false) {
                 Surface(Modifier.fillMaxSize(), color = CwTheme.colors.bgApp) {
-                    Root(vm, onToggleTheme = { vm.setDarkTheme(!isDark) }, onReceiveNotifications = ::requestReceiveNotifications)
+                    Root(vm, onReceiveNotifications = ::requestReceiveNotifications)
                 }
             }
         }
@@ -163,7 +149,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun CloudwindTheme(
-    dark: Boolean = isSystemInDarkTheme(),
+    dark: Boolean = true,
     @Suppress("UNUSED_PARAMETER") dynamic: Boolean = false,
     content: @Composable () -> Unit,
 ) {
@@ -177,7 +163,7 @@ fun formatBytes(b: Long): String = when {
 }
 
 @Composable
-fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}, onReceiveNotifications: () -> Unit = {}) {
+fun Root(vm: MainViewModel, onReceiveNotifications: () -> Unit = {}) {
     val ui by vm.state.collectAsState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     // Refresh once on resume, then react immediately to in-process data change notifications
@@ -213,12 +199,12 @@ fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}, onReceiveNotificatio
     when {
         !ui.loaded -> Box(Modifier.fillMaxSize().background(CwTheme.colors.bgApp))
         ui.paired -> ClipboardFirstHost(vm, ui, onReceiveNotifications)
-        else -> Pairing(vm, ui, onToggleTheme)
+        else -> Pairing(vm, ui)
     }
 }
 
 @Composable
-fun Pairing(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
+fun Pairing(vm: MainViewModel, ui: UiState) {
     val ctx = LocalContext.current
     PairingScreen(
         ui = ui,
@@ -229,7 +215,6 @@ fun Pairing(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
                 .addOnFailureListener { vm.message("Couldn't open the scanner. You can paste the code instead.") }
         },
         onPair = vm::pair,
-        onToggleTheme = onToggleTheme,
     )
 }
 
@@ -238,7 +223,6 @@ fun PairingScreen(
     ui: UiState,
     onScan: () -> Unit,
     onPair: (String) -> Unit,
-    onToggleTheme: () -> Unit = {},
 ) {
     val col = CwTheme.colors
     var pasted by remember { mutableStateOf("") }
@@ -253,25 +237,9 @@ fun PairingScreen(
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BrandGlyphIcon(col.blue)
-                Text("Slipstream", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp, color = col.ink1)
-            }
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(col.fillSecondary)
-                    .springClickable(onClick = onToggleTheme),
-                contentAlignment = Alignment.Center,
-            ) {
-                ThemeToggleIcon(col.isDark, col.ink1)
-            }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BrandGlyphIcon(col.blue)
+            Text("Slipstream", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp, color = col.ink1)
         }
 
         Spacer(Modifier.height(12.dp))
@@ -517,7 +485,6 @@ fun ClipboardFirstHost(
                 },
                 onOpenHomePc = { homePcSheetOpen = true },
                 onOpenNotifications = homeActions.notificationSettings,
-                onToggleDarkTheme = vm::setDarkTheme,
                 onReceiveNotifications = onReceiveNotifications,
             )
 

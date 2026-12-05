@@ -63,7 +63,6 @@ fun SettingsScreen(
     onSyncNow: () -> Unit,
     onOpenHomePc: () -> Unit,
     onOpenNotifications: () -> Unit,
-    onToggleDarkTheme: (Boolean) -> Unit,
     onReceiveNotifications: () -> Unit = {},
 ) {
     val col = CwTheme.colors
@@ -228,13 +227,12 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp)
-                        .clickable { onToggleDarkTheme(!ui.darkTheme) }
                         .padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Dark OLED Theme", fontSize = 16.sp, color = col.ink1)
-                    AppleSwitch(checked = ui.darkTheme, onCheckedChange = onToggleDarkTheme)
+                    Text("Theme", fontSize = 16.sp, color = col.ink1)
+                    Text("Dark", fontSize = 14.sp, color = col.ink2)
                 }
             }
         }
