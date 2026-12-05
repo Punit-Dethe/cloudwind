@@ -11,6 +11,7 @@ Status key: `todo` · `research` · `decided` · `parked`
 | D1 | **Receive notch.** When something arrives (e.g. from the phone), a small notch drops down at the top: "Received from <device name>", with an animated tick, then it slides away. It must **not take keyboard focus**. Clicking it expands to the full shelf. | todo |
 | D2 | **Sent notch.** The same small notch for a finished send: "Sent to <device name>" with a tick. | todo |
 | D3 | **Close while sending.** Once something is queued in Quick Send (right-click → send, drag-to-send, any path), the user can close the shelf and walk away. The send carries on in the background. When it finishes, the D2 notch shows and the item settles back flat. Check first whether the shelf really refuses to close today while a send is queued. | todo |
+| D4 | **Send queue + failure/queue notches.** Today a second send is refused with "A transfer is already in progress". Instead, queue sends and run them in order, including when the device isn't reachable yet. Notch states: "Added to queue" (with how many are waiting), "Sent to <device>", and "Couldn't send to <device>" (click opens the shelf at the error). | todo |
 
 ## Desktop: shelf and preview
 
@@ -28,6 +29,7 @@ Status key: `todo` · `research` · `decided` · `parked`
 | S10 | **Desktop video type filter:** the desktop shelf draws video cards separately, but its type filter still groups video under Images. Give video its own type filter, matching the phone (P8). | todo |
 | S11 | **Multi-select copy** (from R2): Ctrl+click / Shift+click to select several cards. Copy them all with Enter or Ctrl+C, or drag them all out at once. Text items are joined with line breaks; files and images go out as one file list. Order is on-screen order, shown by small 1/2/3 badges. A small "Copy N" button appears while 2+ cards are selected. | todo |
 | S12 | **Drag-to-send zone for shelf cards:** while dragging a card (or a multi-selection) that is already in the shelf, from any view (All, Starred, a collection…), show the Quick Send box with the same look and behaviour as when dragging something in from outside: black backing, black-to-transparent fade on its inner edge. Dropping on it sends to the phone. It appears on whichever side (left or right) is farther from the dragged card; on an exact tie it goes right. | todo |
+| S13 | **Rearrange collections by dragging** their pills in the shelf. The other pills smoothly slide aside to make room. The order is saved and used everywhere collections are listed. | todo |
 
 ## Phone (Android)
 
@@ -35,7 +37,7 @@ Status key: `todo` · `research` · `decided` · `parked`
 |---|------|--------|
 | P1 | **Send button:** a large "+" or send button fixed bottom-right (like Google Drive) to pick any file(s) and send them. Files only, no text sending for now. | todo |
 | P2 | **Add inside a category:** a "+" at the bottom of a category or collection screen adds a picked file to that category. | todo |
-| P3 | **Theme setting:** rename "Dark OLED" to plain "Theme", with Dark / Light options. *Confirm whether a real light mode should be built, or only the label changes.* | todo |
+| P3 | **Theme setting:** rename "Dark OLED" to plain "Theme". Decided 2026-12-05: label only, the app stays dark. | todo |
 | P5 | **Clip cards without subtext:** no link URL and no time under clips. Tapping is easy on a phone, so details can live behind the tap. | todo |
 | P6 | **"Sent from your PC" uses the Clips layout:** the same cards as Clips (image, photo, video, link…) instead of the list rows. Copy and the other actions move behind a tap on the item. | todo |
 | P7 | **Clip detail sheet layout:** Created / Source / Size currently sit on separate lines and waste space. Redesign the block to be compact (it doesn't have to be one line). | todo |
@@ -63,3 +65,14 @@ Status key: `todo` · `research` · `decided` · `parked`
 - Claude: S11 + S12 + S10 (multi-select copy, drag-to-send zone, desktop video filter): merged
 - R1 decided 2026-12-05: keep the always-on notification for now
 - Waiting on the owner: P3 (theme)
+
+## Grain (our speech-to-text app)
+
+| # | Item | Status |
+|---|------|--------|
+| G1 | **Grain integration:** clips carrying Grain's clipboard marker go to a built-in **Grain** collection (default colour slate `#24323C`, editable). A setting "Keep Grain dictations out of All" is on by default. The contract is in docs/integrations/GRAIN.md. | todo |
+
+## Round 2 (started 2026-12-05; no Claude, no Gemini)
+
+- GPT: D4 + S13 (send queue and notches, collection reordering)
+- GPT: G1 + P3 (Grain integration, phone Theme rename)
