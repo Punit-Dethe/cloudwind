@@ -1,12 +1,10 @@
-<p>
+<h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/slipstream-mark-gradient.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/brand/slipstream-mark-gradient-light.svg">
-    <img src="assets/brand/slipstream-mark-gradient.svg" width="76" alt="Slipstream logo">
-  </picture>
-</p>
-
-# slipstream
+    <img src="assets/brand/slipstream-mark-gradient.svg" height="32" alt="Slipstream">
+  </picture>&nbsp;slipstream
+</h1>
 
 **AirDrop meets clipboard manager for Windows and Android — fast two-way transfer and a screen-edge Shelf over your home Wi-Fi.**
 
