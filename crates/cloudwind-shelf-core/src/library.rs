@@ -35,7 +35,7 @@ impl LibraryTab {
 
     pub fn matches(&self, item: &Item) -> bool {
         match self {
-            LibraryTab::History => item.lane == Lane::Clipboard && !item.hidden_from_history,
+            LibraryTab::History => item.lane == Lane::Clipboard,
             LibraryTab::Favorites => item.favorite,
             LibraryTab::All => true,
             LibraryTab::QuickSend => item.lane == Lane::QuickSend,
@@ -115,13 +115,10 @@ impl TypeFilter {
         }
     }
 
-    pub fn matches_payload(self, kind: Kind, payload: &Payload) -> bool {
-        self.kinds().contains(&kind)
-            && (self != TypeFilter::Code || matches!(payload, Payload::Text(t) if looks_like_code(t)))
-    }
-
     pub fn matches(self, item: &Item) -> bool {
-        self.matches_payload(item.kind, &item.payload)
+        self.kinds().contains(&item.kind)
+            && (self != TypeFilter::Code
+                || matches!(&item.payload, Payload::Text(t) if looks_like_code(t)))
     }
 }
 

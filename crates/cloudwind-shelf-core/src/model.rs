@@ -244,9 +244,6 @@ pub struct Item {
     pub expires_at: Option<u64>,
     pub favorite: bool,
     pub category: Option<CategoryId>,
-    /// When `true`, a routed clipboard item lives in its category without cluttering History.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden_from_history: bool,
     /// Cached thumbnail file, if any.
     pub thumb: Option<PathBuf>,
     /// Title + preview image, only if the user opted in.
@@ -266,7 +263,6 @@ impl Item {
             expires_at: n.expires_at,
             favorite: n.favorite,
             category: n.category,
-            hidden_from_history: n.hidden_from_history,
             thumb: n.thumb,
             link_meta: None,
         }
@@ -301,9 +297,6 @@ pub struct NewItem {
     pub favorite: bool,
     #[serde(default)]
     pub category: Option<CategoryId>,
-    /// When `true`, a routed clipboard item stays out of History while remaining in its category.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden_from_history: bool,
     #[serde(default)]
     pub thumb: Option<PathBuf>,
 }
@@ -328,7 +321,6 @@ impl NewItem {
             expires_at: None,
             favorite: false,
             category: None,
-            hidden_from_history: false,
             thumb: None,
         }
     }
@@ -365,7 +357,6 @@ impl NewItem {
             expires_at: None,
             favorite: false,
             category: None,
-            hidden_from_history: false,
             thumb: None,
         }
     }
@@ -379,12 +370,6 @@ impl NewItem {
     /// Put the item into a category on insert (builder style).
     pub fn in_category(mut self, c: Option<CategoryId>) -> Self {
         self.category = c;
-        self
-    }
-
-    /// Keep a routed clipboard item out of History (builder style).
-    pub fn hidden_from_history(mut self, hidden: bool) -> Self {
-        self.hidden_from_history = hidden;
         self
     }
 

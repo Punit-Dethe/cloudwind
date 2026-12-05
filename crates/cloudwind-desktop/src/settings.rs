@@ -69,8 +69,6 @@ struct ShelfPayload {
     show_previews: bool,
     #[serde(default)]
     retention: RetentionPayload,
-    #[serde(default)]
-    capture_rules: Vec<crate::capture_rules::CaptureRuleDto>,
 }
 
 #[derive(Deserialize, Default)]
@@ -144,7 +142,6 @@ impl ShelfHealthPayload {
 }
 
 pub fn attach(window: &MainWindow, api: Api) {
-    crate::capture_rules::attach(window, api.clone());
     let weak = window.as_weak();
     window.global::<crate::PathDisplay>().on_middle_elide(|path, max_chars| {
         middle_elide_path(&path, max_chars.max(0) as usize).into()
@@ -342,7 +339,6 @@ pub fn refresh(window: &MainWindow) {
 }
 
 fn fetch_all(weak: Weak<MainWindow>, api: Api) {
-    crate::capture_rules::refresh_metadata(weak.clone(), api.clone());
     thread::spawn(move || {
         let settings: anyhow::Result<SettingsPayload> = api.get("/api/settings");
         let status: anyhow::Result<StatusPayload> = api.get("/api/status");
@@ -476,7 +472,6 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
                 format!("{days:.1}")
             };
             s.set_clipboard_max_days(days_str.into());
-            crate::capture_rules::apply_rules(w, shelf.capture_rules);
         }
         None => {
             s.set_shelf_available(false);

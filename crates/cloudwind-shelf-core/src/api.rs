@@ -12,7 +12,6 @@ use crate::{
     error::Result,
     model::{CategoryId, ItemId},
     retention::RetentionPolicy,
-    routing::CaptureRule,
     store::ItemStore,
 };
 
@@ -179,9 +178,6 @@ pub struct ShelfSettings {
     /// default; configs written before the setting existed load as on. An open preview holds
     /// one raster at panel size and grows the shelf window (docs/SHELF_PREVIEW.md).
     pub show_previews: bool,
-    /// Ordered per-app capture routing rules (first enabled match wins).
-    #[serde(default)]
-    pub capture_rules: Vec<CaptureRule>,
 }
 
 impl Default for ShelfSettings {
@@ -200,7 +196,6 @@ impl Default for ShelfSettings {
             link_preview_opt_in: false,
             card_size: CardSize::Medium,
             show_previews: true,
-            capture_rules: Vec::new(),
         }
     }
 }

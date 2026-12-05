@@ -14,7 +14,6 @@ import {
     FeedbackBar,
     PathDisplay,
 } from "../settings/controls.slint";
-import { CaptureRulesSection } from "../settings/capture_rules.slint";
 
 export struct ActivityView {
     // "quick" | "saved" | "error" | "info"
@@ -473,9 +472,6 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
             }
-
-            // 1b. CAPTURE ROUTING RULES (self-contained)
-            if SettingsState.shelf-available: CaptureRulesSection { }
 
             // 2. FOLDERS & QUICK SEND
             VerticalLayout {

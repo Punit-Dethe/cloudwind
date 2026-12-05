@@ -22,8 +22,7 @@ use crate::{
 use {
     crate::shelf_bridge::ShelfBridge,
     cloudwind_shelf_core::{
-        clamp_hover_open_delay_ms, disable_rules_for_category, normalize_and_validate_rules, CardSize,
-        CaptureRule, CategoryId, ShelfEdge, ShelfSettings, StorageHealth,
+        clamp_hover_open_delay_ms, CardSize, ShelfEdge, ShelfSettings, StorageHealth,
     },
     std::sync::MutexGuard,
 };
@@ -102,7 +101,6 @@ pub struct ShelfSettingsPatch {
     link_preview_opt_in: Option<bool>,
     card_size: Option<CardSize>,
     show_previews: Option<bool>,
-    capture_rules: Option<Vec<CaptureRule>>,
 }
 
 #[cfg(feature = "shelf")]
@@ -145,10 +143,6 @@ impl ShelfSettingsPatch {
         s.link_preview_opt_in = self.link_preview_opt_in.unwrap_or(s.link_preview_opt_in);
         s.card_size = self.card_size.unwrap_or(s.card_size);
         s.show_previews = self.show_previews.unwrap_or(s.show_previews);
-        if let Some(mut rules) = self.capture_rules {
-            normalize_and_validate_rules(&mut rules)?;
-            s.capture_rules = rules;
-        }
         if let Some(retention) = self.retention {
             if retention.clipboard_max_items == Some(0)
                 || retention
@@ -181,8 +175,6 @@ struct Live {
     device_name: Option<String>,
     #[cfg(feature = "shelf")]
     shelf: ShelfSettings,
-    #[cfg(feature = "shelf")]
-    capture_rules: Arc<[CaptureRule]>,
     #[cfg(feature = "shelf")]
     shelf_health: StorageHealth,
 }
@@ -296,8 +288,6 @@ impl Runtime {
                 device_name: None,
                 #[cfg(feature = "shelf")]
                 shelf: ShelfSettings::default(),
-                #[cfg(feature = "shelf")]
-                capture_rules: Arc::from([]),
                 #[cfg(feature = "shelf")]
                 shelf_health: StorageHealth::ok(),
             }),
@@ -508,57 +498,7 @@ impl Runtime {
     #[cfg(feature = "shelf")]
     pub(crate) fn load_shelf_settings(&self, mut settings: ShelfSettings) {
         settings.hover_open_delay_ms = clamp_hover_open_delay_ms(settings.hover_open_delay_ms);
-        let rules: Arc<[CaptureRule]> = Arc::from(settings.capture_rules.as_slice());
-        {
-            let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            g.shelf = settings;
-            g.capture_rules = rules;
-        }
-        self.notify_settings_changed();
-    }
-
-    /// Cheap, allocation-free snapshot of the active capture routing rules for the capture worker.
-    #[cfg(feature = "shelf")]
-    pub(crate) fn capture_rules(&self) -> Arc<[CaptureRule]> {
-        self.live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .capture_rules
-            .clone()
-    }
-
-    /// Disable any capture rules targeting a deleted category and persist the change.
-    #[cfg(feature = "shelf")]
-    pub(crate) fn disable_capture_rules_for_category(&self, deleted: &CategoryId) {
-        let _settings = self.lock_settings();
-        self.disable_capture_rules_for_category_locked(deleted);
-    }
-
-    /// Variant for callers already holding [`Self::lock_settings`].
-    #[cfg(feature = "shelf")]
-    pub(crate) fn disable_capture_rules_for_category_locked(&self, deleted: &CategoryId) {
-        let updated = {
-            let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            if !disable_rules_for_category(&mut g.shelf.capture_rules, deleted) {
-                return;
-            }
-            g.capture_rules = Arc::from(g.shelf.capture_rules.as_slice());
-            g.shelf.clone()
-        };
-        if let Some(cfg_path) = &self.config_path {
-            if let Err(err) = crate::update_config_file(
-                cfg_path,
-                None,
-                None,
-                None,
-                None,
-                Some(&updated),
-            ) {
-                self.record_error(format!(
-                    "Could not save disabled capture rule after category deletion: {err:#}"
-                ));
-            }
-        }
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).shelf = settings;
         self.notify_settings_changed();
     }
 
@@ -597,23 +537,8 @@ impl Runtime {
         let _settings = self.lock_settings();
         #[cfg(feature = "shelf")]
         let new_shelf = if let Some(shelf_patch) = patch.shelf {
-            let rules_patched = shelf_patch.capture_rules.is_some();
             let mut shelf = self.shelf_settings();
             shelf_patch.apply(&mut shelf)?;
-            if rules_patched {
-                if let Some(bridge) = self.shelf_bridge.get() {
-                    let known = bridge.store().try_categories_list()?;
-                    for (idx, rule) in shelf.capture_rules.iter().enumerate() {
-                        if rule.enabled && !known.iter().any(|c| c.id == rule.category) {
-                            bail!(
-                                "capture rule #{} targets an unknown category ({})",
-                                idx + 1,
-                                rule.category
-                            );
-                        }
-                    }
-                }
-            }
             Some(shelf)
         } else {
             None
@@ -699,7 +624,6 @@ impl Runtime {
             let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "shelf")]
             if let Some(shelf) = new_shelf {
-                g.capture_rules = Arc::from(shelf.capture_rules.as_slice());
                 g.shelf = shelf;
             }
             if let Some(p) = new_receive_dir {

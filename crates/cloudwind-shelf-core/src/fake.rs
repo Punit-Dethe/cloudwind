@@ -80,29 +80,6 @@ impl FakeStore {
         self.len() == 0
     }
 
-    /// Delete a category, keeping its items uncategorized and visible in History.
-    pub fn delete_category(&self, id: &CategoryId) -> Result<bool> {
-        let mut st = self.lock();
-        let before = st.categories.len();
-        st.categories.retain(|c| &c.id != id);
-        if st.categories.len() == before {
-            return Ok(false);
-        }
-        let mut moved = Vec::new();
-        for item in &mut st.items {
-            if item.category.as_ref() == Some(id) {
-                item.category = None;
-                item.hidden_from_history = false;
-                moved.push(item.id.clone());
-            }
-        }
-        for item_id in moved {
-            st.emit(ShelfEvent::Changed(item_id));
-        }
-        st.emit(ShelfEvent::CountsChanged);
-        Ok(true)
-    }
-
     /// Replace an item's link preview (no `ItemStore` method exists for this yet; WP-J adds one).
     pub fn set_link_meta(&self, id: &ItemId, meta: Option<LinkMeta>) -> Result<()> {
         let mut st = self.lock();
@@ -174,11 +151,7 @@ impl ItemStore for FakeStore {
     fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()> {
         let mut st = self.lock();
         st.check_category(&c)?;
-        let item = st.find_mut(id)?;
-        item.category = c;
-        if item.category.is_none() {
-            item.hidden_from_history = false;
-        }
+        st.find_mut(id)?.category = c;
         st.emit(ShelfEvent::Changed(id.clone()));
         st.emit(ShelfEvent::CountsChanged);
         Ok(())
@@ -252,35 +225,6 @@ impl ItemStore for FakeStore {
         let (tx, rx) = channel();
         self.lock().subscribers.push(tx);
         rx
-    }
-
-    fn recent_source_apps(&self, limit: usize) -> Vec<SourceApp> {
-        let st = self.lock();
-        let mut items: Vec<&Item> = st
-            .items
-            .iter()
-            .filter(|it| it.origin.device == Origin::THIS_PC)
-            .collect();
-        items.sort_by_key(|it| std::cmp::Reverse(it.created_at));
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
-        for it in items {
-            let Some(app) = it.origin.app.as_ref() else {
-                continue;
-            };
-            let Some(key) = app.key.as_deref().filter(|k| !k.is_empty()) else {
-                continue;
-            };
-            if seen.iter().any(|k: &String| k.eq_ignore_ascii_case(key)) {
-                continue;
-            }
-            seen.push(key.to_owned());
-            out.push(app.clone());
-            if out.len() >= limit {
-                break;
-            }
-        }
-        out
     }
 
     fn try_list_filtered(
