@@ -46,9 +46,9 @@ card already shows what there is (type icon, name) and double-click opens them.
   with a note; **Copy** still copies all of it.
 - **Link**: with a page preview image (`og:image`, a video thumbnail): the image at panel width
   (bounded decode, like images), then the title, up to two lines of description (clamped) and the
-  URL; header chips type and host; **Copy** and **Open in browser**. With only a favicon: a 28 px
-  logo on a 44 px plate beside the title and host, then the description and URL; never a big image.
-  Without fetched metadata (link previews off): the host's initial tile, the host and the URL.
+  URL; header chips type and host; **Copy** and **Open in browser**. With only a favicon: the 32 px
+  logo (no tile, flush with the text) beside the title and host, then the description and URL; never a big image.
+  Without fetched metadata (link previews off): a light-grey line globe, the host and the URL.
   The kind of image and the description come from shelf-core's `LinkMeta.image_kind`
   (`preview` | `favicon`) and `LinkMeta.description`, read by name through its serde form, so the
   view works before and after those fields land: a missing or unknown kind is treated as a

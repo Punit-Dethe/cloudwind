@@ -47,17 +47,19 @@ export struct PreviewData {
 
 component HeaderChip inherits Rectangle {
     in property <string> text;
+    // The first chip (the kind) reads a step brighter than the facts after it.
+    in property <bool> primary: false;
     height: 24px;
-    preferred-width: label.preferred-width + 18px;
+    preferred-width: label.preferred-width + 20px;
     border-radius: 12px;
     background: Theme.chip-bg;
     visible: root.text != "";
 
     label := Text {
-        x: 9px;
-        width: max(0px, parent.width - 18px);
+        x: 10px;
+        width: max(0px, parent.width - 20px);
         text: root.text;
-        color: Theme.ink-2;
+        color: root.primary ? Theme.ink : Theme.ink-2;
         font-size: 11px;
         font-weight: 600;
         vertical-alignment: center;
@@ -74,6 +76,8 @@ component HeaderButton inherits Rectangle {
     width: root.text == "" ? 24px : 64px;
     border-radius: 12px;
     background: ta.pressed ? Theme.tab-hover : ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+    // Runs only while the pointer crosses the button; nothing animates at rest.
+    animate background { duration: 90ms; easing: ease-out; }
     accessible-role: button;
     accessible-label: root.label;
 
@@ -99,9 +103,35 @@ component HeaderButton inherits Rectangle {
     }
 }
 
-// Title, up to two lines of description and the URL under a link's preview image.
+// A link's URL: monospace, a step brighter than secondary text so it stays easy to read.
+component LinkUrl inherits Text {
+    height: 16px;
+    color: #ebebf5c4;
+    font-family: Theme.font-mono;
+    font-size: 11px;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+// Up to two lines of a link's description. Rust reserves `lines` from an estimate; when the
+// text wraps to fewer lines it takes only what it needs, so the URL follows it directly and the
+// spare room falls below the URL instead of opening a gap above it.
+component LinkDescription inherits Text {
+    in property <int> lines;
+    height: min(self.preferred-height, root.lines * 17px);
+    color: Theme.ink-2;
+    font-size: 12px;
+    wrap: word-wrap;
+    overflow: elide;
+    vertical-alignment: top;
+}
+
+// Title, up to two lines of description and the URL under a link's preview image. The block
+// keeps the height Rust reserved for it (`preview::link_text_h`).
 component LinkText inherits VerticalLayout {
     in property <PreviewData> data;
+    height: 20px + (root.data.link-desc-lines > 0 ? 6px + root.data.link-desc-lines * 17px : 0px) + 6px + 16px;
+    alignment: start;
     spacing: 6px;
     Text {
         height: 20px;
@@ -112,24 +142,23 @@ component LinkText inherits VerticalLayout {
         overflow: elide;
         vertical-alignment: center;
     }
-    if root.data.link-desc-lines > 0 : Text {
-        height: root.data.link-desc-lines * 17px;
+    if root.data.link-desc-lines > 0 : LinkDescription {
+        lines: root.data.link-desc-lines;
         text: root.data.link-description;
-        color: Theme.ink-2;
-        font-size: 12px;
-        wrap: word-wrap;
-        overflow: elide;
-        vertical-alignment: top;
     }
-    Text {
-        height: 16px;
-        text: root.data.link-url;
-        color: Theme.ink-2;
-        font-family: Theme.font-mono;
-        font-size: 11px;
-        overflow: elide;
-        vertical-alignment: center;
-    }
+    LinkUrl { text: root.data.link-url; }
+}
+
+// A decoded raster in a rounded plate. It letterboxes (`contain`) like any viewer, but when
+// the plate's shape is within `snap` of the image's (a panel height clamp, rounding) it fills
+// instead, so a 1-3 px sliver of plate never shows down the sides.
+component MediaImage inherits Image {
+    in property <float> snap: 0.03;
+    private property <float> image-ratio: self.source.width / max(1, self.source.height);
+    private property <float> box-ratio: self.width / max(1px, self.height);
+    width: 100%;
+    height: 100%;
+    image-fit: abs(self.box-ratio / max(0.001, self.image-ratio) - 1) < root.snap ? cover : contain;
 }
 
 export component PreviewPanel inherits Rectangle {
@@ -154,7 +183,9 @@ export component PreviewPanel inherits Rectangle {
         padding: 12px;
         spacing: 10px;
 
-        // Header: type, size and dimension chips; actions on the right.
+        // Header: type, size and dimension chips; actions on the right. A narrow panel (side
+        // mounts) keeps Close in the top-right corner beside the chips and puts Copy / Open /
+        // Show in folder on a second row (the height is mirrored by `panel_chrome_height`).
         Rectangle {
             private property <bool> stacked: root.width < 480px;
             height: self.stacked ? 58px : 28px;
@@ -162,18 +193,18 @@ export component PreviewPanel inherits Rectangle {
             HorizontalLayout {
                 x: 0px;
                 y: 2px;
-                width: parent.stacked ? parent.width : max(0px, actions.x - 6px);
+                width: max(0px, (parent.stacked ? close.x : actions.x) - 6px);
                 height: 24px;
                 spacing: 6px;
                 alignment: start;
-                HeaderChip { text: root.data.type-label; }
+                HeaderChip { text: root.data.type-label; primary: true; }
                 if root.data.dims-text != "" : HeaderChip { text: root.data.dims-text; }
                 if root.data.duration-text != "" : HeaderChip { text: root.data.duration-text; }
                 if root.data.size-text != "" : HeaderChip { text: root.data.size-text; }
             }
 
             actions := HorizontalLayout {
-                x: parent.width - self.width;
+                x: parent.stacked ? parent.width - self.width : close.x - 6px - self.width;
                 y: parent.stacked ? 32px : 2px;
                 width: self.preferred-width;
                 height: 24px;
@@ -195,11 +226,14 @@ export component PreviewPanel inherits Rectangle {
                     clicked => { root.reveal-clicked(); }
                     FolderIcon { icon-color: Theme.ink-2; }
                 }
-                HeaderButton {
-                    label: "Close preview";
-                    clicked => { root.close-clicked(); }
-                    CloseIcon { icon-color: Theme.ink-2; }
-                }
+            }
+
+            close := HeaderButton {
+                x: parent.width - self.width;
+                y: 2px;
+                label: "Close preview";
+                clicked => { root.close-clicked(); }
+                CloseIcon { icon-color: Theme.ink-2; }
             }
         }
 
@@ -208,24 +242,23 @@ export component PreviewPanel inherits Rectangle {
             vertical-stretch: 1;
             opacity: root.content;
 
-            // Images and video posters, letterboxed on a dark plate.
+            // Images and video posters, letterboxed on a dark plate. While the bounded decode
+            // runs the empty plate is the placeholder (most decodes finish within the fade).
             if root.data.kind == "image" || root.data.kind == "video" : Rectangle {
                 border-radius: 10px;
                 clip: true;
                 background: Theme.card-surface-subtle;
 
-                if root.data.has-image : Image {
-                    width: 100%;
-                    height: 100%;
+                if root.data.has-image : MediaImage {
                     source: root.data.image;
-                    image-fit: contain;
                 }
 
                 if root.data.kind == "video" && root.data.can-play : Rectangle {
                     width: 52px;
                     height: 52px;
                     border-radius: 26px;
-                    background: play-ta.has-hover ? #000000c8 : #0000009c;
+                    background: play-ta.pressed ? #000000e0 : play-ta.has-hover ? #000000c8 : #0000009c;
+                    animate background { duration: 90ms; easing: ease-out; }
                     border-width: 1px;
                     border-color: #ffffff2e;
                     accessible-role: button;
@@ -239,7 +272,7 @@ export component PreviewPanel inherits Rectangle {
 
                 if !root.data.has-image : Text {
                     text: root.data.error-text != "" ? root.data.error-text : root.data.loading ? "" : "No preview";
-                    color: Theme.ink-3;
+                    color: Theme.ink-2;
                     font-size: 12px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -254,15 +287,15 @@ export component PreviewPanel inherits Rectangle {
                     border-radius: 10px;
                     clip: true;
                     background: Theme.card-surface-subtle;
-                    if root.data.has-image : Image {
-                        width: 100%;
-                        height: 100%;
+                    // Page previews are made to be cropped (every site does), so they fill a
+                    // little more readily than photos.
+                    if root.data.has-image : MediaImage {
                         source: root.data.image;
-                        image-fit: contain;
+                        snap: 0.06;
                     }
                     if !root.data.has-image && !root.data.loading : Text {
                         text: "No preview";
-                        color: Theme.ink-3;
+                        color: Theme.ink-2;
                         font-size: 12px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -271,8 +304,8 @@ export component PreviewPanel inherits Rectangle {
                 LinkText { data: root.data; }
             }
 
-            // Link without a page preview: a favicon or globe beside
-            // the title and host, then the description and URL.
+            // Link without a page preview: the favicon (no tile) or the line globe beside the
+            // title and host, then the description and URL. Both sit flush with the text below.
             if root.data.kind == "link" && !root.data.link-thumb : VerticalLayout {
                 alignment: start;
                 spacing: 10px;
@@ -280,24 +313,18 @@ export component PreviewPanel inherits Rectangle {
                     height: 44px;
                     spacing: 12px;
                     Rectangle {
-                        width: 44px;
-                        border-radius: 10px;
-                        background: root.data.has-image ? Theme.chip-bg : transparent;
-                        border-width: root.data.has-image ? 1px : 0px;
-                        border-color: #ffffff14;
+                        width: 32px;
                         if root.data.has-image : Image {
-                            x: 8px;
-                            y: 8px;
-                            width: 28px;
-                            height: 28px;
+                            y: 6px;
+                            width: 32px;
+                            height: 32px;
                             source: root.data.image;
                             image-fit: contain;
                         }
                         if !root.data.has-image : GlobeIcon {
-                            x: 8px;
-                            y: 8px;
-                            width: 28px;
-                            height: 28px;
+                            y: 6px;
+                            width: 32px;
+                            height: 32px;
                         }
                     }
                     VerticalLayout {
@@ -312,7 +339,8 @@ export component PreviewPanel inherits Rectangle {
                             overflow: elide;
                             vertical-alignment: center;
                         }
-                        Text {
+                        // Without fetched metadata the title already is the host.
+                        if root.data.link-host != root.data.title : Text {
                             height: 16px;
                             text: root.data.link-host;
                             color: Theme.ink-2;
@@ -322,24 +350,11 @@ export component PreviewPanel inherits Rectangle {
                         }
                     }
                 }
-                if root.data.link-desc-lines > 0 : Text {
-                    height: root.data.link-desc-lines * 17px;
+                if root.data.link-desc-lines > 0 : LinkDescription {
+                    lines: root.data.link-desc-lines;
                     text: root.data.link-description;
-                    color: Theme.ink-2;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    overflow: elide;
-                    vertical-alignment: top;
                 }
-                Text {
-                    height: 16px;
-                    text: root.data.link-url;
-                    color: Theme.ink-2;
-                    font-family: Theme.font-mono;
-                    font-size: 11px;
-                    overflow: elide;
-                    vertical-alignment: center;
-                }
+                LinkUrl { text: root.data.link-url; }
             }
 
             // Colour: swatch and the formats.
@@ -361,9 +376,9 @@ export component PreviewPanel inherits Rectangle {
                         Text {
                             width: 44px;
                             text: row.label;
-                            color: Theme.ink-3;
-                            font-family: Theme.font-mono;
-                            font-size: 12px;
+                            color: Theme.ink-2;
+                            font-size: 11px;
+                            font-weight: 600;
                             vertical-alignment: center;
                         }
                         Text {
@@ -378,9 +393,9 @@ export component PreviewPanel inherits Rectangle {
             }
 
             // SVG: the render on a light plate (icons draw in currentColor = black), then the
-            // markup, scrollable.
+            // markup, scrollable. Render, 10 px gap, 16 px label, markup (`preview::SVG_BODY_H`).
             if root.data.kind == "svg" : VerticalLayout {
-                spacing: 6px;
+                spacing: 10px;
                 Rectangle {
                     height: 150px;
                     border-radius: 10px;
@@ -402,26 +417,31 @@ export component PreviewPanel inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-                Text {
-                    height: 14px;
-                    text: "SVG markup";
-                    color: Theme.ink-3;
-                    font-size: 10px;
-                    font-weight: 600;
-                }
-                markup := Flickable {
+                VerticalLayout {
                     vertical-stretch: 1;
-                    content-height: markup-text.height;
-                    markup-text := Text {
-                        y: 0px;
-                        width: markup.width;
-                        height: max(markup.height, self.preferred-height);
-                        text: root.data.body-text;
+                    spacing: 0px;
+                    Text {
+                        height: 16px;
+                        text: "Markup";
                         color: Theme.ink-2;
-                        font-family: Theme.font-mono;
                         font-size: 11px;
-                        wrap: char-wrap;
+                        font-weight: 600;
                         vertical-alignment: top;
+                    }
+                    markup := Flickable {
+                        vertical-stretch: 1;
+                        content-height: markup-text.height;
+                        markup-text := Text {
+                            y: 0px;
+                            width: markup.width;
+                            height: max(markup.height, self.preferred-height);
+                            text: root.data.body-text;
+                            color: Theme.ink-2;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            wrap: char-wrap;
+                            vertical-alignment: top;
+                        }
                     }
                 }
             }
@@ -446,8 +466,8 @@ export component PreviewPanel inherits Rectangle {
                 if root.data.note != "" : Text {
                     height: 14px;
                     text: root.data.note;
-                    color: Theme.ink-3;
-                    font-size: 10px;
+                    color: Theme.ink-2;
+                    font-size: 11px;
                     overflow: elide;
                 }
             }
