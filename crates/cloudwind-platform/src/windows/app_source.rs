@@ -108,7 +108,7 @@ impl SourceProcess {
         let app = SourceApp {
             name,
             key: Some(stable_app_key(path, aumid)),
-            icon_png,
+            icon_png: icon_png.map(Into::into),
         };
         CACHE.with_borrow_mut(|cache| {
             if cache.len() == CACHE_CAPACITY {

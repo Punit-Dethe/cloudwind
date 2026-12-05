@@ -166,7 +166,7 @@ pub struct SourceApp {
     pub key: Option<String>,
     /// Small PNG icon (typically 32x32), if one was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon_png: Option<Vec<u8>>,
+    pub icon_png: Option<std::sync::Arc<[u8]>>,
 }
 
 /// Where an item came from.
@@ -371,6 +371,15 @@ impl NewItem {
         self.favorite = fav;
         self
     }
+}
+
+#[cfg(any(feature = "sqlite", feature = "thumbnails"))]
+pub(crate) fn valid_thumbnail_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A user-created category (e.g. Prompts, Colors). Items in a category are permanent.

@@ -741,7 +741,11 @@ mod tests {
         for (i, text) in ["hello world", "let x = run();", "https://example.com", "#00FF00"].iter().enumerate() {
             let mut n = NewItem::from_text(Lane::Clipboard, *text, Origin::pc(None), 100 + i as u64);
             if i == 0 {
-                n.origin.app = Some(SourceApp { name: "Notepad".into(), key: None, icon_png: Some(vec![1, 2, 3]) });
+                n.origin.app = Some(SourceApp {
+                    name: "Notepad".into(),
+                    key: None,
+                    icon_png: Some(vec![1, 2, 3].into()),
+                });
             }
             ids.push(store.insert(n).unwrap().id.0);
         }
@@ -1016,9 +1020,9 @@ mod tests {
             Origin::pc(Some(SourceApp {
                 name: "Zen".into(),
                 key: Some(r"exe:c:\program files\zen browser\zen.exe".into()),
-                icon_png: Some(vec![0x89, 0x50, 0x4E, 0x47, 1, 2]),
+                icon_png: Some(vec![0x89, 0x50, 0x4E, 0x47, 1, 2].into()),
             })),
-            100,
+            cloudwind_shelf_core::now_secs(),
         );
         zen_item.favorite = false;
         store.insert(zen_item).unwrap();

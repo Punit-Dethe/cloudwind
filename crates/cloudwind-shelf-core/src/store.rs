@@ -223,6 +223,11 @@ pub trait ItemStore: Send + Sync {
         Ok(items.into_iter().skip(offset).take(limit).collect())
     }
 
+    /// Display rows for the shelf. Callers must read the full item before using its payload.
+    fn try_list_cards(&self, filter: &crate::LibraryFilter) -> Result<Vec<Item>> {
+        self.try_list_filtered(filter, usize::MAX, 0)
+    }
+
     /// Which [`crate::TypeFilter`] kinds have at least one item in `tab`, in canonical order
     /// ([`crate::TypeFilter::ALL`]).
     fn try_present_types(&self, tab: &crate::LibraryTab) -> Result<Vec<crate::TypeFilter>> {

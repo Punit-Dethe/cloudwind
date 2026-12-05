@@ -879,6 +879,7 @@ dependencies = [
  "raw-window-handle",
  "slint",
  "slint-build",
+ "tempfile",
  "tray-icon",
  "windows-sys 0.61.2",
 ]

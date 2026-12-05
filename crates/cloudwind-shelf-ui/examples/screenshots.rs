@@ -720,7 +720,10 @@ fn main() -> anyhow::Result<()> {
             Origin::pc(Some(SourceApp {
                 name: app.into(),
                 key: None,
-                icon_png: source_icons.as_ref().and_then(|dir| fs::read(dir.join(format!("{app}.png"))).ok()),
+                icon_png: source_icons
+                    .as_ref()
+                    .and_then(|dir| fs::read(dir.join(format!("{app}.png"))).ok())
+                    .map(Into::into),
             }))
         };
         let file = |path: PathBuf, mime: &str, app: &str, age: u64| {

@@ -28,6 +28,7 @@ slint-build = { version = "1.19.1", default-features = false, features = ["compa
 
 [dev-dependencies]
 cloudwind-shelf-core = { path = "../cloudwind-shelf-core", features = ["fake"] }
+tempfile = "3"
 
 [target.'cfg(not(windows))'.dependencies]
 slint = { version = "1.19.1", default-features = false, features = ["backend-winit"] }

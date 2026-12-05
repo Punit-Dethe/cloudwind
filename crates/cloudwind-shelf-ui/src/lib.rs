@@ -12,8 +12,9 @@ use std::{
 
 use cloudwind_platform::{start_drag, ShelfWindowHandle};
 use cloudwind_shelf_core::{
-    CardSize, Category, CategoryId, Counts, DeviceId, Item, ItemId, ItemStore, Kind, Lane, Result,
-    SendHandle, SendProgress, ShelfApi, ShelfEdge, StorageHealth, StorageHealthKind, TypeFilter,
+    CardSize, Category, CategoryId, Counts, DeviceId, Item, ItemId, ItemStore, Kind, Lane, Payload,
+    Result, SendHandle, SendProgress, ShelfApi, ShelfEdge, StorageHealth, StorageHealthKind,
+    TypeFilter,
 };
 pub use slint;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
@@ -513,7 +514,7 @@ impl ControllerState {
             };
             let mut items = match effective_tab.to_filter(effective_type_filter, &self.search_query)
             {
-                Some(filter) => store.try_list_filtered(&filter, usize::MAX, 0)?,
+                Some(filter) => store.try_list_cards(&filter)?,
                 None => Vec::new(),
             };
             let mut counts = counts;
@@ -1579,7 +1580,21 @@ impl ShelfController {
                         } else {
                             s.items.iter().filter(|it| it.id == item_id).collect()
                         };
-                        drag_payload_for_items(&dragged_items)
+                        let store = s.api.store();
+                        let full_items: Option<Vec<_>> = dragged_items
+                            .into_iter()
+                            .map(|item| {
+                                if matches!(item.payload, Payload::Text(_)) {
+                                    store.get(&item.id).map(std::borrow::Cow::Owned)
+                                } else {
+                                    Some(std::borrow::Cow::Borrowed(item))
+                                }
+                            })
+                            .collect();
+                        full_items.and_then(|items| {
+                            let items: Vec<_> = items.iter().map(AsRef::as_ref).collect();
+                            drag_payload_for_items(&items)
+                        })
                     };
 
                     let Some(payload) = payload else {
