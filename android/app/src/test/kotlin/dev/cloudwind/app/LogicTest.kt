@@ -74,6 +74,7 @@ class LogicTest {
         assertEquals("Shared document.pdf", SendNaming.resolveName(null, "12345", "application/pdf"))
         assertEquals("Shared photo.jpg", SendNaming.resolveName(null, null, "image/jpeg"))
         assertEquals("Shared link.txt", SendNaming.textFileName("https://example.com/abc"))
+        assertEquals("Shared link.txt", SendNaming.textFileName("Article Title\nhttps://example.com/abc"))
         assertEquals("Shared note.txt", SendNaming.textFileName("Remember to pay rent"))
         assertEquals("evil_file.pdf", SendNaming.sanitize("../../evil:file.pdf"))
         assertEquals("short.pdf", SendNaming.shortDisplayName("short.pdf"))
@@ -393,5 +394,149 @@ class LogicTest {
             null,
             LocalNetworkMonitor.selectLocalIpv4Subnet(listOf(b(127, 0, 0, 1) to 8, b(1, 1, 1, 1) to 24)),
         )
+    }
+
+    @Test
+    fun quick_send_inline_link_and_text_persist_across_restart_and_retry_idempotently() {
+        val dir = java.nio.file.Files.createTempDirectory("cw-qs-inline").toFile()
+        val ksDir = java.nio.file.Files.createTempDirectory("cw-qs-inline-ks").toFile()
+        var serverSock: javax.net.ssl.SSLServerSocket? = null
+        var acceptThread: Thread? = null
+        try {
+            val ks = java.io.File(ksDir, "k.p12")
+            val keytool = java.io.File(
+                System.getProperty("java.home"),
+                "bin/keytool" + if (System.getProperty("os.name").orEmpty().startsWith("Windows")) ".exe" else "",
+            )
+            val proc = ProcessBuilder(
+                keytool.path, "-genkeypair", "-alias", "pc", "-keyalg", "EC", "-groupname", "secp256r1",
+                "-dname", "CN=cloudwind-app-inline-test", "-validity", "2", "-storetype", "PKCS12",
+                "-keystore", ks.path, "-storepass", "changeit", "-keypass", "changeit",
+            ).redirectErrorStream(true).start()
+            check(proc.waitFor() == 0) { proc.inputStream.bufferedReader().readText() }
+            val store = java.security.KeyStore.getInstance("PKCS12").apply { ks.inputStream().use { load(it, "changeit".toCharArray()) } }
+            val pin = dev.cloudwind.core.Crypto.hex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(store.getCertificate("pc").encoded),
+            )
+            val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(store, "changeit".toCharArray())
+            }
+            val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, null) }
+
+            val receivedQuick = java.util.concurrent.CopyOnWriteArrayList<Triple<String, String, String>>()
+            val receipts = java.util.concurrent.ConcurrentHashMap<String, String>()
+            val fileUploads = java.util.concurrent.atomic.AtomicInteger(0)
+            val dropFirstQuickReply = java.util.concurrent.atomic.AtomicBoolean(true)
+
+            val ss = sslCtx.serverSocketFactory.createServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1")) as javax.net.ssl.SSLServerSocket
+            serverSock = ss
+            val port = ss.localPort
+
+            fun readLine(input: java.io.InputStream): String? {
+                val b = java.io.ByteArrayOutputStream()
+                while (true) {
+                    val x = input.read()
+                    if (x < 0) return if (b.size() == 0) null else b.toString(Charsets.ISO_8859_1.name()).removeSuffix("\r")
+                    if (x == '\n'.code) return b.toString(Charsets.ISO_8859_1.name()).removeSuffix("\r")
+                    b.write(x)
+                }
+            }
+
+            fun writeJson(out: java.io.OutputStream, code: Int, jsonBody: String) {
+                val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+                val head = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                out.write(bytes)
+                out.flush()
+            }
+
+            acceptThread = Thread {
+                while (!ss.isClosed) {
+                    val sock = try { ss.accept() } catch (_: Exception) { break }
+                    Thread {
+                        sock.use { s ->
+                            val input = s.inputStream.buffered()
+                            val out = s.outputStream
+                            val reqLine = readLine(input) ?: return@use
+                            var contentLen = 0
+                            while (true) {
+                                val h = readLine(input) ?: return@use
+                                if (h.isEmpty()) break
+                                if (h.lowercase().startsWith("content-length:")) {
+                                    contentLen = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                                }
+                            }
+                            val body = ByteArray(contentLen)
+                            var off = 0
+                            while (off < contentLen) {
+                                val n = input.read(body, off, contentLen - off)
+                                if (n < 0) break
+                                off += n
+                            }
+                            val path = reqLine.split(' ')[1].substringBefore('?')
+                            when {
+                                path == "/lan/v1/quick" -> {
+                                    val raw = body.toString(Charsets.UTF_8)
+                                    val cid = Regex("\"client_id\":\"([^\"]+)\"").find(raw)!!.groupValues[1]
+                                    val kind = Regex("\"kind\":\"([^\"]+)\"").find(raw)!!.groupValues[1]
+                                    val text = Regex("\"text\":\"([^\"]+)\"").find(raw)!!.groupValues[1]
+                                    val existing = receipts[cid]
+                                    if (existing != null) {
+                                        writeJson(out, 200, """{"stored":true,"duplicate":true,"item_id":"$existing","kind":"$kind"}""")
+                                    } else {
+                                        val id = "it-${receipts.size + 1}"
+                                        receipts[cid] = id
+                                        receivedQuick += Triple(cid, kind, text)
+                                        if (dropFirstQuickReply.getAndSet(false)) {
+                                            return@use // drop before 200 reaches phone
+                                        }
+                                        writeJson(out, 200, """{"stored":true,"item_id":"$id","kind":"$kind"}""")
+                                    }
+                                }
+                                path.startsWith("/lan/v1/file/") -> {
+                                    fileUploads.incrementAndGet()
+                                    writeJson(out, 200, """{"stored":true,"drop_id":"d1"}""")
+                                }
+                                else -> writeJson(out, 404, """{"error":"not_found"}""")
+                            }
+                        }
+                    }.start()
+                }
+            }.apply { isDaemon = true; start() }
+
+            // Stage a Chrome-shaped link and a plain note, then reload SendQueue to simulate app death.
+            val q1 = SendQueue(dir)
+            val linkJob = q1.stageText("Article Title\nhttps://example.com/guide", SendDelivery.QUICK)
+            val noteJob = q1.stageText("Buy oat milk", SendDelivery.QUICK)
+
+            val reloaded = SendQueue(dir)
+            val persisted = reloaded.list()
+            assertEquals(2, persisted.size)
+            assertEquals(SendKind.LINK, persisted[0].kind)
+            assertEquals("https://example.com/guide", reloaded.fileFor(persisted[0]).readText())
+            assertEquals(linkJob.clientId, persisted[0].clientId)
+            assertEquals(SendKind.TEXT, persisted[1].kind)
+            assertEquals("Buy oat milk", reloaded.fileFor(persisted[1]).readText())
+            assertEquals(noteJob.clientId, persisted[1].clientId)
+
+            dev.cloudwind.core.LanClient("127.0.0.1", port, pin, "tok").use { lan ->
+                val outcome = SendRunner(reloaded) { lan }.sendJobs { false }
+                assertEquals(SendRunner.Outcome(sent = 2, retry = false), outcome)
+            }
+            assertTrue(reloaded.list().isEmpty())
+            assertEquals(0, fileUploads.get())
+            assertEquals(
+                listOf(
+                    Triple(linkJob.clientId, "link", "https://example.com/guide"),
+                    Triple(noteJob.clientId, "text", "Buy oat milk"),
+                ),
+                receivedQuick,
+            )
+        } finally {
+            try { serverSock?.close() } catch (_: Exception) {}
+            acceptThread?.join(1000)
+            dir.deleteRecursively()
+            ksDir.deleteRecursively()
+        }
     }
 }

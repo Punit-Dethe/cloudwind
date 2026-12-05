@@ -16,10 +16,12 @@ import androidx.work.WorkerParameters
 import dev.cloudwind.core.Crypto
 import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanPlanItem
+import dev.cloudwind.core.LanQuickTextResult
 import dev.cloudwind.core.LanRevoked
 import dev.cloudwind.core.LanSend
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.Meta
+import dev.cloudwind.core.ShelfSync
 import dev.cloudwind.core.UploadInterrupted
 import java.io.File
 import java.io.IOException
@@ -43,6 +45,24 @@ enum class SendDelivery(val wire: String) {
     }
 }
 
+enum class SendKind(val wire: String) {
+    FILE("file"),
+    TEXT("text"),
+    LINK("link"),
+    COLOR("color");
+
+    val isInlineText: Boolean get() = this != FILE
+
+    companion object {
+        fun fromWire(value: String?): SendKind = when (value?.trim()?.lowercase()) {
+            "text", "code" -> TEXT
+            "link" -> LINK
+            "color" -> COLOR
+            else -> FILE
+        }
+    }
+}
+
 data class SendJob(
     val id: String,
     val name: String,
@@ -52,8 +72,10 @@ data class SendJob(
     val createdAt: Long,
     /** SHA-256 of the staged copy, computed while staging (null for jobs queued by older versions). */
     val sha256: String? = null,
-    /** Stable per-job idempotency key sent on `/lan/v1/plan` and `PUT /lan/v1/file/<sha256>`. */
+    /** Stable per-job idempotency key sent on `/lan/v1/plan`, `PUT /lan/v1/file/<sha256>`, and `POST /lan/v1/quick`. */
     val clientId: String = id,
+    /** Inline text/link/color Quick Send item vs binary file upload (defaults to FILE for older manifest rows). */
+    val kind: SendKind = SendKind.FILE,
 )
 
 /** Pure filename resolution and manifest encoding helpers (JVM-testable). */
@@ -96,8 +118,7 @@ object SendNaming {
     }
 
     fun textFileName(text: String): String {
-        val trimmed = text.trim()
-        return if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+        return if (ShelfSync.extractSharedUrl(text) != null) {
             "Shared link.txt"
         } else {
             "Shared note.txt"
@@ -146,6 +167,7 @@ object SendNaming {
             j.createdAt.toString(),
             j.sha256 ?: "", // older versions ignore extra columns
             j.clientId, // persisted idempotency key; older rows fall back to id
+            j.kind.wire, // inline text/link/color vs file; older rows default to file
         ).joinToString("\t")
     }
 
@@ -172,6 +194,7 @@ object SendNaming {
                     createdAt = p[6].toLong(),
                     sha256 = p.getOrNull(7)?.takeIf { it.length == 64 },
                     clientId = clientId,
+                    kind = SendKind.fromWire(p.getOrNull(9)),
                 )
             } catch (_: Exception) {
                 null
@@ -210,6 +233,7 @@ class SendQueue(private val dir: File) {
         delivery: SendDelivery,
         sha256: String? = null,
         nowSecs: Long = System.currentTimeMillis() / 1000,
+        kind: SendKind = SendKind.FILE,
     ): SendJob = synchronized(LOCK) {
         val incomingSize = stagedFile.length()
         val current = pruneExpiredLocked(nowSecs).first
@@ -231,6 +255,7 @@ class SendQueue(private val dir: File) {
             createdAt = nowSecs,
             sha256 = sha256,
             clientId = clientId,
+            kind = kind,
         )
         val all = current.toMutableList().apply { add(job) }
         saveLocked(all)
@@ -349,13 +374,32 @@ class SendQueue(private val dir: File) {
     }
 
     fun stageText(text: String, delivery: SendDelivery, nowSecs: Long = System.currentTimeMillis() / 1000): SendJob {
-        val bytes = text.toByteArray(Charsets.UTF_8)
+        val (payloadText, jobKind) = if (delivery == SendDelivery.QUICK) {
+            val (shelfKind, normalized) = ShelfSync.normalizeSharedText(text)
+            val normBytes = normalized.toByteArray(Charsets.UTF_8)
+            val kind = if (normBytes.size <= MAX_INLINE_TEXT_BYTES) {
+                SendKind.fromWire(shelfKind)
+            } else {
+                SendKind.FILE
+            }
+            normalized to kind
+        } else {
+            text to SendKind.FILE
+        }
+        val bytes = payloadText.toByteArray(Charsets.UTF_8)
         checkCapacity(bytes.size.toLong(), nowSecs)
-        val name = SendNaming.textFileName(text)
+        val name = if (jobKind == SendKind.LINK) "Shared link.txt" else SendNaming.textFileName(payloadText)
         val tmp = File(dir, "stage-${UUID.randomUUID()}.tmp")
         try {
             tmp.writeBytes(bytes)
-            return enqueueStagedFile(name, tmp, delivery, Crypto.hex(MessageDigest.getInstance("SHA-256").digest(bytes)), nowSecs)
+            return enqueueStagedFile(
+                name = name,
+                stagedFile = tmp,
+                delivery = delivery,
+                sha256 = Crypto.hex(MessageDigest.getInstance("SHA-256").digest(bytes)),
+                nowSecs = nowSecs,
+                kind = jobKind,
+            )
         } catch (e: Exception) {
             tmp.delete()
             throw e
@@ -391,6 +435,7 @@ class SendQueue(private val dir: File) {
         private val LOCK = Any()
         const val MAX_ITEMS = 100
         const val MAX_TOTAL_BYTES = 2L * 1024L * 1024L * 1024L // 2 GiB
+        const val MAX_INLINE_TEXT_BYTES = 1024 * 1024 // 1 MiB (matches PC shelf text limit)
         const val TTL_SECS = 7L * 24L * 60L * 60L // 7 days
 
         /** Deletes `filesDir/send_queue/` and all staged Quick Send files for the unpaired PC. */
@@ -484,9 +529,38 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
         }
         if (ready.isEmpty() || shouldStop()) return Outcome(0, true, expired.size)
 
+        val inlineQuick = mutableListOf<Ready>()
+        val fileJobs = mutableListOf<Ready>()
+        for (r in ready) {
+            if (r.job.delivery == SendDelivery.QUICK &&
+                r.job.kind.isInlineText &&
+                r.size in 1L..SendQueue.MAX_INLINE_TEXT_BYTES
+            ) {
+                inlineQuick += r
+            } else {
+                fileJobs += r
+            }
+        }
+
+        var inlineDelivered = 0
+        for (r in inlineQuick) {
+            if (shouldStop()) break
+            when (sendQuickTextWithRetry(lan, r, shouldStop)) {
+                InlineOutcome.DELIVERED -> {
+                    queue.remove(r.job.id)
+                    inlineDelivered++
+                }
+                InlineOutcome.FALLBACK_TO_FILE -> fileJobs += r
+            }
+        }
+
+        if (fileJobs.isEmpty() || shouldStop()) {
+            return Outcome(inlineDelivered, queue.list().isNotEmpty(), expired.size)
+        }
+
         val plan = try {
             lan.plan(
-                ready.map {
+                fileJobs.map {
                     LanPlanItem(
                         id = it.job.id,
                         sha256 = it.sha,
@@ -509,21 +583,62 @@ internal class SendRunner(private val queue: SendQueue, private val findLan: () 
         if (plan != null) {
             val haveIds = plan.have.toHashSet()
             if (haveIds.isNotEmpty()) {
-                for (r in ready) {
+                for (r in fileJobs) {
                     if (r.job.id in haveIds) {
                         queue.remove(r.job.id)
                         alreadyDelivered++
                     }
                 }
             }
-            toSend = ready.filterNot { it.job.id in haveIds }
+            toSend = fileJobs.filterNot { it.job.id in haveIds }
             offsets = plan.want.associate { it.id to it.offset }
         } else {
-            toSend = ready
+            toSend = fileJobs
             offsets = emptyMap()
         }
         val uploaded = if (toSend.isNotEmpty()) sendDirectAll(lan, toSend, offsets, shouldStop) else 0
-        return Outcome(alreadyDelivered + uploaded, queue.list().isNotEmpty(), expired.size)
+        return Outcome(inlineDelivered + alreadyDelivered + uploaded, queue.list().isNotEmpty(), expired.size)
+    }
+
+    private enum class InlineOutcome { DELIVERED, FALLBACK_TO_FILE }
+
+    private fun sendQuickTextWithRetry(
+        lan: LanClient,
+        r: Ready,
+        shouldStop: () -> Boolean,
+    ): InlineOutcome {
+        val text = try {
+            r.file.readText(Charsets.UTF_8)
+        } catch (_: IOException) {
+            return InlineOutcome.FALLBACK_TO_FILE
+        }
+        if (text.isBlank()) return InlineOutcome.FALLBACK_TO_FILE
+        for (attempt in 0 until 4) {
+            if (shouldStop()) throw UploadInterrupted()
+            try {
+                when (lan.sendQuickText(kind = r.job.kind.wire, text = text, clientId = r.job.clientId)) {
+                    is LanQuickTextResult.Stored -> return InlineOutcome.DELIVERED
+                    LanQuickTextResult.Unsupported, LanQuickTextResult.TooLarge -> return InlineOutcome.FALLBACK_TO_FILE
+                    LanQuickTextResult.Busy -> Thread.sleep(2000)
+                }
+            } catch (e: UploadInterrupted) {
+                throw e
+            } catch (e: LanRevoked) {
+                throw e
+            } catch (e: LanUnavailable) {
+                throw e
+            } catch (e: InterruptedException) {
+                throw UploadInterrupted()
+            } catch (e: IOException) {
+                if (attempt >= 3 || shouldStop()) throw LanUnavailable("PC connection lost", e)
+                try {
+                    Thread.sleep(500)
+                } catch (_: InterruptedException) {
+                    throw UploadInterrupted()
+                }
+            }
+        }
+        throw LanUnavailable("Direct send did not finish")
     }
 
     private class Ready(val job: SendJob, val file: File, val sha: String, val size: Long)
