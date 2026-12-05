@@ -25,6 +25,7 @@ Status key: `todo` · `research` · `decided` · `parked`
 | S7 | **Right-click menu on shelf category pills:** Delete category, and the Private toggle. | todo |
 | S8 | **Category colours.** Each category can have a colour: 6 colours × 2 shades each. One shade is muted (like the reference screenshot: blue "Colors", red "Email templates", green "Assets"). The other is the Material You–style tone of the same hue. | todo |
 | S9 | Ctrl+1/2/3 badges on cards: **keep as they are.** The owner decided they look fine and stay always visible. Ctrl stays the modifier, since the shelf has focus while open. | decided |
+| S10 | **Desktop video type filter:** the desktop shelf draws video cards separately, but its type filter still groups video under Images. Give video its own type filter, matching the phone (P8). | todo |
 
 ## Phone (Android)
 
@@ -52,7 +53,7 @@ Status key: `todo` · `research` · `decided` · `parked`
 - Claude: D1 + D2 + D3 (background send, Received/Sent notches)
 - GPT: S4, S1, S3, S2 (unstar bug, drag-out hides preview, save-on-hover, preview zoom)
 - Gemini: S6, S7, S8 (pinned "+", category pill menu, category colours)
-- GPT: P5-P8 (phone clip cards, From-PC layout, detail sheet, video type)
+- GPT: P5-P8 (phone clip cards, From-PC layout, detail sheet, video type): merged
 - Gemini: P1, P2, P4 (phone send button, "+" in category, notification)
-- Claude: R1 + R2 research docs
+- Claude: R1 + R2 research docs: merged (docs/research/ANDROID_WAKE.md, MULTI_PASTE.md)
 - Next round: S5 (menu past the shelf edge), P3 (theme: waiting on the owner)
