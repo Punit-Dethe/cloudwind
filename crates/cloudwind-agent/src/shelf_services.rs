@@ -535,6 +535,7 @@ fn link_event_handler(store: Weak<SqliteStore>) -> Arc<dyn Fn(LinkEvent) + Send 
 pub(crate) fn capture_input(snap: ClipboardSnapshot) -> CaptureInput {
     CaptureInput {
         sequence: snap.sequence,
+        grain_dictation_id: snap.grain_dictation_id,
         text: snap.text,
         html: snap.html,
         files: snap.files.into_iter().map(CaptureFile::from_disk).collect(),

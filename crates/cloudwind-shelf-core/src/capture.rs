@@ -243,6 +243,7 @@ impl CaptureFile {
 /// `files` through [`CaptureFile::from_disk`] and `image` into [`CaptureImage`].
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CaptureInput {
+    pub grain_dictation_id: Option<String>,
     /// OS clipboard sequence number (monotonic per session).
     pub sequence: u32,
     pub text: Option<String>,
@@ -287,6 +288,7 @@ impl fmt::Debug for CaptureInput {
 /// Why [`plan_capture`] declined to capture a clipboard update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
+    DuplicateGrainDictation,
     /// `policy.enabled` is `false`.
     Disabled,
     /// `policy.paused` is `true`.
@@ -481,7 +483,18 @@ fn plan_capture_with_image(
             });
         }
         if !text.trim().is_empty() {
-            let item = NewItem::from_text(Lane::Clipboard, text, origin, now);
+            let mut item = NewItem::from_text(Lane::Clipboard, text, origin, now);
+            if let Some(id) = &input.grain_dictation_id {
+                item.origin.grain_dictation_id = Some(id.clone());
+                // A dictation can look like a color or link. Keep its original text verbatim.
+                match &mut item.payload {
+                    Payload::Hex(value) | Payload::Url(value) if value != text => {
+                        item.kind = Kind::Text;
+                        item.payload = Payload::Text(text.to_owned());
+                    }
+                    _ => {}
+                }
+            }
             return CaptureDecision::Capture(vec![PlannedItem::Direct(item)]);
         }
     }
@@ -721,6 +734,12 @@ fn execute_plan<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
             result.map(|(item, inserted)| CaptureItemResult { item, inserted })
         };
         let result = match action {
+            PlannedItem::Direct(item) if item.origin.grain_dictation_id.is_some() => {
+                let Some(item) = store.insert_grain_dictation(item)? else {
+                    return Ok(CaptureOutcome::Skipped(SkipReason::DuplicateGrainDictation));
+                };
+                CaptureItemResult { item, inserted: true }
+            }
             PlannedItem::Direct(item) => store_item(item, None)?,
             PlannedItem::WritePngImage {
                 image,

@@ -63,6 +63,47 @@ fn text_input(text: &str) -> CaptureInput {
 }
 
 #[test]
+fn grain_snapshot_captures_syncs_and_skips_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    let store = Arc::new(SqliteStore::open_in_state_dir(dir.path()).unwrap());
+    rt.load_shelf_settings(settings(|s| s.clipboard_capture = true));
+    let services = ShelfServices::start_with(rt, store.clone(), options(Default::default()));
+    let id = "3f2b9c1e-1b14-4ccd-8d6f-9bb73fdf4cf9";
+    let dictation = capture_input(ClipboardSnapshot {
+        sequence: 1,
+        text: Some("A dictated sentence.".into()),
+        grain_dictation_id: Some(id.into()),
+        ..Default::default()
+    });
+    let Some(CaptureOutcome::Stored(items)) = services.capture(&dictation) else {
+        panic!("expected a captured dictation");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].item.origin.grain_dictation_id.as_deref(), Some(id));
+    let categories = store.sync_categories();
+    assert_eq!(categories.len(), 1);
+    assert!(categories[0].shared);
+    assert_eq!(categories[0].name, "Grain");
+    assert_eq!(items[0].item.category.as_ref(), Some(&categories[0].id));
+    assert_eq!(
+        services.capture(&dictation),
+        Some(CaptureOutcome::Skipped(SkipReason::DuplicateGrainDictation))
+    );
+    let restore = capture_input(ClipboardSnapshot {
+        sequence: 2,
+        excluded: true,
+        text: Some("Previous clipboard".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        services.capture(&restore),
+        Some(CaptureOutcome::Skipped(SkipReason::ExcludedByFormat))
+    );
+    assert_eq!(store.list(&Query::All, 10, 0).len(), 1);
+}
+
+#[test]
 fn clipboard_capture_follows_settings_and_pause() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(dir.path());
@@ -572,6 +613,7 @@ fn phone_quick_send_link_triggers_link_preview() {
 fn snapshot_converts_to_capture_input() {
     let input = capture_input(ClipboardSnapshot {
         sequence: 7,
+        grain_dictation_id: None,
         text: Some("t".into()),
         html: None,
         files: vec![PathBuf::from("missing-file.txt")],

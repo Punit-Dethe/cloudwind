@@ -167,6 +167,8 @@ pub trait ItemStore: Send + Sync {
     }
 
     /// Returns the stored row and whether it was newly inserted.
+    /// File a Grain capture and return `None` for a recently seen dictation UUID.
+    fn insert_grain_dictation(&self, item: NewItem) -> Result<Option<Item>>;
     fn insert_with_status(&self, item: NewItem, refresh_history: bool) -> Result<(Item, bool)>;
     fn set_category(&self, id: &ItemId, c: Option<CategoryId>) -> Result<()>;
     fn set_favorite(&self, id: &ItemId, fav: bool) -> Result<()>;

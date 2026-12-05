@@ -177,6 +177,7 @@ pub struct ShelfSettings {
     pub auto_reveal: bool,
     /// Capture the PC clipboard into the Clipboard lane. Off until the user opts in (privacy).
     pub clipboard_capture: bool,
+    pub keep_grain_out_of_all: bool,
     pub retention: RetentionPolicy,
     /// Fetch link titles / preview images (outbound requests; opt-in only).
     pub link_preview_opt_in: bool,
@@ -200,6 +201,7 @@ impl Default for ShelfSettings {
             hover_open_delay_ms: DEFAULT_HOVER_OPEN_DELAY_MS,
             auto_reveal: true,
             clipboard_capture: false,
+            keep_grain_out_of_all: true,
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
             card_size: CardSize::Default,

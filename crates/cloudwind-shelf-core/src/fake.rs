@@ -33,6 +33,7 @@ struct State {
     category_shared: HashMap<CategoryId, bool>,
     subscribers: Vec<Sender<ShelfEvent>>,
     next_id: u64,
+    recent_grain_dictations: HashMap<String, u64>,
 }
 
 impl State {
@@ -174,6 +175,36 @@ impl ItemStore for FakeStore {
 
     fn get(&self, id: &ItemId) -> Option<Item> {
         self.lock().items.iter().find(|it| &it.id == id).cloned()
+    }
+
+    fn insert_grain_dictation(&self, mut item: NewItem) -> Result<Option<Item>> {
+        let id = item.origin.grain_dictation_id.clone().ok_or_else(|| {
+            ShelfError::InvalidInput("missing Grain dictation id".into())
+        })?;
+        let mut st = self.lock();
+        st.recent_grain_dictations.retain(|_, at| item.created_at.saturating_sub(*at) < 600);
+        if st.recent_grain_dictations.contains_key(&id) {
+            return Ok(None);
+        }
+        st.recent_grain_dictations.insert(id, item.created_at);
+        let category = CategoryId("builtin-grain".into());
+        if !st.categories.iter().any(|c| c.id == category) {
+            let position = st.categories.iter().map(|c| c.position).max().map_or(0, |p| p + 1);
+            st.categories.push(Category {
+                id: category.clone(),
+                name: "Grain".into(),
+                position,
+                color: Some("#24323C".into()),
+            });
+        }
+        item.category = Some(category);
+        st.next_id += 1;
+        let id = ItemId(format!("fake-{:04}", st.next_id));
+        let stored = Item::from_new(id.clone(), item);
+        st.items.push(stored.clone());
+        st.emit(ShelfEvent::Added(id));
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(Some(stored))
     }
 
     fn insert_with_status(&self, item: NewItem, refresh_history: bool) -> Result<(Item, bool)> {

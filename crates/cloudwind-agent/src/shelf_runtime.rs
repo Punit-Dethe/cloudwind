@@ -200,6 +200,7 @@ impl ShelfRuntime {
         if let Some(notice) = initial_health.banner_text() {
             runtime.record_error(notice);
         }
+        store.set_keep_grain_out_of_all(runtime.with_shelf_settings(|s| s.keep_grain_out_of_all));
         let bridge = Arc::new(ShelfBridge::new(store, runtime.quick_send_ttl_secs()));
         bridge.import_drops_json(state_dir)?;
         bridge.recover_protected_drops(&drops, &runtime.receive_dir())?;

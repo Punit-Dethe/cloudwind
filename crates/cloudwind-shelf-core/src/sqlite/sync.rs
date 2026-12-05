@@ -396,7 +396,7 @@ fn items_in_range(
     collect_decoded(rows)
 }
 
-fn random_hex(conn: &Connection, bytes: u32) -> rusqlite::Result<String> {
+pub(super) fn random_hex(conn: &Connection, bytes: u32) -> rusqlite::Result<String> {
     conn.query_row("SELECT lower(hex(randomblob(?1)))", [bytes], |r| r.get(0))
 }
 

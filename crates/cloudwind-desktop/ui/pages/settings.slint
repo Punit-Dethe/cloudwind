@@ -41,6 +41,7 @@ export global SettingsState {
     in-out property <string> card-size: "default";
     in-out property <bool> show-previews: true;
     in-out property <bool> clipboard-capture: false;
+    in-out property <bool> keep-grain-out-of-all: true;
     in-out property <string> clipboard-max-items: "500";
     in-out property <string> clipboard-max-days: "15";
 
@@ -78,6 +79,7 @@ export global SettingsState {
     callback set-card-size(string);
     callback set-show-previews(bool);
     callback set-clipboard-capture(bool);
+    callback set-keep-grain-out-of-all(bool);
     callback save-clipboard-retention(string, string);
 
     callback save-receive-dir(string);
@@ -426,6 +428,17 @@ export component SettingsPage inherits Rectangle {
                                 checked: SettingsState.clipboard-capture;
                                 y: (parent.height - self.height) / 2;
                                 toggled(v) => { SettingsState.set-clipboard-capture(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Keep Grain dictations out of All";
+                            subtitle: "File dictations in Grain and keep them available in search.";
+                            ToggleSwitch {
+                                checked: SettingsState.keep-grain-out-of-all;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-keep-grain-out-of-all(v); }
                             }
                         }
                         Hairline { }

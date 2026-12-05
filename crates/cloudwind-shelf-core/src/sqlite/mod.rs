@@ -27,6 +27,7 @@
 //! Trait methods without a `Result` (`list`, `counts`, `get`, `categories`, `sweep`) return an
 //! empty value if the database fails; mutations return `ShelfError::Other`.
 
+mod grain;
 mod library;
 mod maintenance;
 mod recovery;
@@ -91,7 +92,7 @@ macro_rules! item_columns {
             "id, kind, lane, ptype, ", $text, ", file_path, file_name, file_size, mime, sha256, ",
             "origin_device, app_name, ", $icon, ", created_at, expires_at, favorite, category, ",
             "thumb, link_present, link_title, link_image, link_fetched_at, app_key, ",
-            "link_image_kind, link_description"
+            "link_image_kind, link_description, grain_dictation_id"
         )
     };
 }
@@ -158,6 +159,7 @@ pub struct SqliteStore {
     recovered_at: Option<SystemTime>,
     health: Mutex<HealthState>,
     fts: bool,
+    keep_grain_out_of_all: AtomicBool,
     gc_scan: Mutex<Option<(fs::ReadDir, fs::ReadDir)>>,
 }
 
@@ -298,6 +300,7 @@ fn decode_item(
         lane: lane_from_str(&lane).ok_or_else(|| bad_column(o + 2, "lane"))?,
         payload,
         origin: Origin {
+            grain_dictation_id: r.get(o + 25)?,
             device: if origin_device == "localsend" {
                 "LAN".into()
             } else {
@@ -485,6 +488,7 @@ impl SqliteStore {
                         write_blocked: false,
                     }),
                     fts,
+                    keep_grain_out_of_all: AtomicBool::new(true),
                     gc_scan: Mutex::new(None),
                 };
                 if let Err(err) = store.collect_orphan_blobs(GC_GRACE) {
@@ -550,6 +554,7 @@ impl SqliteStore {
                         write_blocked: false,
                     }),
                     fts,
+                    keep_grain_out_of_all: AtomicBool::new(true),
                     gc_scan: Mutex::new(None),
                 })
             }
@@ -580,6 +585,7 @@ impl SqliteStore {
                 write_blocked: false,
             }),
             fts,
+            keep_grain_out_of_all: AtomicBool::new(true),
             gc_scan: Mutex::new(None),
         };
         if let Err(err) = store.collect_orphan_blobs(GC_GRACE) {
@@ -1150,7 +1156,7 @@ impl SqliteStore {
                         link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
                         dedupe_key=?23, search_body=?24, is_code=?25,
                         thumb_bytes=?26, link_image_bytes=?27, app_key=?28,
-                        link_image_kind=?29, link_description=?30
+                        link_image_kind=?29, link_description=?30, grain_dictation_id=?31
                      WHERE id=?1",
                     params![
                         item.id.0,
@@ -1183,6 +1189,7 @@ impl SqliteStore {
                         item.origin.app.as_ref().and_then(|a| a.key.as_deref()),
                         link.is_some_and(|m| m.image_kind == crate::LinkImageKind::Favicon),
                         link.and_then(|m| m.description.as_deref()),
+                        item.origin.grain_dictation_id,
                     ],
                 )
                 .db()?;
@@ -1234,7 +1241,7 @@ impl SqliteStore {
                 "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
                     file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, source_icon_id=?13,
                     created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18,
-                    app_key=?19
+                    app_key=?19, grain_dictation_id=?20
                  WHERE id=?1",
                 params![
                     updated.id.0,
@@ -1256,6 +1263,7 @@ impl SqliteStore {
                     search_body(&updated),
                     library::payload_is_code(&updated.payload),
                     updated.origin.app.as_ref().and_then(|a| a.key.as_deref()),
+                    updated.origin.grain_dictation_id,
                 ],
             )
             .db()?;
@@ -1493,11 +1501,12 @@ impl SqliteStore {
         let res = (|| -> rusqlite::Result<Counts> {
             let conn = self.lock();
             let mut c = conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(lane = 'quick_send'), 0),
-                        COALESCE(SUM(lane = 'clipboard'), 0),
-                        COALESCE(SUM(favorite), 0)
+                "SELECT COUNT(*) FILTER (WHERE ?1 OR grain_dictation_id IS NULL),
+                        COUNT(*) FILTER (WHERE lane = 'quick_send'),
+                        COUNT(*) FILTER (WHERE lane = 'clipboard' AND (?1 OR grain_dictation_id IS NULL)),
+                        COUNT(*) FILTER (WHERE favorite)
                  FROM items",
-                [],
+                [!self.hide_grain_in(&crate::LibraryTab::All)],
                 |r| {
                     Ok(Counts {
                         all: r.get::<_, i64>(0)? as u32,
@@ -1761,9 +1770,9 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
         "INSERT INTO items (seq, id, kind, lane, ptype, text, file_path, file_name, file_size, mime,
             sha256, origin_device, app_name, source_icon_id, created_at, expires_at, favorite, category,
             thumb, link_present, link_title, link_image, link_fetched_at, dedupe_key, search_body,
-            external_id, is_code, app_key)
+            external_id, is_code, app_key, grain_dictation_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22, ?23, ?24)",
+            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             seq,
             item.id.0,
@@ -1789,6 +1798,7 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
             external_id,
             library::payload_is_code(&item.payload),
             item.origin.app.as_ref().and_then(|a| a.key.as_deref()),
+            item.origin.grain_dictation_id,
         ],
     )
     .db()?;
@@ -2047,6 +2057,10 @@ impl ItemStore for SqliteStore {
         self.try_get_item(id).ok().flatten()
     }
 
+    fn insert_grain_dictation(&self, item: NewItem) -> Result<Option<Item>> {
+        self.file_grain_dictation(item)
+    }
+
     fn insert_with_status(&self, item: NewItem, refresh_history: bool) -> Result<(Item, bool)> {
         let res = (|| -> Result<(Item, bool)> {
             let mut conn = self.lock();
@@ -2076,7 +2090,8 @@ impl ItemStore for SqliteStore {
                     &tx,
                     &format!(
                         "WHERE dedupe_key = ?1 AND lane = ?2 AND category IS ?3
-                              AND origin_device = ?4 AND file_name IS ?5 AND {time}"
+                              AND origin_device = ?4 AND file_name IS ?5
+                              AND grain_dictation_id IS NULL AND {time}"
                     ),
                     &[
                         &key,

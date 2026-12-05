@@ -97,6 +97,7 @@ pub struct ShelfSettingsPatch {
     hover_open_delay_ms: Option<u32>,
     auto_reveal: Option<bool>,
     clipboard_capture: Option<bool>,
+    keep_grain_out_of_all: Option<bool>,
     retention: Option<ClipboardRetentionPatch>,
     link_preview_opt_in: Option<bool>,
     card_size: Option<CardSize>,
@@ -140,6 +141,7 @@ impl ShelfSettingsPatch {
         }
         s.auto_reveal = self.auto_reveal.unwrap_or(s.auto_reveal);
         s.clipboard_capture = self.clipboard_capture.unwrap_or(s.clipboard_capture);
+        s.keep_grain_out_of_all = self.keep_grain_out_of_all.unwrap_or(s.keep_grain_out_of_all);
         s.link_preview_opt_in = self.link_preview_opt_in.unwrap_or(s.link_preview_opt_in);
         s.card_size = self.card_size.unwrap_or(s.card_size);
         s.show_previews = self.show_previews.unwrap_or(s.show_previews);
@@ -514,6 +516,10 @@ impl Runtime {
 
     #[cfg(feature = "shelf")]
     fn notify_settings_changed(&self) {
+        if let Some(bridge) = self.shelf_bridge.get() {
+            let keep_out = self.with_shelf_settings(|s| s.keep_grain_out_of_all);
+            bridge.store().set_keep_grain_out_of_all(keep_out);
+        }
         self.settings_watchers
             .lock()
             .unwrap_or_else(|e| e.into_inner())

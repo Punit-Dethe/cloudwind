@@ -172,6 +172,8 @@ pub struct SourceApp {
 /// Where an item came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain_dictation_id: Option<String>,
     /// `"pc"` for this machine, otherwise the peer's alias (e.g. `"Pixel 8"`).
     pub device: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +186,7 @@ impl Origin {
     /// An item created on this PC, optionally from a known app.
     pub fn pc(app: Option<SourceApp>) -> Self {
         Self {
+            grain_dictation_id: None,
             device: Self::THIS_PC.to_owned(),
             app,
         }
@@ -192,6 +195,7 @@ impl Origin {
     /// An item received from a peer device.
     pub fn device(alias: impl Into<String>) -> Self {
         Self {
+            grain_dictation_id: None,
             device: alias.into(),
             app: None,
         }

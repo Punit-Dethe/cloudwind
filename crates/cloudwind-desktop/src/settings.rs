@@ -60,6 +60,8 @@ struct ShelfPayload {
     auto_reveal: bool,
     #[serde(default)]
     clipboard_capture: bool,
+    #[serde(default = "default_true")]
+    keep_grain_out_of_all: bool,
     #[serde(default)]
     link_preview_opt_in: bool,
     #[serde(default)]
@@ -219,6 +221,12 @@ pub fn attach(window: &MainWindow, api: Api) {
         let (weak, api) = (weak.clone(), api.clone());
         s.on_set_link_previews(move |v| {
             patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "link_preview_opt_in": v } }), "Link previews updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_keep_grain_out_of_all(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "keep_grain_out_of_all": v } }), "Grain visibility updated");
         });
     }
     {
@@ -464,6 +472,7 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
             s.set_card_size(normalize_card_size(&shelf.card_size).into());
             s.set_show_previews(shelf.show_previews);
             s.set_clipboard_capture(shelf.clipboard_capture);
+            s.set_keep_grain_out_of_all(shelf.keep_grain_out_of_all);
             s.set_clipboard_max_items(shelf.retention.clipboard_max_items.to_string().into());
             let days = shelf.retention.clipboard_max_age_secs as f64 / 86_400.0;
             let days_str = if (days - days.round()).abs() < 1e-6 {

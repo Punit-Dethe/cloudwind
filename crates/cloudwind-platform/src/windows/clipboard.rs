@@ -54,6 +54,9 @@ use super::ole::{ffi, os_error};
 use crate::{ClipboardSnapshot, Image, PlatformError, Result, SourceApp};
 
 const CLASS_NAME: PCWSTR = w!("CloudwindClipboardListener");
+const GRAIN_DICTATION_FORMAT: PCWSTR = w!("Grain.Dictation.v1");
+const MAX_GRAIN_MARKER_BYTES: usize = 1023;
+const MAX_GRAIN_ALLOCATION_BYTES: usize = 2048;
 const WM_STOP: u32 = WM_APP + 1;
 
 /// Retry policy when `OpenClipboard` fails because another process holds the clipboard.
@@ -190,6 +193,7 @@ struct ClipboardFormats {
     own: u32,
     html: u32,
     png: u32,
+    grain_dictation: u32,
 }
 
 impl ClipboardFormats {
@@ -205,6 +209,7 @@ impl ClipboardFormats {
                 own: RegisterClipboardFormatW(SELF_WRITE_MARKER),
                 html: RegisterClipboardFormatW(w!("HTML Format")),
                 png: RegisterClipboardFormatW(w!("PNG")),
+                grain_dictation: RegisterClipboardFormatW(GRAIN_DICTATION_FORMAT),
             }
         }
     }
@@ -390,12 +395,14 @@ struct RawSnapshot {
     text: Vec<u8>,
     image: Option<(bool, Vec<u8>)>,
     html: Vec<u8>,
+    grain_marker: Vec<u8>,
 }
 
 impl RawSnapshot {
     fn bytes(&self) -> usize {
         self.text.capacity()
             + self.html.capacity()
+            + self.grain_marker.capacity()
             + self.image.as_ref().map_or(0, |(_, v)| v.capacity())
             + self.files.capacity() * size_of::<PathBuf>()
             + self.files.iter().map(|p| p.capacity()).sum::<usize>()
@@ -414,6 +421,7 @@ impl RawSnapshot {
         });
         ClipboardSnapshot {
             sequence: self.sequence,
+            grain_dictation_id: text.as_ref().and_then(|_| parse_grain_marker(&self.grain_marker)),
             text,
             files: self.files,
             html: (!self.html.is_empty())
@@ -497,7 +505,9 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
                 .take_while(|&u| u != 0);
             let has_text = char::decode_utf16(units)
                 .any(|c| !c.unwrap_or(char::REPLACEMENT_CHARACTER).is_whitespace());
-            if !has_text {
+            if has_text {
+                job.grain_marker = read_raw(state.formats.grain_dictation, MAX_GRAIN_ALLOCATION_BYTES);
+            } else {
                 let budget = MAX_IMAGE_RAW_BYTES
                     .min(MAX_QUEUE_BYTES - job.text.capacity() - MAX_HTML_RAW_BYTES);
                 for (png, format) in [
@@ -531,6 +541,32 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
         state.queue.drop_capture("clipboard file list incomplete");
     }
     state.queue.push(job);
+}
+
+fn parse_grain_marker(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Marker {
+        v: u32,
+        id: String,
+        #[serde(rename = "ts")]
+        _finished_at_ms: u64,
+    }
+
+    // GlobalSize can include zero padding beyond the producer's requested allocation.
+    let end = bytes.iter().rposition(|&byte| byte != 0)? + 1;
+    if end > MAX_GRAIN_MARKER_BYTES {
+        return None;
+    }
+    let mut marker: Marker = serde_json::from_slice(&bytes[..end]).ok()?;
+    let id = marker.id.as_bytes();
+    let valid_uuid = id.len() == 36 && id.iter().enumerate().all(|(i, byte)| {
+        if matches!(i, 8 | 13 | 18 | 23) { *byte == b'-' } else { byte.is_ascii_hexdigit() }
+    });
+    if marker.v != 1 || !valid_uuid {
+        return None;
+    }
+    marker.id.make_ascii_lowercase();
+    Some(marker.id)
 }
 
 fn available(format: u32) -> bool {
@@ -1202,6 +1238,52 @@ fn i32_le(bytes: &[u8], off: usize) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    const DICTATION_ID: &str = "3f2b9c1e-1b14-4ccd-8d6f-9bb73fdf4cf9";
+    const DICTATION_MARKER: &[u8] =
+        br#"{"v":1,"id":"3f2b9c1e-1b14-4ccd-8d6f-9bb73fdf4cf9","ts":1765000000000}"#;
+
+    #[test]
+    fn grain_marker_version_and_required_fields() {
+        assert_eq!(parse_grain_marker(DICTATION_MARKER).as_deref(), Some(DICTATION_ID));
+        let with_extra = br#"{"v":1,"id":"3F2B9C1E-1B14-4CCD-8D6F-9BB73FDF4CF9","ts":1,"future":{"a":true}}"#;
+        assert_eq!(parse_grain_marker(with_extra).as_deref(), Some(DICTATION_ID));
+        for invalid in [
+            &b""[..],
+            b"not JSON",
+            br#"{"v":1,"id":"3f2b9c1e-1b14-4ccd-8d6f-9bb73fdf4cf9"}"#,
+            br#"{"v":1,"id":"invalid","ts":1}"#,
+            br#"{"v":2,"id":"3f2b9c1e-1b14-4ccd-8d6f-9bb73fdf4cf9","ts":1}"#,
+        ] {
+            assert_eq!(parse_grain_marker(invalid), None);
+        }
+        let mut padded = DICTATION_MARKER.to_vec();
+        padded.resize(128, 0);
+        assert_eq!(parse_grain_marker(&padded).as_deref(), Some(DICTATION_ID));
+    }
+
+    #[test]
+    fn grain_text_snapshot_and_restore_exclusion() {
+        let dictation = RawSnapshot {
+            text: encode_utf16_nul("A dictation"),
+            grain_marker: DICTATION_MARKER.to_vec(),
+            ..Default::default()
+        }.decode();
+        assert_eq!(dictation.text.as_deref(), Some("A dictation"));
+        assert_eq!(dictation.grain_dictation_id.as_deref(), Some(DICTATION_ID));
+
+        for signals in [
+            PrivacySignals { exclude_from_monitor: true, ..Default::default() },
+            PrivacySignals { can_include_in_history: Some(0), ..Default::default() },
+        ] {
+            let restore = RawSnapshot {
+                excluded: is_excluded_by_privacy(signals),
+                ..Default::default()
+            }.decode();
+            assert!(restore.excluded);
+            assert!(restore.text.is_none() && restore.grain_dictation_id.is_none());
+        }
+    }
+
     use super::super::ole::last_error;
     use super::*;
     use std::sync::Mutex;

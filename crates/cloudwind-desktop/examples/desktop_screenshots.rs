@@ -352,22 +352,25 @@ fn main() -> anyhow::Result<()> {
     populate_settings_fake(&window);
     window.show()?;
 
-    // 1. Send page (full tall capture: targets, drop zone, compose bar, outgoing transfers, received)
-    window.global::<TitleBarState>().set_maximized(false);
-    window.set_page("send".into());
-    render_window_to_png(&window, 1100.0, 1080.0, &out.join("01_send.png"))?;
+    let settings_only = std::env::args().nth(1).as_deref() == Some("settings");
+    if !settings_only {
+        // 1. Send page (full tall capture: targets, drop zone, compose bar, outgoing transfers, received)
+        window.global::<TitleBarState>().set_maximized(false);
+        window.set_page("send".into());
+        render_window_to_png(&window, 1100.0, 1080.0, &out.join("01_send.png"))?;
 
-    // 2. Send page during active drag-over
-    let send = window.global::<SendState>();
-    send.set_drag_active(true);
-    send.set_drag_label("Release to send 2 files".into());
-    render_window_to_png(&window, 1100.0, 760.0, &out.join("02_send_drag_hover.png"))?;
-    send.set_drag_active(false);
+        // 2. Send page during active drag-over
+        let send = window.global::<SendState>();
+        send.set_drag_active(true);
+        send.set_drag_label("Release to send 2 files".into());
+        render_window_to_png(&window, 1100.0, 760.0, &out.join("02_send_drag_hover.png"))?;
+        send.set_drag_active(false);
 
-    // 3. Send page empty state (no paired phone, no transfers, no received items)
-    populate_send_empty(&window);
-    render_window_to_png(&window, 1100.0, 760.0, &out.join("03_send_empty.png"))?;
-    populate_send_fake(&window);
+        // 3. Send page empty state (no paired phone, no transfers, no received items)
+        populate_send_empty(&window);
+        render_window_to_png(&window, 1100.0, 760.0, &out.join("03_send_empty.png"))?;
+        populate_send_fake(&window);
+    }
 
     // 4. Settings page — full capture (Devices, Shelf & Clipboard, Folders, Startup)
     window.set_page("settings".into());
@@ -384,6 +387,10 @@ fn main() -> anyhow::Result<()> {
     settings.set_exe_path(r"C:\Users\someone\source\worktrees\cloudwind\a-long-worktree-name\target\release\cloudwind.exe".into());
     settings.set_cert_fingerprint("f03b369bf92fb5bf9f9bfbd4415c2c9c077a2a5f975316ba50334b91408bcfff".into());
     render_window_to_png(&window, 820.0, 2350.0, &out.join("06_settings_min_width.png"))?;
+
+    if settings_only {
+        return Ok(());
+    }
 
     // 7. Maximized title bar state (Restore icon + sidebar wordmark + Send page)
     window.set_page("send".into());

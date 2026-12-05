@@ -403,6 +403,8 @@ impl HoverZone {
 /// One clipboard change, as captured by [`watch_clipboard`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardSnapshot {
+    /// Validated Grain dictation UUID from the same clipboard transaction as the text.
+    pub grain_dictation_id: Option<String>,
     /// OS clipboard sequence number (monotonic per session).
     pub sequence: u32,
     pub text: Option<String>,

@@ -53,6 +53,14 @@ If Grain types the text directly with simulated keystrokes and never touches the
 
 ## 4. Testing together
 
+With Slipstream running and clipboard capture enabled, you can simulate a Grain write on Windows:
+
+```powershell
+cargo run -p cloudwind-platform --example grain_fake_dictation -- "hello world"
+```
+
+This manual helper replaces the clipboard with the text and a fresh dictation marker. It does not paste or restore the clipboard.
+
 1. Run Slipstream, then dictate in Grain into any text field.
 2. Expected: one new clip appears in **Grain**, not in All (with the default setting), with the dictated text. The user's previous clipboard is **not** re-added as a new clip.
 3. On Windows you can check the marker with any clipboard viewer (e.g. NirSoft InsideClipboard): the formats should include `Grain.Dictation.v1` next to `CF_UNICODETEXT`. The restore write should include `ExcludeClipboardContentFromMonitorProcessing`.

@@ -110,6 +110,9 @@ impl SqliteStore {
             clauses.push("is_code = 1".into());
         }
         let needle = filter.search.trim().to_lowercase();
+        if needle.is_empty() && self.hide_grain_in(&filter.tab) {
+            clauses.push("grain_dictation_id IS NULL".into());
+        }
         if !needle.is_empty() {
             if self.fts && needle.chars().count() >= FTS_MIN_CHARS {
                 args.push(Value::Text(fts_phrase(&needle)));
@@ -137,6 +140,9 @@ impl SqliteStore {
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
         Self::build_tab_clause(tab, &mut clauses, &mut args);
+        if self.hide_grain_in(tab) {
+            clauses.push("grain_dictation_id IS NULL".into());
+        }
         let where_sql = if clauses.is_empty() {
             String::new()
         } else {

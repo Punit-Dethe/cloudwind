@@ -950,6 +950,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert!(loaded.shelf.enabled);
         assert!(loaded.shelf.clipboard_capture);
+        assert!(loaded.shelf.keep_grain_out_of_all);
 
         let runtime = Arc::new(Runtime::new(
             Some(cfg_path.clone()),
@@ -976,6 +977,7 @@ mod tests {
             .send_json(serde_json::json!({
                 "shelf": {
                     "auto_reveal": false,
+                    "keep_grain_out_of_all": false,
                     "capture_rules": []
                 }
             }))
@@ -983,11 +985,13 @@ mod tests {
             .into_json()
             .unwrap();
         assert_eq!(saved["shelf"]["auto_reveal"], false);
+        assert_eq!(saved["shelf"]["keep_grain_out_of_all"], false);
         assert!(saved["shelf"].get("capture_rules").is_none());
 
         let persisted: Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert!(persisted["shelf"].get("capture_rules").is_none());
+        assert_eq!(persisted["shelf"]["keep_grain_out_of_all"], false);
 
         runtime.request_shutdown();
         server.unblock();

@@ -246,6 +246,21 @@ fn main() -> anyhow::Result<()> {
     fs::create_dir_all(&out_dir)?;
 
     if let Some(scale) = std::env::args().nth(1) {
+        if scale == "grain" {
+            let api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
+            let mut origin = Origin::pc(None);
+            origin.grain_dictation_id = Some("3f2b9c1e-1b14-4ccd-8d6f-9bb73fdf4cf9".into());
+            let clip = api.fake_store().insert_grain_dictation(NewItem::from_text(
+                Lane::Clipboard, "Pick up the artwork on Thursday.", origin, FIXED_NOW,
+            ))?.expect("fresh dictation");
+            let ctrl = ShelfController::attach_deterministic(
+                screenshot_window()?, api as Arc<dyn ShelfApi>, FIXED_NOW,
+            );
+            ctrl.set_reduced_motion(true);
+            ctrl.window().show()?;
+            ctrl.select_tab(&clip.category.expect("Grain collection").0);
+            return render_window_to_png(&out_dir.join("63_grain_collection.png"), false);
+        }
         return preview_shots(&out_dir, scale.parse()?);
     }
 
@@ -1074,7 +1089,7 @@ fn main() -> anyhow::Result<()> {
         // 32. Quick Send countdown as quiet footer text; under an hour it turns warm.
         {
             let store = Arc::new(FakeStore::new());
-            let phone = || Origin { device: "Pixel 8".into(), app: None };
+            let phone = || Origin::device("Pixel 8");
             let ttl = |age: u64| Some(FIXED_NOW - age + 86_400);
             store.insert(NewItem::from_file(Lane::QuickSend, PathBuf::from("Boarding pass.pdf"), 178_000, "application/pdf", None, phone(), FIXED_NOW - 85_000).expiring_at(ttl(85_000)))?;
             store.insert(NewItem::from_text(Lane::QuickSend, "#FF6B35", phone(), FIXED_NOW - 60_000).expiring_at(ttl(60_000)))?;

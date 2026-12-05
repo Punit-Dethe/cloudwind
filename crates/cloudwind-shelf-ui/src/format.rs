@@ -566,6 +566,7 @@ mod card_format_tests {
         }));
         assert_eq!(source_glyph(&app), "");
         let phone = Origin {
+            grain_dictation_id: None,
             device: "Pixel 8".into(),
             app: None,
         };
