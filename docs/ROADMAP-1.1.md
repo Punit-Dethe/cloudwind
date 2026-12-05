@@ -21,7 +21,7 @@ Status key: `todo` · `research` · `decided` · `parked`
 | S3 | **"Save to device" hover button on received Quick Send items.** Show an icon on hover, only for items that came in, so saving doesn't need the right-click menu. Order: the new save icon in the middle, clipboard at the far right. | todo |
 | S4 | **Bug: unstarring.** Star an item, then unstar it, and the right-click menu still treats it as starred: "Save to device" disappears. Unstarring must fully restore the item's normal state and menu. | todo |
 | S5 | **Right-click menu can extend past the shelf window.** Keep the menu opening at the cursor. With many categories it may grow beyond the shelf (max height, then scroll) instead of being cramped inside it. Report the cost first. Slint's own popups stay inside their window, so this probably needs a separate small window or a temporarily larger canvas (the preview already uses the larger canvas). | research → todo |
-| S6 | **"+" category auto-scroll.** When the category row is already full and the user presses "+", scroll so the new category's input is in view. Today it lands off-screen. | todo |
+| S6 | **"+" pinned at the right edge.** Once the category pills reach the right edge of the row, "+" stays fixed there. The other pills scroll underneath it, behind a black backing that fades smoothly to transparent on its left side. Pressing "+" grows that same black area into the new-category input, right there, with no scrolling to the end. (This replaces the earlier "auto-scroll on +" idea.) | todo |
 | S7 | **Right-click menu on shelf category pills:** Delete category, and the Private toggle. | todo |
 | S8 | **Category colours.** Each category can have a colour: 6 colours × 2 shades each. One shade is muted (like the reference screenshot: blue "Colors", red "Email templates", green "Assets"). The other is the Material You–style tone of the same hue. | todo |
 | S9 | Ctrl+1/2/3 badges on cards: **keep as they are.** The owner decided they look fine and stay always visible. Ctrl stays the modifier, since the shelf has focus while open. | decided |
@@ -33,6 +33,10 @@ Status key: `todo` · `research` · `decided` · `parked`
 | P1 | **Send button:** a large "+" or send button fixed bottom-right (like Google Drive) to pick any file(s) and send them. Files only, no text sending for now. | todo |
 | P2 | **Add inside a category:** a "+" at the bottom of a category or collection screen adds a picked file to that category. | todo |
 | P3 | **Theme setting:** rename "Dark OLED" to plain "Theme", with Dark / Light options. *Confirm whether a real light mode should be built, or only the label changes.* | todo |
+| P5 | **Clip cards without subtext:** no link URL and no time under clips. Tapping is easy on a phone, so details can live behind the tap. | todo |
+| P6 | **"Sent from your PC" uses the Clips layout:** the same cards as Clips (image, photo, video, link…) instead of the list rows. Copy and the other actions move behind a tap on the item. | todo |
+| P7 | **Clip detail sheet layout:** Created / Source / Size currently sit on separate lines and waste space. Redesign the block to be compact (it doesn't have to be one line). | todo |
+| P8 | **Video filter/category:** video is lumped in with images; it should be its own type. | todo |
 | P4 | **Persistent notification:** use the Slipstream logo instead of the download icon. Change the text to something like "Slipstream is connected to <device>" instead of "Ready to receive from <device>". | todo |
 
 ## Research
@@ -42,3 +46,13 @@ Status key: `todo` · `research` · `decided` · `parked`
 | R1 | **Receiving on Android without a constant notification.** All we need is a "ping" that wakes the app so it can receive. Survey how other apps do this (e.g. high-priority push messages, Bluetooth LE / companion-device presence, Nearby-style wake-ups, scheduled or exact work), with the trade-offs: battery, Google Play services dependency, reliability, and our "cloud is backup only" rule. | research |
 | R2 | **Multiple copy / multiple paste.** Study how Supaste handles copying several items and pasting them in sequence (paste stack / queue), and propose the simplest version for Slipstream. | research |
 | R3 | **Image OCR.** Use the operating system's built-in OCR. Far future; don't plan it now. | parked |
+
+## Round 1 (started 2026-12-05)
+
+- Claude: D1 + D2 + D3 (background send, Received/Sent notches)
+- GPT: S4, S1, S3, S2 (unstar bug, drag-out hides preview, save-on-hover, preview zoom)
+- Gemini: S6, S7, S8 (pinned "+", category pill menu, category colours)
+- GPT: P5-P8 (phone clip cards, From-PC layout, detail sheet, video type)
+- Gemini: P1, P2, P4 (phone send button, "+" in category, notification)
+- Claude: R1 + R2 research docs
+- Next round: S5 (menu past the shelf edge), P3 (theme: waiting on the owner)
