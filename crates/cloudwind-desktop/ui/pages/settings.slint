@@ -1,6 +1,7 @@
 // Settings page: Shelf, Clipboard, Folders, Startup, and Recent activity.
 // The desktop app is the only Cloudwind UI (the web dashboard is retired); it is dark only.
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
+import { DevicesSection, DevicesState } from "devices.slint";
 import {
     SectionHeader,
     SurfaceCard,
@@ -205,7 +206,7 @@ export component SettingsPage inherits Rectangle {
                         font-weight: 600;
                     }
                     Text {
-                        text: "Shelf, clipboard history, folders and startup";
+                        text: "Devices, shelf, clipboard history, folders and startup";
                         wrap: word-wrap;
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
@@ -223,7 +224,7 @@ export component SettingsPage inherits Rectangle {
                         }
                         PillButton {
                             label: "Refresh";
-                            clicked => { SettingsState.refresh(); }
+                            clicked => { SettingsState.refresh(); DevicesState.refresh(); }
                         }
                     }
                 }
@@ -233,6 +234,9 @@ export component SettingsPage inherits Rectangle {
                 message: SettingsState.load-error != "" ? SettingsState.load-error : SettingsState.feedback;
                 is-error: SettingsState.load-error != "" || SettingsState.feedback-error;
             }
+
+            // 0. DEVICES (This PC, paired phones, and pairing QR)
+            DevicesSection { container-width: root.width; }
 
             // 1. SHELF & CLIPBOARD
             VerticalLayout {

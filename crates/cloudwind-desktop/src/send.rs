@@ -120,13 +120,13 @@ pub fn attach(window: &MainWindow, api: Api) {
         });
     }
 
-    // Open Devices page
+    // Open Devices section in Settings
     {
         let weak = weak.clone();
         state.on_open_devices(move || {
             if let Some(w) = weak.upgrade() {
-                w.set_page("devices".into());
-                w.invoke_page_changed("devices".into());
+                w.set_page("settings".into());
+                w.invoke_page_changed("settings".into());
             }
         });
     }

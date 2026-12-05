@@ -64,12 +64,17 @@ fn main() -> anyhow::Result<()> {
             let Some(w) = weak.upgrade() else { return };
             match next.as_str() {
                 "send" => send::refresh(&w),
-                "devices" => devices::refresh(&w),
-                "settings" => settings::refresh(&w),
+                "settings" => {
+                    settings::refresh(&w);
+                    devices::refresh(&w);
+                }
                 _ => {}
             }
         });
     }
+
+    // Trigger initial data load if launched directly on Send or Settings.
+    window.invoke_page_changed(window.get_page());
 
     let poll_timer = Timer::default();
     {
@@ -78,8 +83,10 @@ fn main() -> anyhow::Result<()> {
             let Some(w) = weak.upgrade() else { return };
             match w.get_page().as_str() {
                 "send" => send::refresh(&w),
-                "devices" => devices::refresh(&w),
-                "settings" => settings::refresh(&w),
+                "settings" => {
+                    settings::refresh(&w);
+                    devices::refresh(&w);
+                }
                 _ => {}
             }
         });

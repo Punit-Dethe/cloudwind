@@ -1,11 +1,11 @@
 // Slipstream desktop app shell. Pages live in ui/pages/*.slint.
 import { Theme } from "../../cloudwind-shelf-ui/ui/theme.slint";
-import { GridIcon, SendIcon, PhoneIcon } from "../../cloudwind-shelf-ui/ui/icons.slint";
+import { GridIcon, SendIcon } from "../../cloudwind-shelf-ui/ui/icons.slint";
 import { ButtonFocus, PathDisplay } from "settings/controls.slint";
 import { CustomTitleBar, TitleBarState } from "titlebar.slint";
 import { LibraryPage, LibraryState } from "pages/library.slint";
 import { SendPage, SendState, SendTarget, OutgoingItemView, ReceivedItemView } from "pages/send.slint";
-import { DevicesPage, DevicesState, PairedPhoneView } from "pages/devices.slint";
+import { DevicesState, PairedPhoneView } from "pages/devices.slint";
 import { SettingsPage, SettingsState, ActivityView } from "pages/settings.slint";
 
 export {
@@ -93,7 +93,7 @@ export component MainWindow inherits Window {
     // Dark only (no light mode or theme switch).
     background: #000000;
 
-    // "library" | "send" | "devices" | "settings"
+    // "library" | "send" | "settings"
     in-out property <string> page: "library";
     callback page-changed(string);
 
@@ -162,12 +162,6 @@ export component MainWindow inherits Window {
                         SendIcon { icon-color: root.page == "send" ? Theme.ink : Theme.ink-2; }
                     }
                     NavItem {
-                        label: "Devices";
-                        active: root.page == "devices";
-                        clicked => { root.page = "devices"; root.page-changed("devices"); }
-                        PhoneIcon { icon-color: root.page == "devices" ? Theme.ink : Theme.ink-2; }
-                    }
-                    NavItem {
                         label: "Settings";
                         active: root.page == "settings";
                         clicked => { root.page = "settings"; root.page-changed("settings"); }
@@ -194,7 +188,6 @@ export component MainWindow inherits Window {
                 clip: true;
                 if root.page == "library": LibraryPage { window-width: root.width; window-height: root.height; }
                 if root.page == "send": SendPage { }
-                if root.page == "devices": DevicesPage { }
                 if root.page == "settings": SettingsPage { }
             }
         }
