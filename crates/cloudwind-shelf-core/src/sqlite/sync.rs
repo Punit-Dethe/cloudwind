@@ -75,6 +75,7 @@ fn v3_sql() -> String {
     let bump = "UPDATE sync_state SET rev = rev + 1 WHERE k = 1;";
     let cur = "(SELECT rev FROM sync_state WHERE k = 1)";
     let del_triggers = delete_triggers_sql();
+    let item_update_trigger = item_update_trigger_sql("");
     format!(
         "
 ALTER TABLE categories ADD COLUMN shared     INTEGER NOT NULL DEFAULT 1;
@@ -111,20 +112,7 @@ BEGIN
     UPDATE items SET rev = {cur}, updated_ms = {NOW_MS} WHERE seq = new.seq;
 END;
 
-CREATE TRIGGER sync_items_au AFTER UPDATE ON items
-WHEN old.sync_touch IS NOT new.sync_touch
-  OR ((old.category IN {SHARED} OR new.category IN {SHARED}) AND (
-        old.category IS NOT new.category OR old.favorite IS NOT new.favorite
-     OR old.kind IS NOT new.kind OR old.ptype IS NOT new.ptype OR old.text IS NOT new.text
-     OR old.file_path IS NOT new.file_path OR old.file_name IS NOT new.file_name
-     OR old.file_size IS NOT new.file_size OR old.mime IS NOT new.mime
-     OR old.thumb IS NOT new.thumb OR old.link_image IS NOT new.link_image
-     OR old.link_title IS NOT new.link_title OR old.app_name IS NOT new.app_name
-     OR old.origin_device IS NOT new.origin_device OR old.created_at IS NOT new.created_at))
-BEGIN
-    {bump}
-    UPDATE items SET rev = {cur}, updated_ms = {NOW_MS} WHERE seq = new.seq;
-END;
+{item_update_trigger}
 
 CREATE TRIGGER sync_categories_ai AFTER INSERT ON categories
 WHEN new.shared = 1
@@ -149,6 +137,35 @@ END;
 {del_triggers}
 "
     )
+}
+
+fn item_update_trigger_sql(extra_changes: &str) -> String {
+    format!(
+        "CREATE TRIGGER sync_items_au AFTER UPDATE ON items
+         WHEN old.sync_touch IS NOT new.sync_touch
+           OR ((old.category IN {SHARED} OR new.category IN {SHARED}) AND (
+                 old.category IS NOT new.category OR old.favorite IS NOT new.favorite
+              OR old.kind IS NOT new.kind OR old.ptype IS NOT new.ptype OR old.text IS NOT new.text
+              OR old.file_path IS NOT new.file_path OR old.file_name IS NOT new.file_name
+              OR old.file_size IS NOT new.file_size OR old.mime IS NOT new.mime
+              OR old.thumb IS NOT new.thumb OR old.link_image IS NOT new.link_image
+              OR old.link_title IS NOT new.link_title OR old.app_name IS NOT new.app_name
+              OR old.origin_device IS NOT new.origin_device OR old.created_at IS NOT new.created_at
+              {extra_changes}))
+         BEGIN
+             UPDATE sync_state SET rev = rev + 1 WHERE k = 1;
+             UPDATE items SET rev = (SELECT rev FROM sync_state WHERE k = 1),
+                 updated_ms = {NOW_MS} WHERE seq = new.seq;
+         END;"
+    )
+}
+
+pub(super) fn sync_link_metadata(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch("DROP TRIGGER sync_items_au;")?;
+    tx.execute_batch(&item_update_trigger_sql(
+        "OR old.link_description IS NOT new.link_description
+         OR old.link_image_kind IS NOT new.link_image_kind",
+    ))
 }
 
 /// Ensure existing v3 databases have the current delete triggers (`WHEN old.rev > 0`) so rows

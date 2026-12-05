@@ -198,12 +198,34 @@ impl Origin {
     }
 }
 
+/// How a cached image should be displayed. Older link metadata defaults to Preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkImageKind {
+    #[default]
+    Preview,
+    Favicon,
+}
+
+impl LinkImageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Favicon => "favicon",
+        }
+    }
+}
+
 /// Link preview data. Only present if the user opted in to link previews (WP-J).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LinkMeta {
     pub title: Option<String>,
-    /// Cached preview image (`og:image`) on disk.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Cached artwork or favicon on disk.
     pub image: Option<PathBuf>,
+    #[serde(default)]
+    pub image_kind: LinkImageKind,
     /// When the metadata was fetched (Unix seconds).
     pub fetched_at: u64,
 }

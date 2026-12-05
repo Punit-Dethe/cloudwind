@@ -464,3 +464,36 @@ hardware; the orchestrator should prepare the checklists early so the user can t
   permanent receive folder. `DropStore` is idempotent for cloud IDs (`find_cloud_id`).
 - Direct receiver semantics (`lan.rs`): the PC is the arbiter, resumable by byte offset, SHA-256 verified before placement.
 - The tray menu and `Runtime` shutdown coordination must keep working; `daemon()` single-instance enforcement stays.
+
+## Keyboard search and link previews
+
+Ctrl+Shift+V gives the shelf foreground focus and starts on the cards. The first printable key
+starts a search, and the text field handles subsequent input. Card shortcuts are available from
+card focus. Hover stays non-activating, so passing through the hot zone while typing leaves input
+with the foreground app. To type after a hover open, press Ctrl+F or click the search field. Those
+explicit actions use the existing focus handoff and paste-back restoration.
+
+Windows sends keystrokes to the foreground thread. Activating on hover would redirect in-progress
+typing where foreground activation succeeds, and Windows may deny activation on pointer movement
+alone. A hook installed only over the open shelf would still see keys intended for other apps and
+would have to swallow keys or risk delivering them to both apps. It would also add global input
+observation, keyboard-layout and IME edge cases, and a hook timeout Windows can remove silently.
+The explicit handoff preserves non-activating hover and needs no global keyboard hook.
+[Keyboard input](https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input),
+[foreground activation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow),
+[low-level hooks](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc).
+
+For eligible YouTube links, the existing opt-in preview worker sends a canonical video or playlist
+URL to YouTube oEmbed. When YouTube supplies a thumbnail, the worker goes straight to that image.
+Videos can fall back to the static `i.ytimg.com/vi/<id>/hqdefault.jpg` thumbnail. The bounded HTML
+metadata reader handles remaining fallbacks, including playlist pages that supply social artwork.
+Playlist coverage depends on YouTube's public responses. oEmbed is capped at 16 KiB and retries
+share the existing page and image time budgets. All image routes use the same guarded fetch, image
+writer, downscale, and disk budget.
+[oEmbed specification](https://oembed.com/),
+[YouTube provider routes](https://github.com/iamcal/oembed/blob/master/providers/youtube.yml),
+[Open Graph protocol](https://ogp.me/).
+
+The worker records imagery as `preview` or `favicon` and stores up to 300 characters of normalized
+description when supplied by the metadata response. Cards place favicons in a small logo tile.
+Legacy images default to `preview`.

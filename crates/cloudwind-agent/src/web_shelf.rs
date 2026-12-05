@@ -139,6 +139,8 @@ struct ItemSummary {
     /// Full payload size in bytes (file size or text length).
     size: u64,
     link_title: Option<String>,
+    link_description: Option<String>,
+    link_image_kind: Option<cloudwind_shelf_core::LinkImageKind>,
     has_thumb: bool,
     mime: Option<String>,
     source_app: Option<String>,
@@ -196,6 +198,8 @@ fn summary(item: &Item) -> ItemSummary {
         text,
         size: item.payload.size(),
         link_title: link.and_then(|m| m.title.clone()),
+        link_description: link.and_then(|m| m.description.clone()),
+        link_image_kind: link.map(|m| m.image_kind),
         has_thumb: item.thumb.is_some()
             || link.is_some_and(|m| m.image.is_some())
             || item.kind == Kind::Image,

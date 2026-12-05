@@ -134,6 +134,8 @@ pub struct Summary {
     pub text: String,
     pub size: u64,
     pub link_title: Option<String>,
+    pub link_description: Option<String>,
+    pub link_image_kind: Option<String>,
     pub has_thumb: bool,
     pub mime: Option<String>,
     pub source_app: Option<String>,

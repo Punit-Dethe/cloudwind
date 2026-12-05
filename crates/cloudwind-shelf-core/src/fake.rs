@@ -932,6 +932,7 @@ pub fn seed(store: &FakeStore, now: u64) {
                 title: Some(t.into()),
                 image: None,
                 fetched_at: now,
+                ..Default::default()
             };
             store
                 .set_link_meta(&item.id, Some(meta))
@@ -1312,6 +1313,7 @@ mod tests {
             title: Some("Title".into()),
             image: None,
             fetched_at: 200,
+            ..Default::default()
         };
         s.set_link_meta(&item.id, Some(meta.clone())).unwrap();
 

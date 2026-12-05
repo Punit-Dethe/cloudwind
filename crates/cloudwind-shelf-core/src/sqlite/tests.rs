@@ -524,7 +524,7 @@ fn color_search_backfills_v8_and_combines_with_library_filters() {
     drop(conn);
 
     let s = on_disk(dir.path());
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), 9);
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), SCHEMA_VERSION);
     for text in ["#808080", "rgb(211, 211, 211)", "The light grey door"] {
         s.insert(clip(text, 1001)).unwrap();
     }
@@ -537,6 +537,36 @@ fn color_search_backfills_v8_and_combines_with_library_filters() {
         assert_eq!(s.library_page(&filter, 10, 0).unwrap().total, 130);
     }
     assert_eq!(s.list(&Query::Search("figma".into()), 200, 0).len(), 129);
+}
+
+#[test]
+fn link_metadata_migrates_from_v9_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open(dir.path().join(DB_FILE_NAME)).unwrap();
+    schema::migrate_to(&mut conn, 9).unwrap();
+    conn.execute_batch(
+        "INSERT INTO items (id, kind, lane, ptype, text, origin_device, created_at,
+                            link_present, link_title, link_image, link_fetched_at)
+         VALUES ('legacy', 'link', 'clipboard', 'url', 'https://example.org', 'pc', 1000,
+                 1, 'Title', 'legacy.png', 1000)",
+    ).unwrap();
+    drop(conn);
+
+    let store = on_disk(dir.path());
+    let id = ItemId("legacy".into());
+    let mut item = store.get(&id).unwrap();
+    let mut meta = item.link_meta.take().unwrap();
+    assert_eq!(meta.image_kind, crate::LinkImageKind::Preview);
+    assert_eq!(meta.description, None);
+    assert_eq!(meta.image, Some(PathBuf::from("legacy.png")));
+    meta.image_kind = crate::LinkImageKind::Favicon;
+    meta.description = Some("A short description".into());
+    store.set_link_meta(&id, Some(meta.clone())).unwrap();
+    assert_eq!(store.get(&id).unwrap().link_meta, Some(meta.clone()));
+    meta.description = Some("Updated description".into());
+    item.link_meta = Some(meta);
+    store.update_item(&item).unwrap();
+    assert_eq!(store.get(&id).unwrap().link_meta, item.link_meta);
 }
 
 #[test]
@@ -619,6 +649,7 @@ fn fts_search() {
             title: Some("Example Domain Title".into()),
             image: None,
             fetched_at: 5,
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -1309,6 +1340,7 @@ fn set_thumb_preserves_concurrent_edits_and_never_resurrects() {
         title: Some("Saved photo".into()),
         image: None,
         fetched_at: NOW + 1,
+        ..Default::default()
     };
     s.set_link_meta(&item.id, Some(meta.clone())).unwrap();
 
@@ -1364,6 +1396,7 @@ fn set_link_meta_preserves_concurrent_edits_and_never_resurrects() {
         title: Some("Interesting Article".into()),
         image: Some(s.thumbs_dir().join("og.png")),
         fetched_at: NOW + 5,
+        ..Default::default()
     };
     s.set_link_meta(&item.id, Some(meta.clone())).unwrap();
     assert_eq!(drain(&rx), vec![ShelfEvent::Changed(item.id.clone())]);
@@ -1420,6 +1453,7 @@ fn expiry_and_external_upsert_preserve_other_columns() {
         title: Some("Meta".into()),
         image: None,
         fetched_at: NOW + 2,
+        ..Default::default()
     };
     s.set_link_meta(&ext_item.id, Some(meta.clone())).unwrap();
 

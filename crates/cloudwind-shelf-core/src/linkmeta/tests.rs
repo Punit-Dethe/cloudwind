@@ -9,9 +9,48 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::fetch::fetch_link;
+use super::fetch::{fetch_link, Youtube};
 use super::html::{decode_entities, extract, MAX_TITLE_CHARS};
 use super::*;
+use crate::LinkImageKind;
+
+#[test]
+fn youtube_ids_from_supported_urls() {
+    let video = "dQw4w9WgXcQ";
+    for url in [
+        format!("https://youtube.com/watch?v={video}&list=PLtest&si=tracking"),
+        format!("https://youtu.be/{video}?t=23"),
+        format!("https://www.youtube.com/shorts/{video}"),
+        format!("https://youtube.com/embed/{video}"),
+        format!("https://m.youtube.com/watch?v={video}"),
+    ] {
+        assert_eq!(Youtube::from_url(&url::Url::parse(&url).unwrap()), Some(Youtube::Video(video.into())));
+    }
+    let classify = |s| Youtube::from_url(&url::Url::parse(s).unwrap());
+    assert_eq!(
+        classify("https://www.youtube.com/playlist?list=PL_test-123&si=tracking"),
+        Some(Youtube::Playlist("PL_test-123".into()))
+    );
+    assert_eq!(classify("https://youtube.com.example/watch?v=dQw4w9WgXcQ"), None);
+    assert_eq!(classify("https://youtube.com/playlist?list=bad%2Fid"), None);
+    assert_eq!(classify("https://youtu.be/dQw4w9WgXcQ/extra"), None);
+}
+
+#[test]
+fn descriptions_prefer_social_meta_and_are_capped() {
+    let html = format!(
+        "<meta name=description content='Plain'><meta name=twitter:description content='Twitter'>\
+         <meta property=og:description content='  First  &amp;  {} '>",
+        "é".repeat(350)
+    );
+    let meta = extract(html.as_bytes());
+    let description = meta.best_description().unwrap();
+    assert!(description.starts_with("First & é"));
+    assert!(description.ends_with('…'));
+    assert_eq!(description.chars().count(), MAX_TITLE_CHARS);
+    assert_eq!(extract(b"<meta name=description content='Normal   description'>").best_description(),
+        Some("Normal description"));
+}
 
 // ---------------------------------------------------------------- HTML extractor
 
@@ -474,6 +513,7 @@ fn pipeline_title_and_relative_image() {
     .unwrap();
     assert_eq!(f.title.as_deref(), Some("T"));
     assert_eq!(f.image, Some(PathBuf::from("thumbs").join("link-1.png")));
+    assert_eq!(f.image_kind, LinkImageKind::Preview);
     assert_eq!(f.image_error, None);
     assert_eq!(
         written.lock().unwrap().as_slice(),
@@ -1102,6 +1142,33 @@ fn serve() -> Server {
                 "/img.png" => req.respond(
                     tiny_http::Response::from_data(PNG.to_vec()).with_header(hdr("Content-Type", "image/png")),
                 ),
+                "/oembed-video" => req.respond(
+                    tiny_http::Response::from_string(
+                        r#"{"title":"  Sample   video  ","thumbnail_url":"https://i.ytimg.com/sample.png"}"#,
+                    ).with_header(hdr("Content-Type", "application/json")),
+                ),
+                "/oembed-playlist" => req.respond(
+                    tiny_http::Response::from_string(
+                        r#"{"title":"Sample playlist","thumbnail_url":"https://i.ytimg.com/sample.png"}"#,
+                    ).with_header(hdr("Content-Type", "application/json")),
+                ),
+                "/playlist" => req.respond(
+                    tiny_http::Response::from_string(
+                        "<title>Playlist from HTML</title><meta property=og:image content=/img.png>\
+                         <meta property=og:description content='First  video in the playlist'>",
+                    ).with_header(hdr("Content-Type", "text/html")),
+                ),
+                "/icon" => req.respond(
+                    tiny_http::Response::from_string(
+                        "<title>Icon Only</title><link rel='shortcut icon' href='/img.png'>",
+                    ).with_header(hdr("Content-Type", "text/html")),
+                ),
+                "/bad-artwork" => req.respond(
+                    tiny_http::Response::from_string(
+                        "<title>Icon Only</title><meta name=twitter:image content=/missing.png>\
+                         <link rel=icon href=/img.png>",
+                    ).with_header(hdr("Content-Type", "text/html")),
+                ),
                 "/r" => req.respond(
                     tiny_http::Response::empty(302).with_header(hdr("Location", "/")),
                 ),
@@ -1126,6 +1193,104 @@ fn serve() -> Server {
         base: format!("http://127.0.0.1:{port}"),
         hits,
         _thread: thread,
+    }
+}
+
+// Keep production routing intact and send its requests to a loopback fixture.
+struct YoutubeLoopback {
+    client: UreqClient,
+    base: url::Url,
+}
+
+impl HttpClient for YoutubeLoopback {
+    fn get(&self, req: &HttpRequest<'_>) -> Result<HttpResponse, LinkError> {
+        let path = match req.url.path() {
+            "/oembed" => {
+                let source = req.url.query_pairs().find(|(key, _)| key == "url").unwrap().1;
+                assert!(!source.contains("si="), "oEmbed must receive only the canonical URL");
+                match source.as_ref() {
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ" => "/oembed-video",
+                    "https://www.youtube.com/playlist?list=PLsample" => "/oembed-playlist",
+                    _ => "/missing",
+                }
+            }
+            "/sample.png" | "/vi/AAAAAAAAAAA/hqdefault.jpg" => "/img.png",
+            path => path,
+        };
+        self.client.get(&HttpRequest {
+            url: &self.base.join(path).unwrap(),
+            ..*req
+        })
+    }
+}
+
+#[test]
+fn youtube_thumbnails_and_fallbacks_over_loopback() {
+    let server = serve();
+    let cfg = loopback_cfg();
+    let client = YoutubeLoopback {
+        client: UreqClient::new(&cfg),
+        base: url::Url::parse(&server.base).unwrap(),
+    };
+    for (url, title, description, kind, requests) in [
+        ("https://youtu.be/dQw4w9WgXcQ?si=tracking", Some("Sample video"), None,
+            LinkImageKind::Preview, &["/oembed-video", "/img.png"][..]),
+        ("https://youtube.com/playlist?list=PLsample", Some("Sample playlist"), None,
+            LinkImageKind::Preview, &["/oembed-playlist", "/img.png"][..]),
+        ("https://youtube.com/shorts/AAAAAAAAAAA", None, None,
+            LinkImageKind::Preview, &["/missing", "/img.png"][..]),
+        ("https://m.youtube.com/playlist?list=PLfallback", Some("Playlist from HTML"),
+            Some("First video in the playlist"), LinkImageKind::Preview,
+            &["/missing", "/playlist", "/img.png"][..]),
+        ("https://example.org/icon", Some("Icon Only"), None, LinkImageKind::Favicon,
+            &["/icon", "/img.png"][..]),
+        ("https://example.org/bad-artwork", Some("Icon Only"), None, LinkImageKind::Favicon,
+            &["/bad-artwork", "/missing.png", "/img.png"][..]),
+    ] {
+        let (writer, writes) = memory_writer();
+        let result = fetch_link(&client, &cfg, &writer, "fixture", url, &|| false).unwrap();
+        assert_eq!(result.title.as_deref(), title);
+        assert_eq!(result.description.as_deref(), description);
+        assert_eq!(result.image_kind, kind);
+        assert!(result.image.is_some());
+        assert!(result.image_error.is_none());
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        let mut hits = server.hits.lock().unwrap();
+        assert_eq!(hits.iter().map(|s| s.split_whitespace().next().unwrap()).collect::<Vec<_>>(), requests);
+        hits.clear();
+    }
+}
+
+#[test]
+#[ignore = "optional loopback load for sampling process memory"]
+fn youtube_preview_worker_memory_probe() {
+    let server = serve();
+    let cfg = loopback_cfg();
+    let client = Arc::new(YoutubeLoopback {
+        client: UreqClient::new(&cfg),
+        base: url::Url::parse(&server.base).unwrap(),
+    });
+    let writer: ImageWriter = Arc::new(|name, _| Ok(PathBuf::from(name)));
+    let (tx, rx) = mpsc::channel();
+    let worker = LinkPreviewer::with_client(true, cfg, client, writer, Arc::new(move |event| {
+        let _ = tx.send(event);
+    }));
+    let urls = [
+        "https://example.org/",
+        "https://youtu.be/dQw4w9WgXcQ",
+        "https://youtube.com/playlist?list=PLfallback",
+    ];
+    for (phase, count) in [("warm", 50), ("baseline", 500), ("youtube", 1500), ("youtube again", 1500)] {
+        for n in 0..count {
+            let url = if phase == "baseline" { urls[0] } else { urls[n % urls.len()] };
+            assert!(worker.request(id("memory-probe"), url));
+            let (result, image_error) = next_done(&rx);
+            assert!(result.unwrap().image.is_some());
+            assert!(image_error.is_none());
+            server.hits.lock().unwrap().clear();
+        }
+        println!("Completed {phase}");
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 

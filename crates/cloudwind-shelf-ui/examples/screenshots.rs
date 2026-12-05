@@ -347,7 +347,7 @@ fn main() -> anyhow::Result<()> {
     render_window_to_png(&out_dir.join("12c_card_menu_edge_quick_send.png"), false)?;
     ctrl.window().set_category_menu_open(false);
 
-    // 13. Search field focused: underline visible (it is hidden until focus)
+    // 13. Focused search field with its caret.
     ctrl.select_tab("history");
     ctrl.window().invoke_focus_search();
     render_window_to_png(&out_dir.join("13_search_focused.png"), false)?;
@@ -557,6 +557,7 @@ fn main() -> anyhow::Result<()> {
                 ),
                 image: None,
                 fetched_at: FIXED_NOW,
+                ..Default::default()
             }),
         )?;
         store.insert(NewItem::from_text(
@@ -849,6 +850,7 @@ fn main() -> anyhow::Result<()> {
                     title: title.map(str::to_owned),
                     image: image.cloned(),
                     fetched_at: FIXED_NOW,
+                    ..Default::default()
                 }))?;
             }
             Ok(())
@@ -920,14 +922,34 @@ fn main() -> anyhow::Result<()> {
         // 31. Colour cards: hex where every card starts its text; a favorite on a light swatch.
         {
             let store = Arc::new(FakeStore::new());
-            for (i, hex) in ["#1E1E2E", "#FFFFFF", "#0A84FF", "#F2C14E", "#34C75980", "#FF453A"].iter().enumerate() {
+            for (i, hex) in ["#1E1E2E", "#FFFFFF", "#0A84FF", "#F2C14E", "#34C75980", "#FF453A", "#D3D3D3", "#BABABA"].iter().enumerate() {
                 let it = store.insert(NewItem::from_text(Lane::Clipboard, *hex, app("Figma"), FIXED_NOW - 3000 + i as u64 * 400))?;
                 if *hex == "#FFFFFF" || *hex == "#0A84FF" {
                     store.set_favorite(&it.id, true)?;
                 }
             }
-            let _ctrl = showcase(store, CardSize::Medium)?;
+            let ctrl = showcase(store, CardSize::Medium)?;
             render_window_to_png(&out_dir.join("31_color_cards.png"), false)?;
+            ctrl.set_search("light grey");
+            render_window_to_png(&out_dir.join("31b_light_grey_search.png"), false)?;
+        }
+
+        {
+            let store = Arc::new(FakeStore::new());
+            link_with(&store, "https://youtu.be/AAAAAAAAAAA", Some("A walk through the city at dusk"), Some(&dusk), 60)?;
+            link_with(&store, "https://youtube.com/playlist?list=PLsample", Some("Weekend photography playlist"), Some(&bright), 120)?;
+            let icon = store.insert(NewItem::from_text(
+                Lane::Clipboard, "https://example.com", app("Microsoft Edge"), FIXED_NOW - 180,
+            ))?;
+            store.set_link_meta(&icon.id, Some(LinkMeta {
+                title: Some("Example Site".into()),
+                image: Some(bright.clone()),
+                image_kind: cloudwind_shelf_core::LinkImageKind::Favicon,
+                fetched_at: FIXED_NOW,
+                ..Default::default()
+            }))?;
+            let _ctrl = showcase(store, CardSize::Medium)?;
+            render_window_to_png(&out_dir.join("30b_youtube_video_playlist.png"), false)?;
         }
 
         // 32. Quick Send countdown as quiet footer text; under an hour it turns warm.
