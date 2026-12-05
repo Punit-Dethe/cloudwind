@@ -4,8 +4,9 @@
 use std::collections::HashSet;
 
 use cloudwind_shelf_core::{
-    Category, CategoryId, Counts, Device, DeviceId, DeviceType, Item, ItemId, Kind, Lane,
-    LibraryFilter, LibraryTab, LinkImageKind, Payload, Query, SendProgress, SendState, TypeFilter,
+    Category, CategoryColorPreset, CategoryId, Counts, Device, DeviceId, DeviceType, Item, ItemId,
+    Kind, Lane, LibraryFilter, LibraryTab, LinkImageKind, Payload, Query, SendProgress, SendState,
+    TypeFilter, CATEGORY_COLORS_MUTED, CATEGORY_COLORS_TONAL,
 };
 use slint::{Color, SharedString};
 
@@ -17,8 +18,8 @@ use crate::{
         use_dark_text_on_color,
     },
     placeholder::ThumbnailCache,
-    CardData, CardKind, CategoryOption, DeviceChipData, FilterChipData, LinkArtwork, SendStatusData,
-    TabChipData,
+    CardData, CardKind, CategoryColorSwatch, CategoryOption, DeviceChipData, FilterChipData,
+    LinkArtwork, SendStatusData, TabChipData,
 };
 
 /// Which tab is active in Normal mode. Quick Send is never mixed with other items: there is no
@@ -143,29 +144,102 @@ pub fn virtualized_window(
     (start, end)
 }
 
+/// Resolve a category's optional `#RRGGBB` colour into Slint pill fill, hover fill, label
+/// colour, and count colour. Accepts any valid `#RRGGBB` (including phone-synced colours outside
+/// the 12 presets) and automatically picks dark or light ink for contrast.
+pub fn category_pill_colors(hex: Option<&str>) -> (bool, Color, Color, Color, Color) {
+    let Some(rgba) = hex.and_then(parse_hex_rgba) else {
+        let zero = Color::from_argb_u8(0, 0, 0, 0);
+        return (false, zero, zero, zero, zero);
+    };
+    let (r, g, b, _) = rgba;
+    let bg = Color::from_rgb_u8(r, g, b);
+    // Lift RGB gently toward white on hover / selected so both muted dark tints and tonal fills
+    // give crisp visual feedback without washing out the hue.
+    let lift = |c: u8| -> u8 {
+        let v = c as f32 + (255.0 - c as f32) * 0.14;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    let hover_bg = Color::from_rgb_u8(lift(r), lift(g), lift(b));
+    let dark_text = use_dark_text_on_color((r, g, b, 255), (0, 0, 0));
+    let (fg, count_fg) = if dark_text {
+        (
+            Color::from_argb_u8(0xEB, 0x00, 0x00, 0x00),
+            Color::from_argb_u8(0x8C, 0x00, 0x00, 0x00),
+        )
+    } else {
+        (
+            Color::from_argb_u8(0xF0, 0xFF, 0xFF, 0xFF),
+            Color::from_argb_u8(0x99, 0xFF, 0xFF, 0xFF),
+        )
+    };
+    (true, bg, hover_bg, fg, count_fg)
+}
+
+/// Convert a static colour-preset slice into Slint [`CategoryColorSwatch`] entries.
+pub fn build_color_swatches(presets: &[CategoryColorPreset]) -> Vec<CategoryColorSwatch> {
+    presets
+        .iter()
+        .map(|p| {
+            let (r, g, b, _) = parse_hex_rgba(p.hex).unwrap_or((31, 31, 31, 255));
+            CategoryColorSwatch {
+                hex: p.hex.into(),
+                color: Color::from_rgb_u8(r, g, b),
+                name: p.name.into(),
+            }
+        })
+        .collect()
+}
+
+/// The two 6-hue swatch rows for the category right-click menu (muted row, then tonal row).
+pub fn category_swatch_rows() -> (Vec<CategoryColorSwatch>, Vec<CategoryColorSwatch>) {
+    (
+        build_color_swatches(&CATEGORY_COLORS_MUTED),
+        build_color_swatches(&CATEGORY_COLORS_TONAL),
+    )
+}
+
 /// Build the tab chips list (`All` [internally History] + user categories; Favorites, the
 /// type-filter toggle, and Quick Send are dedicated leading chips in the Slint header).
 pub fn build_tab_chips(
     counts: &Counts,
     categories: &[Category],
     active: &ActiveTab,
+    is_private: impl Fn(&CategoryId) -> bool,
 ) -> Vec<TabChipData> {
     let mut chips = Vec::with_capacity(1 + categories.len());
+    let (_, zero, _, _, _) = category_pill_colors(None);
     chips.push(TabChipData {
         id: "history".into(),
         label: "All".into(),
         count: counts.clipboard.min(i32::MAX as u32) as i32,
         active: *active == ActiveTab::History,
         is_category: false,
+        private_cat: false,
+        has_color: false,
+        color_hex: SharedString::default(),
+        pill_bg: zero,
+        pill_hover_bg: zero,
+        pill_fg: zero,
+        pill_count_fg: zero,
     });
     for cat in categories {
         let is_active = matches!(active, ActiveTab::Category(cid) if cid == cat.id.as_str());
+        let (has_color, pill_bg, pill_hover_bg, pill_fg, pill_count_fg) =
+            category_pill_colors(cat.color.as_deref());
         chips.push(TabChipData {
             id: cat.id.as_str().into(),
             label: cat.name.as_str().into(),
             count: counts.category(&cat.id).min(i32::MAX as u32) as i32,
             active: is_active,
             is_category: true,
+            private_cat: is_private(&cat.id),
+            has_color,
+            color_hex: cat.color.as_deref().unwrap_or("").into(),
+            pill_bg,
+            pill_hover_bg,
+            pill_fg,
+            pill_count_fg,
         });
     }
     chips

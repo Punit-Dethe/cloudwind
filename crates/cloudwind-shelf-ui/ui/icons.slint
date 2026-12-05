@@ -537,6 +537,49 @@ export component AlertIcon inherits Rectangle {
     }
 }
 
+// Padlock glyph for private (PC-only) categories.
+export component LockIcon inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 12px;
+    height: 12px;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.55px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 6.5 11 H 17.5 A 1.5 1.5 0 0 1 19 12.5 V 19 A 1.5 1.5 0 0 1 17.5 20.5 H 6.5 A 1.5 1.5 0 0 1 5 19 V 12.5 A 1.5 1.5 0 0 1 6.5 11 Z M 8.5 11 V 8 A 3.5 3.5 0 0 1 15.5 8 V 11";
+    }
+}
+
+// Diagonal slash glyph for the "None" (default) colour swatch.
+export component SlashIcon inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 12px;
+    height: 12px;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
+        commands: "M 6 18 L 18 6";
+    }
+}
+
 // File-family glyphs, one Path whose outline follows `family` (see Theme.file-color):
 // pdf, doc, sheet, slides, text, audio, video, archive, image, code, app; anything else draws
 // the plain page. Drawn as outlines so a large, faint copy reads as a watermark.

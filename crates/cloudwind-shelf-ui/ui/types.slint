@@ -65,6 +65,19 @@ export struct TabChipData {
     count: int,
     active: bool,
     is-category: bool,
+    private-cat: bool,
+    has-color: bool,
+    color-hex: string,
+    pill-bg: color,
+    pill-hover-bg: color,
+    pill-fg: color,
+    pill-count-fg: color,
+}
+
+export struct CategoryColorSwatch {
+    hex: string,
+    color: color,
+    name: string,
 }
 
 export struct FilterChipData {

@@ -139,6 +139,7 @@ fn pill_row_filters_quick_send_isolation_search_and_drag() {
             id: sparse_cat.clone(),
             name: "Sparse".into(),
             position: 99,
+            color: None,
         })
         .unwrap();
     api.store()

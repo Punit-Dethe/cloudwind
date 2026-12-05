@@ -397,12 +397,20 @@ fn main() -> anyhow::Result<()> {
         ];
         let saved = ctrl.window().get_tabs();
         let mut tabs: Vec<TabChipData> = saved.iter().take(1).collect();
+        let (_, zero, _, _, _) = cloudwind_shelf_ui::adapter::category_pill_colors(None);
         tabs.extend(names.iter().enumerate().map(|(i, name)| TabChipData {
             id: format!("cat-shot-{i}").into(),
             label: (*name).into(),
             count: (i as i32 * 3) % 7 + 1,
             active: false,
             is_category: true,
+            private_cat: false,
+            has_color: false,
+            color_hex: "".into(),
+            pill_bg: zero,
+            pill_hover_bg: zero,
+            pill_fg: zero,
+            pill_count_fg: zero,
         }));
         ctrl.window().set_tabs(ModelRc::new(VecModel::from(tabs)));
         // Lay the new pills out once (a throwaway frame) so the row knows it overflows.
@@ -1047,7 +1055,7 @@ fn main() -> anyhow::Result<()> {
         {
             let store = fav_store()?;
             let prompts = CategoryId(CAT_PROMPTS.into());
-            store.upsert_category(cloudwind_shelf_core::Category { id: prompts.clone(), name: "Prompts".into(), position: 0 })?;
+            store.upsert_category(cloudwind_shelf_core::Category { id: prompts.clone(), name: "Prompts".into(), position: 0, color: None })?;
             let ctrl = showcase(store.clone(), CardSize::Default)?;
             let first = ctrl.window().get_visible_cards().row_data(0).expect("a card").id;
             ctrl.window().invoke_card_delete(first.clone());
@@ -1270,6 +1278,197 @@ fn main() -> anyhow::Result<()> {
                 Some(cloudwind_shelf_core::TypeFilter::Color)
             );
             render_window_to_png(&out_dir.join("45b_filter_sticky_after_reopen.png"), false)?;
+        }
+
+        // 46. Category pill row (S6 pinned "+", S7 right-click menu, S8 muted + Material You tonal colours).
+        {
+            use cloudwind_shelf_core::{Category, CATEGORY_COLORS_MUTED, CATEGORY_COLORS_TONAL};
+
+            // 46a & 46b: Overflowing pill row with pinned "+" + left-side gradient fade,
+            // then "+" expanded leftward into the new-category input in place (no scrolling).
+            let overflow_store = Arc::new(FakeStore::new());
+            cloudwind_shelf_core::fake::seed(&overflow_store, FIXED_NOW);
+            let extras = [
+                ("cat-email", "Email templates", Some(CATEGORY_COLORS_MUTED[1].hex), false),
+                ("cat-invoices", "Invoices", None, true),
+                ("cat-recipes", "Recipes", Some(CATEGORY_COLORS_TONAL[3].hex), false),
+                ("cat-snippets", "Snippets", Some(CATEGORY_COLORS_MUTED[4].hex), false),
+                ("cat-travel", "Travel", Some(CATEGORY_COLORS_TONAL[5].hex), false),
+                ("cat-reading", "Reading list", Some(CATEGORY_COLORS_TONAL[0].hex), false),
+            ];
+            overflow_store.set_category_color(&CategoryId(CAT_COLORS.into()), Some(CATEGORY_COLORS_MUTED[0].hex))?;
+            overflow_store.set_category_color(&CategoryId(CAT_ASSETS.into()), Some(CATEGORY_COLORS_MUTED[2].hex))?;
+            for (i, (id, name, color, is_private)) in extras.iter().enumerate() {
+                let cid = CategoryId((*id).into());
+                overflow_store.upsert_category(Category {
+                    id: cid.clone(),
+                    name: (*name).into(),
+                    position: 10 + i as u32,
+                    color: color.map(str::to_owned),
+                })?;
+                if *is_private {
+                    overflow_store.set_category_shared(&cid, false)?;
+                }
+            }
+            let api = Arc::new(FakeShelfApi::with_store(
+                overflow_store,
+                cloudwind_shelf_core::fake::sample_devices(),
+            ));
+            let ctrl = ShelfController::attach_deterministic(
+                screenshot_window()?,
+                api as Arc<dyn ShelfApi>,
+                FIXED_NOW,
+            );
+            ctrl.set_reduced_motion(true);
+            ctrl.set_theme(ThemeMode::Dark);
+            ctrl.window().show()?;
+            ctrl.select_tab("history");
+            mount(&ctrl, ShelfEdge::Top, 1920.0, 1032.0);
+            render_window_to_png(&out_dir.join("46a_category_overflow_pinned_plus.png"), false)?;
+
+            // Expand "+" leftward in place over the overflowing pills (no scrolling).
+            ctrl.window().set_adding_category(true);
+            ctrl.window().set_new_category_name("Design Specs".into());
+            render_window_to_png(&out_dir.join("46b_category_overflow_add_expanded.png"), false)?;
+            ctrl.window().set_adding_category(false);
+            ctrl.window().set_new_category_name("".into());
+
+            // 46c: All 6 muted dark-tint shades (with a coloured pill selected & real items).
+            let muted_store = Arc::new(FakeStore::new());
+            cloudwind_shelf_core::fake::seed(&muted_store, FIXED_NOW);
+            for cid in [CAT_PROMPTS, CAT_COLORS, CAT_ASSETS, CAT_INSPIRATIONS] {
+                muted_store.delete_category(&CategoryId(cid.into()))?;
+            }
+            for (i, (name, preset)) in [
+                ("Colors", CATEGORY_COLORS_MUTED[0]),
+                ("Emails", CATEGORY_COLORS_MUTED[1]),
+                ("Assets", CATEGORY_COLORS_MUTED[2]),
+                ("Notes", CATEGORY_COLORS_MUTED[3]),
+                ("Prompts", CATEGORY_COLORS_MUTED[4]),
+                ("Links", CATEGORY_COLORS_MUTED[5]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cid = CategoryId(format!("cat-muted-{i}"));
+                muted_store.upsert_category(Category {
+                    id: cid.clone(),
+                    name: name.into(),
+                    position: i as u32,
+                    color: Some(preset.hex.into()),
+                })?;
+                if i == 1 {
+                    muted_store.set_category_shared(&cid, false)?;
+                }
+            }
+            for (i, hex) in ["#1A2B45", "#0A84FF", "#3E1D24", "#1B3526"].iter().enumerate() {
+                muted_store.insert(
+                    NewItem::from_text(
+                        Lane::Clipboard,
+                        *hex,
+                        Origin::pc(Some(SourceApp {
+                            name: "Figma".into(),
+                            key: None,
+                            icon_png: None,
+                        })),
+                        FIXED_NOW - 100 - i as u64 * 60,
+                    )
+                    .in_category(Some(CategoryId("cat-muted-0".into()))),
+                )?;
+            }
+            let muted_api = Arc::new(FakeShelfApi::with_store(
+                muted_store,
+                cloudwind_shelf_core::fake::sample_devices(),
+            ));
+            let muted_ctrl = ShelfController::attach_deterministic(
+                screenshot_window()?,
+                muted_api as Arc<dyn ShelfApi>,
+                FIXED_NOW,
+            );
+            muted_ctrl.set_reduced_motion(true);
+            muted_ctrl.set_theme(ThemeMode::Dark);
+            muted_ctrl.window().show()?;
+            muted_ctrl.select_tab("cat-muted-0");
+            mount(&muted_ctrl, ShelfEdge::Top, 1920.0, 1032.0);
+            render_window_to_png(&out_dir.join("46c_category_colors_muted.png"), false)?;
+
+            // 46e & 46f: Category pill right-click menu (swatches + Private + Delete) and delete
+            // confirmation, captured on `muted_ctrl` while it is the active software window.
+            muted_ctrl.select_tab("history");
+            let menu_y =
+                muted_ctrl.window().get_tab_row_y() + muted_ctrl.window().get_tab_row_height() + 4.0;
+            let menu_x = muted_ctrl.window().get_tab_clip_x() + 410.0;
+            muted_ctrl
+                .window()
+                .invoke_open_pill_menu_for_slot(2, menu_x, menu_y);
+            render_window_to_png(&out_dir.join("46e_category_pill_menu.png"), false)?;
+            muted_ctrl
+                .window()
+                .set_pill_menu_page("confirm-delete".into());
+            render_window_to_png(
+                &out_dir.join("46f_category_pill_menu_delete_confirm.png"),
+                false,
+            )?;
+            muted_ctrl.window().set_pill_menu_open(false);
+
+            // 46d: All 6 brighter Material You tonal shades (with a coloured pill selected).
+            let tonal_store = Arc::new(FakeStore::new());
+            cloudwind_shelf_core::fake::seed(&tonal_store, FIXED_NOW);
+            for cid in [CAT_PROMPTS, CAT_COLORS, CAT_ASSETS, CAT_INSPIRATIONS] {
+                tonal_store.delete_category(&CategoryId(cid.into()))?;
+            }
+            for (i, (name, preset)) in [
+                ("Colors", CATEGORY_COLORS_TONAL[0]),
+                ("Emails", CATEGORY_COLORS_TONAL[1]),
+                ("Assets", CATEGORY_COLORS_TONAL[2]),
+                ("Notes", CATEGORY_COLORS_TONAL[3]),
+                ("Prompts", CATEGORY_COLORS_TONAL[4]),
+                ("Links", CATEGORY_COLORS_TONAL[5]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cid = CategoryId(format!("cat-tonal-{i}"));
+                tonal_store.upsert_category(Category {
+                    id: cid.clone(),
+                    name: name.into(),
+                    position: i as u32,
+                    color: Some(preset.hex.into()),
+                })?;
+                if i == 4 {
+                    tonal_store.set_category_shared(&cid, false)?;
+                }
+            }
+            for (i, hex) in ["#1E6B42", "#1E56A0", "#8F2838", "#6038A0"].iter().enumerate() {
+                tonal_store.insert(
+                    NewItem::from_text(
+                        Lane::Clipboard,
+                        *hex,
+                        Origin::pc(Some(SourceApp {
+                            name: "Figma".into(),
+                            key: None,
+                            icon_png: None,
+                        })),
+                        FIXED_NOW - 100 - i as u64 * 60,
+                    )
+                    .in_category(Some(CategoryId("cat-tonal-2".into()))),
+                )?;
+            }
+            let tonal_api = Arc::new(FakeShelfApi::with_store(
+                tonal_store,
+                cloudwind_shelf_core::fake::sample_devices(),
+            ));
+            let tonal_ctrl = ShelfController::attach_deterministic(
+                screenshot_window()?,
+                tonal_api as Arc<dyn ShelfApi>,
+                FIXED_NOW,
+            );
+            tonal_ctrl.set_reduced_motion(true);
+            tonal_ctrl.set_theme(ThemeMode::Dark);
+            tonal_ctrl.window().show()?;
+            tonal_ctrl.select_tab("cat-tonal-2");
+            mount(&tonal_ctrl, ShelfEdge::Top, 1920.0, 1032.0);
+            render_window_to_png(&out_dir.join("46d_category_colors_tonal.png"), false)?;
         }
 
         // 42. Neutral Clipboard-source card zoomed in (6x native vector render) showing the
