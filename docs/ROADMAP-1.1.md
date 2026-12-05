@@ -52,13 +52,13 @@ Status key: `todo` · `research` · `decided` · `parked`
 
 ## Round 1 (started 2026-12-05)
 
-- Claude: D1 + D2 + D3 (background send, Received/Sent notches)
-- GPT: S4, S1, S3, S2 (unstar bug, drag-out hides preview, save-on-hover, preview zoom)
-- Gemini: S6, S7, S8 (pinned "+", category pill menu, category colours)
+- Claude: D1 + D2 + D3 (background send, Received/Sent notches): merged
+- GPT: S4, S1, S3, S2 (unstar bug, drag-out hides preview, save-on-hover, preview zoom): merged
+- Gemini: S6, S7, S8 (pinned "+", category pill menu, category colours): merged
 - GPT: P5-P8 (phone clip cards, From-PC layout, detail sheet, video type): merged
 - Gemini: P1, P2, P4 (phone send button, "+" in category, notification)
 - Claude: R1 + R2 research docs: merged (docs/research/ANDROID_WAKE.md, MULTI_PASTE.md)
-- GPT: S5 (menu past the shelf edge) added to the shelf session
+- GPT: S5 (menu past the shelf edge) added to the shelf session: merged
 - Gemini: P1, P2, P4: merged
 - Claude: S11 + S12 + S10 (multi-select copy, drag-to-send zone, desktop video filter)
 - R1 decided 2026-12-05: keep the always-on notification for now
