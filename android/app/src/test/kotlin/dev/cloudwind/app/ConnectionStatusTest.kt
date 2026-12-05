@@ -139,7 +139,7 @@ class ConnectionStatusTest {
             zoneId = utc,
             locale = Locale.US,
         )
-        assertEquals("Update Cloudwind on Studio PC", unsupported.statusText)
+        assertEquals("Update Slipstream on Studio PC", unsupported.statusText)
         assertEquals(ConnectionTone.WARNING, unsupported.tone)
     }
 }
