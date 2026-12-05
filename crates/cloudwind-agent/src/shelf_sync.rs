@@ -752,6 +752,7 @@ impl ShelfSync {
             expires_at: None,
             favorite: false,
             category: Some(category),
+            hidden_from_history: false,
             thumb: None,
         };
         self.insert_new(client_id, n)

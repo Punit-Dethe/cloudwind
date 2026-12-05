@@ -29,7 +29,9 @@ use std::{
 
 use cloudwind_platform::ClipboardSnapshot;
 use cloudwind_shelf_core::{
-    capture::{execute_owned_capture, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome},
+    capture::{
+        execute_owned_capture_with_rules, CaptureFile, CaptureImage, CaptureInput, CaptureOutcome,
+    },
     linkmeta::{log_host, sqlite_image_writer, LinkEvent, LinkPreviewConfig, LinkPreviewer},
     now_secs,
     sqlite::{SqliteStore, ThumbnailJob},
@@ -468,7 +470,16 @@ fn capture(
     input: CaptureInput,
     policy: &CapturePolicy,
 ) -> Option<CaptureOutcome> {
-    match execute_owned_capture(store, store, input, policy, now_secs()) {
+    let rules = runtime.capture_rules();
+    match execute_owned_capture_with_rules(
+        store,
+        store,
+        input,
+        policy,
+        &rules,
+        now_secs(),
+        |missing| runtime.disable_capture_rules_for_category(missing),
+    ) {
         Ok(outcome) => {
             if let CaptureOutcome::Partial { failed_files, .. } = &outcome {
                 runtime.record_error(format!(

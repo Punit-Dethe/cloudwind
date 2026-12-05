@@ -293,7 +293,10 @@ impl ShelfApi for AgentShelfApi {
     fn delete_category(&self, id: &CategoryId) -> Result<()> {
         let _settings = self.runtime.lock_settings();
         match self.bridge.store().delete_category(id)? {
-            true => Ok(()),
+            true => {
+                self.runtime.disable_capture_rules_for_category_locked(id);
+                Ok(())
+            }
             false => Err(ShelfError::CategoryNotFound(id.0.clone())),
         }
     }

@@ -336,6 +336,8 @@ pub(crate) fn handle(
     };
     match (method, segments.as_slice()) {
         ("GET", ["items"]) => list(&mut stream, &store, query),
+        ("GET", ["source-apps"]) => source_apps(&mut stream, &store),
+        ("GET", ["source-apps", "icon"]) => source_app_icon(&mut stream, &store, query),
         ("GET", ["events"]) => events(stream, &store, query),
         ("GET", ["devices"]) => {
             let devices: Vec<_> = api
@@ -414,6 +416,60 @@ pub(crate) fn handle(
             item_route(&mut stream, &api, &store, item, method, rest, body);
         }
         _ => send_error(&mut stream, "404 Not Found", "not_found"),
+    }
+}
+
+fn percent_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn source_apps(stream: &mut TcpStream, store: &SqliteStore) {
+    let apps = match store.try_recent_source_apps(64) {
+        Ok(apps) => apps,
+        Err(e) => {
+            send_shelf_error(stream, e);
+            return;
+        }
+    };
+    let rows: Vec<_> = apps
+        .into_iter()
+        .filter_map(|app| {
+            let key = app.key?;
+            let has_icon = app.icon_png.is_some();
+            let icon_url = has_icon.then(|| {
+                format!(
+                    "/api/shelf/source-apps/icon?key={}",
+                    percent_encode_query_value(&key)
+                )
+            });
+            Some(json!({
+                "key": key,
+                "name": app.name,
+                "has_icon": has_icon,
+                "icon_url": icon_url,
+            }))
+        })
+        .collect();
+    send_json(stream, &rows);
+}
+
+fn source_app_icon(stream: &mut TcpStream, store: &SqliteStore, query: &str) {
+    let Some(key) = query_param(query, "key").filter(|k| !k.trim().is_empty()) else {
+        send_error(stream, "400 Bad Request", "missing_key");
+        return;
+    };
+    match store.source_app_icon(&key) {
+        Ok(Some(png)) => write_response(stream, "200 OK", "image/png", &png),
+        Ok(None) => send_error(stream, "404 Not Found", "not_found"),
+        Err(e) => send_shelf_error(stream, e),
     }
 }
 
@@ -684,7 +740,7 @@ mod tests {
         for (i, text) in ["hello world", "let x = run();", "https://example.com", "#00FF00"].iter().enumerate() {
             let mut n = NewItem::from_text(Lane::Clipboard, *text, Origin::pc(None), 100 + i as u64);
             if i == 0 {
-                n.origin.app = Some(SourceApp { name: "Notepad".into(), icon_png: Some(vec![1, 2, 3]) });
+                n.origin.app = Some(SourceApp { name: "Notepad".into(), key: None, icon_png: Some(vec![1, 2, 3]) });
             }
             ids.push(store.insert(n).unwrap().id.0);
         }
@@ -894,5 +950,184 @@ mod tests {
         runtime2.request_shutdown();
         server2.unblock();
         worker2.join().unwrap();
+    }
+
+    #[test]
+    fn capture_rules_api_validation_source_apps_and_deleted_category_disable() {
+        use crate::{
+            drops::DropStore,
+            runtime::Runtime,
+            shelf_runtime::{LogShelfUi, ShelfRuntime},
+            Config,
+        };
+        use cloudwind_shelf_core::{
+            CaptureRule, Category, CategoryId, ItemStore, Lane, NewItem, Origin, SourceApp,
+            TypeFilter, UNKNOWN_CLIPBOARD_KEY,
+        };
+        use serde_json::Value;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        // Write a legacy config without `capture_rules` and confirm it loads cleanly.
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "key": cloudwind_core::LibraryKey::generate().to_base64(),
+                "receive_dir": dir.path().join("received").to_string_lossy(),
+                "shelf": {
+                    "enabled": true,
+                    "clipboard_capture": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded: Config =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(loaded.shelf.capture_rules.is_empty());
+
+        let runtime = Arc::new(Runtime::new(
+            Some(cfg_path.clone()),
+            dir.path().join("received"),
+            3600,
+            0,
+            0,
+            String::new(),
+            None,
+            String::new(),
+        ));
+        runtime.load_shelf_settings(loaded.shelf);
+        let drops = Arc::new(DropStore::load(dir.path()).unwrap());
+        let ui = Arc::new(LogShelfUi::new(&runtime));
+        let _shelf = ShelfRuntime::start(dir.path(), runtime.clone(), drops.clone(), ui).unwrap();
+        let store = runtime.shelf_bridge.get().unwrap().store().clone();
+
+        store
+            .upsert_category(Category {
+                id: "cat-stt".into(),
+                name: "STT".into(),
+                position: 0,
+            })
+            .unwrap();
+        let mut zen_item = NewItem::from_text(
+            Lane::Clipboard,
+            "https://zen-browser.app",
+            Origin::pc(Some(SourceApp {
+                name: "Zen".into(),
+                key: Some(r"exe:c:\program files\zen browser\zen.exe".into()),
+                icon_png: Some(vec![0x89, 0x50, 0x4E, 0x47, 1, 2]),
+            })),
+            100,
+        );
+        zen_item.favorite = false;
+        store.insert(zen_item).unwrap();
+
+        let server = crate::web::start(0).unwrap();
+        let root = format!("http://{}", server.addr());
+        let (rt2, srv2) = (runtime.clone(), server.clone());
+        let worker = std::thread::spawn(move || crate::web::serve(rt2, drops, srv2));
+
+        // 1. Source apps list + icon endpoint.
+        let apps: Value = ureq::get(&format!("{root}/api/shelf/source-apps"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let apps = apps.as_array().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0]["name"], "Zen");
+        assert_eq!(apps[0]["key"], r"exe:c:\program files\zen browser\zen.exe");
+        assert_eq!(apps[0]["has_icon"], true);
+        let icon_url = apps[0]["icon_url"].as_str().unwrap();
+        let mut icon_bytes = Vec::new();
+        ureq::get(&format!("{root}{icon_url}"))
+            .call()
+            .unwrap()
+            .into_reader()
+            .read_to_end(&mut icon_bytes)
+            .unwrap();
+        assert_eq!(icon_bytes, vec![0x89, 0x50, 0x4E, 0x47, 1, 2]);
+
+        // 2. Reject enabled rule targeting an unknown category.
+        let bad = ureq::post(&format!("{root}/api/settings")).send_json(serde_json::json!({
+            "shelf": {
+                "capture_rules": [{
+                    "app_key": UNKNOWN_CLIPBOARD_KEY,
+                    "app_name": "Clipboard (unknown app)",
+                    "category": "cat-missing",
+                    "keep_in_history": false,
+                    "enabled": true
+                }]
+            }
+        }));
+        assert!(matches!(bad, Err(ureq::Error::Status(400, _))));
+
+        // 3. Save valid rules and verify config.json round-trip.
+        let saved: Value = ureq::post(&format!("{root}/api/settings"))
+            .send_json(serde_json::json!({
+                "shelf": {
+                    "capture_rules": [
+                        {
+                            "app_key": r"EXE:C:\Program Files\Zen Browser\zen.exe",
+                            "app_name": "Zen",
+                            "kind": "link",
+                            "category": "cat-stt",
+                            "keep_in_history": true,
+                            "enabled": true
+                        },
+                        {
+                            "app_key": UNKNOWN_CLIPBOARD_KEY,
+                            "app_name": "Clipboard (unknown app)",
+                            "category": "cat-stt",
+                            "keep_in_history": false,
+                            "enabled": true
+                        }
+                    ]
+                }
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let rules = saved["shelf"]["capture_rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["app_key"], r"exe:c:\program files\zen browser\zen.exe");
+        assert_eq!(rules[0]["kind"], "link");
+        assert_eq!(rules[0]["keep_in_history"], true);
+
+        let reloaded: Config =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(reloaded.shelf.capture_rules.len(), 2);
+        assert_eq!(
+            reloaded.shelf.capture_rules[0],
+            CaptureRule {
+                app_key: r"exe:c:\program files\zen browser\zen.exe".into(),
+                app_name: "Zen".into(),
+                kind: Some(TypeFilter::Link),
+                category: CategoryId("cat-stt".into()),
+                keep_in_history: true,
+                enabled: true,
+            }
+        );
+
+        // 4. Deleting the category automatically disables rules targeting it and persists.
+        ureq::post(&format!("{root}/api/shelf/categories/cat-stt/delete"))
+            .send_string("{}")
+            .unwrap();
+        let after_del: Value = ureq::get(&format!("{root}/api/settings"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let after_rules = after_del["shelf"]["capture_rules"].as_array().unwrap();
+        assert_eq!(after_rules[0]["enabled"], false);
+        assert_eq!(after_rules[1]["enabled"], false);
+
+        let reloaded2: Config =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(reloaded2.shelf.capture_rules.iter().all(|r| !r.enabled));
+
+        runtime.request_shutdown();
+        server.unblock();
+        worker.join().unwrap();
     }
 }
