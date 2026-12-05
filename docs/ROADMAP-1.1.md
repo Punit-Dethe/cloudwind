@@ -74,5 +74,5 @@ Status key: `todo` · `research` · `decided` · `parked`
 
 ## Round 2 (started 2026-12-05; no Claude, no Gemini)
 
-- GPT: D4 + S13 (send queue and notches, collection reordering)
-- GPT: G1 + P3 (Grain integration, phone Theme rename)
+- GPT: D4 + S13 (send queue and notches, collection reordering): merged
+- GPT: G1 + P3 (Grain integration, phone Theme rename): merged
