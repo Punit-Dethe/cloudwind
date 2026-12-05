@@ -408,7 +408,7 @@ pub enum BodySpec {
     /// A link with a preview image (its size once known) above the title, description lines
     /// (0–2) and URL.
     LinkThumb(Option<(u32, u32)>, u8),
-    /// A link without a big image: logo (favicon or initial) beside the title and host, then the
+    /// A link without a big image: logo (favicon or globe) beside the title and host, then the
     /// description lines (0–2) and URL.
     LinkCompact(u8),
 }

@@ -5,7 +5,7 @@
 // - left: a large dashed drop zone. Dropping there saves to History. The tab pills above are
 //   drop targets too (one per collection), and hovering one switches the zone's copy to
 //   "Drop to add to collection".
-// - right: the fixed, square Quick Send box, unchanged: accent look, compact device picker and
+// - right: the square Quick Send box fills the row height, with accent styling, a device picker and
 //   compact send status (progress ring, "Sent", or an error with a dismiss control).
 // A column shelf (left/right edge) stacks them: the drop zone fills the column and the Quick
 // Send box spans its width at the bottom.
@@ -74,7 +74,7 @@ component DeviceDot inherits Rectangle {
 }
 
 
-// The square Quick Send drop box. Its accent fill and send glyph set it apart from the drop
+// The Quick Send drop box. Its accent fill and send glyph set it apart from the drop
 // zone. Every state uses the same footprint.
 export component QuickSendBox inherits Rectangle {
     in property <[DeviceChipData]> devices;
@@ -390,7 +390,7 @@ export component DragDropRow inherits Rectangle {
     }
 
     private property <length> gap: root.vertical ? 10px : 14px;
-    private property <length> quick: 116px;
+    private property <length> quick: root.vertical ? 116px : root.height;
 
     zone := DropZone {
         x: 0px;
@@ -405,7 +405,7 @@ export component DragDropRow inherits Rectangle {
 
     quick-box := QuickSendBox {
         x: root.vertical ? 0px : root.width - self.width;
-        y: root.vertical ? root.height - self.height : (root.height - self.height) / 2;
+        y: root.vertical ? root.height - self.height : 0px;
         width: root.vertical ? root.width : root.quick;
         height: root.quick;
         tooltip-above: root.vertical;

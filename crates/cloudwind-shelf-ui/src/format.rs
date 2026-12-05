@@ -252,7 +252,7 @@ fn monogram_from_name(name: &str) -> String {
     }
 }
 
-pub(crate) fn hash_tint(key: &str) -> (u8, u8, u8) {
+fn hash_tint(key: &str) -> (u8, u8, u8) {
     const PALETTE: [(u8, u8, u8); 8] = [
         (59, 130, 246),
         (139, 92, 246),
@@ -491,15 +491,6 @@ pub fn link_path_display(url: &str) -> String {
     segments.join(" / ")
 }
 
-/// Upper-case initial for a link host's favicon-style tile (`docs.rs` → `D`, `127.0.0.1` → `#`).
-pub fn host_initial(host: &str) -> String {
-    match host.chars().find(|c| c.is_alphanumeric()) {
-        Some(c) if c.is_alphabetic() => c.to_uppercase().collect(),
-        Some(_) => "#".to_owned(),
-        None => "·".to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod card_format_tests {
     use super::*;
@@ -595,9 +586,7 @@ mod card_format_tests {
     }
 
     #[test]
-    fn host_initials_and_rgb_labels() {
-        assert_eq!(host_initial("docs.rs"), "D");
-        assert_eq!(host_initial("127.0.0.1"), "#");
+    fn rgb_labels() {
         assert_eq!(rgb_label((245, 163, 83, 255)), "rgb(245, 163, 83)");
         assert_eq!(rgb_label((0, 0, 0, 128)), "rgba(0, 0, 0, 0.5)");
     }

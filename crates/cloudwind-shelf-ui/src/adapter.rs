@@ -7,17 +7,17 @@ use cloudwind_shelf_core::{
     Category, CategoryId, Counts, Device, DeviceId, DeviceType, Item, ItemId, Kind, Lane,
     LibraryFilter, LibraryTab, LinkImageKind, Payload, Query, SendProgress, SendState, TypeFilter,
 };
-use slint::{Color, Image, SharedString};
+use slint::{Color, SharedString};
 
 use crate::{
     format::{
         elide_one_line, extract_domain, file_extension_badge, file_family, format_relative_time,
-        format_size, format_ttl_countdown, hash_tint, host_initial, item_primary_text,
+        format_size, format_ttl_countdown, item_primary_text,
         link_path_display, parse_hex_rgba, rgb_label, source_badge_info, source_glyph,
         use_dark_text_on_color,
     },
     placeholder::ThumbnailCache,
-    CardData, CardKind, CategoryOption, DeviceChipData, FilterChipData, SendStatusData,
+    CardData, CardKind, CategoryOption, DeviceChipData, FilterChipData, LinkArtwork, SendStatusData,
     TabChipData,
 };
 
@@ -422,11 +422,14 @@ pub fn item_to_card_data(
     };
 
     let mut file_family_id = "";
-    let mut link_initial = String::new();
-    let mut link_tint = Color::from_rgb_u8(142, 142, 150);
-    let link = item.link_meta.as_ref();
-    let is_favicon = link.is_some_and(|m| m.image_kind == LinkImageKind::Favicon && m.image.is_some());
-    let (title, subtitle, body_text, size_text, file_ext, has_preview_image) =
+    let link = item.link_meta.as_ref().filter(|_| kind == CardKind::Link);
+    let thumbnail = thumbs.get_or_load(item);
+    let link_artwork = match (link, &thumbnail) {
+        (Some(meta), Some(_)) if meta.image_kind == LinkImageKind::Preview => LinkArtwork::Preview,
+        (Some(_), Some(_)) => LinkArtwork::Favicon,
+        _ => LinkArtwork::Globe,
+    };
+    let (title, subtitle, body_text, size_text, file_ext) =
         match (&item.kind, &item.payload) {
             (Kind::Image | Kind::Video, Payload::File { name, size, .. }) => (
                 name.clone(),
@@ -434,7 +437,6 @@ pub fn item_to_card_data(
                 String::new(),
                 format_size(*size),
                 String::new(),
-                true,
             ),
             (Kind::File, Payload::File { name, size, .. }) => {
                 let ext = file_extension_badge(name);
@@ -445,7 +447,6 @@ pub fn item_to_card_data(
                     String::new(),
                     format_size(*size),
                     ext,
-                    false,
                 )
             }
             (Kind::Text, Payload::Text(t)) => (
@@ -454,43 +455,21 @@ pub fn item_to_card_data(
                 t.trim().to_owned(),
                 String::new(),
                 String::new(),
-                false,
             ),
             (Kind::Link, Payload::Url(url)) => {
                 let domain = extract_domain(url);
-                let path = link_path_display(url);
-                let meta_title = item
-                    .link_meta
-                    .as_ref()
+                let meta_title = link
                     .and_then(|m| m.title.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let has_preview = meta_title.is_some()
-                    || item.link_meta.as_ref().is_some_and(|m| m.image.is_some());
-                if has_preview && !is_favicon {
-                    // Over the artwork: the page title and its host; an image-only preview
-                    // shows the host as the headline and the path under it.
-                    let (headline, under) = match meta_title {
-                        Some(t) => (t.to_owned(), domain),
-                        None => {
-                            let under = path.replace('​', "");
-                            (domain, under)
-                        }
-                    };
-                    (headline, under, String::new(), String::new(), String::new(), true)
-                } else {
-                    // No preview: a favicon-style tile with the host, then the path as the
-                    // readable body.
-                    link_initial = host_initial(&domain);
-                    let (r, g, b) = hash_tint(&domain);
-                    link_tint = Color::from_rgb_u8(r, g, b);
-                    // An empty path makes the card read "Home page" under the host.
-                    let (title, subtitle) = match meta_title.filter(|_| is_favicon) {
-                        Some(title) => (title.to_owned(), domain),
-                        None => (domain, path),
-                    };
-                    (title, subtitle, String::new(), String::new(), String::new(), false)
-                }
+                let (title, subtitle) = match (link_artwork, meta_title) {
+                    (LinkArtwork::Preview, title) => {
+                        (title.map_or(domain, str::to_owned), String::new())
+                    }
+                    (_, Some(title)) => (title.to_owned(), domain),
+                    (_, None) => (domain, link_path_display(url)),
+                };
+                (title, subtitle, String::new(), String::new(), String::new())
             }
             (Kind::Color, Payload::Hex(hex)) => (
                 hex.clone(),
@@ -498,7 +477,6 @@ pub fn item_to_card_data(
                 String::new(),
                 String::new(),
                 String::new(),
-                false,
             ),
             _ => (
                 item_primary_text(item),
@@ -506,7 +484,6 @@ pub fn item_to_card_data(
                 item_primary_text(item),
                 String::new(),
                 String::new(),
-                false,
             ),
         };
 
@@ -520,12 +497,6 @@ pub fn item_to_card_data(
             )
         }
         _ => (Color::from_argb_u8(0, 0, 0, 0), false),
-    };
-
-    let thumbnail = if has_preview_image || is_favicon {
-        thumbs.get_or_load(item).unwrap_or_default()
-    } else {
-        Image::default()
     };
 
     let (source_name, source_monogram, (sr, sg, sb)) = source_badge_info(&item.origin);
@@ -567,15 +538,12 @@ pub fn item_to_card_data(
         title: title.into(),
         subtitle: subtitle.into(),
         body_text: body_text.into(),
-        has_preview_image,
-        thumbnail,
+        thumbnail: thumbnail.unwrap_or_default(),
         swatch_color,
         swatch_dark_text,
         file_ext: file_ext.into(),
         file_family: file_family_id.into(),
-        link_initial: link_initial.into(),
-        link_tint,
-        link_image_kind: link.map(|m| m.image_kind.as_str()).unwrap_or("").into(),
+        link_artwork,
         link_description: link.and_then(|m| m.description.as_deref()).unwrap_or("").into(),
         size_text: size_text.into(),
         relative_time: format_relative_time(item.created_at, now).into(),
@@ -710,26 +678,57 @@ mod link_card_tests {
     use cloudwind_shelf_core::{LinkMeta, NewItem, Origin};
 
     #[test]
-    fn favicon_metadata_maps_to_the_small_logo_layout() {
+    fn link_artwork_controls_which_text_lines_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("link.png");
+        let file = std::fs::File::create(&image_path).unwrap();
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[40, 80, 255, 255, 0, 0, 0, 0])
+            .unwrap();
         let mut item = Item::from_new(
             ItemId("link".into()),
             NewItem::from_text(Lane::Clipboard, "https://example.org/path", Origin::pc(None), 1),
         );
         let mut thumbs = ThumbnailCache::new();
-        for (kind, full_bleed) in [(LinkImageKind::Favicon, false), (LinkImageKind::Preview, true)] {
+        let plain = item_to_card_data(&item, 0, 1, false, false, (0, 0, 0), &mut thumbs);
+        assert_eq!(plain.link_artwork, LinkArtwork::Globe);
+        assert_eq!(plain.title.as_str(), "example.org");
+        assert_eq!(plain.subtitle.as_str(), "path");
+        assert_eq!(plain.thumbnail.size().width, 0);
+        assert!(thumbs.is_empty());
+
+        for (kind, image, artwork, subtitle) in [
+            (LinkImageKind::Favicon, Some(image_path.clone()), LinkArtwork::Favicon, "example.org"),
+            (LinkImageKind::Preview, Some(image_path), LinkArtwork::Preview, ""),
+            (LinkImageKind::Preview, None, LinkArtwork::Globe, "example.org"),
+            (
+                LinkImageKind::Favicon,
+                Some(dir.path().join("missing.png")),
+                LinkArtwork::Globe,
+                "example.org",
+            ),
+        ] {
             item.link_meta = Some(LinkMeta {
                 title: Some("Page title".into()),
                 description: Some("Page summary".into()),
-                image: Some("fixture-missing.png".into()),
+                image,
                 image_kind: kind,
                 fetched_at: 1,
             });
             let card = item_to_card_data(&item, 0, 1, false, false, (0, 0, 0), &mut thumbs);
-            assert_eq!(card.link_image_kind.as_str(), kind.as_str());
+            assert_eq!(card.link_artwork, artwork);
             assert_eq!(card.link_description.as_str(), "Page summary");
             assert_eq!(card.title.as_str(), "Page title");
-            assert_eq!(card.subtitle.as_str(), "example.org");
-            assert_eq!(card.has_preview_image, full_bleed);
+            assert_eq!(card.subtitle.as_str(), subtitle);
+            if artwork == LinkArtwork::Favicon {
+                // The transparent pixel stays transparent in the card artwork.
+                let pixels = card.thumbnail.to_rgba8().unwrap();
+                assert_eq!(pixels.as_bytes(), &[40, 80, 255, 255, 0, 0, 0, 0]);
+            }
         }
     }
 }

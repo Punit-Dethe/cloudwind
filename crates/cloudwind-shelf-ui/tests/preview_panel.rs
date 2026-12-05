@@ -225,7 +225,7 @@ fn preview_panel_state_machine() {
     assert!(!ctrl.preview_open());
     assert_eq!(w.get_focused_card_index(), 5);
 
-    // A link without fetched metadata: the compact view (initial tile, host, URL).
+    // A link without fetched metadata: the compact view (globe, host, URL).
     ctrl.click_card(6);
     assert!(ctrl.preview_open());
     let p = w.get_preview();
@@ -233,7 +233,6 @@ fn preview_panel_state_machine() {
     assert!(!p.link_thumb && !p.has_image);
     assert_eq!(p.title.as_str(), "example.com");
     assert_eq!(p.link_url.as_str(), "https://example.com/page");
-    assert_eq!(p.link_initial.as_str(), "E");
     assert!(p.can_copy && p.can_open && !p.can_reveal);
     let compact_h = w.get_preview_panel_height();
 

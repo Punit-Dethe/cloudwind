@@ -4,7 +4,7 @@
 // the height. This file only lays out one item's content.
 
 import { Theme } from "theme.slint";
-import { CopyIcon, FolderIcon, OpenIcon, CloseIcon, PlayIcon } from "icons.slint";
+import { CopyIcon, FolderIcon, OpenIcon, CloseIcon, PlayIcon, GlobeIcon } from "icons.slint";
 
 export struct PreviewColorRow {
     label: string,
@@ -37,14 +37,12 @@ export struct PreviewData {
     loading: bool,
     error-text: string,
     // Links: the URL, host, 0-2 lines of description, whether the image is a page preview
-    // (big) or a favicon (logo), and the initial tile used when there is no icon.
+    // (big) or a favicon (logo).
     link-url: string,
     link-host: string,
     link-description: string,
     link-desc-lines: int,
     link-thumb: bool,
-    link-initial: string,
-    link-tint: color,
 }
 
 component HeaderChip inherits Rectangle {
@@ -273,7 +271,7 @@ export component PreviewPanel inherits Rectangle {
                 LinkText { data: root.data; }
             }
 
-            // Link without a page preview: a small logo (favicon, or the host's initial) beside
+            // Link without a page preview: a favicon or globe beside
             // the title and host, then the description and URL.
             if root.data.kind == "link" && !root.data.link-thumb : VerticalLayout {
                 alignment: start;
@@ -284,8 +282,8 @@ export component PreviewPanel inherits Rectangle {
                     Rectangle {
                         width: 44px;
                         border-radius: 10px;
-                        background: root.data.has-image ? Theme.chip-bg : root.data.link-tint;
-                        border-width: 1px;
+                        background: root.data.has-image ? Theme.chip-bg : transparent;
+                        border-width: root.data.has-image ? 1px : 0px;
                         border-color: #ffffff14;
                         if root.data.has-image : Image {
                             x: 8px;
@@ -295,13 +293,11 @@ export component PreviewPanel inherits Rectangle {
                             source: root.data.image;
                             image-fit: contain;
                         }
-                        if !root.data.has-image : Text {
-                            text: root.data.link-initial;
-                            color: #ffffff;
-                            font-size: 20px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        if !root.data.has-image : GlobeIcon {
+                            x: 8px;
+                            y: 8px;
+                            width: 28px;
+                            height: 28px;
                         }
                     }
                     VerticalLayout {

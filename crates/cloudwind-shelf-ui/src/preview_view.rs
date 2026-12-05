@@ -20,7 +20,7 @@ use cloudwind_shelf_core::{Item, ItemId, Payload};
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 
 use crate::{
-    format::{format_size, hash_tint, host_initial},
+    format::format_size,
     preview::{
         classify, description_lines, estimate_lines, format_duration, image_dimensions,
         link_facts, link_media_box, media_box, panel_size,
@@ -807,9 +807,6 @@ fn build_request(
             data.title = facts.title.clone().unwrap_or_else(|| facts.host.clone()).into();
             data.link_url = facts.url.as_str().into();
             data.link_host = facts.host.as_str().into();
-            data.link_initial = host_initial(&facts.host).into();
-            let (r, g, b) = hash_tint(&facts.host);
-            data.link_tint = slint::Color::from_rgb_u8(r, g, b);
             let desc_lines = description_lines(facts.description.as_deref(), content_w);
             if let Some(desc) = &facts.description {
                 data.link_description = desc.as_str().into();
