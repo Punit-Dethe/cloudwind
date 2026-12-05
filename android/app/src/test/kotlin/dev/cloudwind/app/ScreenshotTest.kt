@@ -117,6 +117,76 @@ class ScreenshotTest {
     }
 
     @Test
+    fun shelf_home_disconnected_dark() = paparazzi.snapshot {
+        CloudwindTheme(dark = true, dynamic = false) {
+            Surface(Modifier.fillMaxSize()) {
+                dev.cloudwind.app.ui.ShelfHomeScreen(
+                    ui = sampleShelfState().copy(
+                        pcOnNetwork = false,
+                        pcName = "Studio PC",
+                        shelfLastSyncedAtMs = now * 1000L - 86_400_000L,
+                    ),
+                    onOpenClips = {},
+                    onNewCollection = {},
+                    onEditCollection = {},
+                    onOpenSettings = {},
+                    onSyncNow = {},
+                )
+            }
+        }
+    }
+
+    @Test
+    fun connection_status_popover_connected_dark() = paparazzi.snapshot {
+        val nowMs = now * 1000L
+        val state = sampleShelfState().copy(
+            pcOnNetwork = true,
+            pcName = "Studio PC",
+            shelfLastSyncedAtMs = nowMs - 60_000L,
+        )
+        CloudwindTheme(dark = true, dynamic = false) {
+            Surface(Modifier.fillMaxSize(), color = dev.cloudwind.app.ui.CwTheme.colors.bgApp) {
+                androidx.compose.foundation.layout.Box(Modifier.padding(16.dp)) {
+                    dev.cloudwind.app.ui.ConnectionStatusPopoverCard(
+                        model = dev.cloudwind.app.ui.connectionPopoverModel(
+                            ui = state,
+                            nowMs = nowMs,
+                            zoneId = java.time.ZoneId.of("UTC"),
+                            locale = java.util.Locale.US,
+                        ),
+                        onAction = {},
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun connection_status_popover_disconnected_dark() = paparazzi.snapshot {
+        val nowMs = now * 1000L
+        val state = sampleShelfState().copy(
+            pcOnNetwork = false,
+            pcName = "Studio PC",
+            shelfLastSyncedAtMs = nowMs - 86_400_000L,
+        )
+        CloudwindTheme(dark = true, dynamic = false) {
+            Surface(Modifier.fillMaxSize(), color = dev.cloudwind.app.ui.CwTheme.colors.bgApp) {
+                androidx.compose.foundation.layout.Box(Modifier.padding(16.dp)) {
+                    dev.cloudwind.app.ui.ConnectionStatusPopoverCard(
+                        model = dev.cloudwind.app.ui.connectionPopoverModel(
+                            ui = state,
+                            nowMs = nowMs,
+                            zoneId = java.time.ZoneId.of("UTC"),
+                            locale = java.util.Locale.US,
+                        ),
+                        onAction = {},
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
     fun clips_grid_dark() = paparazzi.snapshot {
         CloudwindTheme(dark = true, dynamic = false) {
             Surface(Modifier.fillMaxSize()) {
