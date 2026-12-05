@@ -26,6 +26,8 @@ Status key: `todo` · `research` · `decided` · `parked`
 | S8 | **Category colours.** Each category can have a colour: 6 colours × 2 shades each. One shade is muted (like the reference screenshot: blue "Colors", red "Email templates", green "Assets"). The other is the Material You–style tone of the same hue. | todo |
 | S9 | Ctrl+1/2/3 badges on cards: **keep as they are.** The owner decided they look fine and stay always visible. Ctrl stays the modifier, since the shelf has focus while open. | decided |
 | S10 | **Desktop video type filter:** the desktop shelf draws video cards separately, but its type filter still groups video under Images. Give video its own type filter, matching the phone (P8). | todo |
+| S11 | **Multi-select copy** (from R2): Ctrl+click / Shift+click to select several cards. Copy them all with Enter or Ctrl+C, or drag them all out at once. Text items are joined with line breaks; files and images go out as one file list. Order is on-screen order, shown by small 1/2/3 badges. A small "Copy N" button appears while 2+ cards are selected. | todo |
+| S12 | **Drag-to-send zone for shelf cards:** while dragging a card (or a multi-selection) that is already in the shelf, from any view (All, Starred, a collection…), show the Quick Send box with the same look and behaviour as when dragging something in from outside: black backing, black-to-transparent fade on its inner edge. Dropping on it sends to the phone. It appears on whichever side (left or right) is farther from the dragged card; on an exact tie it goes right. | todo |
 
 ## Phone (Android)
 
@@ -44,8 +46,8 @@ Status key: `todo` · `research` · `decided` · `parked`
 
 | # | Item | Status |
 |---|------|--------|
-| R1 | **Receiving on Android without a constant notification.** All we need is a "ping" that wakes the app so it can receive. Survey how other apps do this (e.g. high-priority push messages, Bluetooth LE / companion-device presence, Nearby-style wake-ups, scheduled or exact work), with the trade-offs: battery, Google Play services dependency, reliability, and our "cloud is backup only" rule. | research |
-| R2 | **Multiple copy / multiple paste.** Study how Supaste handles copying several items and pasting them in sequence (paste stack / queue), and propose the simplest version for Slipstream. | research |
+| R1 | **Receiving on Android without a constant notification.** All we need is a "ping" that wakes the app so it can receive. Survey how other apps do this (e.g. high-priority push messages, Bluetooth LE / companion-device presence, Nearby-style wake-ups, scheduled or exact work), with the trade-offs: battery, Google Play services dependency, reliability, and our "cloud is backup only" rule. | decided: hold |
+| R2 | **Multiple copy / multiple paste.** Study how Supaste handles copying several items and pasting them in sequence (paste stack / queue), and propose the simplest version for Slipstream. | decided: build as S11 |
 | R3 | **Image OCR.** Use the operating system's built-in OCR. Far future; don't plan it now. | parked |
 
 ## Round 1 (started 2026-12-05)
@@ -56,4 +58,8 @@ Status key: `todo` · `research` · `decided` · `parked`
 - GPT: P5-P8 (phone clip cards, From-PC layout, detail sheet, video type): merged
 - Gemini: P1, P2, P4 (phone send button, "+" in category, notification)
 - Claude: R1 + R2 research docs: merged (docs/research/ANDROID_WAKE.md, MULTI_PASTE.md)
-- Next round: S5 (menu past the shelf edge), P3 (theme: waiting on the owner)
+- GPT: S5 (menu past the shelf edge) added to the shelf session
+- Gemini: P1, P2, P4: merged
+- Claude: S11 + S12 + S10 (multi-select copy, drag-to-send zone, desktop video filter)
+- R1 decided 2026-12-05: keep the always-on notification for now
+- Waiting on the owner: P3 (theme)
