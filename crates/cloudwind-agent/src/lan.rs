@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{bail, Context, Result};
@@ -32,6 +32,7 @@ pub const DEFAULT_PORT: u16 = 47615;
 const MAX_JSON_BODY: u64 = 8 << 20;
 const MAX_PAIR_BODY: u64 = 4096;
 const QUICK_IDEMPOTENCY_TTL_SECS: u64 = 24 * 3600;
+const PARTIAL_TTL: Duration = Duration::from_secs(24 * 3600);
 const MAX_QUICK_RECEIPTS: usize = 512;
 const MAX_CLIENT_ID_LEN: usize = 128;
 #[cfg(feature = "shelf")]
@@ -240,10 +241,17 @@ struct Slot {
     last: Instant,
 }
 
+#[derive(Default)]
+struct Flights {
+    slots: HashMap<String, Slot>,
+    // A superseded handler can still hold a file until it notices the takeover.
+    partials: HashMap<u64, String>,
+}
+
 pub struct Lan {
     state: Arc<State>,
     token: String,
-    flights: Mutex<HashMap<String, Slot>>,
+    flights: Mutex<Flights>,
     next_gen: AtomicU64,
     /// A transfer with no progress for this long can be taken over by a retry. If the phone vanished
     /// mid-send (Wi-Fi gone, no clean close), its receiving thread may wait forever; without takeover
@@ -271,8 +279,9 @@ struct Flight<'a> {
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         let mut f = self.lan.flights.lock().unwrap_or_else(|e| e.into_inner());
-        if f.get(&self.sha).is_some_and(|s| s.gen == self.gen) {
-            f.remove(&self.sha);
+        f.partials.remove(&self.gen);
+        if f.slots.get(&self.sha).is_some_and(|s| s.gen == self.gen) {
+            f.slots.remove(&self.sha);
         }
     }
 }
@@ -284,7 +293,7 @@ impl Lan {
         Self {
             state,
             token: key.lan_auth_token(),
-            flights: Mutex::new(HashMap::new()),
+            flights: Mutex::new(Flights::default()),
             next_gen: AtomicU64::new(1),
             stale_after: Duration::from_secs(15),
             runtime: None,
@@ -411,20 +420,65 @@ impl Lan {
     }
 
     /// Take ownership of a hash's partial file, or None if a live transfer holds it.
-    fn acquire(&self, sha: &str) -> Option<u64> {
+    fn acquire(&self, sha: String, partial: Option<String>) -> Option<Flight<'_>> {
         let mut f = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-        if f.get(sha).is_some_and(|s| s.last.elapsed() < self.stale_after) {
+        if f.slots.get(&sha).is_some_and(|s| s.last.elapsed() < self.stale_after) {
             return None;
         }
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        f.insert(sha.to_string(), Slot { gen, last: Instant::now() });
-        Some(gen)
+        f.slots.insert(sha.clone(), Slot { gen, last: Instant::now() });
+        if let Some(partial) = partial {
+            f.partials.insert(gen, partial);
+        }
+        Some(Flight { lan: self, sha, gen })
+    }
+
+    pub(crate) fn sweep_expired_partials(&self, now: SystemTime) -> io::Result<()> {
+        // Sweep companions first so their age can be taken from the partial.
+        for partials in [false, true] {
+            for entry in fs::read_dir(&self.state.lan_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some((key, suffix)) = name.to_str()
+                    .and_then(|name| name.strip_prefix("drop-"))
+                    .and_then(|name| name.split_once('.'))
+                else {
+                    continue;
+                };
+                // No sidecars are written today. A file sharing the exact transfer
+                // basename (e.g. .part.meta) belongs to the same partial.
+                if (suffix == "part") != partials || !valid_sha(key) || !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+                if flights.partials.values().any(|active| active == key) {
+                    continue;
+                }
+                let part = self.state.lan_drop_part_path(key);
+                let path = entry.path();
+                let modified = match fs::metadata(&part) {
+                    Ok(meta) => meta.modified(),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && suffix != "part" => {
+                        entry.metadata().and_then(|meta| meta.modified())
+                    }
+                    Err(err) => Err(err),
+                };
+                if modified.is_ok_and(|mtime| now.duration_since(mtime).is_ok_and(|age| age > PARTIAL_TTL)) {
+                    if let Err(err) = fs::remove_file(path) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            eprintln!("warning: could not remove an expired LAN upload file ({:?})", err.kind());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Append a chunk only while we still own the slot. A taken-over (stale) transfer writes nothing.
     fn write_owned(&self, sha: &str, gen: u64, out: &mut File, chunk: &[u8]) -> Result<bool> {
         let mut f = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-        match f.get_mut(sha) {
+        match f.slots.get_mut(sha) {
             Some(s) if s.gen == gen => {
                 s.last = Instant::now();
                 out.write_all(chunk)?;
@@ -551,8 +605,9 @@ impl Lan {
         } else {
             format!("drop:{drop_key}")
         };
-        let Some(gen) = self.acquire(&flight_key) else { return Ok(Received::Busy) };
-        let _flight = Flight { lan: self, sha: flight_key.clone(), gen };
+        let Some(flight) = self.acquire(flight_key, Some(drop_key.clone())) else {
+            return Ok(Received::Busy);
+        };
         if let Some(existing) = clean_client_id.and_then(|cid| self.quick_receipts.lookup(device_id, cid, now)) {
             return Ok(Received::DropStored { path: None, drop_id: existing.drop_id, duplicate: true });
         }
@@ -588,7 +643,7 @@ impl Lan {
                     let _ = fs::remove_file(&part);
                     return Ok(Received::Revoked);
                 }
-                if !self.write_owned(&flight_key, gen, &mut out, &buf[..n])? {
+                if !self.write_owned(&flight.sha, flight.gen, &mut out, &buf[..n])? {
                     return Ok(Received::Busy); // a retry took over while we were stalled
                 }
                 hasher.update(&buf[..n]);
@@ -1210,13 +1265,8 @@ impl Lan {
                 });
             }
             let flight_key = format!("drop:{device_id}:{cid}");
-            let Some(gen) = self.acquire(&flight_key) else {
+            let Some(flight) = self.acquire(flight_key, None) else {
                 return Ok(QuickTextReceived::Busy);
-            };
-            let flight = Flight {
-                lan: self,
-                sha: flight_key,
-                gen,
             };
             if let Some(existing) = self.quick_receipts.lookup(device_id, cid, now) {
                 let existing_kind = store
@@ -1608,6 +1658,69 @@ mod tests {
         let b = load_or_create_identity(d.path()).unwrap();
         assert_eq!(a.fingerprint, b.fingerprint);
         assert_eq!(a.fingerprint.len(), 64);
+    }
+
+    #[test]
+    fn partial_sweep_removes_aged_files_and_sidecars_but_keeps_fresh_and_active_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::load(dir.path()).unwrap());
+        let lan = Lan::new(state.clone(), &LibraryKey::generate());
+        let now = SystemTime::now();
+        let old = now - PARTIAL_TTL - Duration::from_secs(60);
+        let stale = state.lan_drop_part_path(&sha(b"stale"));
+        let fresh = state.lan_drop_part_path(&sha(b"fresh"));
+        let active_key = sha(b"active");
+        let active = state.lan_drop_part_path(&active_key);
+        let sidecar = stale.with_extension("part.meta");
+        for path in [&stale, &active] {
+            File::create(path).unwrap().set_modified(old).unwrap();
+        }
+        for path in [&fresh, &sidecar] {
+            fs::write(path, b"fresh").unwrap();
+        }
+        let _flight = lan.acquire("drop:phone:job".into(), Some(active_key)).unwrap();
+
+        lan.sweep_expired_partials(now).unwrap();
+
+        assert!(!stale.exists());
+        assert!(!sidecar.exists());
+        assert!(fresh.exists());
+        assert!(active.exists());
+    }
+
+    #[test]
+    fn expired_upload_restarts_at_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::load(dir.path()).unwrap());
+        let drops = Arc::new(DropStore::load(dir.path()).unwrap());
+        let recv = dir.path().join("received");
+        let lan = Lan::new(state, &LibraryKey::generate()).with_drops(drops, recv.clone());
+        let data = b"abcdef";
+        let hash = sha(data);
+        let size = data.len() as u64;
+        let send = |offset, bytes| {
+            lan.receive_with_delivery(
+                &hash, size, offset, "file.bin", Some("save"), None, &mut Cursor::new(bytes),
+            ).unwrap()
+        };
+        let plan = || lan.plan(&[PlanItem {
+            id: "job".into(),
+            sha256: hash.clone(),
+            size,
+            delivery: Some("save".into()),
+            client_id: None,
+        }]).want[0].offset;
+        assert_eq!(send(0, &data[..3]), Received::Progress { have: 3 });
+        assert_eq!(plan(), 3);
+
+        lan.sweep_expired_partials(SystemTime::now() + PARTIAL_TTL + Duration::from_secs(60))
+            .unwrap();
+
+        assert_eq!(plan(), 0);
+        assert_eq!(send(3, &data[3..]), Received::Conflict { have: 0 });
+        let path = recv.join("file.bin");
+        assert_eq!(send(0, &data[..]), Received::Stored { path: Some(path.clone()) });
+        assert_eq!(fs::read(path).unwrap(), data);
     }
 
     #[test]
