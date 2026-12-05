@@ -20,6 +20,8 @@ export enum CardKind {
     color,
 }
 
+export enum LinkArtwork { globe, favicon, preview }
+
 export struct CardData {
     model-index: int,
     id: string,
@@ -29,7 +31,6 @@ export struct CardData {
     title: string,
     subtitle: string,
     body-text: string,
-    has-preview-image: bool,
     thumbnail: image,
     swatch-color: color,
     swatch-dark-text: bool,
@@ -37,10 +38,7 @@ export struct CardData {
     // File family for the glyph and accent (Theme.file-color): pdf, doc, sheet, slides, text,
     // audio, video, archive, image, code, app, or "" for anything else.
     file-family: string,
-    // Link without a preview: the host initial and a tint for its favicon-style tile.
-    link-initial: string,
-    link-tint: color,
-    link-image-kind: string,
+    link-artwork: LinkArtwork,
     link-description: string,
     size-text: string,
     relative-time: string,

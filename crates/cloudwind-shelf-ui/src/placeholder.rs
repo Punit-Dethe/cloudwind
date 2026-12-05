@@ -41,16 +41,12 @@ impl ThumbnailCache {
         self.map.is_empty()
     }
 
-    /// Return the thumbnail for `item` (loading `Item.thumb` or `LinkMeta.image` when present on
-    /// disk, otherwise generating a deterministic high-contrast procedural preview).
+    /// Return the thumbnail for `item` (loading `Item.thumb` or `LinkMeta.image` from
+    /// disk). Images and videos without usable artwork get a procedural preview.
     pub fn get_or_load(&mut self, item: &Item) -> Option<Image> {
         let needs_thumb = match item.kind {
             Kind::Image | Kind::Video => true,
-            Kind::Link => {
-                item.link_meta
-                    .as_ref()
-                    .is_some_and(|m| m.image.is_some() || m.title.is_some())
-            }
+            Kind::Link => item.link_meta.as_ref().is_some_and(|m| m.image.is_some()),
             Kind::File | Kind::Text | Kind::Color => false,
         };
         if !needs_thumb {
@@ -62,7 +58,11 @@ impl ThumbnailCache {
             return Some(img.clone());
         }
 
-        let img = load_real_thumb(item).unwrap_or_else(|| generate_placeholder(item));
+        let img = match load_real_thumb(item) {
+            Some(img) => img,
+            None if item.kind == Kind::Link => return None,
+            None => generate_placeholder(item),
+        };
         self.insert(key, img.clone());
         Some(img)
     }
@@ -212,7 +212,6 @@ enum Motif {
     WindowMock,
     StudioWaves,
     VideoFrame,
-    LinkEditorial,
     VectorEmblem,
 }
 
@@ -252,49 +251,6 @@ fn spec_for_item(item: &Item) -> PaletteSpec {
                     orb_a: [99.0, 102.0, 241.0],
                     orb_b: [45.0, 212.0, 191.0],
                     motif: Motif::VideoFrame,
-                }
-            }
-        }
-        Kind::Link => {
-            if lower.contains("slint") {
-                PaletteSpec {
-                    top_left: [18.0, 44.0, 98.0],
-                    bottom_right: [14.0, 116.0, 144.0],
-                    orb_a: [56.0, 189.0, 248.0],
-                    orb_b: [99.0, 102.0, 241.0],
-                    motif: Motif::LinkEditorial,
-                }
-            } else if lower.contains("rust-lang") {
-                PaletteSpec {
-                    top_left: [58.0, 26.0, 22.0],
-                    bottom_right: [142.0, 68.0, 38.0],
-                    orb_a: [249.0, 115.0, 22.0],
-                    orb_b: [234.0, 179.0, 8.0],
-                    motif: Motif::LinkEditorial,
-                }
-            } else if lower.contains("github") {
-                PaletteSpec {
-                    top_left: [22.0, 27.0, 42.0],
-                    bottom_right: [56.0, 42.0, 92.0],
-                    orb_a: [139.0, 92.0, 246.0],
-                    orb_b: [59.0, 130.0, 246.0],
-                    motif: Motif::LinkEditorial,
-                }
-            } else if lower.contains("awwwards") {
-                PaletteSpec {
-                    top_left: [34.0, 28.0, 44.0],
-                    bottom_right: [118.0, 44.0, 74.0],
-                    orb_a: [244.0, 114.0, 182.0],
-                    orb_b: [251.0, 146.0, 60.0],
-                    motif: Motif::LinkEditorial,
-                }
-            } else {
-                PaletteSpec {
-                    top_left: [26.0, 34.0, 56.0],
-                    bottom_right: [30.0, 78.0, 96.0],
-                    orb_a: [59.0, 130.0, 246.0],
-                    orb_b: [16.0, 185.0, 129.0],
-                    motif: Motif::LinkEditorial,
                 }
             }
         }
@@ -474,13 +430,6 @@ pub fn generate_placeholder(item: &Item) -> Image {
                     // Subtle cinematic vignette & diagonal highlight
                     let v = ((nx - 0.5).powi(2) + (ny - 0.5).powi(2)).sqrt();
                     rgb = lerp3(rgb, [8.0, 10.0, 16.0], (v * 0.75).clamp(0.0, 0.55));
-                }
-                Motif::LinkEditorial => {
-                    // Subtle diagonal light stripe + bottom darkening for crisp title text
-                    let stripe = ((nx * 0.9 - ny * 0.6 + 0.15).abs() * 6.0).min(1.0);
-                    rgb = add_glow(rgb, [255.0, 255.0, 255.0], (1.0 - stripe) * 0.08);
-                    let bottom_fade = ((ny - 0.25) / 0.75).clamp(0.0, 1.0);
-                    rgb = lerp3(rgb, [10.0, 12.0, 18.0], bottom_fade * 0.52);
                 }
                 Motif::VectorEmblem => {
                     // Crisp geometric ring emblem centered in upper half

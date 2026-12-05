@@ -938,18 +938,46 @@ fn main() -> anyhow::Result<()> {
             let store = Arc::new(FakeStore::new());
             link_with(&store, "https://youtu.be/AAAAAAAAAAA", Some("A walk through the city at dusk"), Some(&dusk), 60)?;
             link_with(&store, "https://youtube.com/playlist?list=PLsample", Some("Weekend photography playlist"), Some(&bright), 120)?;
+            let favicon = dir.join("card-favicon.png");
+            write_favicon(&favicon, 64)?;
             let icon = store.insert(NewItem::from_text(
                 Lane::Clipboard, "https://example.com", app("Microsoft Edge"), FIXED_NOW - 180,
             ))?;
             store.set_link_meta(&icon.id, Some(LinkMeta {
                 title: Some("Example Site".into()),
-                image: Some(bright.clone()),
+                image: Some(favicon),
                 image_kind: cloudwind_shelf_core::LinkImageKind::Favicon,
                 fetched_at: FIXED_NOW,
                 ..Default::default()
             }))?;
-            let _ctrl = showcase(store, CardSize::Medium)?;
+            link_with(&store, "https://docs.rs/slint/latest/slint/struct.Timer.html", None, None, 240)?;
+            let ctrl = showcase(store, CardSize::Medium)?;
             render_window_to_png(&out_dir.join("30b_youtube_video_playlist.png"), false)?;
+            for (edge, edge_name) in [
+                (ShelfEdge::Top, "top"),
+                (ShelfEdge::Bottom, "bottom"),
+                (ShelfEdge::Left, "left"),
+                (ShelfEdge::Right, "right"),
+            ] {
+                let (along, depth) = if edge.is_vertical() {
+                    (1032.0, 1920.0)
+                } else {
+                    (1920.0, 1032.0)
+                };
+                for (size, size_name) in [
+                    (CardSize::Small, "small"),
+                    (CardSize::Medium, "medium"),
+                    (CardSize::Large, "large"),
+                ] {
+                    ctrl.set_card_size(size);
+                    mount(&ctrl, edge, along, depth);
+                    render_edge_to_png(
+                        &out_dir.join(format!("30c_links_{edge_name}_{size_name}.png")),
+                        false,
+                        edge,
+                    )?;
+                }
+            }
         }
 
         // 32. Quick Send countdown as quiet footer text; under an hour it turns warm.
@@ -1418,7 +1446,7 @@ fn preview_shots(out_dir: &Path) -> anyhow::Result<()> {
         FIXED_NOW - 300,
     )?;
     file(&video, "video/mp4", FIXED_NOW - 360)?;
-    // 6 = link with a page preview and a description, 7 = link with only a favicon.
+    // 6 = page thumbnail and description, 7 = favicon, 8 = no metadata.
     let og = media.join("link-og-hills.png");
     write_landscape(&og, 1200, 630)?;
     let favicon = media.join("link-favicon.png");
@@ -1455,9 +1483,10 @@ fn preview_shots(out_dir: &Path) -> anyhow::Result<()> {
         )?;
     }
 
+    text("https://example.org/guide", FIXED_NOW - 540)?;
     let ctrl = showcase(store, CardSize::Medium)?;
     ctrl.set_preview_double_click_interval(std::time::Duration::ZERO);
-    let shots: [(usize, &str); 8] = [
+    let shots = [
         (0, "50_preview_image_landscape.png"),
         (1, "51_preview_image_portrait.png"),
         (2, "52_preview_color.png"),
@@ -1466,6 +1495,7 @@ fn preview_shots(out_dir: &Path) -> anyhow::Result<()> {
         (5, "55_preview_video.png"),
         (6, "59a_preview_link_thumbnail.png"),
         (7, "59b_preview_link_favicon.png"),
+        (8, "59c_preview_link_without_metadata.png"),
     ];
     for (index, name) in shots {
         ctrl.click_card(index);

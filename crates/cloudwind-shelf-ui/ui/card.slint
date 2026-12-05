@@ -16,7 +16,7 @@
 // `has-hover` on ancestor TouchAreas while the pointer is over a nested one, so moving from the
 // card onto its buttons never drops the hover (no flicker).
 
-import { CardData, CardKind } from "types.slint";
+import { CardData, CardKind, LinkArtwork } from "types.slint";
 import { Theme, CardMetrics } from "theme.slint";
 import {
     CopyIcon,
@@ -26,6 +26,7 @@ import {
     ClipboardIcon,
     PhoneIcon,
     FileGlyph,
+    GlobeIcon,
 } from "icons.slint";
 
 component OverlayButton inherits Rectangle {
@@ -89,8 +90,8 @@ export component ShelfCard inherits Rectangle {
     private property <bool> is-media-bg:
         data.kind == CardKind.image
         || data.kind == CardKind.video
-        || (data.kind == CardKind.link && data.has-preview-image);
-    private property <bool> is-link-preview: data.kind == CardKind.link && data.has-preview-image;
+        || root.is-link-preview;
+    private property <bool> is-link-preview: data.kind == CardKind.link && data.link-artwork == LinkArtwork.preview;
     private property <bool> is-color: data.kind == CardKind.color;
     private property <bool> light-swatch: root.is-color && data.swatch-dark-text;
 
@@ -163,7 +164,7 @@ export component ShelfCard inherits Rectangle {
         }
     }
 
-    // ── Link with a preview: title (2 lines) + host, bottom-aligned above the footer ─────
+    // Link with a preview: title (up to two lines) above the footer.
     if root.is-link-preview : VerticalLayout {
         x: root.pad;
         y: root.pad;
@@ -184,17 +185,10 @@ export component ShelfCard inherits Rectangle {
             vertical-alignment: top;
         }
 
-        if data.subtitle != "" : Text {
-            text: data.subtitle;
-            color: #ffffffb3;
-            font-family: Theme.font-sans;
-            font-size: CardMetrics.label-size;
-            overflow: elide;
-        }
     }
 
-    // ── Link without a preview: favicon-style tile + host and path, bottom-aligned ───────
-    if data.kind == CardKind.link && !data.has-preview-image : VerticalLayout {
+    // Compact link: favicon or globe beside the title, with the host or path below.
+    if data.kind == CardKind.link && !root.is-link-preview : VerticalLayout {
         x: root.pad;
         y: root.pad;
         width: root.content-w;
@@ -207,33 +201,19 @@ export component ShelfCard inherits Rectangle {
             alignment: start;
 
             Rectangle {
-                private property <length> tile: CardMetrics.size == 0 ? 15px : CardMetrics.size == 2 ? 20px : 17px;
-                width: self.tile;
-                height: self.tile;
-                border-radius: self.tile * 0.3;
-                background: data.link-tint.with-alpha(0.2);
-                border-width: 1px;
-                border-color: data.link-tint.with-alpha(0.28);
+                width: CardMetrics.size == 0 ? 17px : CardMetrics.size == 2 ? 24px : 20px;
+                height: self.width;
 
-                if data.link-image-kind == "favicon" && data.thumbnail.width > 0 : Image {
-                    x: 2px;
-                    y: 2px;
-                    width: parent.width - 4px;
-                    height: parent.height - 4px;
+                if data.link-artwork == LinkArtwork.favicon : Image {
+                    width: 100%;
+                    height: 100%;
                     source: data.thumbnail;
                     image-fit: contain;
                 }
 
-                if data.link-image-kind != "favicon" || data.thumbnail.width == 0 : Text {
+                if data.link-artwork == LinkArtwork.globe : GlobeIcon {
                     width: 100%;
                     height: 100%;
-                    text: data.link-initial;
-                    color: data.link-tint.brighter(0.35);
-                    font-family: Theme.font-sans;
-                    font-size: parent.height * 0.56;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
                 }
             }
 
