@@ -264,8 +264,13 @@ fn pill_row_filters_quick_send_isolation_search_and_drag() {
     ));
     w.show().unwrap();
     w.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    w.set_notch_reveal(0.4);
     w.invoke_focus_cards();
-    for ch in "type:color light grey".chars() {
+    for (index, ch) in "type:color light grey".chars().enumerate() {
+        if index == 2 {
+            w.set_notch_reveal(1.0);
+            slint::platform::update_timers_and_animations();
+        }
         let text = ch.to_string();
         w.window().dispatch_event(WindowEvent::KeyPressed { text: text.as_str().into() });
         w.window().dispatch_event(WindowEvent::KeyReleased { text: text.as_str().into() });

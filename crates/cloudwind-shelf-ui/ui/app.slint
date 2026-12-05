@@ -540,13 +540,29 @@ export component ShelfWindow inherits Window {
         // Every theme renders the black notch palette; kept for API compatibility.
     }
 
+    private property <bool> search-focus-pending: false;
+    private property <bool> search-visible: panel.content-visible;
+    changed search-visible => {
+        if root.search-visible && root.search-focus-pending {
+            root.focus-search();
+        }
+    }
+
     public function focus-search() {
         if root.mode == UiShelfMode.normal && !root.show-about {
+            // The clip hides the input early in the open animation. Keep receiving keys
+            // at card focus until Slint can move focus into the visible field.
+            root.search-focus-pending = !root.search-visible;
+            if root.search-focus-pending || search-input.has-focus {
+                return;
+            }
             search-input.focus();
+            search-input.set-selection-offsets(2147483647, 2147483647);
         }
     }
 
     public function focus-cards() {
+        root.search-focus-pending = false;
         key-scope.focus();
     }
 
@@ -747,7 +763,6 @@ export component ShelfWindow inherits Window {
                 && !ev.modifiers.alt && root.is-search-text(ev.text) {
                 root.search-query = root.search-query + ev.text;
                 root.focus-search();
-                search-input.set-selection-offsets(2147483647, 2147483647);
                 root.search-changed(root.search-query);
                 return accept;
             }

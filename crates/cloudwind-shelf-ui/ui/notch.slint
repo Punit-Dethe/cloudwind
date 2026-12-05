@@ -29,6 +29,7 @@ export component Notch inherits Rectangle {
     private property <length> corner: min(24px, root.notch-depth * 0.6);
     private property <float> content-progress: clamp((root.reveal - 0.68) / 0.31, 0, 1);
     private property <float> content-opacity: root.content-progress * root.content-progress * (3 - 2 * root.content-progress);
+    out property <bool> content-visible: root.content-opacity > 0;
     opacity: root.surface-opacity;
 
     // Edge-local path coordinates (u along the edge, v away from it) to path x / y.
@@ -107,7 +108,7 @@ export component Notch inherits Rectangle {
         border-bottom-left-radius: root.edge == NotchEdge.top || root.edge == NotchEdge.right ? root.corner : 0px;
         border-bottom-right-radius: root.edge == NotchEdge.top || root.edge == NotchEdge.left ? root.corner : 0px;
         opacity: root.content-opacity;
-        visible: root.content-opacity > 0;
+        visible: root.content-visible;
         clip: true;
 
         // Keep the controls laid out at their destination size as the shape grows or shrinks,
