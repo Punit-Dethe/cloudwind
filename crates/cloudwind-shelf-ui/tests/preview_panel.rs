@@ -17,7 +17,7 @@ use cloudwind_shelf_core::{
     ItemStore, Lane, NewItem, Origin, ShelfApi,
 };
 use cloudwind_shelf_ui::{
-    preview::{CLOSE_MS, OPEN_MS},
+    preview::{CLOSE_MS, LINK_FAVICON, OPEN_MS},
     slint::{
         self,
         platform::{software_renderer::MinimalSoftwareWindow, Key, Platform, WindowAdapter, WindowEvent},
@@ -257,7 +257,8 @@ fn preview_panel_state_machine() {
     assert!(p.can_open);
     assert!(p.has_image);
     let logo = p.image.size();
-    assert!(logo.width <= 28 && logo.height <= 28, "favicon decoded at logo size: {logo:?}");
+    let side = LINK_FAVICON as u32;
+    assert!(logo.width <= side && logo.height <= side, "favicon decoded at logo size: {logo:?}");
     assert_eq!(p.link_desc_lines, 0);
     assert_eq!(w.get_preview_panel_height(), compact_h);
     ctrl.click_card(8);

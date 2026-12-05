@@ -418,9 +418,9 @@ pub const LINK_TITLE_H: f32 = 20.0;
 pub const LINK_DESC_LINE_H: f32 = 17.0;
 pub const LINK_URL_H: f32 = 16.0;
 pub const LINK_GAP: f32 = 6.0;
-/// The logo plate in the compact link body, and the favicon decode size inside it.
+/// The logo row in the compact link body, and the favicon (or globe) size in it.
 pub const LINK_LOGO: f32 = 44.0;
-pub const LINK_FAVICON: f32 = 28.0;
+pub const LINK_FAVICON: f32 = 32.0;
 
 /// Height of the text under a link's preview image.
 pub fn link_text_h(desc_lines: u8) -> f32 {
