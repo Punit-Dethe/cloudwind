@@ -820,17 +820,18 @@ export component SendPage inherits Rectangle {
                                     }
                                 }
 
-                                // Slim progress track (crisp white while actively transferring, warm amber when queued)
+                                // Slim progress track: fills only with real transfer progress; a queued item shows just the empty track
                                 Rectangle {
                                     height: 3px;
                                     border-radius: 1.5px;
                                     background: #ffffff14;
                                     Rectangle {
                                         x: 0px;
-                                        width: parent.width * max(0.03, min(1.0, item.progress));
+                                        width: item.sending ? parent.width * max(0.03, min(1.0, item.progress)) : 0px;
+                                        visible: item.sending;
                                         height: 3px;
                                         border-radius: 1.5px;
-                                        background: item.sending ? #ffffffe6 : Theme.orange;
+                                        background: #ffffffe6;
                                     }
                                 }
                             }
