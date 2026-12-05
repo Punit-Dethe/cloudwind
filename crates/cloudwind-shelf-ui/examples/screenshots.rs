@@ -1173,5 +1173,253 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    preview_shots(&out_dir)?;
+
+    Ok(())
+}
+
+/// A procedurally drawn landscape (sky, sun glow, rolling hills) at any size, so the preview
+/// shots show a photo-like image without shipping a raster asset.
+fn write_landscape(path: &Path, w: u32, h: u32) -> anyhow::Result<()> {
+    let mut enc = png::Encoder::new(BufWriter::new(File::create(path)?), w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header()?.into_stream_writer()?;
+    let mut row = vec![0u8; (w * 3) as usize];
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
+    for y in 0..h {
+        let fy = y as f32 / h as f32;
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            // Sky: deep blue at the top to a warm haze at the horizon, plus a soft sun glow.
+            let t = (fy / 0.62).min(1.0);
+            let mut c = [lerp(70.0, 236.0, t), lerp(126.0, 214.0, t), lerp(196.0, 170.0, t)];
+            let d = ((fx - 0.72).powi(2) + (fy - 0.42).powi(2)).sqrt();
+            let glow = (1.0 - d / 0.35).max(0.0).powi(2) * 60.0;
+            c = [c[0] + glow, c[1] + glow * 0.8, c[2] + glow * 0.3];
+            // Three layers of hills, far to near.
+            let layers = [
+                (0.58, 0.035, 2.3, 0.0, [118.0, 150.0, 104.0]),
+                (0.68, 0.05, 1.6, 1.7, [86.0, 140.0, 66.0]),
+                (0.80, 0.06, 1.1, 3.1, [60.0, 116.0, 44.0]),
+            ];
+            for (base, amp, freq, phase, col) in layers {
+                let ridge = base + amp * (fx * std::f32::consts::TAU * freq + phase).sin()
+                    + amp * 0.4 * (fx * std::f32::consts::TAU * freq * 3.1 + phase * 2.0).sin();
+                if fy >= ridge {
+                    let shade = 1.0 - ((fy - ridge) * 0.9).min(0.35);
+                    let light = 1.0 + 0.18 * (1.0 - (fx - 0.72).abs() * 1.6).max(0.0);
+                    c = [col[0] * shade * light, col[1] * shade * light, col[2] * shade * light];
+                }
+            }
+            let i = (x * 3) as usize;
+            for k in 0..3 {
+                row[i + k] = c[k].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        std::io::Write::write_all(&mut writer, &row)?;
+    }
+    writer.finish()?;
+    Ok(())
+}
+
+/// A small procedurally drawn site icon (a blue rounded square with a white ring), standing in
+/// for a fetched favicon.
+fn write_favicon(path: &Path, side: u32) -> anyhow::Result<()> {
+    let mut px = Vec::with_capacity((side * side * 4) as usize);
+    let s = side as f32;
+    for y in 0..side {
+        for x in 0..side {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // Rounded square mask (radius s/4), anti-aliased by distance.
+            let r = s / 4.0;
+            let dx = (r - fx).max(fx - (s - r)).max(0.0);
+            let dy = (r - fy).max(fy - (s - r)).max(0.0);
+            let corner = (dx * dx + dy * dy).sqrt() - r;
+            let a = (0.5 - corner).clamp(0.0, 1.0);
+            // A white ring in the middle.
+            let d = ((fx - s / 2.0).powi(2) + (fy - s / 2.0).powi(2)).sqrt();
+            let ring = (1.0 - ((d - s * 0.24).abs() - s * 0.07)).clamp(0.0, 1.0);
+            let base = [46.0, 108.0, 230.0];
+            let c: Vec<u8> = base.iter().map(|b| (b + (255.0 - b) * ring).round() as u8).collect();
+            px.extend_from_slice(&[c[0], c[1], c[2], (a * 255.0).round() as u8]);
+        }
+    }
+    let mut enc = png::Encoder::new(BufWriter::new(File::create(path)?), side, side);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&px)?;
+    Ok(())
+}
+
+/// Resize the headless window to the canvas (the preview grows it), as the agent does.
+fn fit_canvas(ctrl: &ShelfController) {
+    let ui = ctrl.window();
+    ui.window().set_size(LogicalSize::new(
+        ui.get_shelf_canvas_width(),
+        ui.get_shelf_canvas_height(),
+    ));
+}
+
+/// 50-58. The preview panel: image (landscape, portrait), colour, SVG, text and video under a
+/// top shelf; a bottom and a right mount; one frame mid-way through the open animation.
+/// Set `CLOUDWIND_PREVIEW_VIDEO` to a real video file to show its Shell poster, frame size and
+/// duration (the docs shots use a synthetic 1080p clip); otherwise the "video" is a PNG named
+/// .mp4, which still exercises the poster path.
+#[allow(clippy::needless_update)] // LinkMeta is gaining `description` and `image_kind`.
+fn preview_shots(out_dir: &Path) -> anyhow::Result<()> {
+    let media = std::env::temp_dir().join(format!("cloudwind-preview-shots-{}", std::process::id()));
+    fs::create_dir_all(&media)?;
+    let landscape = media.join("rolling-hills-2400x1340.png");
+    write_landscape(&landscape, 2400, 1340)?;
+    let portrait = media.join("hill-path-portrait.png");
+    write_landscape(&portrait, 1080, 1620)?;
+    let video = match std::env::var_os("CLOUDWIND_PREVIEW_VIDEO") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let fake = media.join("image actions.mp4");
+            write_landscape(&fake, 1660, 1080)?;
+            fake
+        }
+    };
+
+    let store = Arc::new(FakeStore::new());
+    let file = |path: &Path, mime: &str, at: u64| -> anyhow::Result<()> {
+        let size = fs::metadata(path)?.len();
+        let app = Some(SourceApp {
+            name: "Explorer".into(),
+            key: None,
+            icon_png: None,
+        });
+        store.insert(NewItem::from_file(
+            Lane::Clipboard,
+            path.to_path_buf(),
+            size,
+            mime,
+            None,
+            Origin::pc(app),
+            at,
+        ))?;
+        Ok(())
+    };
+    let text = |s: &str, at: u64| -> anyhow::Result<()> {
+        store.insert(NewItem::from_text(Lane::Clipboard, s, Origin::pc(None), at))?;
+        Ok(())
+    };
+    // Newest first: 0 landscape, 1 portrait, 2 colour, 3 SVG, 4 text, 5 video.
+    file(&landscape, "image/png", FIXED_NOW - 60)?;
+    file(&portrait, "image/png", FIXED_NOW - 120)?;
+    text("#C19AFA", FIXED_NOW - 180)?;
+    text(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="size-6">
+  <path stroke-linecap="round" stroke-linejoin="round" d="M14.857 17.082a23.848 23.848 0 0 0 5.454-1.31A8.967 8.967 0 0 1 18 9.75V9A6 6 0 0 0 6 9v.75a8.967 8.967 0 0 1-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 0 1-5.714 0m5.714 0a3 3 0 1 1-5.714 0" />
+</svg>"#,
+        FIXED_NOW - 240,
+    )?;
+    text(
+        "Release notes: Shelf previews\n\n\
+         Click a card to preview it right under the Shelf. Images and video posters are \
+         decoded at the panel's size, colours list HEX, RGB, CMYK and HSL, SVG shows the \
+         render and its markup, and text scrolls.\n\n\
+         Click the card again, press Esc or use the close button to hide it. Enter, \
+         double-click, Ctrl+1..9 and the Copy button still copy and paste back.\n\n\
+         The panel holds one decoded preview at a time and frees it when it closes or the \
+         Shelf hides.",
+        FIXED_NOW - 300,
+    )?;
+    file(&video, "video/mp4", FIXED_NOW - 360)?;
+    // 6 = link with a page preview and a description, 7 = link with only a favicon. The
+    // description and image kind use the stand-in until shelf-core's LinkMeta has the fields.
+    let og = media.join("link-og-hills.png");
+    write_landscape(&og, 1200, 630)?;
+    let favicon = media.join("link-favicon.png");
+    write_favicon(&favicon, 64)?;
+    for (url, image, title, at) in [
+        (
+            "https://dribbble.com/shots/24051877-Rolling-Hills-Poster",
+            &og,
+            "Rolling Hills Poster by Mara Lind",
+            FIXED_NOW - 420,
+        ),
+        (
+            "https://docs.rs/slint/latest/slint/",
+            &favicon,
+            "slint - Rust",
+            FIXED_NOW - 480,
+        ),
+    ] {
+        let it = store.insert(NewItem::from_text(Lane::Clipboard, url, Origin::pc(None), at))?;
+        store.set_link_meta(
+            &it.id,
+            Some(LinkMeta {
+                title: Some(title.into()),
+                image: Some(image.clone()),
+                fetched_at: FIXED_NOW,
+                ..LinkMeta::default()
+            }),
+        )?;
+    }
+    cloudwind_shelf_ui::preview::override_link_extras(
+        &og,
+        Some(
+            "A calm sunrise over layered green hills, drawn as flat shapes with soft gradients. \
+             Available as a 50 x 70 cm print and as a desktop wallpaper in three sizes.",
+        ),
+        cloudwind_shelf_ui::preview::LinkImageKind::Preview,
+    );
+    cloudwind_shelf_ui::preview::override_link_extras(
+        &favicon,
+        Some("Slint is a declarative GUI toolkit to build native user interfaces for desktop and embedded applications."),
+        cloudwind_shelf_ui::preview::LinkImageKind::Favicon,
+    );
+
+    let ctrl = showcase(store, CardSize::Medium)?;
+    ctrl.set_preview_double_click_interval(std::time::Duration::ZERO);
+    let shots: [(usize, &str); 8] = [
+        (0, "50_preview_image_landscape.png"),
+        (1, "51_preview_image_portrait.png"),
+        (2, "52_preview_color.png"),
+        (3, "53_preview_svg.png"),
+        (4, "54_preview_text.png"),
+        (5, "55_preview_video.png"),
+        (6, "59a_preview_link_thumbnail.png"),
+        (7, "59b_preview_link_favicon.png"),
+    ];
+    for (index, name) in shots {
+        ctrl.click_card(index);
+        fit_canvas(&ctrl);
+        render_window_to_png(&out_dir.join(name), false)?;
+    }
+
+    // Bottom mount: the panel sits over the shelf.
+    ctrl.click_card(5);
+    mount(&ctrl, ShelfEdge::Bottom, 1920.0, 1032.0);
+    ctrl.click_card(0);
+    fit_canvas(&ctrl);
+    render_edge_to_png(&out_dir.join("56_preview_bottom.png"), false, ShelfEdge::Bottom)?;
+    ctrl.click_card(0);
+
+    // Right mount: the panel opens beside the column, toward the screen centre.
+    mount(&ctrl, ShelfEdge::Right, 1032.0, 1920.0);
+    ctrl.click_card(2);
+    fit_canvas(&ctrl);
+    render_edge_to_png(&out_dir.join("57_preview_right.png"), false, ShelfEdge::Right)?;
+    ctrl.click_card(2);
+
+    // Mid-animation: ~80 ms into the open (slide, expand and fade), in 16 ms frames as the
+    // agent's frame timer drives it.
+    mount(&ctrl, ShelfEdge::Top, 1920.0, 1032.0);
+    fit_canvas(&ctrl);
+    ctrl.set_reduced_motion(false);
+    ctrl.click_card(0);
+    for _ in 0..5 {
+        ctrl.step_preview(std::time::Duration::from_millis(16));
+    }
+    fit_canvas(&ctrl);
+    render_window_to_png(&out_dir.join("58_preview_opening_80ms.png"), false)?;
+    ctrl.set_reduced_motion(true);
+    ctrl.close_preview();
+
+    let _ = fs::remove_dir_all(&media);
     Ok(())
 }

@@ -244,6 +244,27 @@ Turn on **Clipboard capture** first. The History lane is the clipboard lane.
 - [ ] Copy a few links and immediately turn **Link previews** off → pending previews stop; nothing new appears.
 - [ ] Delete a link card with a preview → its `link-*.png`/`.jpg` image in `<state>\shelf\thumbs\` is gone.
 
+### Preview panel
+See `docs/SHELF_PREVIEW.md`. Automated: `cargo test -p cloudwind-shelf-ui` (`tests/preview_panel.rs` and the
+`preview` unit tests). Screenshots `5*_preview_*.png` come from the shelf screenshots example; set
+`CLOUDWIND_PREVIEW_VIDEO` to a video file for a real poster. RAM: `cargo run --release -p cloudwind-shelf-ui --example
+preview_memory -- 1.5 <video>`.
+- [ ] Click an image card → the panel slides out under the Shelf with the image; click another image → it cross-fades
+  and resizes; click the same card again → it slides away.
+- [ ] Click a colour, an SVG copied as text, a long text and a video → swatch with HEX/RGB/CMYK/HSL; SVG render plus
+  markup; scrollable text; poster with size, duration and Play (opens the default player).
+- [ ] Click a PDF card → it is only selected; double-click still opens it; Enter, Ctrl+1..9 and the panel's
+  **Copy** paste back as before.
+- [ ] With **Link previews** on, click a Dribbble or YouTube link → its image at panel width, title, up to two
+  description lines and the URL; a site that only has a favicon → a small logo beside the title, never a big image;
+  **Open in browser** opens the page.
+- [ ] With cards focused press Space → the preview toggles. Press Esc with the panel open → only the panel closes; Esc
+  again → the Shelf closes.
+- [ ] Move the pointer from the Shelf onto the panel and around it → the Shelf stays open; leave both → it auto-closes.
+- [ ] Repeat at the bottom (panel above the Shelf) and the left/right edges (panel beside the column toward the centre);
+  the Shelf does not jump while the panel opens or closes.
+- [ ] Settings → **Show previews** off → clicks only select and an open panel closes.
+
 ### Top-center hover open and auto-close
 See `docs/HOVER_TRIGGER.md` for the adaptive polling design, idle measurements, and state machines.
 - [ ] Move the pointer to the top center of the monitor and rest for ~220 ms with no mouse button held → the Shelf opens
