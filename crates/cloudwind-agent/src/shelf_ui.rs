@@ -697,11 +697,8 @@ impl DesktopWindow {
         // Without focus the shelf only sees Esc through the async key state. With focus, the
         // Slint key handler closes menus/prompts first and then requests close itself.
         let drag = self.ui().get_mode() == UiShelfMode::Drag;
+        // Type-filter mode is sticky, so Esc closes the shelf as usual and never leaves it.
         if input.escape && !previous.escape && (drag || !self.ui().get_keyboard_active()) {
-            if !drag && self.ui().get_filter_mode() {
-                self.ui().invoke_filter_mode_closed();
-                return;
-            }
             self.hide();
             return;
         }

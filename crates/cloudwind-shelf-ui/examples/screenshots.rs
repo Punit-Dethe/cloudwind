@@ -1056,11 +1056,21 @@ fn main() -> anyhow::Result<()> {
             drop(ctrl);
         }
 
-        // 40-41. Left and right side layouts at Small, Medium and Large (plus Small drag mode).
-        for (edge, prefix) in [
-            (ShelfEdge::Left, "40"),
-            (ShelfEdge::Right, "41"),
+        // 40-41, 43-44. Left, right, top and bottom layouts at Small, Medium and Large: every
+        // edge uses the same CardMetrics footprint, so 43/44 cards match 40/41 exactly. Plus
+        // Small drag mode on the left, and row drag mode, a toast and the send-status pill at
+        // Small and Large on the top/bottom.
+        for (edge, prefix, edge_name) in [
+            (ShelfEdge::Left, "40", "left"),
+            (ShelfEdge::Right, "41", "right"),
+            (ShelfEdge::Top, "43", "top"),
+            (ShelfEdge::Bottom, "44", "bottom"),
         ] {
+            let (along, depth) = if edge.is_vertical() {
+                (1032.0, 1920.0)
+            } else {
+                (1920.0, 1032.0)
+            };
             let side_api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
             let side_win = screenshot_window()?;
             let side_ctrl = ShelfController::attach_deterministic(
@@ -1078,8 +1088,7 @@ fn main() -> anyhow::Result<()> {
                 (CardSize::Large, "c_large"),
             ] {
                 side_ctrl.set_card_size(size);
-                mount(&side_ctrl, edge, 1032.0, 1920.0);
-                let edge_name = if edge == ShelfEdge::Left { "left" } else { "right" };
+                mount(&side_ctrl, edge, along, depth);
                 render_edge_to_png(
                     &out_dir.join(format!("{prefix}{suffix}_position_{edge_name}.png")),
                     false,
@@ -1088,7 +1097,7 @@ fn main() -> anyhow::Result<()> {
             }
             if edge == ShelfEdge::Left {
                 side_ctrl.set_card_size(CardSize::Small);
-                mount(&side_ctrl, edge, 1032.0, 1920.0);
+                mount(&side_ctrl, edge, along, depth);
                 side_ctrl.set_mode(ShelfMode::Drag);
                 render_edge_to_png(
                     &out_dir.join("40d_position_left_small_drag.png"),
@@ -1097,7 +1106,64 @@ fn main() -> anyhow::Result<()> {
                 )?;
                 side_ctrl.set_mode(ShelfMode::Normal);
             }
+            if !edge.is_vertical() {
+                let progress = SendProgress {
+                    state: SendState::Sending,
+                    bytes_sent: 2_280_000,
+                    bytes_total: 3_670_016,
+                    items_done: 1,
+                    items_total: 2,
+                };
+                for (size, tag) in [(CardSize::Small, "small"), (CardSize::Large, "large")] {
+                    side_ctrl.set_card_size(size);
+                    mount(&side_ctrl, edge, along, depth);
+                    side_ctrl.set_mode(ShelfMode::Drag);
+                    render_edge_to_png(
+                        &out_dir.join(format!("{prefix}d_position_{edge_name}_{tag}_drag.png")),
+                        false,
+                        edge,
+                    )?;
+                    side_ctrl.set_mode(ShelfMode::Normal);
+                    side_ctrl.show_toast("Copied to clipboard");
+                    side_ctrl.set_send_progress("Pixel 8", Some(&progress));
+                    render_edge_to_png(
+                        &out_dir.join(format!(
+                            "{prefix}e_position_{edge_name}_{tag}_toast_pill.png"
+                        )),
+                        false,
+                        edge,
+                    )?;
+                    side_ctrl.set_send_progress("Pixel 8", None);
+                }
+            }
             drop(side_ctrl);
+        }
+
+        // 45. Sticky type-filter mode: Colors selected on the top shelf, then the same shelf
+        // after a hide/show cycle (suspend + resume) with no grid-pill press in between.
+        {
+            let api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
+            let ctrl = ShelfController::attach_deterministic(
+                screenshot_window()?,
+                api as Arc<dyn ShelfApi>,
+                FIXED_NOW,
+            );
+            ctrl.set_reduced_motion(true);
+            ctrl.set_theme(ThemeMode::Dark);
+            ctrl.window().show()?;
+            ctrl.select_tab("history");
+            mount(&ctrl, ShelfEdge::Top, 1920.0, 1032.0);
+            ctrl.set_filter_mode(true);
+            ctrl.select_type_filter(Some(cloudwind_shelf_core::TypeFilter::Color));
+            render_window_to_png(&out_dir.join("45a_filter_sticky_before_hide.png"), false)?;
+            ctrl.suspend();
+            ctrl.resume();
+            assert!(ctrl.filter_mode(), "filter mode survives a hide/show cycle");
+            assert_eq!(
+                ctrl.active_type_filter(),
+                Some(cloudwind_shelf_core::TypeFilter::Color)
+            );
+            render_window_to_png(&out_dir.join("45b_filter_sticky_after_reopen.png"), false)?;
         }
 
         // 42. Neutral Clipboard-source card zoomed in (6x native vector render) showing the

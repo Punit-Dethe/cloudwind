@@ -5,7 +5,8 @@
 //! - Only `TypeFilter` kinds present in the current tab are shown, cached, and refreshed on store changes.
 //! - Selecting a filter narrows the current tab and combines with search (AND semantics).
 //! - Drag mode (external or card drag) always displays tab pills, never filter pills.
-//! - Keyboard arrows and Enter still work on cards while filter mode is active; Esc exits filter mode.
+//! - Keyboard arrows and Enter still work on cards while filter mode is active; filter mode is
+//!   sticky (Esc and a hide/show cycle keep it; only the grid pill leaves it).
 
 use std::{rc::Rc, sync::Arc, time::Duration};
 
@@ -214,7 +215,7 @@ fn pill_row_filters_quick_send_isolation_search_and_drag() {
     assert!(w.get_show_filter_row());
 
     // 7. Keyboard navigation (arrows + Enter) still works on cards while filter mode is active;
-    //    Esc exits filter mode and clears the active type filter without closing the shelf.
+    //    filter mode is sticky across Esc and a hide/show cycle.
     w.invoke_type_filter_clicked("color".into());
     assert_eq!(ctrl.active_type_filter(), Some(TypeFilter::Color));
     assert!(w.get_total_card_count() >= 2);
@@ -226,8 +227,28 @@ fn pill_row_filters_quick_send_isolation_search_and_drag() {
     press(w, Key::Return);
     assert_eq!(api.calls().len(), copied_before + 1, "Enter copies focused card");
 
-    // Esc closes filter mode and clears the active type filter.
+    // Filter mode is sticky: Esc never leaves it (it closes the shelf as before).
+    let color_count = w.get_total_card_count();
     press(w, Key::Escape);
+    assert!(w.get_filter_mode(), "Esc must not exit filter mode");
+    assert!(w.get_show_filter_row());
+    assert_eq!(ctrl.active_type_filter(), Some(TypeFilter::Color));
+
+    // A hide/show cycle keeps filter mode and the selected filter, and the presence cache is
+    // rebuilt on reopen (the pills come back without touching the grid pill).
+    ctrl.suspend();
+    assert!(w.get_filter_mode(), "hiding keeps filter mode");
+    assert_eq!(w.get_filter_pills().row_count(), 0, "hidden shelf drops the pill model");
+    ctrl.resume();
+    assert!(w.get_filter_mode(), "reopening keeps filter mode");
+    assert!(w.get_show_filter_row(), "reopened shelf shows the filter pills at once");
+    assert_eq!(ctrl.active_type_filter(), Some(TypeFilter::Color));
+    assert_eq!(w.get_active_type_filter(), "color");
+    assert!(filter_labels(w).iter().any(|l| l == "Colors"), "{:?}", filter_labels(w));
+    assert_eq!(w.get_total_card_count(), color_count);
+
+    // The grid pill is the only way out; it clears the type filter too.
+    w.invoke_filter_toggle_clicked();
     assert!(!w.get_filter_mode());
     assert!(!w.get_show_filter_row());
     assert_eq!(ctrl.active_type_filter(), None);
@@ -260,8 +281,8 @@ fn pill_row_filters_quick_send_isolation_search_and_drag() {
     assert!(!w.get_pill_fading_out());
     assert!((w.get_pill_phase_progress() - 1.0).abs() < 1e-4);
 
-    // Clear "×" triggers reverse staggered fade-out -> tabs fade-in.
-    w.invoke_filter_mode_closed();
+    // The grid pill again triggers reverse staggered fade-out -> tabs fade-in.
+    w.invoke_filter_toggle_clicked();
     assert!(!w.get_filter_mode());
     assert!(w.get_show_filter_row(), "filter pills fade out first");
     assert!(w.get_pill_fading_out());

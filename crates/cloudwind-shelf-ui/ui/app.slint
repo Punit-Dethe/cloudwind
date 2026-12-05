@@ -341,10 +341,9 @@ export component ShelfWindow inherits Window {
     private property <length> canvas-slack: 72px;
     // Top/bottom: the widest body the work area allows (920 px on any normal display).
     private property <length> row-max-width: clamp(root.work-along - root.canvas-slack, 320px, 920px);
-    // Left/right: the column fills the work area's height minus margins; its width follows
-    // CardMetrics.size so Small/Medium/Large visibly scale the column and keep side cards close
-    // to top/bottom proportions (~1.4:1).
-    private property <length> side-target-width: CardMetrics.size == 0 ? 180px : CardMetrics.size == 2 ? 252px : 212px;
+    // Left/right: the column fills the work area's height minus margins; it is one card plus
+    // 12px gutters wide, so side and top/bottom cards share CardMetrics' footprint exactly.
+    private property <length> side-target-width: CardMetrics.width + 24px;
     out property <length> side-length: clamp(root.work-along - root.canvas-slack, 320px, 1100px);
     out property <length> side-width: clamp(root.work-depth - 40px, 160px, root.side-target-width);
 
@@ -458,14 +457,11 @@ export component ShelfWindow inherits Window {
     in-out property <bool> toast-shown: false;
     callback toast-action-clicked();
 
-    // Card footprint for virtualization. Cards are size-agnostic: each fills the box the
-    // layout gives it. A row shelf scrolls them horizontally at the card-size width; a column
-    // shelf stacks them one per row at the column's width (narrowed per card size) and scrolls
-    // vertically.
+    // Card footprint for virtualization: CardMetrics on every edge. A row shelf scrolls cards
+    // horizontally; a column shelf stacks them one per row and scrolls vertically. The column
+    // card only narrows below CardMetrics.width on a very shallow work area.
     out property <length> card-width: root.vertical ? root.side-width - 24px : CardMetrics.width;
-    out property <length> card-height: root.vertical
-        ? (CardMetrics.size == 0 ? 112px : CardMetrics.size == 2 ? 164px : 132px)
-        : CardMetrics.height;
+    out property <length> card-height: CardMetrics.height;
     out property <length> card-gap: CardMetrics.gap;
     out property <length> card-stride: (root.vertical ? root.card-height : root.card-width) + root.card-gap;
     out property <length> list-pad: 0px;
@@ -507,7 +503,6 @@ export component ShelfWindow inherits Window {
     callback tab-selected(tab-id: string);
     callback filter-toggle-clicked();
     callback type-filter-clicked(type-id: string);
-    callback filter-mode-closed();
     callback add-category-submitted(name: string);
     callback visible-range-changed(first-index: int, visible-count: int);
     callback card-clicked(id: string, index: int, ctrl: bool, shift: bool);
@@ -681,10 +676,7 @@ export component ShelfWindow inherits Window {
                     root.new-category-name = "";
                     return accept;
                 }
-                if root.filter-mode {
-                    root.filter-mode-closed();
-                    return accept;
-                }
+                // Type-filter mode is sticky: only the grid pill leaves it, never Esc.
                 if root.mode == UiShelfMode.drag {
                     root.mode = UiShelfMode.normal;
                     return accept;
@@ -1176,7 +1168,8 @@ export component ShelfWindow inherits Window {
                                 }
                             }
 
-                            // Swappable pills: present type filters + clear "×" button
+                            // Swappable pills: the present type filters. The grid pill is the
+                            // only way back to the tab pills (filter mode is sticky).
                             if root.show-filter-row : filter-group := HorizontalLayout {
                                 spacing: Theme.tab-gap;
                                 alignment: start;
@@ -1186,22 +1179,6 @@ export component ShelfWindow inherits Window {
                                     enabled: !root.pill-fading-out;
                                     opacity: root.pill-stagger-opacity(i);
                                     clicked(id) => { root.type-filter-clicked(id); }
-                                }
-
-                                IconChip {
-                                    icon-only: true;
-                                    active: false;
-                                    enabled: !root.pill-fading-out;
-                                    opacity: root.pill-stagger-opacity(root.filter-pills.length);
-                                    accessible-name: "Clear type filter";
-                                    clicked => { root.filter-mode-closed(); }
-
-                                    CloseIcon {
-                                        y: (Theme.tab-height - 12px) / 2;
-                                        width: 12px;
-                                        height: 12px;
-                                        icon-color: Theme.tab-ink;
-                                    }
                                 }
                             }
                         }

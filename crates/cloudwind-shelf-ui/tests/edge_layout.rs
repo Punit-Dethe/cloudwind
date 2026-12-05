@@ -85,11 +85,11 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
     ctrl.window().show().expect("show window");
     let w = ctrl.window();
 
-    // The default (top) canvas is unchanged: 992 x 238.
+    // The default (top) canvas: 992 x 258 (110 px chrome + a 132 px Medium card + 16 px).
     assert_eq!(w.get_edge(), NotchEdge::Top);
     assert_eq!(
         (w.get_shelf_canvas_width(), w.get_shelf_canvas_height()),
-        (992.0, 238.0)
+        (992.0, 258.0)
     );
 
     // 1. The canvas fits every work area on every edge, so placement never has to clip it.
@@ -111,7 +111,7 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
                 assert_eq!(w.get_shelf_along(), w.get_side_length());
             } else {
                 assert_eq!(w.get_shelf_along(), w.get_shelf_width());
-                assert_eq!(w.get_card_width(), 148.0);
+                assert_eq!((w.get_card_width(), w.get_card_height()), (188.0, 132.0));
             }
         }
     }
@@ -268,6 +268,81 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
         assert!(dims[0].1 < dims[1].1 && dims[1].1 < dims[2].1, "card width scales: {dims:?}");
         assert!(dims[0].2 < dims[1].2 && dims[1].2 < dims[2].2, "card height scales: {dims:?}");
         assert!(dims[0].3 < dims[1].3 && dims[1].3 < dims[2].3, "canvas width scales: {dims:?}");
+    }
+
+    // 5. One card footprint per size on every edge: top/bottom cards are exactly the side
+    // cards (CardMetrics), the row shelf is 110 px of chrome plus one card, and drag mode's
+    // drop zone and Quick Send box stay inside the body at every size.
+    const SIZES: [(CardSize, f32, f32); 3] = [
+        (CardSize::Small, 156.0, 112.0),
+        (CardSize::Medium, 188.0, 132.0),
+        (CardSize::Large, 228.0, 164.0),
+    ];
+    for edge in EDGES {
+        mount(&ctrl, &surface, edge, (1920.0, 1032.0));
+        for (size, card_w, card_h) in SIZES {
+            ctrl.set_card_size(size);
+            w.window().set_size(LogicalSize::new(
+                w.get_shelf_canvas_width(),
+                w.get_shelf_canvas_height(),
+            ));
+            surface.present(w.window()).expect("present resized shelf");
+            assert_eq!(
+                (w.get_card_width(), w.get_card_height()),
+                (card_w, card_h),
+                "{edge:?} {size:?} card footprint"
+            );
+            if edge.is_vertical() {
+                assert_eq!(w.get_side_width(), card_w + 24.0, "{edge:?} {size:?} column");
+                continue;
+            }
+            let shelf_h = w.get_shelf_height();
+            assert_eq!(shelf_h, 110.0 + card_h, "{edge:?} {size:?} shelf height");
+            assert_eq!(w.get_shelf_canvas_height(), shelf_h + 16.0);
+
+            ctrl.set_mode(ShelfMode::Drag);
+            surface.present(w.window()).expect("present row drag mode");
+            let canvas_w = w.get_shelf_canvas_width();
+            let canvas_h = w.get_shelf_canvas_height();
+            let body_left = (canvas_w - w.get_shelf_width()) / 2.0;
+            let body_right = body_left + w.get_shelf_width();
+            let (body_top, body_bottom) = if edge == ShelfEdge::Top {
+                (0.0, shelf_h)
+            } else {
+                (canvas_h - shelf_h, canvas_h)
+            };
+            let below_tabs = w.get_tab_row_y() + w.get_tab_row_height();
+            let mut boxes: Vec<(&str, [f32; 4])> = vec![
+                ("history", [f32::MAX, f32::MAX, f32::MIN, f32::MIN]),
+                ("quick-send", [f32::MAX, f32::MAX, f32::MIN, f32::MIN]),
+            ];
+            let mut y = below_tabs;
+            while y < canvas_h {
+                let mut x = 0.0;
+                while x < canvas_w {
+                    let target = ctrl.drop_target_at(x, y);
+                    if let Some((_, b)) = boxes.iter_mut().find(|(id, _)| *id == target) {
+                        b[0] = b[0].min(x);
+                        b[1] = b[1].min(y);
+                        b[2] = b[2].max(x);
+                        b[3] = b[3].max(y);
+                    }
+                    x += 4.0;
+                }
+                y += 3.0;
+            }
+            for (id, [x0, y0, x1, y1]) in &boxes {
+                assert!(x0 <= x1, "{edge:?} {size:?}: no {id} target in drag mode");
+                assert!(
+                    *x0 >= body_left && *x1 <= body_right && *y0 >= body_top && *y1 <= body_bottom,
+                    "{edge:?} {size:?}: {id} target ({x0},{y0})-({x1},{y1}) leaves the body \
+                     ({body_left},{body_top})-({body_right},{body_bottom})"
+                );
+            }
+            let qs = boxes[1].1;
+            assert!(qs[3] - qs[1] >= 108.0, "{edge:?} {size:?}: Quick Send box clipped {qs:?}");
+            ctrl.set_mode(ShelfMode::Normal);
+        }
     }
     ctrl.set_card_size(CardSize::Medium);
 }
