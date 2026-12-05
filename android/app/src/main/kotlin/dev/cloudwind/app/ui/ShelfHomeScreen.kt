@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.sp
 import dev.cloudwind.app.QuarantinedShelfOp
 import dev.cloudwind.app.UiState
 import dev.cloudwind.core.ShelfCategory
+import dev.cloudwind.app.CLIP_VIDEO
+import dev.cloudwind.app.clipType
 import dev.cloudwind.core.ShelfSync
 import java.time.Instant
 import java.time.ZoneId
@@ -149,7 +151,7 @@ fun connectionPopoverModel(
  *  - "Slipstream" title, compact PC connection status button, Settings gear
  *  - All Clips / Favorites / From your PC
  *  - Collections (shared categories with color + count, New Collection)
- *  - Types (Text, Link, Image, File, Color, Code with counts)
+ *  - Types (Text, Link, Image, Video, File, Color, Code with counts)
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -169,12 +171,13 @@ fun ShelfHomeScreen(
     val favCount = ui.shelfItems.count { it.favorite }
     val fromPcCount = ui.fromPc.size + ui.pendingFromPc.size
     val countsByCat = ui.shelfItems.groupingBy { it.category }.eachCount()
-    val countsByKind = ui.shelfItems.groupingBy { it.kind }.eachCount()
+    val countsByKind = ui.shelfItems.groupingBy { it.clipType }.eachCount()
 
     val orderedTypes = listOf(
         ShelfSync.KIND_TEXT to "Text",
         ShelfSync.KIND_LINK to "Link",
         ShelfSync.KIND_IMAGE to "Image",
+        CLIP_VIDEO to "Video",
         ShelfSync.KIND_FILE to "File",
         ShelfSync.KIND_COLOR to "Color",
         ShelfSync.KIND_CODE to "Code",

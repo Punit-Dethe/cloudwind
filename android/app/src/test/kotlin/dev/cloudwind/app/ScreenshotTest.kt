@@ -60,12 +60,19 @@ class ScreenshotTest {
             ReceivedEntry("1".repeat(32), "link", "https://example.com/recipes/pasta", "https://example.com/recipes/pasta", at = now - 40),
             ReceivedEntry("2".repeat(32), "file", "Boarding pass.pdf", null, "content://media/external/downloads/7", "application/pdf", 182_000, now - 600),
             ReceivedEntry("3".repeat(32), "text", "Wi-Fi password for the guest network is on the fridge", "Wi-Fi password for the guest network is on the fridge", at = now - 7200),
+            ReceivedEntry("4".repeat(32), "file", "field-notes.jpg", mime = "image/jpeg"),
+            ReceivedEntry("5".repeat(32), "file", "studio-walkthrough.mp4", mime = "video/mp4"),
         )
-        CloudwindTheme(dark = false, dynamic = false) {
+        CloudwindTheme(dark = true, dynamic = false) {
             Surface(Modifier.fillMaxSize()) {
-                androidx.compose.foundation.layout.Column(Modifier.padding(16.dp)) {
-                    dev.cloudwind.app.ui.FromPcCard(UiState(nowSecs = now, fromPc = items, notificationsOn = false), HomeActions())
-                }
+                dev.cloudwind.app.ui.ClipsGridScreen(
+                    ui = UiState(nowSecs = now, pcName = "Studio PC", fromPc = items, notificationsOn = false),
+                    filter = dev.cloudwind.app.ui.ClipsFilter.FromPc,
+                    homeActions = HomeActions(),
+                    onBack = {},
+                    onSelectClip = {},
+                    onRequestThumb = {},
+                )
             }
         }
     }
@@ -108,6 +115,11 @@ class ScreenshotTest {
                 id = "i6", category = "c1", kind = "file",
                 name = "Q4-Release-Checklist.pdf", mime = "application/pdf", size = 1_450_000,
                 favorite = false, source = "Explorer", created = nowMs - 3_600_000L, updated = nowMs - 3_600_000L, has_file = true,
+            ),
+            dev.cloudwind.core.ShelfItem(
+                id = "i7", category = "c1", kind = "file",
+                name = "studio-walkthrough.mp4", mime = "video/mp4", size = 8_000_000,
+                source = "Explorer", created = nowMs - 3_600_000L, has_file = true,
             ),
         )
         return UiState(
@@ -221,6 +233,22 @@ class ScreenshotTest {
                 dev.cloudwind.app.ui.ClipsGridScreen(
                     ui = sampleShelfState(),
                     filter = dev.cloudwind.app.ui.ClipsFilter.All,
+                    homeActions = HomeActions(),
+                    onBack = {},
+                    onSelectClip = {},
+                    onRequestThumb = {},
+                )
+            }
+        }
+    }
+
+    @Test
+    fun clips_video_filter_dark() = paparazzi.snapshot {
+        CloudwindTheme(dark = true, dynamic = false) {
+            Surface(Modifier.fillMaxSize()) {
+                dev.cloudwind.app.ui.ClipsGridScreen(
+                    ui = sampleShelfState(),
+                    filter = dev.cloudwind.app.ui.ClipsFilter.Type(CLIP_VIDEO),
                     homeActions = HomeActions(),
                     onBack = {},
                     onSelectClip = {},

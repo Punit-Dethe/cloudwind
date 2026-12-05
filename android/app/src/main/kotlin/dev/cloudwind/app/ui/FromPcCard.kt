@@ -1,17 +1,22 @@
 package dev.cloudwind.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cloudwind.app.FromPcAction
@@ -19,144 +24,130 @@ import dev.cloudwind.app.HomeActions
 import dev.cloudwind.app.PendingOutboxDownload
 import dev.cloudwind.app.ReceivedEntry
 import dev.cloudwind.app.UiState
-import dev.cloudwind.app.formatBytes
 import dev.cloudwind.core.Outbox
+import dev.cloudwind.core.ShelfItem
+import dev.cloudwind.core.ShelfSync
 
-/** Compact "From your PC" list: pending >100 MB downloads and recent received items, with Download / Copy / Open / View. */
+/** Shares the Clips card renderer for received items and files awaiting download. */
 @Composable
-fun FromPcCard(ui: UiState, a: HomeActions, maxRows: Int = 5) {
+fun FromPcCard(ui: UiState, a: HomeActions) {
     val col = CwTheme.colors
-    val now = if (ui.nowSecs > 0) ui.nowSecs else System.currentTimeMillis() / 1000
-    val fromTitle = if (ui.pcName.isNotBlank()) "From ${ui.pcName}" else "From your PC"
-    val fromFoot = if (ui.pcName.isNotBlank()) "Things you send from ${ui.pcName}'s shelf land in Downloads." else "Things you send from your PC's shelf land in Downloads."
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(fromTitle)
-        InsetCard {
-            val pending = ui.pendingFromPc.take(maxRows)
-            val rows = ui.fromPc.take((maxRows - pending.size).coerceAtLeast(0))
-            if (pending.isEmpty() && rows.isEmpty()) {
-                Text(
-                    text = "Nothing yet",
-                    fontSize = 16.sp,
-                    color = col.ink2,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
-                )
+    val source = ui.pcName.ifBlank { "PC" }
+    var selectedReceivedId by remember { mutableStateOf<String?>(null) }
+    var selectedPendingId by remember { mutableStateOf<String?>(null) }
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (ui.pendingFromPc.isEmpty() && ui.fromPc.isEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text("Nothing yet", fontSize = 16.sp, color = col.ink2)
             }
-            pending.forEachIndexed { idx, p ->
-                if (idx > 0) Hairline()
-                PendingDownloadRow(p, now, a)
-            }
-            rows.forEachIndexed { idx, e ->
-                if (pending.isNotEmpty() || idx > 0) Hairline()
-                FromPcRow(e, now, a)
-            }
-            if (!ui.notificationsOn) {
-                Hairline()
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text(
-                        text = "Notifications are off, so new items only show up here.",
-                        fontSize = 13.5.sp,
-                        lineHeight = 18.sp,
-                        color = col.amber,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TintedBluePill("Turn On", onClick = a.notificationSettings)
+        }
+        items(ui.pendingFromPc, key = { "pending-${it.id}" }) { entry ->
+            ClipGridCard(
+                item = entry.asClip(source),
+                thumbPath = null,
+                onClick = { selectedPendingId = entry.id },
+            )
+        }
+        items(ui.fromPc, key = { "received-${it.id}" }) { entry ->
+            ClipGridCard(
+                item = entry.asClip(source),
+                thumbPath = null,
+                mediaUri = entry.uri,
+                onClick = { selectedReceivedId = entry.id },
+            )
+        }
+        if (!ui.notificationsOn) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                InsetCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = "Notifications are off, so new items only show up here.",
+                            fontSize = 13.5.sp,
+                            lineHeight = 18.sp,
+                            color = col.amber,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TintedBluePill("Turn On", onClick = a.notificationSettings)
+                    }
                 }
             }
         }
-        SectionFootnote(fromFoot)
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            SectionFootnote("Received files are saved to Downloads.")
+        }
     }
-}
 
-@Composable
-private fun FromPcRow(e: ReceivedEntry, now: Long, a: HomeActions) {
-    val col = CwTheme.colors
-    val what = when (e.kind) {
-        Outbox.FILE -> if (e.size > 0) "In Downloads · ${formatBytes(e.size)}" else "In Downloads"
-        Outbox.LINK -> "Link"
-        else -> "Text"
+    ui.fromPc.firstOrNull { it.id == selectedReceivedId }?.let { entry ->
+        val actions = entry.actions
+        ClipDetailSheet(
+            item = entry.asClip(source),
+            categories = emptyList(),
+            thumbPath = null,
+            mediaUri = entry.uri,
+            onDismiss = { selectedReceivedId = null },
+            onDelete = {
+                selectedReceivedId = null
+                a.dismissFromPc(entry)
+            },
+            removeLabel = "Remove from received history",
+            onCopy = if (FromPcAction.COPY in actions) ({ a.copyFromPc(entry) }) else null,
+            onOpen = if (FromPcAction.OPEN in actions || FromPcAction.VIEW in actions) ({ a.openFromPc(entry) }) else null,
+            onShare = { a.shareFromPc(entry) },
+        )
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 58.dp)
-            .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = e.title.ifBlank { "(empty)" },
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Normal,
-                color = col.ink1,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "$what · ${relativeTime((now - e.at).coerceAtLeast(0))}",
-                fontSize = 13.sp,
-                color = col.ink2,
-                maxLines = 1,
-            )
-        }
-        for (action in e.actions) {
-            TintedBluePill(
-                text = action.label,
-                onClick = { if (action == FromPcAction.COPY) a.copyFromPc(e) else a.openFromPc(e) },
-            )
-        }
-    }
-}
 
-@Composable
-private fun PendingDownloadRow(p: PendingOutboxDownload, now: Long, a: HomeActions) {
-    val col = CwTheme.colors
-    val status = if (p.approved) "Downloading…" else "Tap to download"
-    val meta = buildString {
-        if (p.size > 0) append(formatBytes(p.size)).append(" · ")
-        append(status)
-        if (p.created > 0) append(" · ").append(relativeTime((now - p.created).coerceAtLeast(0)))
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 58.dp)
-            .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = p.name.ifBlank { "From PC" },
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Normal,
-                color = col.ink1,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = meta,
-                fontSize = 13.sp,
-                color = col.ink2,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        TintedBluePill(
-            text = if (p.approved) "Retry" else "Download",
-            onClick = { a.downloadFromPc(p) },
+    ui.pendingFromPc.firstOrNull { it.id == selectedPendingId }?.let { entry ->
+        ClipDetailSheet(
+            item = entry.asClip(source),
+            categories = emptyList(),
+            thumbPath = null,
+            onDismiss = { selectedPendingId = null },
+            primaryLabel = if (entry.approved) "Retry download" else "Download to phone",
+            onCopy = {
+                selectedPendingId = null
+                a.downloadFromPc(entry)
+            },
         )
     }
 }
 
-private fun relativeTime(secs: Long): String = when {
-        secs < 60 -> "just now"
-        secs < 3600 -> "${secs / 60} min ago"
-        secs < 86400 -> "${secs / 3600} h ago"
-        else -> "${secs / 86400} day${if (secs / 86400 == 1L) "" else "s"} ago"
-    }
+private fun ReceivedEntry.asClip(source: String) = ShelfItem(
+    id = id,
+    category = "",
+    kind = when (kind) {
+        Outbox.FILE -> ShelfSync.KIND_FILE
+        Outbox.LINK -> ShelfSync.KIND_LINK
+        else -> ShelfSync.KIND_TEXT
+    },
+    name = title.takeIf { kind == Outbox.FILE },
+    text = text ?: title.takeUnless { kind == Outbox.FILE },
+    url = text.takeIf { kind == Outbox.LINK },
+    size = size,
+    mime = mime,
+    source = source,
+    created = at * 1000L,
+    updated = at * 1000L,
+)
+
+private fun PendingOutboxDownload.asClip(source: String) = ShelfItem(
+    id = id,
+    category = "",
+    kind = ShelfSync.KIND_FILE,
+    name = name,
+    size = size,
+    mime = mime,
+    source = source,
+    created = created * 1000L,
+    updated = created * 1000L,
+)

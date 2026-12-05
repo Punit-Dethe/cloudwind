@@ -72,6 +72,11 @@ class OutboxStore(context: Context) {
         DataChangeBus.notifyOutboxChanged()
     }
 
+    fun dismissReceived(id: String) = synchronized(LOCK) {
+        write(receivedFile, ReceivedEntry.encode(received().filterNot { it.id == id }))
+        DataChangeBus.notifyOutboxChanged()
+    }
+
     /** Changes whenever the list does; lets the UI skip re-reading it. */
     fun receivedStamp(): Long = receivedFile.lastModified()
 

@@ -292,6 +292,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Backwards-compatible alias for tests or callers expecting the old name. */
     suspend fun receiveFromPcWhileVisible() = syncWhileVisible()
 
+    fun dismissFromPc(e: ReceivedEntry) {
+        viewModelScope.launch(Dispatchers.IO) { outboxStore.dismissReceived(e.id) }
+    }
+
     fun copyFromPc(e: ReceivedEntry) { e.text?.let { FromPcIntents.copy(getApplication(), it) } }
 
     /** Approves a >100 MB pending outbox file from the in-app list and starts downloading it. */
