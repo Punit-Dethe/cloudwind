@@ -685,6 +685,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     #[cfg(feature = "shelf")]
     let receiver = receiver
         .with_outbox(rt.outbox.get().cloned())
+        .with_shelf_store(rt.shelf_bridge.get().map(|b| b.store().clone()))
         .with_shelf_sync(shelf.as_ref().map(|shelf| shelf.sync()));
     let receiver = Arc::new(receiver);
     let lan_srv_thread = lan_server.clone();
