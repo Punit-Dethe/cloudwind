@@ -1,0 +1,179 @@
+//! The shelf mounted on each screen edge, against the real Slint layout on the native Win32
+//! platform: the canvas always fits the work area it was sized for, left/right use a column
+//! (full-width cards, up/down keys), and drag mode in a column keeps every drop target working
+//! (drop zone above, Quick Send box at the bottom, tab pills).
+
+#![cfg(windows)]
+
+use std::sync::Arc;
+
+use cloudwind_platform::ShelfWindowHandle;
+use cloudwind_shelf_core::{fake::FakeShelfApi, ShelfApi, ShelfEdge};
+use cloudwind_shelf_ui::{
+    slint::{
+        platform::{Key, WindowEvent},
+        ComponentHandle, LogicalSize, Model,
+    },
+    windows::{select_notch_backend, NotchSurface},
+    NotchEdge, ShelfController, ShelfMode, ShelfWindow,
+};
+
+const NOW: u64 = 1_800_000_000;
+const EDGES: [ShelfEdge; 4] = [
+    ShelfEdge::Top,
+    ShelfEdge::Bottom,
+    ShelfEdge::Left,
+    ShelfEdge::Right,
+];
+
+/// Work areas in logical px as (width, height): 1080p with a bottom taskbar, 1366 x 768 at
+/// 150% (911 x 480), 1366 x 768 at 125% with a left taskbar, and 4K at 100%.
+const WORK_AREAS: [(f32, f32); 4] = [
+    (1920.0, 1032.0),
+    (910.67, 480.0),
+    (1054.0, 614.4),
+    (3840.0, 2112.0),
+];
+
+fn mount(ctrl: &ShelfController, surface: &NotchSurface, edge: ShelfEdge, work: (f32, f32)) {
+    let (along, depth) = if edge.is_vertical() {
+        (work.1, work.0)
+    } else {
+        (work.0, work.1)
+    };
+    ctrl.set_position(edge, along, depth);
+    let w = ctrl.window();
+    w.window().set_size(LogicalSize::new(
+        w.get_shelf_canvas_width(),
+        w.get_shelf_canvas_height(),
+    ));
+    surface.present(w.window()).expect("present");
+}
+
+fn focused_index(w: &ShelfWindow) -> Option<i32> {
+    w.get_visible_cards()
+        .iter()
+        .find(|card| card.focused)
+        .map(|card| card.model_index)
+}
+
+fn press(w: &ShelfWindow, key: Key) {
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    w.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
+
+#[test]
+fn every_edge_fits_its_work_area_and_columns_behave() {
+    select_notch_backend().expect("install Win32 platform");
+
+    let api = Arc::new(FakeShelfApi::with_now(NOW));
+    let ui = ShelfWindow::new().expect("create ShelfWindow");
+    ui.window().set_size(LogicalSize::new(
+        ui.get_shelf_canvas_width(),
+        ui.get_shelf_canvas_height(),
+    ));
+    ui.set_layered_preview(true);
+    let native =
+        ShelfWindowHandle::from_window(&ui.window().window_handle()).expect("Win32 window handle");
+    let surface = NotchSurface::attach(&ui, &native, |err| panic!("render error: {err:#}"))
+        .expect("attach NotchSurface");
+    let ctrl = ShelfController::attach_deterministic(ui, api.clone() as Arc<dyn ShelfApi>, NOW);
+    ctrl.set_reduced_motion(true);
+    surface.present(ctrl.window().window()).expect("present");
+    ctrl.window().show().expect("show window");
+    let w = ctrl.window();
+
+    // The default (top) canvas is unchanged: 992 x 238.
+    assert_eq!(w.get_edge(), NotchEdge::Top);
+    assert_eq!(
+        (w.get_shelf_canvas_width(), w.get_shelf_canvas_height()),
+        (992.0, 238.0)
+    );
+
+    // 1. The canvas fits every work area on every edge, so placement never has to clip it.
+    for work in WORK_AREAS {
+        for edge in EDGES {
+            mount(&ctrl, &surface, edge, work);
+            let (cw, ch) = (w.get_shelf_canvas_width(), w.get_shelf_canvas_height());
+            assert!(
+                cw <= work.0 && ch <= work.1,
+                "{edge:?} canvas {cw} x {ch} exceeds work area {work:?}"
+            );
+            assert_eq!(w.get_vertical(), edge.is_vertical());
+            if edge.is_vertical() {
+                let side = w.get_side_width();
+                assert!((240.0..=340.0).contains(&side), "side width {side}");
+                assert_eq!(w.get_card_width(), side - 24.0, "cards span the column");
+                // The column fills the work area's height minus margins.
+                assert!(work.1 - ch <= 72.0 + 1.0 || w.get_side_length() >= 1100.0);
+                assert_eq!(w.get_shelf_along(), w.get_side_length());
+            } else {
+                assert_eq!(w.get_shelf_along(), w.get_shelf_width());
+                assert_eq!(w.get_card_width(), 148.0);
+            }
+        }
+    }
+
+    // 2. Keyboard follows the card axis.
+    mount(&ctrl, &surface, ShelfEdge::Left, (1920.0, 1032.0));
+    ctrl.select_tab("all");
+    w.invoke_focus_cards();
+    let start = focused_index(w);
+    press(w, Key::RightArrow);
+    assert_eq!(focused_index(w), start, "left/right do nothing in a column");
+    press(w, Key::DownArrow);
+    let down = focused_index(w);
+    assert_ne!(down, start, "down moves to the next card in a column");
+    press(w, Key::UpArrow);
+    assert_eq!(focused_index(w), start, "up moves back");
+
+    mount(&ctrl, &surface, ShelfEdge::Bottom, (1920.0, 1032.0));
+    w.invoke_focus_cards();
+    let start = focused_index(w);
+    press(w, Key::DownArrow);
+    assert_eq!(focused_index(w), start, "up/down do nothing in a row");
+    press(w, Key::RightArrow);
+    assert_ne!(focused_index(w), start, "right moves in a row");
+
+    // 3. Drag mode in a column: the zone fills the column, Quick Send sits at the bottom
+    // spanning its width, and the tab pills stay drop targets.
+    for edge in [ShelfEdge::Left, ShelfEdge::Right] {
+        mount(&ctrl, &surface, edge, (1920.0, 1032.0));
+        ctrl.select_tab("history");
+        ctrl.set_mode(ShelfMode::Drag);
+        surface.present(w.window()).expect("present drag mode");
+        let canvas_w = w.get_shelf_canvas_width();
+        let side = w.get_side_width();
+        let left = if edge == ShelfEdge::Left { 0.0 } else { canvas_w - side };
+        let top = (w.get_shelf_canvas_height() - w.get_side_length()) / 2.0;
+        let bottom = top + w.get_side_length();
+        let center = left + side / 2.0;
+        let tabs_bottom = w.get_tab_row_y() + w.get_tab_row_height();
+
+        assert_eq!(ctrl.drop_target_at(center, tabs_bottom + 120.0), "history", "{edge:?}");
+        assert_eq!(ctrl.drop_target_at(center, (tabs_bottom + bottom) / 2.0), "history");
+        // Quick Send box: 116 px tall, 12 px above the column's bottom, full width.
+        let qs_y = bottom - 12.0 - 58.0;
+        for x in [left + 20.0, center, left + side - 20.0] {
+            assert_eq!(ctrl.drop_target_at(x, qs_y), "quick-send", "{edge:?} x={x}");
+        }
+        // Between the zone and the box, and outside the column, nothing.
+        assert_eq!(ctrl.drop_target_at(center, bottom - 12.0 - 116.0 - 5.0), "");
+        assert_eq!(ctrl.drop_target_at(center, bottom + 4.0), "");
+        // A pill in the (scrollable) tab row still takes the drop.
+        let row_y = w.get_tab_row_y() + w.get_tab_row_height() / 2.0;
+        let mut hits = Vec::new();
+        let mut x = w.get_tab_clip_x();
+        while x < w.get_tab_clip_x() + w.get_tab_clip_width() {
+            let target = ctrl.drop_target_at(x, row_y);
+            if !target.is_empty() && !hits.contains(&target) {
+                hits.push(target);
+            }
+            x += 1.0;
+        }
+        assert_eq!(hits.first().map(String::as_str), Some("history"), "{edge:?} {hits:?}");
+        ctrl.set_mode(ShelfMode::Normal);
+    }
+}

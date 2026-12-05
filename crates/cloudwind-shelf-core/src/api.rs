@@ -116,7 +116,7 @@ impl SendProgress {
     }
 }
 
-/// Screen edge used by the Shelf hot zone.
+/// A screen edge: where the shelf mounts (`ShelfSettings::position`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ShelfEdge {
@@ -127,6 +127,13 @@ pub enum ShelfEdge {
     Right,
 }
 
+impl ShelfEdge {
+    /// Left and right mount a vertical (column) shelf; top and bottom a horizontal one.
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
 /// Shelf settings, persisted in the agent's existing config (SHELF_PLAN 5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -135,12 +142,17 @@ pub struct ShelfSettings {
     pub enabled: bool,
     /// Global hotkey spec, e.g. `"Ctrl+Shift+V"` (parsed by the platform crate).
     pub hotkey: String,
-    /// Open the shelf when a drag enters the configured screen edge.
+    /// Where the shelf mounts: top center (default), bottom center, or the left or right
+    /// edge. The drag hot zone and the hover trigger follow this edge.
+    pub position: ShelfEdge,
+    /// Open the shelf when a drag enters the shelf's screen edge.
     pub hot_zone_enabled: bool,
+    /// Legacy: the drag strip used to have its own edge. It now follows `position`; the field
+    /// is kept (and mirrored from `position`) so older configs and clients still parse.
     pub hot_zone_edge: ShelfEdge,
-    /// Open the shelf in normal mode when the pointer rests at the top center of a monitor.
+    /// Open the shelf in normal mode when the pointer rests at the center of its edge.
     pub hover_open_enabled: bool,
-    /// How long the pointer must rest at the top center before opening, in milliseconds.
+    /// How long the pointer must rest at the edge before opening, in milliseconds.
     pub hover_open_delay_ms: u32,
     /// Reveal the shelf when an item arrives from another device.
     pub auto_reveal: bool,
@@ -156,6 +168,7 @@ impl Default for ShelfSettings {
         Self {
             enabled: true,
             hotkey: DEFAULT_HOTKEY.to_owned(),
+            position: ShelfEdge::Top,
             hot_zone_enabled: true,
             hot_zone_edge: ShelfEdge::Top,
             hover_open_enabled: true,
@@ -238,6 +251,35 @@ mod tests {
         assert!(p.hover_open_enabled);
         assert_eq!(p.hover_open_delay_ms, DEFAULT_HOVER_OPEN_DELAY_MS);
         assert_eq!(p.hot_zone_edge, ShelfEdge::Top);
+        assert_eq!(p.position, ShelfEdge::Top);
+    }
+
+    #[test]
+    fn position_round_trips_and_old_configs_default_to_top() {
+        // A config written before `position` existed, even one with a non-top drag edge.
+        let old: ShelfSettings =
+            serde_json::from_str(r#"{"enabled":true,"hot_zone_edge":"left"}"#).unwrap();
+        assert_eq!(old.position, ShelfEdge::Top);
+        for (edge, name) in [
+            (ShelfEdge::Top, "top"),
+            (ShelfEdge::Bottom, "bottom"),
+            (ShelfEdge::Left, "left"),
+            (ShelfEdge::Right, "right"),
+        ] {
+            let s = ShelfSettings {
+                position: edge,
+                ..ShelfSettings::default()
+            };
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["position"], name);
+            let back: ShelfSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(back.position, edge);
+            assert_eq!(
+                edge.is_vertical(),
+                matches!(edge, ShelfEdge::Left | ShelfEdge::Right)
+            );
+        }
+        assert!(serde_json::from_str::<ShelfSettings>(r#"{"position":"middle"}"#).is_err());
     }
 
     #[test]

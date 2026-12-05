@@ -17,7 +17,7 @@ use std::{
 
 use cloudwind_shelf_core::{
     fake::{FakeShelfApi, FakeStore, CAT_ASSETS, CAT_COLORS, CAT_INSPIRATIONS, CAT_PROMPTS},
-    Lane, LinkMeta, NewItem, Origin, SendProgress, SendState, ShelfApi, SourceApp,
+    Lane, LinkMeta, NewItem, Origin, SendProgress, SendState, ShelfApi, ShelfEdge, SourceApp,
 };
 use cloudwind_shelf_ui::{ShelfController, ShelfMode, ShelfWindow, ThemeMode};
 use slint::{
@@ -60,6 +60,22 @@ fn screenshot_window() -> anyhow::Result<ShelfWindow> {
 }
 
 fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()> {
+    render_edge_to_png(path, light_backdrop, ShelfEdge::Top)
+}
+
+/// Mount the shelf on `edge` for a work area of `along` x `depth` logical px and resize the
+/// headless window to the new canvas, as the agent does before placing the HWND.
+fn mount(ctrl: &ShelfController, edge: ShelfEdge, along: f32, depth: f32) {
+    ctrl.set_position(edge, along, depth);
+    let ui = ctrl.window();
+    ui.window().set_size(LogicalSize::new(
+        ui.get_shelf_canvas_width(),
+        ui.get_shelf_canvas_height(),
+    ));
+}
+
+/// Like [`render_window_to_png`], with the notch flush against `edge` of the backdrop.
+fn render_edge_to_png(path: &Path, light_backdrop: bool, edge: ShelfEdge) -> anyhow::Result<()> {
     // Advance timers/animations once before rendering.
     slint::platform::update_timers_and_animations();
 
@@ -83,9 +99,13 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
         renderer.render(&mut panel_buf, panel.width as usize);
     });
 
-    // Composite the notch against a desktop backdrop, flush with its top edge.
-    let out_w = panel.width + PAD_X * 2;
-    let out_h = panel.height + PAD_BOTTOM;
+    // Composite the notch against a desktop backdrop, flush with its mounted edge.
+    let (out_w, out_h, off_x, off_y) = match edge {
+        ShelfEdge::Top => (panel.width + PAD_X * 2, panel.height + PAD_BOTTOM, PAD_X, 0),
+        ShelfEdge::Bottom => (panel.width + PAD_X * 2, panel.height + PAD_BOTTOM, PAD_X, PAD_BOTTOM),
+        ShelfEdge::Left => (panel.width + PAD_BOTTOM, panel.height + PAD_X * 2, 0, PAD_X),
+        ShelfEdge::Right => (panel.width + PAD_BOTTOM, panel.height + PAD_X * 2, PAD_BOTTOM, PAD_X),
+    };
     let mut out_rgba = vec![0u8; (out_w * out_h * 4) as usize];
 
     for y in 0..out_h {
@@ -125,8 +145,8 @@ fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()>
             if p.alpha == 0 {
                 continue;
             }
-            let ox = x + PAD_X;
-            let oy = y;
+            let ox = x + off_x;
+            let oy = y + off_y;
             let idx = ((oy * out_w + ox) * 4) as usize;
             let inv_a = 255u16 - p.alpha as u16;
             let blend = |fg_pm: u8, bg: u8| -> u8 {
@@ -664,6 +684,67 @@ fn main() -> anyhow::Result<()> {
             footer_ctrl.set_search("type:text Notepad");
             render_window_to_png(&out_dir.join("27_source_app_search.png"), false)?;
         }
+    }
+
+    // 30-38. Mount positions: top (the default), bottom, left and right, on a 1920 x 1080
+    // monitor at 100% with a 48 px bottom taskbar (work area 1920 x 1032), plus the column
+    // layout with many cards, scrolled, in drag mode, and on a 1366 x 768 display at 150%.
+    {
+        let pos_api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
+        let pos_win = screenshot_window()?;
+        let pos = ShelfController::attach_deterministic(
+            pos_win,
+            pos_api as Arc<dyn ShelfApi>,
+            FIXED_NOW,
+        );
+        pos.set_reduced_motion(true);
+        pos.set_theme(ThemeMode::Dark);
+        pos.window().show()?;
+        pos.select_tab("history");
+        let shot = |name: &str, edge| render_edge_to_png(&out_dir.join(name), false, edge);
+
+        mount(&pos, ShelfEdge::Top, 1920.0, 1032.0);
+        shot("30_position_top.png", ShelfEdge::Top)?;
+        mount(&pos, ShelfEdge::Bottom, 1920.0, 1032.0);
+        shot("31_position_bottom.png", ShelfEdge::Bottom)?;
+        mount(&pos, ShelfEdge::Left, 1032.0, 1920.0);
+        shot("32_position_left.png", ShelfEdge::Left)?;
+        mount(&pos, ShelfEdge::Right, 1032.0, 1920.0);
+        shot("33_position_right.png", ShelfEdge::Right)?;
+
+        // Column with many cards, scrolled to the middle (both fades) with a keyboard focus.
+        pos.select_tab("all");
+        pos.window().set_keyboard_nav(true);
+        pos.window().invoke_key_navigate(1);
+        for _ in 0..8 {
+            pos.window().invoke_key_navigate(1);
+        }
+        shot("34_position_right_many_scrolled.png", ShelfEdge::Right)?;
+        pos.window().set_keyboard_nav(false);
+        pos.window().invoke_reset_scroll();
+        pos.select_tab("history");
+
+        // Drag mode in a column: drop zone above, Quick Send at the bottom; then hovering a
+        // collection pill and the Quick Send box.
+        mount(&pos, ShelfEdge::Left, 1032.0, 1920.0);
+        pos.set_mode(ShelfMode::Drag);
+        shot("35_position_left_drag.png", ShelfEdge::Left)?;
+        pos.window().set_hovered_drop_target(CAT_ASSETS.into());
+        shot("35b_position_left_drag_collection.png", ShelfEdge::Left)?;
+        pos.window().set_hovered_drop_target("quick-send".into());
+        shot("35c_position_left_drag_quick_send.png", ShelfEdge::Left)?;
+        pos.window().set_hovered_drop_target("".into());
+
+        // Drag mode at the bottom keeps the row layout.
+        mount(&pos, ShelfEdge::Bottom, 1920.0, 1032.0);
+        shot("36_position_bottom_drag.png", ShelfEdge::Bottom)?;
+        pos.set_mode(ShelfMode::Normal);
+
+        // 1366 x 768 at 150% with a bottom taskbar: 911 x 480 logical work area.
+        mount(&pos, ShelfEdge::Right, 480.0, 910.0);
+        shot("37_position_right_small_screen.png", ShelfEdge::Right)?;
+        mount(&pos, ShelfEdge::Top, 910.0, 480.0);
+        shot("38_position_top_small_screen.png", ShelfEdge::Top)?;
     }
 
     Ok(())

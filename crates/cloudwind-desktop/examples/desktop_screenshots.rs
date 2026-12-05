@@ -244,7 +244,7 @@ fn populate_settings_fake(w: &MainWindow) {
     s.set_shelf_enabled(true);
     s.set_hotkey("Ctrl+Shift+V".into());
     s.set_hot_zone_enabled(true);
-    s.set_hot_zone_edge("top".into());
+    s.set_shelf_position("top".into());
     s.set_hover_open_enabled(true);
     s.set_hover_open_delay_ms("220".into());
     s.set_auto_reveal(true);

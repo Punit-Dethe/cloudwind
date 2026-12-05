@@ -11,11 +11,11 @@ use std::{
 
 use anyhow::Result;
 use cloudwind_platform::{
-    client_area_animations, place_notch_top_center, register_drop_target, register_global_hotkey,
-    DropGuard, DropSink, HotkeyGuard, HoverWindowState, IncomingDrag, MonitorChoice, Point,
-    ShelfWindowHandle, Size,
+    client_area_animations, place_notch, register_drop_target, register_global_hotkey,
+    shelf_monitor, DropGuard, DropSink, Edge, HotkeyGuard, HoverWindowState, IncomingDrag,
+    MonitorChoice, Point, ShelfWindowHandle, Size,
 };
-use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle};
+use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle, ShelfEdge};
 use cloudwind_shelf_ui::{
     slint::{self, platform::WindowEvent, ComponentHandle, LogicalPosition, Timer, TimerMode},
     windows::{select_notch_backend, NotchSurface},
@@ -195,6 +195,17 @@ struct Host {
 
 impl Host {
     fn refresh_inputs(&self) {
+        // Settings changed (or the window came or went). The hover watcher needs the edge
+        // while the shelf is hidden; a shelf still showing at its old edge closes, and the next
+        // open mounts it at the new one.
+        let position = self.runtime.with_shelf_settings(|s| s.position);
+        HOVER_STATE.set_edge(position);
+        let moved = self.window.borrow().as_ref().is_some_and(|window| {
+            window.shown.get() && window.placed_edge.get().is_some_and(|edge| edge != position)
+        });
+        if moved {
+            self.hide();
+        }
         let window = self.window.borrow();
         if let Some(ui) = self.runtime.shelf_ui.get() {
             self.inputs.borrow_mut().refresh(
@@ -309,6 +320,8 @@ struct DesktopWindow {
     drag_over_open: Cell<bool>,
     drop_worker: Cell<Option<JoinHandle<()>>>,
     drop_pending: Cell<bool>,
+    /// The edge the shelf was last placed on.
+    placed_edge: Cell<Option<ShelfEdge>>,
 }
 
 impl DesktopWindow {
@@ -349,6 +362,7 @@ impl DesktopWindow {
             drag_over_open: Cell::new(false),
             drop_worker: Cell::new(None),
             drop_pending: Cell::new(false),
+            placed_edge: Cell::new(None),
         });
 
         // A Quick Send dropped in drag mode shows its result in the drag view; once the status
@@ -431,14 +445,7 @@ impl DesktopWindow {
             }
         };
         if !was_shown || drag {
-            place_notch_top_center(
-                &self.native,
-                Size {
-                    width: self.ui().get_shelf_canvas_width() as u32,
-                    height: self.ui().get_shelf_canvas_height() as u32,
-                },
-                monitor_choice,
-            )?;
+            self.place(monitor_choice)?;
         }
         if !was_shown {
             self.controller.resume();
@@ -480,6 +487,29 @@ impl DesktopWindow {
         if hotkey {
             self.activate();
         }
+        Ok(())
+    }
+
+    /// Mount the shelf on the configured edge of the chosen monitor: size the UI for that
+    /// monitor's work area first, then move the canvas flush with that edge of the work area.
+    fn place(&self, choice: MonitorChoice) -> Result<()> {
+        let position = with_host(|host| host.runtime.with_shelf_settings(|s| s.position))
+            .unwrap_or_default();
+        let edge = platform_edge(position);
+        let metrics = shelf_monitor(choice)?;
+        let (along, depth) = metrics.work_extent_logical(edge);
+        self.controller.set_position(position, along, depth);
+        place_notch(
+            &self.native,
+            Size {
+                width: self.ui().get_shelf_canvas_width().ceil() as u32,
+                height: self.ui().get_shelf_canvas_height().ceil() as u32,
+            },
+            &metrics,
+            edge,
+        )?;
+        self.placed_edge.set(Some(position));
+        HOVER_STATE.set_edge(position);
         Ok(())
     }
 
@@ -1033,4 +1063,13 @@ fn outgoing_files(input: &cloudwind_shelf_core::capture::CaptureInput) -> Vec<Ou
             }
         })
         .collect()
+}
+
+fn platform_edge(edge: ShelfEdge) -> Edge {
+    match edge {
+        ShelfEdge::Top => Edge::Top,
+        ShelfEdge::Bottom => Edge::Bottom,
+        ShelfEdge::Left => Edge::Left,
+        ShelfEdge::Right => Edge::Right,
+    }
 }

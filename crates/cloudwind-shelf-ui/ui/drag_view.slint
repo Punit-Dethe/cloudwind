@@ -7,6 +7,8 @@
 //   "Drop to add to collection".
 // - right: the fixed, square Quick Send box, unchanged: accent look, compact device picker and
 //   compact send status (progress ring, "Sent", or an error with a dismiss control).
+// A column shelf (left/right edge) stacks them: the drop zone fills the column and the Quick
+// Send box spans its width at the bottom.
 
 import { DeviceChipData, SendStatusData } from "types.slint";
 import { Theme } from "theme.slint";
@@ -82,6 +84,8 @@ export component QuickSendBox inherits Rectangle {
     in property <string> hovered-drop-target: "";
     in property <SendStatusData> send-status;
     in property <length> quick-size: 116px;
+    // Open the error tooltip above the box (column shelf) instead of to its left.
+    in property <bool> tooltip-above: false;
 
     callback select-device(device-id: string);
     callback drop-on-quick-send();
@@ -215,10 +219,11 @@ export component QuickSendBox inherits Rectangle {
         clicked => { root.dismiss-send-status(); }
     }
 
-    // Full error text on hover, opening to the left over the category strip.
+    // Full error text on hover, opening to the left over the category strip (above the box in
+    // a column shelf).
     if root.send-status.is-error && qs-ta.has-hover : StatusTooltip {
-        x: -self.width - 8px;
-        y: 0px;
+        x: root.tooltip-above ? 0px : -self.width - 8px;
+        y: root.tooltip-above ? -self.height - 8px : 0px;
         limit-width: 280px;
         text: root.send-status.full-text;
     }
@@ -350,7 +355,9 @@ component DropZone inherits Rectangle {
     }
 }
 
-export component DragDropRow inherits HorizontalLayout {
+export component DragDropRow inherits Rectangle {
+    // Column shelf: stack the zone above a full-width Quick Send box.
+    in property <bool> vertical: false;
     in property <[DeviceChipData]> devices;
     in property <bool> has-sendable-device: false;
     in property <string> selected-device-alias: "";
@@ -378,30 +385,34 @@ export component DragDropRow inherits HorizontalLayout {
         return "";
     }
 
-    spacing: 14px;
+    private property <length> gap: root.vertical ? 10px : 14px;
+    private property <length> quick: 116px;
 
     zone := DropZone {
-        horizontal-stretch: 1;
+        x: 0px;
+        y: 0px;
+        width: root.vertical ? root.width : max(0px, root.width - root.quick - root.gap);
+        height: root.vertical ? max(0px, root.height - root.quick - root.gap) : root.height;
         zone-hot: root.hovered-drop-target == "history";
         collection-hot: root.hovered-drop-target != "" && root.hovered-drop-target != "history"
             && root.hovered-drop-target != "quick-send";
         clicked => { root.drop-on-history(); }
     }
 
-    VerticalLayout {
-        horizontal-stretch: 0;
-        alignment: center;
-
-        quick-box := QuickSendBox {
-            devices: root.devices;
-            has-sendable-device: root.has-sendable-device;
-            selected-device-alias: root.selected-device-alias;
-            selected-device-awaits-checkin: root.selected-device-awaits-checkin;
-            hovered-drop-target: root.hovered-drop-target;
-            send-status: root.send-status;
-            select-device(id) => { root.select-device(id); }
-            drop-on-quick-send => { root.drop-on-quick-send(); }
-            dismiss-send-status => { root.dismiss-send-status(); }
-        }
+    quick-box := QuickSendBox {
+        x: root.vertical ? 0px : root.width - self.width;
+        y: root.vertical ? root.height - self.height : (root.height - self.height) / 2;
+        width: root.vertical ? root.width : root.quick;
+        height: root.quick;
+        tooltip-above: root.vertical;
+        devices: root.devices;
+        has-sendable-device: root.has-sendable-device;
+        selected-device-alias: root.selected-device-alias;
+        selected-device-awaits-checkin: root.selected-device-awaits-checkin;
+        hovered-drop-target: root.hovered-drop-target;
+        send-status: root.send-status;
+        select-device(id) => { root.select-device(id); }
+        drop-on-quick-send => { root.drop-on-quick-send(); }
+        dismiss-send-status => { root.dismiss-send-status(); }
     }
 }
