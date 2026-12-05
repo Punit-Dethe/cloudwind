@@ -11,7 +11,7 @@ import {
     DeviceChipData,
     SendStatusData,
 } from "types.slint";
-import { Theme } from "theme.slint";
+import { Theme, CardMetrics } from "theme.slint";
 import {
     SearchIcon,
     StarIcon,
@@ -32,10 +32,12 @@ import { ShelfCard } from "card.slint";
 import { DragDropRow } from "drag_view.slint";
 import { SendStatusPill } from "send_status.slint";
 import { AboutOverlay } from "about.slint";
+import { ShelfToast } from "toast.slint";
 
 export {
     NotchEdge,
     Theme,
+    CardMetrics,
     ShelfTheme,
     UiShelfMode,
     CardKind,
@@ -291,7 +293,8 @@ export component ShelfWindow inherits Window {
     out property <length> side-length: clamp(root.work-along - root.canvas-slack, 320px, 1100px);
     out property <length> side-width: clamp(root.work-depth - 40px, 240px, 312px);
 
-    out property <length> shelf-height: 222px;
+    // 110px of chrome (search, tabs, padding) plus one card row; follows the card size.
+    out property <length> shelf-height: 110px + CardMetrics.height;
     out property <length> shelf-canvas-width: root.vertical
         ? root.side-width + 16px : root.row-max-width + root.canvas-slack;
     out property <length> shelf-canvas-height: root.vertical
@@ -300,7 +303,7 @@ export component ShelfWindow inherits Window {
     // Row body width (top/bottom).
     out property <length> shelf-width: min(root.row-max-width,
         root.mode == UiShelfMode.drag || root.total-card-count > 4
-        ? 920px : 4 * root.row-card-width + 3 * root.row-card-gap + 2 * root.list-pad + 24px);
+        ? 920px : 4 * CardMetrics.width + 3 * CardMetrics.gap + 2 * root.list-pad + 24px);
     // Body length along the edge and depth away from it, for any edge.
     out property <length> shelf-along: root.vertical ? root.side-length : root.shelf-width;
     out property <length> shelf-depth: root.vertical ? root.side-width : root.shelf-height;
@@ -380,17 +383,19 @@ export component ShelfWindow inherits Window {
     in property <SendStatusData> send-status;
     in-out property <string> hovered-drop-target: "";
 
-    // Toast feedback
+    // Toast feedback (see toast.slint). `toast-shown` fades it; the text outlives the fade.
     in-out property <string> toast-text: "";
+    in-out property <string> toast-kind: "info";
+    in-out property <string> toast-action: "";
+    in-out property <bool> toast-shown: false;
+    callback toast-action-clicked();
 
     // Card footprint for virtualization. Cards are size-agnostic: each fills the box the
-    // layout gives it. A row shelf scrolls them horizontally; a column shelf stacks them one per
-    // row at the column's full width and scrolls vertically.
-    private property <length> row-card-width: 148px;
-    private property <length> row-card-gap: 12px;
-    out property <length> card-width: root.vertical ? root.side-width - 24px : root.row-card-width;
-    out property <length> card-height: root.vertical ? 132px : 112px;
-    out property <length> card-gap: root.vertical ? 10px : root.row-card-gap;
+    // layout gives it. A row shelf scrolls them horizontally at the card-size width; a column
+    // shelf stacks them one per row at the column's full width and scrolls vertically.
+    out property <length> card-width: root.vertical ? root.side-width - 24px : CardMetrics.width;
+    out property <length> card-height: root.vertical ? CardMetrics.height + 20px : CardMetrics.height;
+    out property <length> card-gap: root.vertical ? 10px : CardMetrics.gap;
     out property <length> card-stride: (root.vertical ? root.card-height : root.card-width) + root.card-gap;
     out property <length> list-pad: 0px;
 
@@ -410,6 +415,11 @@ export component ShelfWindow inherits Window {
     private property <length> tab-max-scroll: max(0px, tab-row.preferred-width - tab-viewport.width);
 
     changed card-scroll-x => { root.emit-visible-range(); }
+    changed card-stride => { root.emit-visible-range(); }
+    // Ctrl+1..9 pick the cards counted from the first fully visible one; the footer hints
+    // show only while the shelf has keyboard focus (the only time the shortcut can arrive).
+    private property <int> first-pick-index: max(0, ceil(root.card-scroll-target / root.card-stride - 0.02));
+    private property <bool> show-pick-hints: root.keyboard-active && root.mode == UiShelfMode.normal && !root.show-about;
     changed card-max-scroll => {
         if root.card-scroll-target > root.card-max-scroll {
             root.card-scroll-target = root.card-max-scroll;
@@ -444,6 +454,8 @@ export component ShelfWindow inherits Window {
     callback key-jump(to-end: bool);
     callback key-enter();
     callback key-delete();
+    // Copy the card at this model index and hand focus back (Ctrl+1..9).
+    callback key-pick(index: int);
     callback request-close();
     callback request-text-focus();
     callback item-picked();
@@ -587,8 +599,23 @@ export component ShelfWindow inherits Window {
                 return accept;
             }
 
+            // Ctrl+1..9 (also while typing in search): pick the Nth visible card.
+            if (ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
+                && ev.text.character-count == 1 && ev.text.is-float()
+                && ev.text.to-float() >= 1 && ev.text.to-float() <= 9 {
+                root.key-pick(root.first-pick-index + ev.text.to-float() - 1);
+                return accept;
+            }
+
             if search-input.has-focus {
                 return reject;
+            }
+
+            // Ctrl+Z: the toast's Undo (search field keeps its own text undo).
+            if (ev.modifiers.control || ev.modifiers.meta) && (ev.text == "z" || ev.text == "Z")
+                && root.toast-shown && root.toast-action != "" {
+                root.toast-action-clicked();
+                return accept;
             }
 
             // Arrow keys follow the card axis: left/right in a row, up/down in a column.
@@ -1097,7 +1124,7 @@ export component ShelfWindow inherits Window {
                 // so dragging a card out in any direction always starts an OLE drag instead.
                 Rectangle {
                     vertical-stretch: 1;
-                    min-height: 112px;
+                    min-height: CardMetrics.height;
 
                     // Drag mode: the dashed drop zone and the Quick Send box replace the cards.
                     drag-row := DragDropRow {
@@ -1186,6 +1213,10 @@ export component ShelfWindow inherits Window {
                                 animate y { duration: root.vertical ? 0ms : Theme.anim-med; easing: ease-out; }
                                 animate opacity { duration: Theme.anim-med; easing: ease-out; }
                                 data: card;
+                                shortcut-hint: root.show-pick-hints
+                                    && card.model-index >= root.first-pick-index
+                                    && card.model-index < root.first-pick-index + 9
+                                    ? "Ctrl " + (card.model-index - root.first-pick-index + 1) : "";
                                 force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
                                 menu-open: root.category-menu-open && root.category-menu-item-id == card.id;
                                 focus-visible: root.keyboard-nav && card.focused;
@@ -1436,32 +1467,19 @@ export component ShelfWindow inherits Window {
                 }
             }
 
-            // Subtle non-blocking toast pill
-            if root.toast-text != "" : Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: parent.height - self.height - 10px;
-                width: min(toast-row.preferred-width, parent.width - 48px);
-                height: 26px;
-                border-radius: 13px;
-                background: Theme.toast-bg;
-                border-width: 1px;
-                border-color: #ffffff1a;
-
-                toast-row := HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    alignment: center;
-
-                    Text {
-                        text: root.toast-text;
-                        color: Theme.toast-ink;
-                        font-family: Theme.font-sans;
-                        font-size: 11px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
+            // Toast: drops in at the top of the notch, over the search row, so it never covers
+            // or pushes the cards.
+            ShelfToast {
+                // Lives in the notch's content box, which is `shelf-width` wide.
+                x: (root.shelf-width - self.width) / 2;
+                y: root.toast-shown ? 12px : 6px;
+                limit-width: min(360px, root.shelf-width - 96px);
+                text: root.toast-text;
+                kind: root.toast-kind;
+                action: root.toast-action;
+                shown: root.toast-shown;
+                action-clicked => { root.toast-action-clicked(); }
+                animate y { duration: Theme.anim-med; easing: ease-out; }
             }
         }
     }

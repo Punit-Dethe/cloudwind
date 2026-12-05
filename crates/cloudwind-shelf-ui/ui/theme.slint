@@ -6,6 +6,35 @@
 
 import { ShelfTheme } from "types.slint";
 
+
+// Card geometry and type scale for the three card sizes (0 Small, 1 Medium, 2 Large). Cards
+// lay out against their own width and height, so a host can stretch them (a vertical column,
+// for example); these set the default footprint and the type scale only.
+export global CardMetrics {
+    in-out property <int> size: 1;
+
+    out property <length> width: size == 0 ? 128px : size == 2 ? 184px : 148px;
+    out property <length> height: size == 0 ? 96px : size == 2 ? 144px : 112px;
+    out property <length> gap: size == 0 ? 10px : size == 2 ? 14px : 12px;
+    out property <length> radius: size == 0 ? 12px : size == 2 ? 16px : 14px;
+    out property <length> pad: size == 0 ? 10px : size == 2 ? 14px : 12px;
+
+    // Body copy (text cards, file names, link paths). Segoe UI's line box is ~1.33em.
+    out property <length> body-size: size == 0 ? 11px : size == 2 ? 13px : 12px;
+    out property <length> body-line: size == 0 ? 14.7px : size == 2 ? 17.4px : 16px;
+    // Small labels (link host, file meta, colour RGB).
+    out property <length> label-size: size == 0 ? 9.5px : size == 2 ? 11px : 10px;
+    // Footer: icon, time, shortcut hint.
+    out property <length> footer-h: size == 0 ? 14px : size == 2 ? 18px : 16px;
+    out property <length> icon: size == 0 ? 13px : size == 2 ? 16px : 14px;
+    out property <length> meta-size: size == 0 ? 9.5px : size == 2 ? 11px : 10px;
+    out property <length> hint-size: size == 0 ? 8.5px : size == 2 ? 9.5px : 9px;
+    // Big file-family glyph and the star / action buttons.
+    out property <length> glyph: size == 0 ? 66px : size == 2 ? 98px : 80px;
+    out property <length> button: size == 0 ? 22px : size == 2 ? 26px : 24px;
+    out property <length> button-icon: size == 0 ? 12px : size == 2 ? 14px : 13px;
+}
+
 export global Theme {
     in-out property <ShelfTheme> variant: ShelfTheme.dark;
     in-out property <bool> reduced-motion: false;
@@ -25,7 +54,7 @@ export global Theme {
     // Radii. Slint only has circular corners; 16px on a 150x114 card reads like Apple's
     // continuous corners at this size without looking bubbly.
     out property <length> radius-panel: 16px;
-    out property <length> radius-card: 16px;
+    out property <length> radius-card: CardMetrics.radius;
     out property <length> radius-chip: 14px; // half of the 28px pill height
     out property <length> radius-input: 9px;
     out property <length> radius-menu: 12px;
@@ -75,10 +104,31 @@ export global Theme {
     // Inline "new collection" name field in the pill row.
     out property <color> tab-input-border: #ffffff59;
 
-    out property <color> card-bg: #161618;
-    out property <color> card-hover-bg: #1c1c1f;
-    out property <color> card-border: #ffffff0f;
-    out property <color> card-focus-border: #ffffff59;
+    // Cards are lifted a step off the pure-black body so they read as surfaces, not holes.
+    out property <color> card-bg: #1a1a1c;
+    out property <color> card-hover-bg: #212124;
+    out property <color> card-border: #ffffff0d;
+    out property <color> card-hover-border: #ffffff1c;
+    // Keyboard focus: a solid accent ring with a thin dark inner keyline so it stays visible
+    // on blue artwork and light swatches alike.
+    out property <color> card-focus-border: #0a84ff;
+    out property <color> card-focus-keyline: #000000b3;
+
+    // Card typography and meta
+    out property <color> card-ink: #f2f2f7;
+    out property <color> card-ink-2: #ebebf5a6;
+    out property <color> card-meta: #ebebf585;
+    // Quick Send items expiring within the hour: a warm, low-key tint (text only, no block).
+    out property <color> card-meta-urgent: #f0c27a;
+    out property <color> card-hint-bg: #ffffff14;
+    out property <color> card-hint-ink: #ebebf5a6;
+
+    // Favorite star: a refined, slightly desaturated gold; the corner shade keeps it legible
+    // over photos and light swatches.
+    out property <color> star-on: #f2c14e;
+    out property <color> star-off: #ffffffe0;
+    out property <color> corner-shade: #00000099;
+    out property <color> corner-shade-mid: #0000002e;
 
     // Scroller edge-fade gradient stops (panel surface RGB)
     out property <color> fade-solid: #000000;
@@ -127,8 +177,44 @@ export global Theme {
     out property <color> red: #ff453a;
     out property <color> red-tint: #ff453a29;
 
-    out property <color> star-gold: #ffd60a;
+    out property <color> star-gold: #f2c14e;
 
-    out property <color> toast-bg: #1c1c1ef5;
-    out property <color> toast-ink: #ffffff;
+    // Toasts: a small lifted pill at the top of the notch, never over the cards.
+    out property <color> toast-bg: #232326;
+    out property <color> toast-border: #ffffff17;
+    out property <color> toast-ink: #f2f2f7;
+    out property <color> toast-icon: #ebebf5a6;
+    out property <color> toast-error: #ff7a6e;
+    out property <color> toast-action: #6cb4ff;
+    out property <color> toast-action-hover: #ffffff14;
+
+    // File families: one restrained accent per family, tuned to sit on #1a1a1c (each clears
+    // 4.5:1 as label text) and spread around the hue wheel so neighbours never look alike.
+    out property <color> file-pdf: #ff6f61;
+    out property <color> file-doc: #5c9dff;
+    out property <color> file-sheet: #45c27f;
+    out property <color> file-slides: #ff9a52;
+    out property <color> file-text: #a9b0bc;
+    out property <color> file-audio: #c486ff;
+    out property <color> file-video: #ff72b0;
+    out property <color> file-archive: #e3b64f;
+    out property <color> file-image: #40c8c0;
+    out property <color> file-code: #8f92ff;
+    out property <color> file-app: #94aac6;
+    out property <color> file-other: #8e8e96;
+
+    public pure function file-color(family: string) -> color {
+        if family == "pdf" { return root.file-pdf; }
+        if family == "doc" { return root.file-doc; }
+        if family == "sheet" { return root.file-sheet; }
+        if family == "slides" { return root.file-slides; }
+        if family == "text" { return root.file-text; }
+        if family == "audio" { return root.file-audio; }
+        if family == "video" { return root.file-video; }
+        if family == "archive" { return root.file-archive; }
+        if family == "image" { return root.file-image; }
+        if family == "code" { return root.file-code; }
+        if family == "app" { return root.file-app; }
+        return root.file-other;
+    }
 }

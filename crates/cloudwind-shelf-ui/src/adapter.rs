@@ -11,8 +11,9 @@ use slint::{Color, Image, SharedString};
 
 use crate::{
     format::{
-        extract_domain, file_extension_badge, format_relative_time, format_size,
-        elide_one_line, format_ttl_countdown, item_primary_text, parse_hex_rgba, source_badge_info,
+        elide_one_line, extract_domain, file_extension_badge, file_family, format_relative_time,
+        format_size, format_ttl_countdown, hash_tint, host_initial, item_primary_text,
+        link_path_display, parse_hex_rgba, rgb_label, source_badge_info, source_glyph,
         use_dark_text_on_color,
     },
     placeholder::ThumbnailCache,
@@ -356,7 +357,10 @@ pub fn item_to_card_data(
         Kind::Color => CardKind::Color,
     };
 
-    let (title, subtitle, body_text, size_text, file_ext, file_ext_color, has_preview_image) =
+    let mut file_family_id = "";
+    let mut link_initial = String::new();
+    let mut link_tint = Color::from_rgb_u8(142, 142, 150);
+    let (title, subtitle, body_text, size_text, file_ext, has_preview_image) =
         match (&item.kind, &item.payload) {
             (Kind::Image | Kind::Video, Payload::File { name, size, .. }) => (
                 name.clone(),
@@ -364,19 +368,17 @@ pub fn item_to_card_data(
                 String::new(),
                 format_size(*size),
                 String::new(),
-                Color::from_rgb_u8(59, 130, 246),
                 true,
             ),
             (Kind::File, Payload::File { name, size, .. }) => {
                 let ext = file_extension_badge(name);
-                let ext_color = color_for_extension(&ext);
+                file_family_id = file_family(&ext);
                 (
                     name.clone(),
                     String::new(),
                     String::new(),
                     format_size(*size),
                     ext,
-                    ext_color,
                     false,
                 )
             }
@@ -386,11 +388,11 @@ pub fn item_to_card_data(
                 t.trim().to_owned(),
                 String::new(),
                 String::new(),
-                Color::from_rgb_u8(59, 130, 246),
                 false,
             ),
             (Kind::Link, Payload::Url(url)) => {
                 let domain = extract_domain(url);
+                let path = link_path_display(url);
                 let meta_title = item
                     .link_meta
                     .as_ref()
@@ -400,41 +402,32 @@ pub fn item_to_card_data(
                 let has_preview = meta_title.is_some()
                     || item.link_meta.as_ref().is_some_and(|m| m.image.is_some());
                 if has_preview {
-                    (
-                        meta_title.unwrap_or(&domain).to_owned(),
-                        domain,
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        Color::from_rgb_u8(10, 132, 255),
-                        true,
-                    )
+                    // Over the artwork: the page title and its host; an image-only preview
+                    // shows the host as the headline and the path under it.
+                    let (headline, under) = match meta_title {
+                        Some(t) => (t.to_owned(), domain),
+                        None => {
+                            let under = path.replace('​', "");
+                            (domain, under)
+                        }
+                    };
+                    (headline, under, String::new(), String::new(), String::new(), true)
                 } else {
-                    // Domain-only fallback (no link preview opted in / fetched)
-                    let path_part = url
-                        .trim()
-                        .split_once(&domain)
-                        .map(|(_, rest)| rest.trim_start_matches('/'))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(url.as_str());
-                    (
-                        domain,
-                        path_part.to_owned(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        Color::from_rgb_u8(10, 132, 255),
-                        false,
-                    )
+                    // No preview: a favicon-style tile with the host, then the path as the
+                    // readable body.
+                    link_initial = host_initial(&domain);
+                    let (r, g, b) = hash_tint(&domain);
+                    link_tint = Color::from_rgb_u8(r, g, b);
+                    // An empty path makes the card read "Home page" under the host.
+                    (domain, path, String::new(), String::new(), String::new(), false)
                 }
             }
             (Kind::Color, Payload::Hex(hex)) => (
                 hex.clone(),
+                parse_hex_rgba(hex).map(rgb_label).unwrap_or_default(),
                 String::new(),
                 String::new(),
                 String::new(),
-                String::new(),
-                Color::from_rgb_u8(10, 132, 255),
                 false,
             ),
             _ => (
@@ -443,7 +436,6 @@ pub fn item_to_card_data(
                 item_primary_text(item),
                 String::new(),
                 String::new(),
-                Color::from_rgb_u8(10, 132, 255),
                 false,
             ),
         };
@@ -476,6 +468,10 @@ pub fn item_to_card_data(
         .and_then(|bytes| thumbs.get_or_decode_icon(bytes));
     let has_source_icon = source_icon.is_some();
 
+    let ttl_remaining = item
+        .effective_expires_at()
+        .filter(|_| item.lane == Lane::QuickSend)
+        .map(|at| at.saturating_sub(now));
     let ttl_text = if item.lane == Lane::QuickSend {
         // Compact form for the card footer pill: "expires in 3h" -> "3h left".
         format_ttl_countdown(item, now)
@@ -502,13 +498,17 @@ pub fn item_to_card_data(
         swatch_color,
         swatch_dark_text,
         file_ext: file_ext.into(),
-        file_ext_color,
+        file_family: file_family_id.into(),
+        link_initial: link_initial.into(),
+        link_tint,
         size_text: size_text.into(),
         relative_time: format_relative_time(item.created_at, now).into(),
+        ttl_urgent: !ttl_text.is_empty() && ttl_remaining.is_some_and(|rem| rem < 3600),
         ttl_text: ttl_text.into(),
         source_name: source_name.into(),
         source_monogram: source_monogram.into(),
         source_badge_color: Color::from_rgb_u8(sr, sg, sb),
+        source_glyph: source_glyph(&item.origin).into(),
         has_source_icon,
         source_icon: source_icon.unwrap_or_default(),
         favorite: item.favorite,
@@ -520,18 +520,6 @@ pub fn item_to_card_data(
             .into(),
         selected,
         focused,
-    }
-}
-
-fn color_for_extension(ext: &str) -> Color {
-    match ext {
-        "PDF" => Color::from_rgb_u8(220, 38, 38),
-        "XLS" | "XLSX" | "CSV" => Color::from_rgb_u8(22, 163, 74),
-        "DOC" | "DOCX" | "TXT" | "MD" => Color::from_rgb_u8(37, 99, 235),
-        "ZIP" | "7Z" | "TAR" | "GZ" | "RAR" => Color::from_rgb_u8(217, 119, 6),
-        "M4A" | "MP3" | "WAV" | "FLAC" | "OGG" => Color::from_rgb_u8(147, 51, 234),
-        "RS" | "TS" | "JS" | "PY" | "JSON" | "TOML" => Color::from_rgb_u8(14, 165, 233),
-        _ => Color::from_rgb_u8(71, 85, 105),
     }
 }
 

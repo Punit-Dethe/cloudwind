@@ -34,13 +34,23 @@ export struct CardData {
     swatch-color: color,
     swatch-dark-text: bool,
     file-ext: string,
-    file-ext-color: color,
+    // File family for the glyph and accent (Theme.file-color): pdf, doc, sheet, slides, text,
+    // audio, video, archive, image, code, app, or "" for anything else.
+    file-family: string,
+    // Link without a preview: the host initial and a tint for its favicon-style tile.
+    link-initial: string,
+    link-tint: color,
     size-text: string,
     relative-time: string,
     ttl-text: string,
+    // Quick Send item expiring within the hour (the countdown gets a warm tint).
+    ttl-urgent: bool,
     source-name: string,
     source-monogram: string,
     source-badge-color: color,
+    // Vector glyph instead of a monogram when there is no app icon: "clipboard" (neutral PC
+    // clipboard), "phone" (a paired device), or "".
+    source-glyph: string,
     has-source-icon: bool,
     source-icon: image,
     favorite: bool,

@@ -19,7 +19,8 @@ use cloudwind_shelf_core::{
     fake::{FakeShelfApi, FakeStore, CAT_ASSETS, CAT_COLORS, CAT_INSPIRATIONS, CAT_PROMPTS},
     Lane, LinkMeta, NewItem, Origin, SendProgress, SendState, ShelfApi, ShelfEdge, SourceApp,
 };
-use cloudwind_shelf_ui::{ShelfController, ShelfMode, ShelfWindow, ThemeMode};
+use cloudwind_shelf_core::{CardSize, CategoryId, ItemStore};
+use cloudwind_shelf_ui::{CardMetrics, ShelfController, ShelfMode, ShelfWindow, ThemeMode};
 use slint::{
     platform::{
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
@@ -57,6 +58,50 @@ fn screenshot_window() -> anyhow::Result<ShelfWindow> {
         ui.get_shelf_canvas_height(),
     ));
     Ok(ui)
+}
+
+/// A window at a given card size with its own store, for the card showcase shots.
+fn showcase(store: Arc<FakeStore>, size: CardSize) -> anyhow::Result<ShelfController> {
+    let ui = ShelfWindow::new()?;
+    ui.global::<CardMetrics>().set_size(match size {
+        CardSize::Small => 0,
+        CardSize::Medium => 1,
+        CardSize::Large => 2,
+    });
+    ui.window().set_size(LogicalSize::new(
+        ui.get_shelf_canvas_width(),
+        ui.get_shelf_canvas_height(),
+    ));
+    let api = Arc::new(FakeShelfApi::with_store(store, vec![]));
+    let ctrl = ShelfController::attach_deterministic(ui, api as Arc<dyn ShelfApi>, FIXED_NOW);
+    ctrl.set_reduced_motion(true);
+    ctrl.set_theme(ThemeMode::Dark);
+    ctrl.window().show()?;
+    ctrl.select_tab("all");
+    Ok(ctrl)
+}
+
+/// A soft two-tone gradient PNG with a gentle wobble, standing in for a photo or page preview.
+fn write_photo(dir: &Path, name: &str, top: [u8; 3], bottom: [u8; 3]) -> anyhow::Result<PathBuf> {
+    let (w, h) = (296u32, 224u32);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let t = y as f32 / h as f32;
+            let wobble = ((x as f32 / 23.0).sin() * 10.0) as i32;
+            for c in 0..3 {
+                let v = top[c] as f32 + (bottom[c] as f32 - top[c] as f32) * t;
+                px.push((v as i32 + wobble).clamp(0, 255) as u8);
+            }
+            px.push(255);
+        }
+    }
+    let path = dir.join(name);
+    let mut enc = png::Encoder::new(BufWriter::new(File::create(&path)?), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&px)?;
+    Ok(path)
 }
 
 fn render_window_to_png(path: &Path, light_backdrop: bool) -> anyhow::Result<()> {
@@ -745,6 +790,182 @@ fn main() -> anyhow::Result<()> {
         shot("37_position_right_small_screen.png", ShelfEdge::Right)?;
         mount(&pos, ShelfEdge::Top, 910.0, 480.0);
         shot("38_position_top_small_screen.png", ShelfEdge::Top)?;
+    }
+
+    use cloudwind_shelf_ui::slint::Model as _;
+    // 28-35. Card overhaul showcase: sizes, file families, links, colours, Quick Send timer,
+    // favorites and the hover star, toasts and keyboard hints.
+    {
+        let dir = std::env::temp_dir().join("cloudwind-shelf-shots");
+        fs::create_dir_all(&dir)?;
+        let bright = write_photo(&dir, "bright-preview.png", [246, 242, 232], [214, 226, 240])?;
+        let dusk = write_photo(&dir, "dusk-photo.png", [92, 70, 120], [24, 18, 40])?;
+        let app = |name: &str| {
+            Origin::pc(Some(SourceApp {
+                name: name.into(),
+                icon_png: None,
+            }))
+        };
+        let clip = || Origin::pc(None);
+        let link_with = |store: &FakeStore, url: &str, title: Option<&str>, image: Option<&PathBuf>, age: u64| -> anyhow::Result<()> {
+            let it = store.insert(NewItem::from_text(Lane::Clipboard, url, app("Microsoft Edge"), FIXED_NOW - age))?;
+            if title.is_some() || image.is_some() {
+                store.set_link_meta(&it.id, Some(LinkMeta {
+                    title: title.map(str::to_owned),
+                    image: image.cloned(),
+                    fetched_at: FIXED_NOW,
+                }))?;
+            }
+            Ok(())
+        };
+
+        // 28. The same mix at each card size (oldest first; newest shows on the left).
+        let mixed = || -> anyhow::Result<Arc<FakeStore>> {
+            let store = Arc::new(FakeStore::new());
+            store.insert(NewItem::from_text(Lane::Clipboard, "#F5A353", app("Figma"), FIXED_NOW - 4000))?;
+            store.insert(NewItem::from_file(Lane::Clipboard, PathBuf::from("Q3 board deck final.pptx"), 8_400_000, "application/vnd.openxmlformats-officedocument.presentationml.presentation", None, app("File Explorer"), FIXED_NOW - 3000))?;
+            store.insert(NewItem::from_file(Lane::Clipboard, dusk.clone(), 2_831_155, "image/png", None, app("Photos"), FIXED_NOW - 2400))?;
+            link_with(&store, "https://github.com/slint-ui/slint/blob/master/docs/reference/text.md", None, None, 1800)?;
+            link_with(&store, "https://www.dock.cool/", Some("A useful Dock for live widgets."), Some(&bright), 900)?;
+            store.insert(NewItem::from_text(Lane::Clipboard, "Tasks, Notes & Calendar. One beautiful app for planning the week, with reminders that follow you between devices.", clip(), FIXED_NOW - 45))?;
+            Ok(store)
+        };
+        for (size, name) in [
+            (CardSize::Small, "28a_card_size_small.png"),
+            (CardSize::Medium, "28b_card_size_medium.png"),
+            (CardSize::Large, "28c_card_size_large.png"),
+        ] {
+            let ctrl = showcase(mixed()?, size)?;
+            render_window_to_png(&out_dir.join(name), false)?;
+            drop(ctrl);
+        }
+
+        // 29. File families, then an unknown extension and a file with none.
+        {
+            let store = Arc::new(FakeStore::new());
+            let files: [(&str, u64); 14] = [
+                ("Setup Cloudwind 0.2.msi", 31_000_000),
+                ("main.rs", 18_400),
+                ("Holiday shots.zip", 412_000_000),
+                ("Mockup hero.psd", 96_000_000),
+                ("Interview take 3.mkv", 1_240_000_000),
+                ("Voice memo Tuesday.m4a", 3_200_000),
+                ("README.md", 6_100),
+                ("Launch plan.pptx", 8_400_000),
+                ("Budget 2027.xlsx", 220_000),
+                ("Contract signed.docx", 148_000),
+                ("Boarding pass.pdf", 178_000),
+                ("scene-final.blend", 64_000_000),
+                ("LICENSE", 1_100),
+                ("dataset.parquet", 512_000_000),
+            ];
+            for (i, (name, size)) in files.iter().enumerate() {
+                store.insert(NewItem::from_file(Lane::Clipboard, PathBuf::from(name), *size, "application/octet-stream", None, app("File Explorer"), FIXED_NOW - 6000 + i as u64 * 300))?;
+            }
+            let ctrl = showcase(store, CardSize::Medium)?;
+            render_window_to_png(&out_dir.join("29a_file_families.png"), false)?;
+            ctrl.window().invoke_ensure_card_visible(9);
+            render_window_to_png(&out_dir.join("29b_file_families_more.png"), false)?;
+            ctrl.window().invoke_ensure_card_visible(13);
+            render_window_to_png(&out_dir.join("29c_file_unknown_ext.png"), false)?;
+        }
+
+        // 30. Links: previewed on a bright page, image-only preview, no preview (path), bare host.
+        {
+            let store = Arc::new(FakeStore::new());
+            link_with(&store, "https://example.com", None, None, 2400)?;
+            link_with(&store, "https://docs.rs/slint/latest/slint/struct.Timer.html", None, None, 1800)?;
+            link_with(&store, "https://revone.app/pricing", None, Some(&dusk), 1200)?;
+            link_with(&store, "https://linear.app/method", Some("The Linear Method: practices for building software that people love"), None, 600)?;
+            link_with(&store, "https://www.dock.cool/", Some("A useful Dock for live widgets."), Some(&bright), 60)?;
+            let _ctrl = showcase(store, CardSize::Medium)?;
+            render_window_to_png(&out_dir.join("30_links_previewed_and_plain.png"), false)?;
+        }
+
+        // 31. Colour cards: hex where every card starts its text; a favorite on a light swatch.
+        {
+            let store = Arc::new(FakeStore::new());
+            for (i, hex) in ["#1E1E2E", "#FFFFFF", "#0A84FF", "#F2C14E", "#34C75980", "#FF453A"].iter().enumerate() {
+                let it = store.insert(NewItem::from_text(Lane::Clipboard, *hex, app("Figma"), FIXED_NOW - 3000 + i as u64 * 400))?;
+                if *hex == "#FFFFFF" || *hex == "#0A84FF" {
+                    store.set_favorite(&it.id, true)?;
+                }
+            }
+            let _ctrl = showcase(store, CardSize::Medium)?;
+            render_window_to_png(&out_dir.join("31_color_cards.png"), false)?;
+        }
+
+        // 32. Quick Send countdown as quiet footer text; under an hour it turns warm.
+        {
+            let store = Arc::new(FakeStore::new());
+            let phone = || Origin { device: "Pixel 8".into(), app: None };
+            let ttl = |age: u64| Some(FIXED_NOW - age + 86_400);
+            store.insert(NewItem::from_file(Lane::QuickSend, PathBuf::from("Boarding pass.pdf"), 178_000, "application/pdf", None, phone(), FIXED_NOW - 85_000).expiring_at(ttl(85_000)))?;
+            store.insert(NewItem::from_text(Lane::QuickSend, "#FF6B35", phone(), FIXED_NOW - 60_000).expiring_at(ttl(60_000)))?;
+            store.insert(NewItem::from_file(Lane::QuickSend, dusk.clone(), 3_500_000, "image/png", None, phone(), FIXED_NOW - 7200).expiring_at(ttl(7200)))?;
+            store.insert(NewItem::from_text(Lane::QuickSend, "Wi-Fi password for the guest network is on the fridge", phone(), FIXED_NOW - 600).expiring_at(ttl(600)))?;
+            let ctrl = showcase(store, CardSize::Medium)?;
+            ctrl.select_tab("quick-send");
+            render_window_to_png(&out_dir.join("32_quick_send_timer.png"), false)?;
+        }
+
+        // 33. Favorites: filled stars in place over artwork, swatches and text; hover star.
+        let fav_store = || -> anyhow::Result<Arc<FakeStore>> {
+            let store = Arc::new(FakeStore::new());
+            let a = store.insert(NewItem::from_file(Lane::Clipboard, bright.clone(), 2_100_000, "image/png", None, app("Photos"), FIXED_NOW - 4000))?;
+            let b = store.insert(NewItem::from_text(Lane::Clipboard, "#FFFFFF", app("Figma"), FIXED_NOW - 3000))?;
+            let c = store.insert(NewItem::from_text(Lane::Clipboard, "You are a senior Rust reviewer. Point out bugs first, style last.", clip(), FIXED_NOW - 2000))?;
+            store.insert(NewItem::from_text(Lane::Clipboard, "Meeting moved to Thursday 3pm, same room.", app("Outlook"), FIXED_NOW - 1000))?;
+            store.insert(NewItem::from_file(Lane::Clipboard, dusk.clone(), 2_831_155, "image/png", None, app("Photos"), FIXED_NOW - 500))?;
+            for id in [&a.id, &b.id, &c.id] {
+                store.set_favorite(id, true)?;
+            }
+            Ok(store)
+        };
+        {
+            let ctrl = showcase(fav_store()?, CardSize::Medium)?;
+            render_window_to_png(&out_dir.join("33a_favorites_in_place.png"), false)?;
+            ctrl.set_force_hover_index(Some(0));
+            render_window_to_png(&out_dir.join("33b_hover_star_outline.png"), false)?;
+            ctrl.set_force_hover_index(Some(1));
+            render_window_to_png(&out_dir.join("33c_hover_text_card.png"), false)?;
+            ctrl.set_force_hover_index(Some(2));
+            render_window_to_png(&out_dir.join("33d_hover_favorite_text.png"), false)?;
+            ctrl.set_force_hover_index(Some(4));
+            render_window_to_png(&out_dir.join("33e_hover_favorite_photo.png"), false)?;
+            ctrl.set_force_hover_index(None);
+        }
+
+        // 34. Toasts at the top of the notch: delete with Undo, a move, an error. Then Undo.
+        {
+            let store = fav_store()?;
+            let prompts = CategoryId(CAT_PROMPTS.into());
+            store.upsert_category(cloudwind_shelf_core::Category { id: prompts.clone(), name: "Prompts".into(), position: 0 })?;
+            let ctrl = showcase(store.clone(), CardSize::Medium)?;
+            let first = ctrl.window().get_visible_cards().row_data(0).expect("a card").id;
+            ctrl.window().invoke_card_delete(first.clone());
+            assert!(ctrl.undo_pending(), "delete waits out the Undo window");
+            assert_eq!(ctrl.window().get_total_card_count(), 4, "the deleted card hides at once");
+            render_window_to_png(&out_dir.join("34a_toast_deleted_undo.png"), false)?;
+            ctrl.window().invoke_toast_action_clicked();
+            assert!(!ctrl.undo_pending());
+            assert_eq!(ctrl.window().get_total_card_count(), 5, "Undo brings the card back");
+            assert!(store.get(&cloudwind_shelf_core::ItemId(first.to_string())).is_some());
+            let second = ctrl.window().get_visible_cards().row_data(1).expect("a card").id;
+            ctrl.window().invoke_card_move_to_category(second, CAT_PROMPTS.into());
+            render_window_to_png(&out_dir.join("34b_toast_moved.png"), false)?;
+            ctrl.show_toast_kind(cloudwind_shelf_ui::ToastKind::Error, "Couldn't copy: the file was moved or deleted");
+            render_window_to_png(&out_dir.join("34c_toast_error.png"), false)?;
+        }
+
+        // 35. Keyboard: hints while the shelf has focus, and the focus ring.
+        {
+            let ctrl = showcase(mixed()?, CardSize::Medium)?;
+            ctrl.window().set_keyboard_active(true);
+            ctrl.window().set_keyboard_nav(true);
+            ctrl.window().invoke_key_navigate(1);
+            render_window_to_png(&out_dir.join("35_keyboard_hints_focus.png"), false)?;
+        }
     }
 
     Ok(())

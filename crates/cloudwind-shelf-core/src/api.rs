@@ -134,6 +134,17 @@ impl ShelfEdge {
     }
 }
 
+/// Shelf card size. Medium is the default; configs written before the setting existed load as
+/// Medium.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CardSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
 /// Shelf settings, persisted in the agent's existing config (SHELF_PLAN 5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -161,6 +172,8 @@ pub struct ShelfSettings {
     pub retention: RetentionPolicy,
     /// Fetch link titles / preview images (outbound requests; opt-in only).
     pub link_preview_opt_in: bool,
+    /// Size of the shelf's cards (the shelf re-lays out live when it changes).
+    pub card_size: CardSize,
 }
 
 impl Default for ShelfSettings {
@@ -177,6 +190,7 @@ impl Default for ShelfSettings {
             clipboard_capture: false,
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
+            card_size: CardSize::Medium,
         }
     }
 }
@@ -252,6 +266,10 @@ mod tests {
         assert_eq!(p.hover_open_delay_ms, DEFAULT_HOVER_OPEN_DELAY_MS);
         assert_eq!(p.hot_zone_edge, ShelfEdge::Top);
         assert_eq!(p.position, ShelfEdge::Top);
+        assert_eq!(p.card_size, CardSize::Medium, "old configs load as Medium");
+        let large: ShelfSettings = serde_json::from_str(r#"{"card_size":"large"}"#).unwrap();
+        assert_eq!(large.card_size, CardSize::Large);
+        assert_eq!(serde_json::to_value(CardSize::Small).unwrap(), "small");
     }
 
     #[test]

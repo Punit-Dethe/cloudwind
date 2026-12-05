@@ -7,8 +7,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use cloudwind_platform::{start_drag, ShelfWindowHandle};
 use cloudwind_shelf_core::{
-    Category, CategoryId, DeviceId, Item, ItemId, Kind, Result, SendHandle, SendProgress, ShelfApi,
-    ShelfEdge, StorageHealth, StorageHealthKind,
+    CardSize, Category, CategoryId, Counts, DeviceId, Item, ItemId, Kind, Lane, Result, SendHandle,
+    SendProgress, ShelfApi, ShelfEdge, StorageHealth, StorageHealthKind,
 };
 pub use slint;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
@@ -71,6 +71,41 @@ impl From<ThemeMode> for ShelfTheme {
     }
 }
 
+/// How a toast looks and how long it stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    /// Neutral information ("Pair your phone to send").
+    Info,
+    /// Something happened somewhere the user can't see ("Moved to Prompts", "Saved to History").
+    Success,
+    /// Something failed; stays a little longer.
+    Error,
+    /// Items were deleted; offers Undo until the toast goes.
+    Deleted,
+}
+
+impl ToastKind {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Error => "error",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    fn duration(self) -> Duration {
+        match self {
+            Self::Info | Self::Success => Duration::from_millis(2200),
+            Self::Error => Duration::from_millis(4000),
+            Self::Deleted => UNDO_WINDOW,
+        }
+    }
+}
+
+/// How long a delete can be undone. The items stay in the store (hidden) until then.
+pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
+
 struct ActiveTransfer {
     handle: SendHandle,
     target_alias: String,
@@ -96,6 +131,10 @@ struct ControllerState {
     on_send_cleared: Option<Rc<dyn Fn()>>,
     refresh_timer: Timer,
     toast_timer: Timer,
+    // Deleted items waiting out the Undo window: hidden from the shelf, removed from the store
+    // when the window ends (or the shelf hides, or another delete starts).
+    pending_delete: Vec<Item>,
+    undo_timer: Timer,
     suspended: bool,
     dragging: bool,
     // The card being dragged (set while `dragging`), for drops onto a tab pill.
@@ -110,9 +149,9 @@ impl ControllerState {
     }
 
     fn card_bg_rgb(&self) -> (u8, u8, u8) {
-        // Every theme renders the black notch palette; cards sit on Theme.card-bg (#161618).
+        // Every theme renders the black notch palette; cards sit on Theme.card-bg (#1a1a1c).
         let _ = self.theme;
-        (22, 22, 24)
+        (26, 26, 28)
     }
 
     fn reload_all(&mut self, window: &ShelfWindow) {
@@ -130,7 +169,12 @@ impl ControllerState {
                 other => other.clone(),
             };
             let query = effective_tab.to_query(&self.search_query);
-            let items = store.try_list(&query, usize::MAX, 0)?;
+            let mut items = store.try_list(&query, usize::MAX, 0)?;
+            let mut counts = counts;
+            if !self.pending_delete.is_empty() {
+                items.retain(|it| !self.pending_delete.iter().any(|p| p.id == it.id));
+                discount_pending(&mut counts, &self.pending_delete);
+            }
             Ok((counts, categories, effective_tab, items))
         })();
         let health = store.health();
@@ -231,14 +275,106 @@ impl ControllerState {
     }
 
     fn show_toast(&self, window: &ShelfWindow, message: impl Into<String>) {
+        self.toast(window, ToastKind::Info, message);
+    }
+
+    fn show_error(&self, window: &ShelfWindow, message: impl Into<String>) {
+        self.toast(window, ToastKind::Error, message);
+    }
+
+    fn toast(&self, window: &ShelfWindow, kind: ToastKind, message: impl Into<String>) {
         window.set_toast_text(message.into().into());
+        window.set_toast_kind(kind.id().into());
+        window.set_toast_action(if kind == ToastKind::Deleted { "Undo" } else { "" }.into());
+        window.set_toast_shown(true);
         let weak = window.as_weak();
         self.toast_timer
-            .start(TimerMode::SingleShot, Duration::from_secs(2), move || {
+            .start(TimerMode::SingleShot, kind.duration(), move || {
                 if let Some(w) = weak.upgrade() {
-                    w.set_toast_text("".into());
+                    // Fade out; the text stays until the next toast so the fade has content.
+                    w.set_toast_shown(false);
+                    w.set_toast_action("".into());
                 }
             });
+    }
+
+    fn hide_toast(&self, window: &ShelfWindow) {
+        self.toast_timer.stop();
+        window.set_toast_shown(false);
+        window.set_toast_action("".into());
+    }
+
+    /// Hide `ids` now and delete them from the store when the Undo window ends.
+    fn soft_delete(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow, ids: Vec<ItemId>) {
+        let mut st = state_rc.borrow_mut();
+        // Only one delete is undoable at a time: the previous one becomes final.
+        st.commit_pending_delete(window);
+        let store = st.api.store();
+        let doomed: Vec<Item> = ids.iter().filter_map(|id| store.get(id)).collect();
+        if doomed.is_empty() {
+            st.show_error(window, "Could not remove the selected items");
+            return;
+        }
+        let message = if doomed.len() == 1 {
+            "Deleted".to_owned()
+        } else {
+            format!("Deleted {} items", doomed.len())
+        };
+        st.pending_delete = doomed;
+        st.selection.clear();
+        st.reload_all(window);
+        st.toast(window, ToastKind::Deleted, message);
+        let weak_state = Rc::downgrade(state_rc);
+        let weak_window = window.as_weak();
+        st.undo_timer
+            .start(TimerMode::SingleShot, UNDO_WINDOW, move || {
+                if let (Some(state), Some(w)) = (weak_state.upgrade(), weak_window.upgrade()) {
+                    state.borrow_mut().commit_pending_delete(&w);
+                }
+            });
+    }
+
+    /// Make a pending delete final.
+    fn commit_pending_delete(&mut self, window: &ShelfWindow) {
+        self.undo_timer.stop();
+        let pending = std::mem::take(&mut self.pending_delete);
+        if pending.is_empty() {
+            return;
+        }
+        let mut failed = None;
+        for item in &pending {
+            if let Err(err) = self.api.delete(&item.id) {
+                failed = Some(err);
+            }
+        }
+        self.reload_all(window);
+        if let Some(err) = failed {
+            self.show_error(window, format!("Could not remove item: {err}"));
+        }
+    }
+
+    /// Bring back the items of a pending delete.
+    fn undo_delete(&mut self, window: &ShelfWindow) -> bool {
+        self.undo_timer.stop();
+        if self.pending_delete.is_empty() {
+            return false;
+        }
+        self.pending_delete.clear();
+        self.hide_toast(window);
+        self.reload_all(window);
+        true
+    }
+
+    /// Copy the focused (or selected) card and hand focus back, as Enter does.
+    fn pick_focused(&self, window: &ShelfWindow) {
+        let ids = self.selection.ordered_selected_ids(&self.items);
+        let focused = self.items.get(self.selection.focused_index).map(|item| &item.id);
+        if let Some(first) = ids.first().or(focused) {
+            match self.api.copy_to_clipboard(first) {
+                Ok(()) => window.invoke_item_picked(),
+                Err(err) => self.show_error(window, err.to_string()),
+            }
+        }
     }
 
     fn start_send(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow, item_ids: Vec<ItemId>) {
@@ -444,6 +580,8 @@ impl ShelfController {
             on_send_cleared: None,
             refresh_timer: Timer::default(),
             toast_timer: Timer::default(),
+            pending_delete: Vec::new(),
+            undo_timer: Timer::default(),
             suspended: false,
             dragging: false,
             drag_item: None,
@@ -518,6 +656,9 @@ impl ShelfController {
     /// Suspend store refreshes and release models and cached images when hidden.
     pub fn suspend(&self) {
         let mut state = self.state.borrow_mut();
+        // A hidden shelf can't offer Undo any more.
+        state.commit_pending_delete(&self.window);
+        state.hide_toast(&self.window);
         state.suspended = true;
         state.refresh_timer = Timer::default();
         state.items = Vec::new();
@@ -698,6 +839,22 @@ impl ShelfController {
         self.state.borrow().show_toast(&self.window, message);
     }
 
+    /// Show a toast of a given kind (`Deleted` toasts are only meaningful from the controller,
+    /// which owns the Undo state).
+    pub fn show_toast_kind(&self, kind: ToastKind, message: impl Into<String>) {
+        self.state.borrow().toast(&self.window, kind, message);
+    }
+
+    /// Whether a delete is waiting out its Undo window (for tests).
+    pub fn undo_pending(&self) -> bool {
+        !self.state.borrow().pending_delete.is_empty()
+    }
+
+    /// End the Undo window now, deleting the pending items (for tests and hosts).
+    pub fn commit_pending_delete(&self) {
+        self.state.borrow_mut().commit_pending_delete(&self.window);
+    }
+
     fn wire_callbacks(window: &ShelfWindow, state: &Rc<RefCell<ControllerState>>) {
         // Search
         {
@@ -765,12 +922,13 @@ impl ShelfController {
                                 s.active_tab = ActiveTab::Category(id.0);
                                 s.search_query.clear();
                                 w.set_search_query("".into());
+                                // The new pill appears selected; no toast needed.
+                                let _ = &name;
                                 s.reload_all(&w);
-                                s.show_toast(&w, format!("Created category \"{name}\""));
                                 true
                             }
                             Err(err) => {
-                                s.show_toast(&w, format!("Could not add category: {err}"));
+                                s.show_error(&w, format!("Could not add category: {err}"));
                                 false
                             }
                         }
@@ -826,16 +984,15 @@ impl ShelfController {
                     let item_id = ItemId(id.to_string());
                     if let Some(item) = s.api.store().get(&item_id) {
                         match item.kind {
+                            // The app opening (or the shelf handing focus back) is the feedback.
                             Kind::Image | Kind::Video | Kind::File | Kind::Link => {
                                 s.api.open(&item_id);
-                                s.show_toast(&w, "Opened item");
                             }
                             Kind::Text | Kind::Color => {
-                                let message = match s.api.copy_to_clipboard(&item_id) {
-                                    Ok(()) => "Copied to clipboard".to_string(),
-                                    Err(err) => err.to_string(),
-                                };
-                                s.show_toast(&w, &message);
+                                if let Err(err) = s.api.copy_to_clipboard(&item_id) {
+                                    s.show_error(&w, err.to_string());
+                                    return;
+                                }
                             }
                         }
                         w.invoke_item_picked();
@@ -851,12 +1008,11 @@ impl ShelfController {
             window.on_card_copy(move |id| {
                 if let Some(w) = weak.upgrade() {
                     let s = st.borrow();
-                    let message = match s.api.copy_to_clipboard(&ItemId(id.to_string())) {
-                        Ok(()) => "Copied to clipboard".to_string(),
-                        Err(err) => err.to_string(),
-                    };
-                    s.show_toast(&w, &message);
-                    w.invoke_item_picked();
+                    match s.api.copy_to_clipboard(&ItemId(id.to_string())) {
+                        // The shelf closes and focus returns to the app: no toast.
+                        Ok(()) => w.invoke_item_picked(),
+                        Err(err) => s.show_error(&w, err.to_string()),
+                    }
                 }
             });
         }
@@ -870,17 +1026,10 @@ impl ShelfController {
                     let mut s = st.borrow_mut();
                     let item_id = ItemId(id.to_string());
                     if let Some(item) = s.api.store().get(&item_id) {
-                        let next_fav = !item.favorite;
-                        if s.api.set_favorite(&item_id, next_fav).is_ok() {
-                            s.reload_all(&w);
-                            s.show_toast(
-                                &w,
-                                if next_fav {
-                                    "Pinned to Favorites"
-                                } else {
-                                    "Removed from Favorites"
-                                },
-                            );
+                        // The star fills (or empties) in place on the card; no toast.
+                        match s.api.set_favorite(&item_id, !item.favorite) {
+                            Ok(()) => s.reload_all(&w),
+                            Err(err) => s.show_error(&w, format!("Could not update favorite: {err}")),
                         }
                     }
                 }
@@ -893,15 +1042,7 @@ impl ShelfController {
             let weak = window.as_weak();
             window.on_card_delete(move |id| {
                 if let Some(w) = weak.upgrade() {
-                    let mut s = st.borrow_mut();
-                    let item_id = ItemId(id.to_string());
-                    match s.api.delete(&item_id) {
-                        Ok(()) => {
-                            s.reload_all(&w);
-                            s.show_toast(&w, "Item removed");
-                        }
-                        Err(err) => s.show_toast(&w, format!("Could not remove item: {err}")),
-                    }
+                    ControllerState::soft_delete(&st, &w, vec![ItemId(id.to_string())]);
                 }
             });
         }
@@ -930,9 +1071,9 @@ impl ShelfController {
                     match s.api.set_category(&ItemId(item_id.to_string()), target) {
                         Ok(()) => {
                             s.reload_all(&w);
-                            s.show_toast(&w, format!("Moved to {cat_name}"));
+                            s.toast(&w, ToastKind::Success, format!("Moved to {cat_name}"));
                         }
-                        Err(err) => s.show_toast(&w, format!("Could not move item: {err}")),
+                        Err(err) => s.show_error(&w, format!("Could not move item: {err}")),
                     }
                 }
             });
@@ -945,11 +1086,9 @@ impl ShelfController {
                 if let Some(w) = weak.upgrade() {
                     let mut state = st.borrow_mut();
                     match state.api.promote(&ItemId(id.to_string())) {
-                        Ok(()) => {
-                            state.reload_all(&w);
-                            state.show_toast(&w, "Saved permanently");
-                        }
-                        Err(err) => state.show_toast(&w, format!("Could not save item: {err}")),
+                        // The countdown leaves the card's footer: that is the confirmation.
+                        Ok(()) => state.reload_all(&w),
+                        Err(err) => state.show_error(&w, format!("Could not save item: {err}")),
                     }
                 }
             });
@@ -1027,11 +1166,11 @@ impl ShelfController {
                             match ShelfWindowHandle::from_window(&win_handle) {
                                 Ok(handle) => {
                                     if let Err(err) = start_drag(&handle, payload, None) {
-                                        state.borrow().show_toast(&w, format!("Drag error: {err}"));
+                                        state.borrow().show_error(&w, format!("Drag error: {err}"));
                                     }
                                 }
                                 Err(_) => {
-                                    state.borrow().show_toast(&w, "Native drag-out unavailable")
+                                    state.borrow().show_error(&w, "Native drag-out unavailable")
                                 }
                             }
                             // DoDragDrop consumed the mouse-up or Escape.
@@ -1072,22 +1211,11 @@ impl ShelfController {
             let weak = window.as_weak();
             window.on_delete_selected_clicked(move || {
                 if let Some(w) = weak.upgrade() {
-                    let mut s = st.borrow_mut();
-                    let ids = s.selection.ordered_selected_ids(&s.items);
-                    let mut removed = 0usize;
-                    for id in ids {
-                        if s.api.delete(&id).is_ok() {
-                            removed += 1;
-                        }
-                    }
-                    if removed == 0 {
-                        s.show_toast(&w, "Could not remove the selected items");
-                    }
-                    if removed > 0 {
-                        s.selection.clear();
-                        s.reload_all(&w);
-                        s.show_toast(&w, format!("Removed {removed} items"));
-                    }
+                    let ids = {
+                        let s = st.borrow();
+                        s.selection.ordered_selected_ids(&s.items)
+                    };
+                    ControllerState::soft_delete(&st, &w, ids);
                 }
             });
         }
@@ -1149,17 +1277,36 @@ impl ShelfController {
             let weak = window.as_weak();
             window.on_key_enter(move || {
                 if let Some(w) = weak.upgrade() {
-                    let s = st.borrow();
-                    let ids = s.selection.ordered_selected_ids(&s.items);
-                    let focused = s.items.get(s.selection.focused_index).map(|item| &item.id);
-                    if let Some(first) = ids.first().or(focused) {
-                        let message = match s.api.copy_to_clipboard(first) {
-                            Ok(()) => "Copied to clipboard".to_string(),
-                            Err(err) => err.to_string(),
-                        };
-                        s.show_toast(&w, &message);
-                        w.invoke_item_picked();
+                    st.borrow().pick_focused(&w);
+                }
+            });
+        }
+        // Ctrl+1..9: copy the Nth visible card and hand focus back, like Enter.
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_key_pick(move |index| {
+                if let Some(w) = weak.upgrade() {
+                    let Ok(index) = usize::try_from(index) else {
+                        return;
+                    };
+                    let mut s = st.borrow_mut();
+                    if index >= s.items.len() {
+                        return;
                     }
+                    let items = s.items.clone();
+                    s.selection.click(&items, index, false, false);
+                    s.pick_focused(&w);
+                }
+            });
+        }
+        // The toast's action button (Undo) and Ctrl+Z.
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_toast_action_clicked(move || {
+                if let Some(w) = weak.upgrade() {
+                    st.borrow_mut().undo_delete(&w);
                 }
             });
         }
@@ -1168,32 +1315,18 @@ impl ShelfController {
             let weak = window.as_weak();
             window.on_key_delete(move || {
                 if let Some(w) = weak.upgrade() {
-                    let mut s = st.borrow_mut();
-                    let mut ids = s.selection.ordered_selected_ids(&s.items);
-                    if ids.is_empty() {
-                        if let Some(item) = s.items.get(s.selection.focused_index) {
-                            ids.push(item.id.clone());
+                    let ids = {
+                        let s = st.borrow();
+                        let mut ids = s.selection.ordered_selected_ids(&s.items);
+                        if ids.is_empty() {
+                            if let Some(item) = s.items.get(s.selection.focused_index) {
+                                ids.push(item.id.clone());
+                            }
                         }
-                    }
-                    let mut removed = 0usize;
-                    for id in ids {
-                        if s.api.delete(&id).is_ok() {
-                            removed += 1;
-                        }
-                    }
-                    if removed > 0 {
-                        s.selection.clear();
-                        s.reload_all(&w);
-                        s.show_toast(
-                            &w,
-                            if removed == 1 {
-                                "Item removed".to_owned()
-                            } else {
-                                format!("Removed {removed} items")
-                            },
-                        );
-                    } else {
-                        s.show_toast(&w, "Could not remove the selected items");
+                        ids
+                    };
+                    if !ids.is_empty() {
+                        ControllerState::soft_delete(&st, &w, ids);
                     }
                 }
             });
@@ -1229,7 +1362,7 @@ impl ShelfController {
                 if let Some(w) = weak.upgrade() {
                     let s = st.borrow();
                     w.set_mode(UiShelfMode::Normal);
-                    s.show_toast(&w, "Saved to History");
+                    s.toast(&w, ToastKind::Success, "Saved to History");
                 }
             });
         }
@@ -1246,7 +1379,7 @@ impl ShelfController {
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "category".to_owned());
                     w.set_mode(UiShelfMode::Normal);
-                    s.show_toast(&w, format!("Saved to {name}"));
+                    s.toast(&w, ToastKind::Success, format!("Saved to {name}"));
                 }
             });
         }
@@ -1290,7 +1423,7 @@ impl ShelfController {
                         let s = st.borrow();
                         if let Some(transfer) = &s.active_transfer {
                             if let Err(err) = s.api.cancel_send(&transfer.handle) {
-                                s.show_toast(&w, err.to_string());
+                                s.show_error(&w, err.to_string());
                             }
                         }
                     }
@@ -1351,6 +1484,29 @@ impl ShelfController {
         self.window.global::<Theme>().set_variant(theme.into());
         self.window.invoke_sync_palette();
         self.state.borrow_mut().sync_visible_cards(&self.window);
+    }
+
+    /// Apply the card size (Small / Medium / Large). The shelf re-lays out at once; the host
+    /// resizes its window to the new `shelf-canvas-height` (see `card_size_changed`).
+    pub fn set_card_size(&self, size: CardSize) {
+        let value = card_size_index(size);
+        let metrics = self.window.global::<CardMetrics>();
+        if metrics.get_size() == value {
+            return;
+        }
+        metrics.set_size(value);
+        let focused = self.state.borrow().selection.focused_index;
+        self.window.invoke_reset_scroll();
+        self.window.invoke_ensure_card_visible(focused as i32);
+        self.state.borrow_mut().sync_visible_cards(&self.window);
+    }
+
+    pub fn card_size(&self) -> CardSize {
+        match self.window.global::<CardMetrics>().get_size() {
+            0 => CardSize::Small,
+            2 => CardSize::Large,
+            _ => CardSize::Medium,
+        }
     }
 
     /// Enable or disable reduced motion (zeroes transition durations).
@@ -1426,6 +1582,33 @@ impl ShelfController {
     /// Release cached thumbnail textures (called when hiding the shelf to meet the RAM budget).
     pub fn release_textures(&self) {
         self.state.borrow_mut().thumbs.clear();
+    }
+}
+
+fn card_size_index(size: CardSize) -> i32 {
+    match size {
+        CardSize::Small => 0,
+        CardSize::Medium => 1,
+        CardSize::Large => 2,
+    }
+}
+
+/// Take items waiting out the Undo window out of the tab counts too.
+fn discount_pending(counts: &mut Counts, pending: &[Item]) {
+    for it in pending {
+        counts.all = counts.all.saturating_sub(1);
+        match it.lane {
+            Lane::QuickSend => counts.quick_send = counts.quick_send.saturating_sub(1),
+            Lane::Clipboard => counts.clipboard = counts.clipboard.saturating_sub(1),
+        }
+        if it.favorite {
+            counts.favorites = counts.favorites.saturating_sub(1);
+        }
+        if let Some(cat) = &it.category {
+            if let Some(n) = counts.by_category.get_mut(cat) {
+                *n = n.saturating_sub(1);
+            }
+        }
     }
 }
 

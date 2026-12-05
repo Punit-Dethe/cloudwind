@@ -164,15 +164,9 @@ pub fn file_extension_badge(name: &str) -> String {
         .rsplit_once('.')
         .map(|(_, e)| e.trim())
         .filter(|e| !e.is_empty());
-    match ext {
-        Some(e) => {
-            let up = e.to_ascii_uppercase();
-            if up.len() > 5 {
-                up[..5].to_owned()
-            } else {
-                up
-            }
-        }
+    // A "dot" inside a name ("Report v2.final draft") is not an extension.
+    match ext.filter(|e| e.chars().count() <= 8 && !e.contains(char::is_whitespace)) {
+        Some(e) => e.to_uppercase(),
         None => "FILE".to_owned(),
     }
 }
@@ -376,5 +370,167 @@ mod elide_tests {
         assert!(out.ends_with('…'));
         assert_eq!(elide_one_line("anything", 0), "");
         assert_eq!(elide_one_line("ab", 1), "…");
+    }
+}
+
+/// File family for a card's glyph and accent (`Theme.file-color` in the UI). Takes the upper-case
+/// extension from [`file_extension_badge`]; unknown or niche formats return `""` and get the
+/// neutral page glyph with the extension written inside it.
+pub fn file_family(ext: &str) -> &'static str {
+    match ext {
+        "PDF" => "pdf",
+        "DOC" | "DOCX" | "DOCM" | "ODT" | "RTF" | "PAGES" | "WPD" => "doc",
+        "XLS" | "XLSX" | "XLSM" | "XLSB" | "CSV" | "TSV" | "ODS" | "NUMBERS" => "sheet",
+        "PPT" | "PPTX" | "PPTM" | "ODP" | "KEY" => "slides",
+        "TXT" | "MD" | "MARKDOWN" | "LOG" | "NFO" | "TEX" | "ORG" | "RST" => "text",
+        "MP3" | "WAV" | "FLAC" | "M4A" | "AAC" | "OGG" | "OPUS" | "WMA" | "AIFF" | "AIF"
+        | "ALAC" | "MID" | "MIDI" => "audio",
+        "MP4" | "MOV" | "MKV" | "AVI" | "WEBM" | "WMV" | "M4V" | "FLV" | "MPG" | "MPEG"
+        | "3GP" => "video",
+        "ZIP" | "RAR" | "7Z" | "TAR" | "GZ" | "TGZ" | "BZ2" | "XZ" | "ZST" | "CAB" | "ISO" => {
+            "archive"
+        }
+        "PNG" | "JPG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "TIF" | "TIFF" | "HEIC" | "HEIF"
+        | "AVIF" | "SVG" | "PSD" | "AI" | "SKETCH" | "FIG" | "RAW" | "CR2" | "NEF" | "DNG"
+        | "ICO" | "XCF" => "image",
+        "RS" | "TS" | "TSX" | "JS" | "JSX" | "MJS" | "PY" | "JSON" | "TOML" | "YAML" | "YML"
+        | "XML" | "HTML" | "HTM" | "CSS" | "SCSS" | "C" | "H" | "CPP" | "HPP" | "CC" | "CS"
+        | "GO" | "JAVA" | "KT" | "KTS" | "SWIFT" | "RB" | "PHP" | "LUA" | "SH" | "BASH" | "PS1"
+        | "SQL" | "SLINT" | "VUE" | "DART" | "ZIG" | "INI" | "CFG" | "GRADLE" | "LOCK" => "code",
+        "EXE" | "MSI" | "MSIX" | "APPX" | "APK" | "AAB" | "DMG" | "PKG" | "DEB" | "RPM"
+        | "APPIMAGE" | "BAT" | "CMD" | "COM" | "JAR" => "app",
+        _ => "",
+    }
+}
+
+/// Glyph that stands in for the source app when there is no app icon: `"clipboard"` for the
+/// neutral PC clipboard, `"phone"` for a paired device, `""` for an app shown as a monogram.
+pub fn source_glyph(origin: &Origin) -> &'static str {
+    if origin.device != Origin::THIS_PC {
+        "phone"
+    } else if origin.app.is_none() {
+        "clipboard"
+    } else {
+        ""
+    }
+}
+
+/// `rgb(245, 163, 83)` (or `rgba(…, 0.5)` when translucent) for a colour card's second line.
+pub fn rgb_label(rgba: (u8, u8, u8, u8)) -> String {
+    let (r, g, b, a) = rgba;
+    if a == 255 {
+        format!("rgb({r}, {g}, {b})")
+    } else {
+        let alpha = (a as f32 / 255.0 * 100.0).round() / 100.0;
+        format!("rgba({r}, {g}, {b}, {alpha})")
+    }
+}
+
+/// Readable path for a link card without a preview: segments joined by ` / `, without the
+/// query string or fragment, percent-escapes for spaces undone, and zero-width break points
+/// after `-`, `_` and `.` inside long segments so word wrapping never has to cut mid-word.
+/// Returns `""` for a bare host.
+pub fn link_path_display(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let path = match without_scheme.find(['/', '?', '#']) {
+        Some(i) if without_scheme[i..].starts_with('/') => &without_scheme[i..],
+        _ => "",
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<String> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let seg = seg.replace("%20", " ").replace('+', " ");
+            if seg.chars().count() <= 16 {
+                return seg;
+            }
+            let mut out = String::with_capacity(seg.len() + 8);
+            for ch in seg.chars() {
+                out.push(ch);
+                if matches!(ch, '-' | '_' | '.') {
+                    out.push('\u{200B}');
+                }
+            }
+            out
+        })
+        .collect();
+    segments.join(" / ")
+}
+
+/// Upper-case initial for a link host's favicon-style tile (`docs.rs` → `D`, `127.0.0.1` → `#`).
+pub fn host_initial(host: &str) -> String {
+    match host.chars().find(|c| c.is_alphanumeric()) {
+        Some(c) if c.is_alphabetic() => c.to_uppercase().collect(),
+        Some(_) => "#".to_owned(),
+        None => "·".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod card_format_tests {
+    use super::*;
+
+    #[test]
+    fn popular_formats_map_to_families_and_niche_ones_fall_back() {
+        assert_eq!(file_family("PDF"), "pdf");
+        assert_eq!(file_family("DOCX"), "doc");
+        assert_eq!(file_family("CSV"), "sheet");
+        assert_eq!(file_family("PPTX"), "slides");
+        assert_eq!(file_family("MD"), "text");
+        assert_eq!(file_family("FLAC"), "audio");
+        assert_eq!(file_family("MKV"), "video");
+        assert_eq!(file_family("7Z"), "archive");
+        assert_eq!(file_family("PSD"), "image");
+        assert_eq!(file_family("RS"), "code");
+        assert_eq!(file_family("MSI"), "app");
+        assert_eq!(file_family("BLEND"), "");
+        assert_eq!(file_family("FILE"), "");
+        assert_eq!(file_family(&file_extension_badge("Budget.numbers")), "sheet");
+        assert_eq!(file_extension_badge("dataset.parquet"), "PARQUET");
+        assert_eq!(file_extension_badge("Report v2.final draft"), "FILE");
+        assert_eq!(file_extension_badge("notes.verylongext"), "FILE");
+        assert_eq!(file_extension_badge("café.été"), "ÉTÉ");
+    }
+
+    #[test]
+    fn clipboard_and_devices_get_glyphs_apps_keep_monograms() {
+        assert_eq!(source_glyph(&Origin::pc(None)), "clipboard");
+        let app = Origin::pc(Some(cloudwind_shelf_core::SourceApp {
+            name: "Figma".into(),
+            icon_png: None,
+        }));
+        assert_eq!(source_glyph(&app), "");
+        let phone = Origin {
+            device: "Pixel 8".into(),
+            app: None,
+        };
+        assert_eq!(source_glyph(&phone), "phone");
+    }
+
+    #[test]
+    fn link_paths_read_as_breadcrumbs() {
+        assert_eq!(link_path_display("https://docs.rs/slint"), "slint");
+        assert_eq!(link_path_display("https://example.com"), "");
+        assert_eq!(link_path_display("https://example.com/?q=1"), "");
+        assert_eq!(
+            link_path_display("https://github.com/slint-ui/slint/blob/master/README.md?plain=1#L5"),
+            "slint-ui / slint / blob / master / README.md"
+        );
+        let long = link_path_display("https://x.dev/why-continuous-corners-feel-softer");
+        assert!(long.contains("why-\u{200B}continuous-\u{200B}"));
+        assert_eq!(link_path_display("https://x.dev/My%20Notes"), "My Notes");
+    }
+
+    #[test]
+    fn host_initials_and_rgb_labels() {
+        assert_eq!(host_initial("docs.rs"), "D");
+        assert_eq!(host_initial("127.0.0.1"), "#");
+        assert_eq!(rgb_label((245, 163, 83, 255)), "rgb(245, 163, 83)");
+        assert_eq!(rgb_label((0, 0, 0, 128)), "rgba(0, 0, 0, 0.5)");
     }
 }

@@ -36,6 +36,8 @@ export global SettingsState {
     in-out property <string> hover-open-delay-ms: "220";
     in-out property <bool> auto-reveal: true;
     in-out property <bool> link-previews: false;
+    // "small" | "medium" | "large"
+    in-out property <string> card-size: "medium";
     in-out property <bool> clipboard-capture: false;
     in-out property <string> clipboard-max-items: "500";
     in-out property <string> clipboard-max-days: "15";
@@ -71,6 +73,7 @@ export global SettingsState {
     callback save-hover-delay(string);
     callback set-auto-reveal(bool);
     callback set-link-previews(bool);
+    callback set-card-size(string);
     callback set-clipboard-capture(bool);
     callback save-clipboard-retention(string, string);
 
@@ -363,6 +366,26 @@ export component SettingsPage inherits Rectangle {
                                 checked: SettingsState.auto-reveal;
                                 y: (parent.height - self.height) / 2;
                                 toggled(v) => { SettingsState.set-auto-reveal(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Card size";
+                            subtitle: "How large Shelf cards are. The Shelf re-lays out as soon as you change it.";
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: Theme.card-surface-subtle;
+                                border-width: 1px;
+                                border-color: #ffffff10;
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegChoice { label: "Small"; active: SettingsState.card-size == "small"; clicked => { SettingsState.set-card-size("small"); } }
+                                    SegChoice { label: "Medium"; active: SettingsState.card-size == "medium"; clicked => { SettingsState.set-card-size("medium"); } }
+                                    SegChoice { label: "Large"; active: SettingsState.card-size == "large"; clicked => { SettingsState.set-card-size("large"); } }
+                                }
                             }
                         }
                         Hairline { }
