@@ -23,14 +23,16 @@
     <application
         android:name=".CloudwindApp"
         android:allowBackup="false"
-        android:icon="@drawable/ic_launcher"
-        android:label="Cloudwind"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Cloudwind">
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:theme="@style/Theme.Cloudwind.Splash">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

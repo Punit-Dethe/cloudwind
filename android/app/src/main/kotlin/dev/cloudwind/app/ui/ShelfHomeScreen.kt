@@ -127,7 +127,7 @@ fun connectionPopoverModel(
     val editWord = if (ui.shelfPendingCount == 1) "edit" else "edits"
     val (tone, statusText) = when {
         ui.shelfUnsupported -> ConnectionTone.WARNING to (
-            if (hasPcName) "Update Cloudwind on $cleanPcName" else "Update Cloudwind on your PC"
+            if (hasPcName) "Update Slipstream on $cleanPcName" else "Update Slipstream on your PC"
             )
         ui.pcOnNetwork && ui.shelfPendingCount > 0 -> ConnectionTone.SYNCING to "Syncing ${ui.shelfPendingCount} $editWord…"
         ui.pcOnNetwork -> ConnectionTone.CONNECTED to (if (hasPcName) "Connected on home Wi-Fi" else "On home Wi-Fi")
@@ -146,7 +146,7 @@ fun connectionPopoverModel(
 
 /**
  * Clipboard-first Home screen:
- *  - "Cloudwind" title, compact PC connection status button, Settings gear
+ *  - "Slipstream" title, compact PC connection status button, Settings gear
  *  - All Clips / Favorites / From your PC
  *  - Collections (shared categories with color + count, New Collection)
  *  - Types (Text, Link, Image, File, Color, Code with counts)
@@ -190,7 +190,7 @@ fun ShelfHomeScreen(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // ---- Top Header: "Cloudwind" + Connection Status + Settings ----
+        // ---- Top Header: "Slipstream" + Connection Status + Settings ----
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -199,7 +199,7 @@ fun ShelfHomeScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Cloudwind",
+                text = "Slipstream",
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-1.0).sp,
@@ -278,13 +278,13 @@ fun ShelfHomeScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = if (ui.pcName.isNotBlank()) "Update Cloudwind on ${ui.pcName}" else "Update Cloudwind on your PC",
+                        text = if (ui.pcName.isNotBlank()) "Update Slipstream on ${ui.pcName}" else "Update Slipstream on your PC",
                         fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = col.ink1,
                     )
                     Text(
-                        text = "Shared categories need a newer Cloudwind agent on your PC. From your PC still works.",
+                        text = "Shared categories need a newer Slipstream agent on your PC. From your PC still works.",
                         fontSize = 13.5.sp,
                         lineHeight = 19.sp,
                         color = col.ink2,

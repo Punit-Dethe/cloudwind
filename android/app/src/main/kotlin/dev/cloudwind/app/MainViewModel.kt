@@ -528,7 +528,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Called with the text of a scanned or pasted pairing code. */
     fun pair(text: String) {
         val p = Pairing.parse(text)
-        if (p == null) { message("That doesn't look like a Cloudwind pairing code."); return }
+        if (p == null) { message("That doesn't look like a Slipstream pairing code."); return }
         _state.update { it.copy(busy = true, message = null) }
         viewModelScope.launch {
             val app = getApplication<Application>()

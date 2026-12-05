@@ -248,7 +248,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = "Cloudwind 0.1.1",
+                text = "Slipstream 0.1.1",
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = col.ink2,
@@ -344,6 +344,6 @@ private fun InstantReceiveSetting(onReceiveNotifications: () -> Unit) {
                 )
             }
         }
-        SectionFootnote("Receive from your PC over Wi-Fi while Cloudwind is in the background.")
+        SectionFootnote("Receive from your PC over Wi-Fi while Slipstream is in the background.")
     }
 }
