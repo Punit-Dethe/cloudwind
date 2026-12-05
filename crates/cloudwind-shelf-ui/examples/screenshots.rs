@@ -318,7 +318,26 @@ fn main() -> anyhow::Result<()> {
         ctrl.window().set_hovered_drop_target("cat-shot-9".into());
         render_window_to_png(&out_dir.join("15d_drag_mode_10_categories.png"), false)?;
         ctrl.window().set_hovered_drop_target("".into());
+
+        // 15f. Normal mode, same overflowing row with a collection selected (white pill) and
+        // a shelf card dragged onto another collection pill (light ring).
+        ctrl.set_mode(ShelfMode::Normal);
+        let tabs: Vec<TabChipData> = ctrl
+            .window()
+            .get_tabs()
+            .iter()
+            .map(|mut t| {
+                t.active = t.id == "cat-shot-1";
+                t
+            })
+            .collect();
+        ctrl.window().set_active_tab_id("cat-shot-1".into());
+        ctrl.window().set_tabs(ModelRc::new(VecModel::from(tabs)));
+        ctrl.window().set_card_drop_tab("cat-shot-3".into());
+        render_window_to_png(&out_dir.join("15f_tab_overflow_selected_card_drop.png"), false)?;
+        ctrl.window().set_card_drop_tab("".into());
         ctrl.window().set_tabs(saved);
+        ctrl.select_tab("history");
     }
 
     // 16. Drag mode with NO devices online (disabled Quick Send box with reason)

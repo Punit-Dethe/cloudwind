@@ -75,10 +75,11 @@ export component SendIcon inherits Rectangle {
         viewbox-height: 24;
         fill: transparent;
         stroke: root.icon-color;
-        stroke-width: 1.4px;
+        stroke-width: 1.5px;
         stroke-line-cap: round;
         stroke-line-join: round;
-        commands: "M 21 3 L 10 14 M 21 3 L 14.5 21 L 10 14 L 3 9.5 Z";
+        // Paper plane with softened tips; reads cleanly as a 12-16px monochrome glyph.
+        commands: "M 20.5 3.5 L 10.6 13.4 M 20.5 3.5 L 14.4 20.1 Q 13.9 21.2 13.3 20.1 L 10.6 13.4 L 3.9 10.7 Q 2.8 10.1 3.9 9.6 Z";
     }
 }
 
