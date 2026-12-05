@@ -44,7 +44,7 @@ try {
     $lines.Add("")
     $lines.Add("### Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0")
     $lines.Add("")
-    $lines.Add("Used by (offered as GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0; Cloudwind uses the Royalty-free License 2.0):")
+    $lines.Add("Used by (offered as GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0; Slipstream uses the Royalty-free License 2.0):")
     foreach ($entry in $slintCrates) {
         $parts = $entry.Split("|")
         $name = $parts[0].Trim()

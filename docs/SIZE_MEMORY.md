@@ -205,7 +205,7 @@ Get-Item target\release\cloudwind.exe, target\release\cloudwind-app.exe, target\
 
 # Packaged zip (requires cargo-about)
 .\packaging\package-windows.ps1 -Shelf
-Get-Item dist\cloudwind-v*-windows-x86_64.zip | Select-Object Name, Length
+Get-Item dist\slipstream-v*-windows-x86_64.zip | Select-Object Name, Length
 
 # No-shelf comparison
 cargo build --release -p cloudwind-agent --no-default-features

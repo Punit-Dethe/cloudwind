@@ -1,4 +1,4 @@
-# Builds the Windows release zip: dist\cloudwind-v<version>-windows-x86_64.zip with
+# Builds the Windows release zip: dist\slipstream-v<version>-windows-x86_64.zip with
 # cloudwind.exe, cloudwind-app.exe, cloudwind-desktop.exe, README.md and THIRD_PARTY_LICENSES.md.
 #
 #   .\packaging\package-windows.ps1            # regular build
@@ -27,7 +27,7 @@ try {
     & cargo build --release --locked -p cloudwind-desktop
     if ($LASTEXITCODE -ne 0) { throw "cargo build (cloudwind-desktop) failed" }
 
-    $name = "cloudwind-v$version-windows-x86_64"
+    $name = "slipstream-v$version-windows-x86_64"
     $stage = Join-Path $root "dist\$name"
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force -Confirm:$false }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null

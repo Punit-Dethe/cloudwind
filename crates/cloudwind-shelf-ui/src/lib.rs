@@ -881,13 +881,13 @@ fn storage_error_copy(health: &StorageHealth, fallback_err: Option<&str>) -> (St
         StorageHealthKind::ReadOnlyOrLocked => "Shelf storage is locked or read-only",
         StorageHealthKind::DiskFull => "Disk is full",
         StorageHealthKind::Corrupt => "Shelf database is unreadable",
-        StorageHealthKind::NewerSchema => "Update Cloudwind",
+        StorageHealthKind::NewerSchema => "Update Slipstream",
         StorageHealthKind::Ok => "Couldn't read Shelf storage",
     };
     let body = health.banner_text().unwrap_or_else(|| {
         fallback_err
             .map(str::to_owned)
-            .unwrap_or_else(|| "Cloudwind couldn't read the shelf database. Your items were not deleted.".to_owned())
+            .unwrap_or_else(|| "Slipstream couldn't read the shelf database. Your items were not deleted.".to_owned())
     });
     (title.to_owned(), body)
 }
@@ -921,6 +921,12 @@ impl ShelfController {
         subscribe_live: bool,
     ) -> Self {
         window.set_app_version(env!("CARGO_PKG_VERSION").into());
+        window.on_about_icon(|| {
+            placeholder::decode_png_image(include_bytes!(
+                "../../../assets/brand/slipstream-icon-64.png"
+            ))
+            .unwrap_or_default()
+        });
         window.global::<Theme>().set_variant(ShelfTheme::Dark);
         window.invoke_sync_palette();
 

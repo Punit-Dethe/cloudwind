@@ -1,6 +1,6 @@
 //! Per-user Windows app installation:
 //! - Copies `cloudwind-app.exe` and `cloudwind.exe` to `%LOCALAPPDATA%\Programs\Cloudwind\`
-//! - Creates a Start Menu shortcut (`Cloudwind`) with the embedded app icon
+//! - Creates a Start Menu shortcut (`Slipstream`) with the embedded app icon
 //! - Registers in Windows Settings -> Apps -> Installed apps (`HKCU\...\Uninstall\Cloudwind`)
 //! - Zero admin privileges required.
 
@@ -18,7 +18,7 @@ pub fn installed_app_exe() -> Option<PathBuf> {
 
 pub fn start_menu_shortcut() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
-        .map(|d| PathBuf::from(d).join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Cloudwind.lnk"))
+        .map(|d| PathBuf::from(d).join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Slipstream.lnk"))
 }
 
 pub fn is_installed() -> bool {
@@ -63,7 +63,8 @@ pub fn install(enable_autostart: bool, lan_port: u16) -> Result<Option<String>> 
         if let Some(parent) = lnk.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        create_shortcut(&lnk, &dst_app, "--open", &dir, "Cloudwind — Private Photo Backup")?;
+        create_shortcut(&lnk, &dst_app, "--open", &dir, "Slipstream")?;
+        let _ = fs::remove_file(lnk.with_file_name("Cloudwind.lnk"));
     }
 
     // Register in Windows "Installed apps" (HKCU Uninstall key)
@@ -93,9 +94,9 @@ pub fn install(enable_autostart: bool, lan_port: u16) -> Result<Option<String>> 
             + fs::metadata(&dst_desktop).map(|m| m.len()).unwrap_or(0))
             / 1024) as u32;
 
-        set_reg_sz(hkey, "DisplayName", "Cloudwind");
+        set_reg_sz(hkey, "DisplayName", "Slipstream");
         set_reg_sz(hkey, "DisplayVersion", env!("CARGO_PKG_VERSION"));
-        set_reg_sz(hkey, "Publisher", "Cloudwind");
+        set_reg_sz(hkey, "Publisher", "Slipstream");
         set_reg_sz(hkey, "DisplayIcon", &format!("{},0", dst_app.display()));
         set_reg_sz(hkey, "InstallLocation", &dir.display().to_string());
         set_reg_sz(hkey, "UninstallString", &uninstall_cmd);
@@ -109,13 +110,13 @@ pub fn install(enable_autostart: bool, lan_port: u16) -> Result<Option<String>> 
         crate::autostart::set_enabled(true)?;
     }
 
-    println!("Installed Cloudwind to {}", dir.display());
-    println!("Start Menu: Search for \"Cloudwind\" to launch.");
+    println!("Installed Slipstream to {}", dir.display());
+    println!("Start Menu: Search for \"Slipstream\" to launch.");
     if enable_autostart {
-        println!("Startup: Enabled (Cloudwind will start quietly in the tray when Windows starts).");
+        println!("Startup: Enabled (Slipstream will start quietly in the tray when Windows starts).");
     }
     let warning = (!allow_private_lan(&dst_app, lan_port)).then(|| {
-        format!("Cloudwind is installed. Windows Firewall setup failed for TCP port {lan_port}. Run Install as administrator, or allow cloudwind-app.exe on Private networks in Windows Security.")
+        format!("Slipstream is installed. Windows Firewall setup failed for TCP port {lan_port}. Run Install as administrator, or allow cloudwind-app.exe on Private networks in Windows Security.")
     });
     Ok(warning)
 }
@@ -152,6 +153,7 @@ pub fn uninstall() -> Result<()> {
 
     let _ = crate::autostart::set_enabled(false);
     if let Some(lnk) = start_menu_shortcut() {
+        let _ = fs::remove_file(lnk.with_file_name("Cloudwind.lnk"));
         let _ = fs::remove_file(lnk);
     }
     unsafe {
@@ -170,7 +172,7 @@ pub fn uninstall() -> Result<()> {
             let _ = fs::remove_dir(&dir);
         }
     }
-    println!("Uninstalled Cloudwind app shortcuts and startup entry. Your photos and config were NOT touched.");
+    println!("Uninstalled Slipstream app shortcuts and startup entry. Your photos and config were NOT touched.");
     Ok(())
 }
 

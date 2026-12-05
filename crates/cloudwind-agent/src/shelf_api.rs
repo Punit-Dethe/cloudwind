@@ -333,7 +333,7 @@ impl ShelfApi for AgentShelfApi {
                 .bridge
                 .store()
                 .meta(crate::shelf_sync::DEVICE_NAME_META)
-                .unwrap_or_else(|| "Your phone (Cloudwind)".into());
+                .unwrap_or_else(|| "Your phone (Slipstream)".into());
             devices.push(Device {
                 id: DeviceId(LEGACY_DEVICE_ID.into()),
                 alias,

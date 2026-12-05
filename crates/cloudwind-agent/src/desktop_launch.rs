@@ -56,11 +56,11 @@ pub fn open_desktop(api_url: &str, page: Option<&str>) {
     let problem = match desktop_exe_near_current() {
         Some(exe) => match Command::new(&exe).args(build_launch_args(api_url, page)).spawn() {
             Ok(_) => return,
-            Err(e) => format!("Could not start the Cloudwind desktop app ({}): {e}", exe.display()),
+            Err(e) => format!("Could not start the Slipstream desktop app ({}): {e}", exe.display()),
         },
         None => format!(
-            "The Cloudwind desktop app ({DESKTOP_EXE_NAME}) was not found next to the Cloudwind agent. \
-             Reinstall Cloudwind to restore it."
+            "The Slipstream desktop app ({DESKTOP_EXE_NAME}) was not found next to the Slipstream agent. \
+             Reinstall Slipstream to restore it."
         ),
     };
     eprintln!("warning: {problem}");
@@ -76,7 +76,7 @@ fn show_launch_problem(message: String) {
         .spawn(move || {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
             let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-            let title: Vec<u16> = "Cloudwind".encode_utf16().chain(std::iter::once(0)).collect();
+            let title: Vec<u16> = "Slipstream".encode_utf16().chain(std::iter::once(0)).collect();
             unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
         });
 }

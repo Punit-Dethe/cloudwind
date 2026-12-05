@@ -317,7 +317,7 @@ component MenuSeparator inherits Rectangle {
 }
 
 export component ShelfWindow inherits Window {
-    title: "Cloudwind Shelf";
+    title: "Slipstream Shelf";
     preferred-width: root.shelf-canvas-width;
     preferred-height: root.shelf-canvas-height;
     min-width: root.vertical ? root.shelf-canvas-width : 360px;
@@ -330,6 +330,7 @@ export component ShelfWindow inherits Window {
     in-out property <UiShelfMode> mode: UiShelfMode.normal;
     in-out property <bool> show-about: false;
     in property <string> app-version: "0.1.1";
+    pure callback about-icon() -> image;
     in property <bool> native-host: false;
     in property <bool> layered-preview: false;
 
@@ -1644,6 +1645,7 @@ export component ShelfWindow inherits Window {
             // About overlay (required Slint Royalty-Free AboutSlint widget)
             if root.show-about : AboutOverlay {
                 app-version: root.app-version;
+                brand-icon: root.about-icon();
                 close => {
                     root.show-about = false;
                     key-scope.focus();

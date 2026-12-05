@@ -34,7 +34,7 @@ Notes:
 
 ### Windows release zip and third-party licenses
 - `.\packaging\package-windows.ps1` (add `-Shelf` for the Shelf preview) builds the release, regenerates
-  `THIRD_PARTY_LICENSES.md` and writes `dist\cloudwind-v<version>-windows-x86_64.zip` with `cloudwind.exe`,
+  `THIRD_PARTY_LICENSES.md` and writes `dist\slipstream-v<version>-windows-x86_64.zip` with `cloudwind.exe`,
   `cloudwind-app.exe`, `cloudwind-desktop.exe`, `README.md` and the license file. It needs `cargo install cargo-about --locked --features cli` once.
 - `.\packaging\third-party-licenses.ps1` only regenerates the root `THIRD_PARTY_LICENSES.md`. Run it after any
   dependency change and commit the result. It fails if a crate has a license that `packaging\about.toml` doesn't accept
