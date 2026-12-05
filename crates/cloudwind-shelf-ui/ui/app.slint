@@ -289,9 +289,12 @@ export component ShelfWindow inherits Window {
     private property <length> canvas-slack: 72px;
     // Top/bottom: the widest body the work area allows (920 px on any normal display).
     private property <length> row-max-width: clamp(root.work-along - root.canvas-slack, 320px, 920px);
-    // Left/right: the column fills the work area's height minus margins, and is ~312 px wide.
+    // Left/right: the column fills the work area's height minus margins; its width follows
+    // CardMetrics.size so Small/Medium/Large visibly scale the column and keep side cards close
+    // to top/bottom proportions (~1.4:1).
+    private property <length> side-target-width: CardMetrics.size == 0 ? 180px : CardMetrics.size == 2 ? 252px : 212px;
     out property <length> side-length: clamp(root.work-along - root.canvas-slack, 320px, 1100px);
-    out property <length> side-width: clamp(root.work-depth - 40px, 240px, 312px);
+    out property <length> side-width: clamp(root.work-depth - 40px, 160px, root.side-target-width);
 
     // 110px of chrome (search, tabs, padding) plus one card row; follows the card size.
     out property <length> shelf-height: 110px + CardMetrics.height;
@@ -392,10 +395,13 @@ export component ShelfWindow inherits Window {
 
     // Card footprint for virtualization. Cards are size-agnostic: each fills the box the
     // layout gives it. A row shelf scrolls them horizontally at the card-size width; a column
-    // shelf stacks them one per row at the column's full width and scrolls vertically.
+    // shelf stacks them one per row at the column's width (narrowed per card size) and scrolls
+    // vertically.
     out property <length> card-width: root.vertical ? root.side-width - 24px : CardMetrics.width;
-    out property <length> card-height: root.vertical ? CardMetrics.height + 20px : CardMetrics.height;
-    out property <length> card-gap: root.vertical ? 10px : CardMetrics.gap;
+    out property <length> card-height: root.vertical
+        ? (CardMetrics.size == 0 ? 112px : CardMetrics.size == 2 ? 164px : 132px)
+        : CardMetrics.height;
+    out property <length> card-gap: CardMetrics.gap;
     out property <length> card-stride: (root.vertical ? root.card-height : root.card-width) + root.card-gap;
     out property <length> list-pad: 0px;
 
@@ -807,6 +813,7 @@ export component ShelfWindow inherits Window {
                     padding-top: 8px;
                     alignment: start;
                     SendStatusPill {
+                        width: min(210px, max(120px, root.side-width - 24px));
                         status: root.send-status;
                         dismiss => { root.dismiss-send-status(); }
                     }
@@ -1183,6 +1190,9 @@ export component ShelfWindow inherits Window {
                         changed width => {
                             root.emit-visible-range();
                         }
+                        changed height => {
+                            root.emit-visible-range();
+                        }
 
                         cards-wheel := TouchArea {
                             visible: root.total-card-count > 0;
@@ -1339,7 +1349,7 @@ export component ShelfWindow inherits Window {
                     // Anchor arrives in window coordinates; convert to this layer and keep inside.
                     x: clamp(root.category-menu-x - menu-layer.absolute-position.x, 6px, parent.width - self.width - 6px);
                     y: clamp(root.category-menu-y - menu-layer.absolute-position.y, 6px, max(6px, parent.height - self.height - 6px));
-                    width: 196px;
+                    width: min(196px, max(120px, parent.width - 12px));
                     height: min(
                         root.category-menu-page == "main" ? main-col.preferred-height : cat-col.preferred-height,
                         parent.height - 12px
@@ -1470,10 +1480,11 @@ export component ShelfWindow inherits Window {
             // Toast: drops in at the top of the notch, over the search row, so it never covers
             // or pushes the cards.
             ShelfToast {
-                // Lives in the notch's content box, which is `shelf-width` wide.
-                x: (root.shelf-width - self.width) / 2;
+                // Lives in the notch's content box (`side-width` in a column, `shelf-width` in a row).
+                private property <length> body-w: root.vertical ? root.side-width : root.shelf-width;
+                x: (self.body-w - self.width) / 2;
                 y: root.toast-shown ? 12px : 6px;
-                limit-width: min(360px, root.shelf-width - 96px);
+                limit-width: root.vertical ? max(120px, root.side-width - 24px) : min(360px, root.shelf-width - 96px);
                 text: root.toast-text;
                 kind: root.toast-kind;
                 action: root.toast-action;

@@ -969,6 +969,179 @@ fn main() -> anyhow::Result<()> {
             ctrl.window().invoke_key_navigate(1);
             render_window_to_png(&out_dir.join("35_keyboard_hints_focus.png"), false)?;
         }
+
+        // 39. Text & code cards at Small, Medium and Large in top layout: bottom-aligned, max 3
+        // lines with an ellipsis, including neutral SourceApp { name: "Clipboard", key: None }.
+        let neutral_clipboard = || {
+            Origin::pc(Some(SourceApp {
+                name: "Clipboard".into(),
+                key: None,
+                icon_png: None,
+            }))
+        };
+        let text_showcase = || -> anyhow::Result<Arc<FakeStore>> {
+            let store = Arc::new(FakeStore::new());
+            store.insert(NewItem::from_text(
+                Lane::Clipboard,
+                "cargo test --workspace --features cloudwind-agent/shelf",
+                app("Windows Terminal"),
+                FIXED_NOW - 3600,
+            ))?;
+            store.insert(NewItem::from_text(
+                Lane::Clipboard,
+                "fn clamp_lines(h: f32, line: f32) -> f32 {\n    let max_h = line * 3.0;\n    h.min(max_h)\n}\n// extra line that must elide",
+                app("Visual Studio Code"),
+                FIXED_NOW - 2400,
+            ))?;
+            store.insert(NewItem::from_text(
+                Lane::Clipboard,
+                "Meeting moved to Thursday 3pm, same room.",
+                app("Outlook"),
+                FIXED_NOW - 1200,
+            ))?;
+            let fav = store.insert(NewItem::from_text(
+                Lane::Clipboard,
+                "You are a senior Rust reviewer. Point out bugs first, style last, and keep feedback short.",
+                clip(),
+                FIXED_NOW - 600,
+            ))?;
+            store.set_favorite(&fav.id, true)?;
+            store.insert(NewItem::from_text(
+                Lane::Clipboard,
+                "Tasks, Notes & Calendar. One beautiful app for planning the week, with reminders that follow you between devices and stay in sync.",
+                neutral_clipboard(),
+                FIXED_NOW - 30,
+            ))?;
+            Ok(store)
+        };
+        for (size, name) in [
+            (CardSize::Small, "39a_text_cards_small.png"),
+            (CardSize::Medium, "39b_text_cards_medium.png"),
+            (CardSize::Large, "39c_text_cards_large.png"),
+        ] {
+            let ctrl = showcase(text_showcase()?, size)?;
+            render_window_to_png(&out_dir.join(name), false)?;
+            drop(ctrl);
+        }
+
+        // 40-41. Left and right side layouts at Small, Medium and Large (plus Small drag mode).
+        for (edge, prefix) in [
+            (ShelfEdge::Left, "40"),
+            (ShelfEdge::Right, "41"),
+        ] {
+            let side_api = Arc::new(FakeShelfApi::with_now(FIXED_NOW));
+            let side_win = screenshot_window()?;
+            let side_ctrl = ShelfController::attach_deterministic(
+                side_win,
+                side_api as Arc<dyn ShelfApi>,
+                FIXED_NOW,
+            );
+            side_ctrl.set_reduced_motion(true);
+            side_ctrl.set_theme(ThemeMode::Dark);
+            side_ctrl.window().show()?;
+            side_ctrl.select_tab("history");
+            for (size, suffix) in [
+                (CardSize::Small, "a_small"),
+                (CardSize::Medium, "b_medium"),
+                (CardSize::Large, "c_large"),
+            ] {
+                side_ctrl.set_card_size(size);
+                mount(&side_ctrl, edge, 1032.0, 1920.0);
+                let edge_name = if edge == ShelfEdge::Left { "left" } else { "right" };
+                render_edge_to_png(
+                    &out_dir.join(format!("{prefix}{suffix}_position_{edge_name}.png")),
+                    false,
+                    edge,
+                )?;
+            }
+            if edge == ShelfEdge::Left {
+                side_ctrl.set_card_size(CardSize::Small);
+                mount(&side_ctrl, edge, 1032.0, 1920.0);
+                side_ctrl.set_mode(ShelfMode::Drag);
+                render_edge_to_png(
+                    &out_dir.join("40d_position_left_small_drag.png"),
+                    false,
+                    edge,
+                )?;
+                side_ctrl.set_mode(ShelfMode::Normal);
+            }
+            drop(side_ctrl);
+        }
+
+        // 42. Neutral Clipboard-source card zoomed in (6x native vector render) showing the
+        // proprietary ClipboardIcon glyph for SourceApp { name: "Clipboard", key: None }.
+        {
+            let store = Arc::new(FakeStore::new());
+            store.insert(NewItem::from_text(
+                Lane::Clipboard,
+                "Background capture with neutral Clipboard source — shows the vector clipboard mark instead of a CL letter badge.",
+                neutral_clipboard(),
+                FIXED_NOW - 120,
+            ))?;
+            let ctrl = showcase(store, CardSize::Medium)?;
+            let ui = ctrl.window();
+            let card_w = ui.get_card_width();
+            let card_h = ui.get_card_height();
+            let shelf_left = (ui.get_shelf_canvas_width() - ui.get_shelf_width()) / 2.0;
+            let card_x = shelf_left + 12.0;
+            let card_y = ui.get_shelf_height() - 12.0 - card_h;
+            let zoom_scale: f32 = 6.0;
+            let win = CURRENT_WINDOW
+                .with(|slot| slot.borrow().clone())
+                .expect("headless software window must exist");
+            win.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                scale_factor: zoom_scale,
+            });
+            ui.window().set_size(LogicalSize::new(
+                ui.get_shelf_canvas_width(),
+                ui.get_shelf_canvas_height(),
+            ));
+            slint::platform::update_timers_and_animations();
+            win.request_redraw();
+            let panel = win.size();
+            let mut panel_buf = vec![
+                PremultipliedRgbaColor {
+                    alpha: 0,
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                };
+                (panel.width * panel.height) as usize
+            ];
+            win.draw_if_needed(|renderer| {
+                renderer.render(&mut panel_buf, panel.width as usize);
+            });
+            // Restore default scale for any later renders.
+            win.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                scale_factor: SCALE,
+            });
+
+            let pad = (12.0 * zoom_scale).round() as u32;
+            let crop_x = ((card_x * zoom_scale).round() as u32).saturating_sub(pad);
+            let crop_y = ((card_y * zoom_scale).round() as u32).saturating_sub(pad);
+            let crop_w = ((card_w * zoom_scale).round() as u32 + pad * 2)
+                .min(panel.width.saturating_sub(crop_x));
+            let crop_h = ((card_h * zoom_scale).round() as u32 + pad * 2)
+                .min(panel.height.saturating_sub(crop_y));
+            let mut out_rgba = vec![0u8; (crop_w * crop_h * 4) as usize];
+            for y in 0..crop_h {
+                for x in 0..crop_w {
+                    let p = panel_buf[((crop_y + y) * panel.width + (crop_x + x)) as usize];
+                    let idx = ((y * crop_w + x) * 4) as usize;
+                    // Composite onto pure black notch surface (#000000).
+                    out_rgba[idx] = p.red;
+                    out_rgba[idx + 1] = p.green;
+                    out_rgba[idx + 2] = p.blue;
+                    out_rgba[idx + 3] = 255;
+                }
+            }
+            let zoom_path = out_dir.join("42_clipboard_glyph_zoom.png");
+            let mut enc = png::Encoder::new(BufWriter::new(File::create(&zoom_path)?), crop_w, crop_h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()?.write_image_data(&out_rgba)?;
+            println!("Saved {}", zoom_path.display());
+        }
     }
 
     Ok(())

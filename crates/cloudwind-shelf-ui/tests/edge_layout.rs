@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use cloudwind_platform::ShelfWindowHandle;
-use cloudwind_shelf_core::{fake::FakeShelfApi, ShelfApi, ShelfEdge};
+use cloudwind_shelf_core::{fake::FakeShelfApi, CardSize, ShelfApi, ShelfEdge};
 use cloudwind_shelf_ui::{
     slint::{
         platform::{Key, WindowEvent},
@@ -104,7 +104,7 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
             assert_eq!(w.get_vertical(), edge.is_vertical());
             if edge.is_vertical() {
                 let side = w.get_side_width();
-                assert!((240.0..=340.0).contains(&side), "side width {side}");
+                assert!((160.0..=260.0).contains(&side), "side width {side}");
                 assert_eq!(w.get_card_width(), side - 24.0, "cards span the column");
                 // The column fills the work area's height minus margins.
                 assert!(work.1 - ch <= 72.0 + 1.0 || w.get_side_length() >= 1100.0);
@@ -162,18 +162,75 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
         // Between the zone and the box, and outside the column, nothing.
         assert_eq!(ctrl.drop_target_at(center, bottom - 12.0 - 116.0 - 5.0), "");
         assert_eq!(ctrl.drop_target_at(center, bottom + 4.0), "");
-        // A pill in the (scrollable) tab row still takes the drop.
+        // A pill in the (scrollable) tab row still takes the drop; in a narrow column the
+        // leading view pills can push History past the clip edge until the row auto-scrolls.
         let row_y = w.get_tab_row_y() + w.get_tab_row_height() / 2.0;
-        let mut hits = Vec::new();
-        let mut x = w.get_tab_clip_x();
-        while x < w.get_tab_clip_x() + w.get_tab_clip_width() {
-            let target = ctrl.drop_target_at(x, row_y);
-            if !target.is_empty() && !hits.contains(&target) {
-                hits.push(target);
+        let scan_row = || {
+            let mut hits = Vec::new();
+            let mut x = w.get_tab_clip_x();
+            while x < w.get_tab_clip_x() + w.get_tab_clip_width() {
+                let target = ctrl.drop_target_at(x, row_y);
+                if !target.is_empty() && !hits.contains(&target) {
+                    hits.push(target);
+                }
+                x += 1.0;
             }
-            x += 1.0;
+            hits
+        };
+        let mut hits = scan_row();
+        if hits.is_empty() {
+            let scroll_x = w.get_tab_clip_x() + w.get_tab_clip_width() - 8.0;
+            for _ in 0..16 {
+                w.invoke_scroll_drop_targets(scroll_x, row_y);
+            }
+            surface.present(w.window()).expect("present scrolled tab row");
+            hits = scan_row();
         }
         assert_eq!(hits.first().map(String::as_str), Some("history"), "{edge:?} {hits:?}");
         ctrl.set_mode(ShelfMode::Normal);
     }
+
+    // 4. Card sizes (Small / Medium / Large) visibly scale column width, card width, card
+    // height and canvas width on left/right edges, keeping near-square card proportions and
+    // working drag-mode hit-testing at every size.
+    for edge in [ShelfEdge::Left, ShelfEdge::Right] {
+        mount(&ctrl, &surface, edge, (1920.0, 1032.0));
+        let mut dims = Vec::new();
+        for size in [CardSize::Small, CardSize::Medium, CardSize::Large] {
+            ctrl.set_card_size(size);
+            w.window().set_size(LogicalSize::new(
+                w.get_shelf_canvas_width(),
+                w.get_shelf_canvas_height(),
+            ));
+            surface.present(w.window()).expect("present resized column");
+            let side = w.get_side_width();
+            let cw = w.get_card_width();
+            let ch = w.get_card_height();
+            let canvas_w = w.get_shelf_canvas_width();
+            assert_eq!(cw, side - 24.0);
+            assert_eq!(canvas_w, side + 16.0);
+            let ratio = cw / ch;
+            assert!(
+                (1.2..=1.55).contains(&ratio),
+                "{edge:?} {size:?} card ratio {ratio:.2} ({cw} x {ch}) should stay close to top/bottom"
+            );
+            dims.push((side, cw, ch, canvas_w));
+
+            // Drag mode stays valid even in the narrowest Small column.
+            ctrl.set_mode(ShelfMode::Drag);
+            surface.present(w.window()).expect("present column drag mode");
+            let left = if edge == ShelfEdge::Left { 0.0 } else { canvas_w - side };
+            let top = (w.get_shelf_canvas_height() - w.get_side_length()) / 2.0;
+            let bottom = top + w.get_side_length();
+            let center = left + side / 2.0;
+            assert_eq!(ctrl.drop_target_at(center, (top + bottom) / 2.0), "history");
+            assert_eq!(ctrl.drop_target_at(center, bottom - 12.0 - 58.0), "quick-send");
+            ctrl.set_mode(ShelfMode::Normal);
+        }
+        assert!(dims[0].0 < dims[1].0 && dims[1].0 < dims[2].0, "side width scales: {dims:?}");
+        assert!(dims[0].1 < dims[1].1 && dims[1].1 < dims[2].1, "card width scales: {dims:?}");
+        assert!(dims[0].2 < dims[1].2 && dims[1].2 < dims[2].2, "card height scales: {dims:?}");
+        assert!(dims[0].3 < dims[1].3 && dims[1].3 < dims[2].3, "canvas width scales: {dims:?}");
+    }
+    ctrl.set_card_size(CardSize::Medium);
 }

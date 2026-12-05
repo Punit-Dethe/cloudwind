@@ -525,20 +525,21 @@ impl DesktopWindow {
         if self.controller.card_size() == size {
             return;
         }
-        self.controller.set_card_size(size);
         let ui = self.ui();
-        ui.window().set_size(slint::LogicalSize::new(
-            ui.get_shelf_canvas_width(),
-            ui.get_shelf_canvas_height(),
-        ));
-        if self.shown.get() {
-            let scale = ui.window().scale_factor();
+        // Capture the old canvas centre before resizing so a widening right/bottom shelf stays
+        // anchored on the monitor it is showing on.
+        let old_anchor = if self.shown.get() {
             let pos = ui.window().position();
-            // Anchor on the old canvas centre so the shelf stays on the monitor it is showing on.
-            let anchor = Point {
-                x: pos.x + (ui.get_shelf_canvas_width() * scale / 2.0) as i32,
-                y: pos.y + (ui.get_shelf_canvas_height() * scale / 2.0) as i32,
-            };
+            let old_size = ui.window().size();
+            Some(Point {
+                x: pos.x + (old_size.width / 2) as i32,
+                y: pos.y + (old_size.height / 2) as i32,
+            })
+        } else {
+            None
+        };
+        self.controller.set_card_size(size);
+        if let Some(anchor) = old_anchor {
             if let Err(error) = self.place(MonitorChoice::ContainingPoint(anchor)) {
                 with_host(|host| {
                     host.runtime
@@ -547,6 +548,11 @@ impl DesktopWindow {
             }
             self.publish_notch_size();
             ui.window().request_redraw();
+        } else {
+            ui.window().set_size(slint::LogicalSize::new(
+                ui.get_shelf_canvas_width(),
+                ui.get_shelf_canvas_height(),
+            ));
         }
     }
 

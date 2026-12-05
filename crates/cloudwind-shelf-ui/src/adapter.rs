@@ -459,11 +459,15 @@ pub fn item_to_card_data(
     };
 
     let (source_name, source_monogram, (sr, sg, sb)) = source_badge_info(&item.origin);
+    let source_glyph_id = source_glyph(&item.origin);
     let source_icon = item
         .origin
         .app
         .as_ref()
-        .filter(|_| item.origin.device == cloudwind_shelf_core::Origin::THIS_PC)
+        .filter(|_| {
+            item.origin.device == cloudwind_shelf_core::Origin::THIS_PC
+                && source_glyph_id.is_empty()
+        })
         .and_then(|a| a.icon_png.as_deref())
         .and_then(|bytes| thumbs.get_or_decode_icon(bytes));
     let has_source_icon = source_icon.is_some();
@@ -508,7 +512,7 @@ pub fn item_to_card_data(
         source_name: source_name.into(),
         source_monogram: source_monogram.into(),
         source_badge_color: Color::from_rgb_u8(sr, sg, sb),
-        source_glyph: source_glyph(&item.origin).into(),
+        source_glyph: source_glyph_id.into(),
         has_source_icon,
         source_icon: source_icon.unwrap_or_default(),
         favorite: item.favorite,

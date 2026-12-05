@@ -3,8 +3,9 @@
 // Layout is relative to the card's own width and height, with the type scale taken from
 // `CardMetrics` (Small / Medium / Large), so the same card works in a horizontal row and in a
 // vertical column. Every kind shares one anatomy:
-//   - content starts at the top-left padding (text, hex, link host) or bottom-aligns above the
-//     footer (file name, link title over a preview);
+//   - content bottom-aligns above the footer across every kind (text up to 3 lines, file name,
+//     link title/path, colour hex), leaving calm breathing room at the top for the hover controls
+//     and favorite star;
 //   - the footer is always source glyph + time on the left and the Ctrl+N hint (or the size)
 //     on the right;
 //   - the star lives in the top-right corner: an outline on hover, filled in place when the
@@ -100,8 +101,6 @@ export component ShelfCard inherits Rectangle {
     private property <length> content-bottom: root.footer-y - (CardMetrics.size == 0 ? 6px : 8px);
     private property <length> content-w: root.width - root.pad * 2;
     private property <length> line: CardMetrics.body-line;
-    // Top-left text keeps clear of a resting favorite star in the top-right corner.
-    private property <length> star-inset: data.favorite ? CardMetrics.button - 2px : 0px;
 
     // Surface colours
     private property <color> surface: root.show-actions ? Theme.card-hover-bg : Theme.card-bg;
@@ -194,65 +193,63 @@ export component ShelfCard inherits Rectangle {
         }
     }
 
-    // ── Link without a preview: favicon-style tile + host, then the path ─────────────────
-    if data.kind == CardKind.link && !data.has-preview-image : Rectangle {
+    // ── Link without a preview: favicon-style tile + host and path, bottom-aligned ───────
+    if data.kind == CardKind.link && !data.has-preview-image : VerticalLayout {
         x: root.pad;
         y: root.pad;
         width: root.content-w;
         height: root.content-bottom - root.pad;
+        alignment: end;
+        spacing: CardMetrics.size == 0 ? 4px : 6px;
 
-        private property <length> tile: CardMetrics.size == 0 ? 16px : CardMetrics.size == 2 ? 22px : 18px;
-        private property <length> body-top: self.tile + (CardMetrics.size == 0 ? 6px : 8px);
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
 
-        Rectangle {
-            x: 0px;
-            y: 0px;
-            width: parent.tile;
-            height: parent.tile;
-            border-radius: parent.tile * 0.3;
-            background: data.link-tint.with-alpha(0.2);
-            border-width: 1px;
-            border-color: data.link-tint.with-alpha(0.28);
+            Rectangle {
+                private property <length> tile: CardMetrics.size == 0 ? 15px : CardMetrics.size == 2 ? 20px : 17px;
+                width: self.tile;
+                height: self.tile;
+                border-radius: self.tile * 0.3;
+                background: data.link-tint.with-alpha(0.2);
+                border-width: 1px;
+                border-color: data.link-tint.with-alpha(0.28);
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: data.link-initial;
+                    color: data.link-tint.brighter(0.35);
+                    font-family: Theme.font-sans;
+                    font-size: parent.height * 0.56;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
 
             Text {
-                width: 100%;
-                height: 100%;
-                text: data.link-initial;
-                color: data.link-tint.brighter(0.35);
+                horizontal-stretch: 1;
+                text: data.title;
+                color: Theme.card-ink-2;
                 font-family: Theme.font-sans;
-                font-size: parent.height * 0.56;
-                font-weight: 700;
-                horizontal-alignment: center;
+                font-size: CardMetrics.label-size + 0.5px;
+                font-weight: 600;
                 vertical-alignment: center;
+                overflow: elide;
             }
         }
 
+        // The path as breadcrumbs (capped at 2 lines so host + path stays within 3 lines);
+        // a bare host reads "Home page".
         Text {
-            x: parent.tile + 7px;
-            y: 0px;
-            width: parent.width - self.x - root.star-inset;
-            height: parent.tile;
-            text: data.title;
-            color: Theme.card-ink-2;
-            font-family: Theme.font-sans;
-            font-size: CardMetrics.label-size + 0.5px;
-            font-weight: 600;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-
-        // The path as breadcrumbs; a bare host reads "Home page".
-        Text {
-            x: 0px;
-            y: parent.body-top;
-            width: parent.width;
-            height: max(0px, floor((parent.height - self.y) / root.line) * root.line);
             text: data.subtitle != "" ? data.subtitle : "Home page";
             color: data.subtitle != "" ? Theme.card-ink : Theme.card-ink-2;
             font-family: Theme.font-sans;
             font-size: CardMetrics.body-size;
             wrap: word-wrap;
             overflow: elide;
+            height: min(self.preferred-height, root.line * 2);
             vertical-alignment: top;
         }
     }
@@ -352,28 +349,34 @@ export component ShelfCard inherits Rectangle {
         }
     }
 
-    // ── Text: as many whole lines as the card holds, then an ellipsis ───────────────────
-    if data.kind == CardKind.text : Text {
+    // ── Text: bottom-aligned above the footer, at most 3 lines with an ellipsis ──────────
+    if data.kind == CardKind.text : VerticalLayout {
         x: root.pad;
         y: root.pad;
-        width: root.content-w - root.star-inset;
-        height: max(root.line, floor((root.content-bottom - root.pad) / root.line) * root.line);
-        text: data.body-text;
-        color: Theme.card-ink;
-        font-family: Theme.font-sans;
-        font-size: CardMetrics.body-size;
-        font-weight: 400;
-        wrap: word-wrap;
-        overflow: elide;
-        vertical-alignment: top;
+        width: root.content-w;
+        height: root.content-bottom - root.pad;
+        alignment: end;
+
+        Text {
+            text: data.body-text;
+            color: Theme.card-ink;
+            font-family: Theme.font-sans;
+            font-size: CardMetrics.body-size;
+            font-weight: 400;
+            wrap: word-wrap;
+            overflow: elide;
+            height: min(self.preferred-height, min(root.content-bottom - root.pad, root.line * 3));
+            vertical-alignment: top;
+        }
     }
 
-    // ── Colour: hex where every other card starts its text, RGB below when there is room ──
+    // ── Colour: hex + RGB bottom-aligned above the footer, leaving the swatch clean on top ─
     if root.is-color : VerticalLayout {
         x: root.pad;
-        y: root.pad - 1px;
-        width: root.content-w - root.star-inset;
-        alignment: start;
+        y: root.pad;
+        width: root.content-w;
+        height: root.content-bottom - root.pad;
+        alignment: end;
         spacing: 1px;
 
         Text {
@@ -422,7 +425,7 @@ export component ShelfCard inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 icon-color: root.meta-ink;
-                stroke-w: CardMetrics.size == 2 ? 1.4px : 1.25px;
+                stroke-w: CardMetrics.size == 0 ? 1.0px : CardMetrics.size == 2 ? 1.2px : 1.1px;
             }
 
             if !data.has-source-icon && data.source-glyph == "phone" : PhoneIcon {
