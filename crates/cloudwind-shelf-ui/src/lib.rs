@@ -1238,6 +1238,14 @@ impl ShelfController {
     }
 
     fn wire_callbacks(window: &ShelfWindow, state: &Rc<RefCell<ControllerState>>) {
+        window.on_is_search_text(|text| {
+            // Slint encodes named keys (arrows, function keys, etc.) as private-use chars.
+            !text.is_empty()
+                && text.chars().all(|ch| {
+                    !ch.is_control() && !('\u{f700}'..='\u{f748}').contains(&ch)
+                })
+        });
+
         // Search (combines with current tab and active type filter; never invalidates presence cache)
         {
             let st = Rc::clone(state);

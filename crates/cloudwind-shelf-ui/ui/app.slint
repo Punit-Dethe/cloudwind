@@ -500,6 +500,7 @@ export component ShelfWindow inherits Window {
 
     // Callbacks wired to Rust ShelfController / ShelfApi
     callback search-changed(query: string);
+    callback is-search-text(string) -> bool;
     callback tab-selected(tab-id: string);
     callback filter-toggle-clicked();
     callback type-filter-clicked(type-id: string);
@@ -539,13 +540,29 @@ export component ShelfWindow inherits Window {
         // Every theme renders the black notch palette; kept for API compatibility.
     }
 
+    private property <bool> search-focus-pending: false;
+    private property <bool> search-visible: panel.content-visible;
+    changed search-visible => {
+        if root.search-visible && root.search-focus-pending {
+            root.focus-search();
+        }
+    }
+
     public function focus-search() {
         if root.mode == UiShelfMode.normal && !root.show-about {
+            // The clip hides the input early in the open animation. Keep receiving keys
+            // at card focus until Slint can move focus into the visible field.
+            root.search-focus-pending = !root.search-visible;
+            if root.search-focus-pending || search-input.has-focus {
+                return;
+            }
             search-input.focus();
+            search-input.set-selection-offsets(2147483647, 2147483647);
         }
     }
 
     public function focus-cards() {
+        root.search-focus-pending = false;
         key-scope.focus();
     }
 
@@ -742,6 +759,13 @@ export component ShelfWindow inherits Window {
                 root.key-delete();
                 return accept;
             }
+            if !root.category-menu-open && !ev.modifiers.control && !ev.modifiers.meta
+                && !ev.modifiers.alt && root.is-search-text(ev.text) {
+                root.search-query = root.search-query + ev.text;
+                root.focus-search();
+                root.search-changed(root.search-query);
+                return accept;
+            }
             reject
         }
 
@@ -769,7 +793,7 @@ export component ShelfWindow inherits Window {
                     height: 26px;
                     spacing: 8px;
 
-                    // Search field: no background, no border; underline only while focused
+                    // Search field with a native text caret.
                     Rectangle {
                         horizontal-stretch: 1;
                         height: 26px;
@@ -843,19 +867,6 @@ export component ShelfWindow inherits Window {
                                     icon-color: Theme.ink-2;
                                 }
                             }
-                        }
-
-                        // Focus underline grows from the left edge when the field gains focus.
-                        Rectangle {
-                            x: 0px;
-                            y: parent.height - self.height;
-                            height: 1.5px;
-                            border-radius: 0.75px;
-                            width: search-input.has-focus ? parent.width : 0px;
-                            opacity: search-input.has-focus ? 1 : 0;
-                            background: Theme.search-underline;
-                            animate width { duration: Theme.anim-med; easing: ease-out; }
-                            animate opacity { duration: Theme.anim-fast; }
                         }
 
                         if root.native-host && !root.keyboard-active : TouchArea {

@@ -305,6 +305,7 @@ mod tests {
                     title: Some("Title".into()),
                     image: Some(image.clone()),
                     fetched_at: 4,
+                    ..Default::default()
                 }),
             )
             .unwrap();

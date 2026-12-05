@@ -4,7 +4,7 @@ use std::{fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::kind::{detect_kind, kind_for_file, normalize_hex};
+use crate::kind::{detect_kind, kind_for_file, normalize_color};
 
 /// What an item is. The card design and the drag-out format follow from this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -198,12 +198,34 @@ impl Origin {
     }
 }
 
+/// How a cached image should be displayed. Older link metadata defaults to Preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkImageKind {
+    #[default]
+    Preview,
+    Favicon,
+}
+
+impl LinkImageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Favicon => "favicon",
+        }
+    }
+}
+
 /// Link preview data. Only present if the user opted in to link previews (WP-J).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LinkMeta {
     pub title: Option<String>,
-    /// Cached preview image (`og:image`) on disk.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Cached artwork or favicon on disk.
     pub image: Option<PathBuf>,
+    #[serde(default)]
+    pub image_kind: LinkImageKind,
     /// When the metadata was fetched (Unix seconds).
     pub fetched_at: u64,
 }
@@ -294,7 +316,7 @@ impl NewItem {
         let kind = detect_kind(&text);
         let payload = match kind {
             Kind::Link => Payload::Url(text.trim().to_owned()),
-            Kind::Color => Payload::Hex(normalize_hex(&text).expect("detect_kind said Color")),
+            Kind::Color => Payload::Hex(normalize_color(&text).expect("detect_kind said Color")),
             _ => Payload::Text(text),
         };
         Self {

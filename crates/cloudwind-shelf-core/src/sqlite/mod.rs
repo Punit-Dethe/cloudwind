@@ -82,7 +82,7 @@ const GC_BATCH: usize = 64;
 const RETENTION_BATCH: usize = 64;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SEARCH_SEP: char = '\u{1f}';
+use crate::kind::{color_search_terms, SEARCH_SEP};
 const FTS_MIN_CHARS: usize = 3;
 
 macro_rules! item_columns {
@@ -90,7 +90,8 @@ macro_rules! item_columns {
         concat!(
             "id, kind, lane, ptype, ", $text, ", file_path, file_name, file_size, mime, sha256, ",
             "origin_device, app_name, ", $icon, ", created_at, expires_at, favorite, category, ",
-            "thumb, link_present, link_title, link_image, link_fetched_at, app_key, hidden_from_history"
+            "thumb, link_present, link_title, link_image, link_fetched_at, app_key, hidden_from_history, ",
+            "link_image_kind, link_description"
         )
     };
 }
@@ -323,6 +324,12 @@ fn decode_item(
                 title: r.get(o + 19)?,
                 image: r.get::<_, Option<String>>(o + 20)?.map(PathBuf::from),
                 fetched_at: from_db(r.get::<_, Option<i64>>(o + 21)?.unwrap_or(0)),
+                image_kind: if r.get::<_, i64>(o + 24)? == 1 {
+                    crate::LinkImageKind::Favicon
+                } else {
+                    crate::LinkImageKind::Preview
+                },
+                description: r.get(o + 25)?,
             })
         } else {
             None
@@ -344,7 +351,14 @@ fn search_body(it: &Item) -> String {
         parts.push(&a.name);
     }
     parts.push(&it.origin.device);
-    parts.join(&SEARCH_SEP.to_string()).to_lowercase()
+    let mut body = parts.join(&SEARCH_SEP.to_string()).to_lowercase();
+    if let Payload::Hex(hex) = &it.payload {
+        if let Some(terms) = color_search_terms(hex) {
+            body.push(SEARCH_SEP);
+            body.push_str(&terms);
+        }
+    }
+    body
 }
 
 /// An FTS5 phrase query matching `needle` literally.
@@ -1136,7 +1150,8 @@ impl SqliteStore {
                         created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
                         link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
                         dedupe_key=?23, search_body=?24, is_code=?25,
-                        thumb_bytes=?26, link_image_bytes=?27, app_key=?28, hidden_from_history=?29
+                        thumb_bytes=?26, link_image_bytes=?27, app_key=?28, hidden_from_history=?29,
+                        link_image_kind=?30, link_description=?31
                      WHERE id=?1",
                     params![
                         item.id.0,
@@ -1168,6 +1183,8 @@ impl SqliteStore {
                         self.preview_size(link.and_then(|m| m.image.as_deref())),
                         item.origin.app.as_ref().and_then(|a| a.key.as_deref()),
                         item.hidden_from_history,
+                        link.is_some_and(|m| m.image_kind == crate::LinkImageKind::Favicon),
+                        link.and_then(|m| m.description.as_deref()),
                     ],
                 )
                 .db()?;
@@ -1274,7 +1291,8 @@ impl SqliteStore {
             let body = search_body(&item);
             tx.execute(
                 "UPDATE items SET link_present=?2, link_title=?3, link_image=?4,
-                    link_fetched_at=?5, search_body=?6, link_image_bytes=?7
+                    link_fetched_at=?5, search_body=?6, link_image_bytes=?7,
+                    link_image_kind=?8, link_description=?9
                  WHERE id=?1",
                 params![
                     id.0,
@@ -1284,6 +1302,8 @@ impl SqliteStore {
                     link.map(|m| to_db(m.fetched_at)),
                     body,
                     self.preview_size(link.and_then(|m| m.image.as_deref())),
+                    link.is_some_and(|m| m.image_kind == crate::LinkImageKind::Favicon),
+                    link.and_then(|m| m.description.as_deref()),
                 ],
             )
             .db()?;

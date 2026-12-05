@@ -12,7 +12,7 @@ use crate::{
 
 /// The schema version this build writes. Databases with a higher version are refused (a newer
 /// Cloudwind created them), lower versions are migrated step by step.
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 10;
 
 /// `meta` key: `"1"` when the FTS5 index exists, `"0"` when this SQLite lacks FTS5 (search then
 /// uses the `instr()` fallback).
@@ -224,10 +224,47 @@ fn apply(step: i32, tx: &Transaction<'_>) -> Result<()> {
         6 => tx.execute_batch(V6).db()?,
         7 => tx.execute_batch(V7).db()?,
         8 => tx.execute_batch(V8).db()?,
+        9 => backfill_color_search(tx)?,
+        10 => {
+            tx.execute_batch(
+                "ALTER TABLE items ADD COLUMN link_image_kind INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE items ADD COLUMN link_description TEXT;",
+            ).db()?;
+            super::sync::sync_link_metadata(tx).db()?;
+        }
         _ => {
             return Err(ShelfError::Other(anyhow::anyhow!(
                 "unknown shelf schema step {step}"
             )))
+        }
+    }
+    Ok(())
+}
+
+fn backfill_color_search(tx: &Transaction<'_>) -> Result<()> {
+    use crate::kind::{color_search_terms, SEARCH_SEP};
+
+    let mut select = tx.prepare(
+        "SELECT seq, text FROM items
+         WHERE seq > ?1 AND kind = 'color' AND ptype = 'hex' AND text IS NOT NULL
+         ORDER BY seq LIMIT 128",
+    ).db()?;
+    let mut update = tx.prepare(
+        "UPDATE items SET search_body = search_body || ?1 || ?2 WHERE seq = ?3",
+    ).db()?;
+    let mut after = i64::MIN;
+    loop {
+        let batch = select.query_map([after], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        }).db()?.collect::<rusqlite::Result<Vec<_>>>().db()?;
+        if batch.is_empty() {
+            break;
+        }
+        for (seq, value) in batch {
+            if let Some(terms) = color_search_terms(&value) {
+                update.execute(rusqlite::params![SEARCH_SEP.to_string(), terms, seq]).db()?;
+            }
+            after = seq;
         }
     }
     Ok(())

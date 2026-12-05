@@ -395,7 +395,9 @@ fn worker(
             Ok(f) => (
                 Ok(LinkMeta {
                     title: f.title,
+                    description: f.description,
                     image: f.image,
+                    image_kind: f.image_kind,
                     fetched_at: crate::now_secs(),
                 }),
                 f.image_error,

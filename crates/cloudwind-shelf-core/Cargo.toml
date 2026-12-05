@@ -13,13 +13,14 @@ fake = []
 sqlite = ["dep:rusqlite", "dep:tempfile"]
 # `linkmeta::LinkPreviewer`: opt-in link previews (page title + og:image) fetched over HTTP(S)
 # with `ureq`. Nothing is fetched unless the user enabled link previews.
-linkmeta = ["dep:ureq", "dep:url"]
+linkmeta = ["dep:serde_json", "dep:ureq", "dep:url"]
 # The OS-independent thumbnail cache and image fallback.
 thumbnails = ["dep:image", "dep:tempfile"]
 
 [dependencies]
 png = "0.18"
 serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", optional = true }
 sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"

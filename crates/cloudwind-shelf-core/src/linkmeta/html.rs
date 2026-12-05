@@ -17,6 +17,9 @@ pub struct HtmlMeta {
     pub title: Option<String>,
     pub og_title: Option<String>,
     pub twitter_title: Option<String>,
+    pub description: Option<String>,
+    pub og_description: Option<String>,
+    pub twitter_description: Option<String>,
     pub og_image: Option<String>,
     pub og_image_secure_url: Option<String>,
     pub og_image_url: Option<String>,
@@ -34,6 +37,12 @@ impl HtmlMeta {
             .as_deref()
             .or(self.title.as_deref())
             .or(self.twitter_title.as_deref())
+    }
+
+    pub fn best_description(&self) -> Option<&str> {
+        self.og_description.as_deref()
+            .or(self.twitter_description.as_deref())
+            .or(self.description.as_deref())
     }
 
     /// `og:image`, else `og:image:secure_url`, else `og:image:url`, else `twitter:image`
@@ -123,6 +132,9 @@ fn apply_meta(meta: &mut HtmlMeta, attrs: &[(String, String)]) {
     let (slot, is_url) = match key.as_str() {
         "og:title" => (&mut meta.og_title, false),
         "twitter:title" => (&mut meta.twitter_title, false),
+        "description" => (&mut meta.description, false),
+        "og:description" => (&mut meta.og_description, false),
+        "twitter:description" => (&mut meta.twitter_description, false),
         "og:image" => (&mut meta.og_image, true),
         "og:image:secure_url" => (&mut meta.og_image_secure_url, true),
         "og:image:url" => (&mut meta.og_image_url, true),
@@ -242,15 +254,20 @@ pub(crate) fn find_ci(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 }
 
 /// Collapse runs of whitespace to one space, trim, cap the length; `None` if empty.
-fn clean_text(s: &str) -> Option<String> {
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+pub(super) fn clean_text(s: &str) -> Option<String> {
+    let mut collapsed: String = s
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
+        .take(MAX_TITLE_CHARS + 1)
+        .collect();
     if collapsed.is_empty() {
         return None;
     }
     if collapsed.chars().count() > MAX_TITLE_CHARS {
-        let mut cut: String = collapsed.chars().take(MAX_TITLE_CHARS - 1).collect();
-        cut.push('…');
-        return Some(cut);
+        collapsed.pop();
+        collapsed.pop();
+        collapsed.push('…');
     }
     Some(collapsed)
 }

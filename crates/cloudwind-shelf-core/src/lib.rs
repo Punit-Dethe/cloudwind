@@ -53,7 +53,7 @@ pub use health::{default_message as storage_health_message, StorageHealth, Stora
 pub use kind::{detect_kind, extract_shared_url, kind_for_file, normalize_hex};
 pub use library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter};
 pub use model::{
-    Category, CategoryId, FileProvenance, Item, ItemId, Kind, Lane, LinkMeta, NewItem, Origin,
+    Category, CategoryId, FileProvenance, Item, ItemId, Kind, Lane, LinkImageKind, LinkMeta, NewItem, Origin,
     Payload, SourceApp,
 };
 pub use retention::{

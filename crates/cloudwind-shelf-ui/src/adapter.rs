@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use cloudwind_shelf_core::{
     Category, CategoryId, Counts, Device, DeviceId, DeviceType, Item, ItemId, Kind, Lane,
-    LibraryFilter, LibraryTab, Payload, Query, SendProgress, SendState, TypeFilter,
+    LibraryFilter, LibraryTab, LinkImageKind, Payload, Query, SendProgress, SendState, TypeFilter,
 };
 use slint::{Color, Image, SharedString};
 
@@ -424,6 +424,8 @@ pub fn item_to_card_data(
     let mut file_family_id = "";
     let mut link_initial = String::new();
     let mut link_tint = Color::from_rgb_u8(142, 142, 150);
+    let link = item.link_meta.as_ref();
+    let is_favicon = link.is_some_and(|m| m.image_kind == LinkImageKind::Favicon && m.image.is_some());
     let (title, subtitle, body_text, size_text, file_ext, has_preview_image) =
         match (&item.kind, &item.payload) {
             (Kind::Image | Kind::Video, Payload::File { name, size, .. }) => (
@@ -465,7 +467,7 @@ pub fn item_to_card_data(
                     .filter(|s| !s.is_empty());
                 let has_preview = meta_title.is_some()
                     || item.link_meta.as_ref().is_some_and(|m| m.image.is_some());
-                if has_preview {
+                if has_preview && !is_favicon {
                     // Over the artwork: the page title and its host; an image-only preview
                     // shows the host as the headline and the path under it.
                     let (headline, under) = match meta_title {
@@ -483,7 +485,11 @@ pub fn item_to_card_data(
                     let (r, g, b) = hash_tint(&domain);
                     link_tint = Color::from_rgb_u8(r, g, b);
                     // An empty path makes the card read "Home page" under the host.
-                    (domain, path, String::new(), String::new(), String::new(), false)
+                    let (title, subtitle) = match meta_title.filter(|_| is_favicon) {
+                        Some(title) => (title.to_owned(), domain),
+                        None => (domain, path),
+                    };
+                    (title, subtitle, String::new(), String::new(), String::new(), false)
                 }
             }
             (Kind::Color, Payload::Hex(hex)) => (
@@ -516,7 +522,7 @@ pub fn item_to_card_data(
         _ => (Color::from_argb_u8(0, 0, 0, 0), false),
     };
 
-    let thumbnail = if has_preview_image {
+    let thumbnail = if has_preview_image || is_favicon {
         thumbs.get_or_load(item).unwrap_or_default()
     } else {
         Image::default()
@@ -569,6 +575,8 @@ pub fn item_to_card_data(
         file_family: file_family_id.into(),
         link_initial: link_initial.into(),
         link_tint,
+        link_image_kind: link.map(|m| m.image_kind.as_str()).unwrap_or("").into(),
+        link_description: link.and_then(|m| m.description.as_deref()).unwrap_or("").into(),
         size_text: size_text.into(),
         relative_time: format_relative_time(item.created_at, now).into(),
         ttl_urgent: !ttl_text.is_empty() && ttl_remaining.is_some_and(|rem| rem < 3600),
@@ -693,6 +701,36 @@ impl SelectionState {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod link_card_tests {
+    use super::*;
+    use cloudwind_shelf_core::{LinkMeta, NewItem, Origin};
+
+    #[test]
+    fn favicon_metadata_maps_to_the_small_logo_layout() {
+        let mut item = Item::from_new(
+            ItemId("link".into()),
+            NewItem::from_text(Lane::Clipboard, "https://example.org/path", Origin::pc(None), 1),
+        );
+        let mut thumbs = ThumbnailCache::new();
+        for (kind, full_bleed) in [(LinkImageKind::Favicon, false), (LinkImageKind::Preview, true)] {
+            item.link_meta = Some(LinkMeta {
+                title: Some("Page title".into()),
+                description: Some("Page summary".into()),
+                image: Some("fixture-missing.png".into()),
+                image_kind: kind,
+                fetched_at: 1,
+            });
+            let card = item_to_card_data(&item, 0, 1, false, false, (0, 0, 0), &mut thumbs);
+            assert_eq!(card.link_image_kind.as_str(), kind.as_str());
+            assert_eq!(card.link_description.as_str(), "Page summary");
+            assert_eq!(card.title.as_str(), "Page title");
+            assert_eq!(card.subtitle.as_str(), "example.org");
+            assert_eq!(card.has_preview_image, full_bleed);
+        }
     }
 }
 

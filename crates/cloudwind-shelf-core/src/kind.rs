@@ -8,12 +8,12 @@ const MAX_SHARED_URL_SURROUNDING_LINES: usize = 3;
 
 /// Classify a piece of text (clipboard text, a received text message, a dropped string).
 ///
-/// - `#RGB`, `#RRGGBB`, `#RRGGBBAA` (case-insensitive, surrounding whitespace ignored) => [`Kind::Color`]
+/// - `#RGB`, `#RRGGBB`, `#RRGGBBAA` or integer `rgb(...)` => [`Kind::Color`]
 /// - a single `http://` or `https://` token (scheme case-insensitive, surrounding whitespace ignored,
 ///   no inner whitespace, something after `://`) => [`Kind::Link`]
 /// - anything else (including a URL followed by other words) => [`Kind::Text`]
 pub fn detect_kind(s: &str) -> Kind {
-    if normalize_hex(s).is_some() {
+    if normalize_color(s).is_some() {
         return Kind::Color;
     }
     if is_single_http_url(s.trim()) {
@@ -218,6 +218,112 @@ pub fn normalize_hex(s: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn normalize_color(s: &str) -> Option<String> {
+    normalize_hex(s).or_else(|| {
+        let [r, g, b] = parse_rgb(s.trim())?;
+        Some(format!("#{r:02X}{g:02X}{b:02X}"))
+    })
+}
+
+fn parse_rgb(s: &str) -> Option<[u8; 3]> {
+    let body = s.strip_prefix("rgb(")?.strip_suffix(')')?;
+    fn channels<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<[u8; 3]> {
+        let mut rgb = [0; 3];
+        for channel in &mut rgb {
+            *channel = parts.next()?.parse().ok()?;
+        }
+        parts.next().is_none().then_some(rgb)
+    }
+    if body.contains(',') {
+        channels(body.split(',').map(str::trim))
+    } else {
+        channels(body.split_ascii_whitespace())
+    }
+}
+
+// Join independent phrases using the same field separator as SQLite search. Each
+// modifier can be searched on its own or immediately followed by a family name.
+pub(crate) const SEARCH_SEP: char = '\u{1f}';
+
+pub(crate) fn color_search_terms(value: &str) -> Option<String> {
+    let hex = normalize_color(value)?;
+    let channel = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap() as f32 / 255.0;
+    let (r, g, b) = (channel(1), channel(3), channel(5));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let chroma = max - min;
+    let lightness = (max + min) * 0.5;
+    let saturation = if chroma == 0.0 {
+        0.0
+    } else {
+        chroma / (1.0 - (2.0 * lightness - 1.0).abs())
+    };
+    let hue = if chroma == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / chroma).rem_euclid(6.0) * 60.0
+    } else if max == g {
+        ((b - r) / chroma + 2.0) * 60.0
+    } else {
+        ((r - g) / chroma + 4.0) * 60.0
+    };
+    let families: &[&str] = if max <= 0.10 {
+        &["black"]
+    } else if min >= 0.93 {
+        &["white"]
+    } else if chroma <= 0.055 || saturation <= 0.12 {
+        &["grey", "gray"]
+    } else if (12.0..55.0).contains(&hue) && lightness < 0.40 {
+        &["brown"]
+    } else {
+        &[match hue {
+            h if !(15.0..345.0).contains(&h) && lightness >= 0.72 => "pink",
+            h if !(15.0..345.0).contains(&h) => "red",
+            h if h < 44.0 => "orange",
+            h if h < 70.0 => "yellow",
+            h if h < 155.0 => "green",
+            h if h < 190.0 && lightness < 0.45 => "teal",
+            h if h < 198.0 => "cyan",
+            h if h < 255.0 => "blue",
+            h if h < 315.0 => "purple",
+            _ => "pink",
+        }]
+    };
+    let is_extreme_neutral = matches!(families[0], "black" | "white");
+    let shade = if is_extreme_neutral {
+        ""
+    } else if lightness >= 0.69 {
+        "light"
+    } else if lightness <= 0.35 {
+        "dark"
+    } else {
+        ""
+    };
+    let intensity: &[&str] = if families.len() > 1 || is_extreme_neutral {
+        &[]
+    } else if lightness >= 0.72 {
+        &["pale", "pastel"]
+    } else if saturation >= 0.72 && lightness >= 0.35 {
+        &["vivid"]
+    } else {
+        &[]
+    };
+    let mut terms = String::new();
+    for family in families {
+        for modifier in std::iter::once(shade).chain(intensity.iter().copied()) {
+            if !terms.is_empty() {
+                terms.push(SEARCH_SEP);
+            }
+            if !modifier.is_empty() {
+                terms.push_str(modifier);
+                terms.push(' ');
+            }
+            terms.push_str(family);
+        }
+    }
+    Some(terms)
+}
+
 /// Kind of a file-backed item from its MIME type, falling back to the file extension.
 pub fn kind_for_file(mime: &str, name: &str) -> Kind {
     let mime = mime.trim().to_ascii_lowercase();
@@ -242,6 +348,29 @@ pub fn kind_for_file(mime: &str, name: &str) -> Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_search_families_and_modifiers() {
+        for (value, expected) in [
+            ("#000", &["black"][..]),
+            ("#fff", &["white"][..]),
+            ("#808080", &["grey", "gray"][..]),
+            ("#d3d3d3", &["light grey", "light gray"][..]),
+            ("#ff0000", &["red", "vivid red"][..]),
+            ("#00008b", &["dark blue"][..]),
+            ("#98fb98", &["light green", "pale green", "pastel green"][..]),
+            ("#008080", &["dark teal"][..]),
+            ("#ffa500", &["orange", "vivid orange"][..]),
+            ("#8b4513", &["dark brown"][..]),
+            ("#1e1e2e", &["dark blue"][..]),
+            ("rgb(211, 211, 211)", &["light grey", "light gray"][..]),
+        ] {
+            let terms = color_search_terms(value).unwrap();
+            assert_eq!(terms.split(SEARCH_SEP).collect::<Vec<_>>(), expected, "{value}");
+        }
+        assert_eq!(detect_kind("rgb(211 211 211)"), Kind::Color);
+        assert_eq!(detect_kind("rgb(211, 256, 211)"), Kind::Text);
+    }
 
     #[test]
     fn colors() {
