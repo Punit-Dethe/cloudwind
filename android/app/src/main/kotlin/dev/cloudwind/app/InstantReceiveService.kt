@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -41,12 +42,27 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.Socket
 
+internal fun instantReceiveNotificationTitle(connected: Boolean, pcName: String?): String {
+    val device = pcName?.trim()?.takeIf { it.isNotEmpty() } ?: "your PC"
+    return if (connected) {
+        "Slipstream is connected to $device"
+    } else {
+        "Slipstream is waiting for $device"
+    }
+}
+
 class InstantReceiveService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val settings by lazy { Settings(this) }
     private val networks = linkedSetOf<Network>()
     private val connection = MutableStateFlow<WifiConnection?>(null)
     private var registered = false
+    private var lastNotificationTitle: String? = null
+
+    private val pcNameListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "pc_name") updateNotification(receiving.value)
+    }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -63,15 +79,23 @@ class InstantReceiveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == TURN_OFF || !Settings(this).instantReceive) {
+        if (intent?.action == TURN_OFF || !settings.instantReceive) {
             disable(this)
             return START_NOT_STICKY
         }
-        startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        val title = instantReceiveNotificationTitle(receiving.value, settings.pcName)
+        lastNotificationTitle = title
+        startForeground(NOTIFICATION, notification(title), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         if (!registered) {
             val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
             connectivity.registerNetworkCallback(request, callback, Handler(Looper.getMainLooper()))
+            settings.addChangeListener(pcNameListener)
             registered = true
+            scope.launch {
+                receiving.collect { connected ->
+                    updateNotification(connected)
+                }
+            }
             scope.launch {
                 connection.collectLatest { wifi ->
                     if (wifi != null) withContext(Dispatchers.IO) { receive(wifi) }
@@ -202,7 +226,10 @@ class InstantReceiveService : Service() {
     }
 
     override fun onDestroy() {
-        if (registered) connectivity.unregisterNetworkCallback(callback)
+        if (registered) {
+            settings.removeChangeListener(pcNameListener)
+            connectivity.unregisterNetworkCallback(callback)
+        }
         connection.value?.close()
         scope.cancel()
         receiving.value = false
@@ -211,7 +238,18 @@ class InstantReceiveService : Service() {
         super.onDestroy()
     }
 
-    private fun notification(): Notification {
+    private fun updateNotification(connected: Boolean) {
+        val title = instantReceiveNotificationTitle(connected, settings.pcName)
+        if (title == lastNotificationTitle) return
+        lastNotificationTitle = title
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(title))
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS not granted; foreground notification keeps its initial text.
+        }
+    }
+
+    private fun notification(title: String): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         // Android requires LOW or higher for foreground services. Use a silent, separate channel.
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Instant receive", NotificationManager.IMPORTANCE_LOW).apply {
@@ -225,8 +263,8 @@ class InstantReceiveService : Service() {
         )
         val off = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(TURN_OFF), flags)
         return NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Ready to receive from ${Settings(this).pcName ?: "your PC"}")
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(title)
             .setContentIntent(open)
             .setOngoing(true)
             .setSilent(true)

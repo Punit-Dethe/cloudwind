@@ -259,6 +259,22 @@ class ScreenshotTest {
     }
 
     @Test
+    fun category_clips_dark() = paparazzi.snapshot {
+        CloudwindTheme(dark = true, dynamic = false) {
+            Surface(Modifier.fillMaxSize()) {
+                dev.cloudwind.app.ui.ClipsGridScreen(
+                    ui = sampleShelfState(),
+                    filter = dev.cloudwind.app.ui.ClipsFilter.Collection("c1"),
+                    homeActions = HomeActions(),
+                    onBack = {},
+                    onSelectClip = {},
+                    onRequestThumb = {},
+                )
+            }
+        }
+    }
+
+    @Test
     fun clip_detail_dark() = paparazzi.snapshot {
         val state = sampleShelfState()
         CloudwindTheme(dark = true, dynamic = false) {

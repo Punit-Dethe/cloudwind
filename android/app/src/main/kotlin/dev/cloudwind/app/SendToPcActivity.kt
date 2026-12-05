@@ -1,10 +1,8 @@
 package dev.cloudwind.app
 
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -71,10 +69,6 @@ import dev.cloudwind.app.ui.PillSecondaryButton
 import dev.cloudwind.app.ui.PlusIcon
 import dev.cloudwind.app.ui.parseHexColor
 import dev.cloudwind.core.ShelfCategory
-import dev.cloudwind.core.ShelfSync
-import java.io.File
-import java.io.IOException
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -107,29 +101,7 @@ class SendToPcActivity : ComponentActivity() {
             ShareDestination.QUICK_SEND -> lifecycleScope.launch {
                 val ctx = applicationContext
                 val message = withContext(Dispatchers.IO) {
-                    if (!SecureStore(ctx).hasPairing()) return@withContext "Open Slipstream to pair your PC first"
-                    if (uris.isEmpty() && sharedText == null) return@withContext "Nothing to send"
-                    val queue = SendQueue(ctx)
-                    var queued = 0
-                    try {
-                        for (uri in uris) {
-                            queue.stageUri(ctx, uri, mimeHint, SendDelivery.QUICK)
-                            queued++
-                        }
-                        if (sharedText != null) {
-                            queue.stageText(sharedText, SendDelivery.QUICK)
-                            queued++
-                        }
-                        if (Device.onLocalNetwork(ctx)) "Queued for Quick Send" else waitingForPc(Settings(ctx))
-                    } catch (e: IOException) {
-                        if (queued == 0) e.message ?: "Couldn't read shared items"
-                        else "Queued $queued. Couldn't read the remaining items."
-                    } catch (_: SecurityException) {
-                        if (queued == 0) "Couldn't access shared items"
-                        else "Queued $queued. Couldn't access the remaining items."
-                    } finally {
-                        if (queued > 0) SendScheduler.enqueueBackground(ctx)
-                    }
+                    SendPipeline.quickSendUris(ctx, uris, mimeHint, sharedText).toastMessage()
                 }
                 Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
                 finish()
@@ -161,90 +133,6 @@ private sealed interface AddPhase {
     data class TooLarge(val fileName: String, val sizeBytes: Long) : AddPhase
     data object NotPaired : AddPhase
     data class Error(val message: String) : AddPhase
-}
-
-private class ShelfFileTooLargeException(val fileName: String, val sizeBytes: Long) :
-    IOException("$fileName is larger than the 50 MB category limit")
-
-private data class ProbedUriMeta(
-    val name: String,
-    val mime: String,
-    val sizeBytes: Long,
-)
-
-private fun probeUriMeta(ctx: Context, uri: Uri, mimeHint: String?): ProbedUriMeta {
-    val resolver = ctx.contentResolver
-    var displayName: String? = null
-    var knownSize = -1L
-    try {
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (c.moveToFirst()) {
-                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIdx >= 0 && !c.isNull(nameIdx)) displayName = c.getString(nameIdx)
-                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) knownSize = c.getLong(sizeIdx)
-            }
-        }
-    } catch (_: Exception) {}
-
-    if (knownSize < 0L) {
-        try {
-            resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                if (afd.length > 0L) knownSize = afd.length
-            }
-        } catch (_: Exception) {}
-    }
-
-    val resolvedMime = resolver.getType(uri) ?: mimeHint ?: "application/octet-stream"
-    val name = SendNaming.resolveName(displayName, uri.lastPathSegment, resolvedMime)
-    return ProbedUriMeta(name = name, mime = resolvedMime, sizeBytes = knownSize)
-}
-
-private data class StagedShelfFile(
-    val name: String,
-    val mime: String,
-    val kind: String,
-    val size: Long,
-    val path: String,
-)
-
-private fun stageUriForShelf(ctx: Context, uri: Uri, mimeHint: String?): StagedShelfFile {
-    val meta = probeUriMeta(ctx, uri, mimeHint)
-    if (meta.sizeBytes > 0L && ShelfShareLimits.isFileTooLarge(meta.sizeBytes)) {
-        throw ShelfFileTooLargeException(meta.name, meta.sizeBytes)
-    }
-
-    val dir = ShelfCache.stageDir(ctx)
-    val needed = if (meta.sizeBytes > 0L) meta.sizeBytes else 0L
-    val usable = dir.usableSpace
-    if (usable > 0L && usable < needed + ShelfShareLimits.STAGE_FREE_RESERVE_BYTES) {
-        throw IOException("Not enough free space on phone")
-    }
-
-    val kind = if (meta.mime.startsWith("image/", ignoreCase = true)) ShelfSync.KIND_IMAGE else ShelfSync.KIND_FILE
-    val dest = File(dir, "${UUID.randomUUID()}.bin")
-    val input = ctx.contentResolver.openInputStream(uri) ?: throw IOException("Couldn't read shared file")
-    try {
-        var written = 0L
-        input.use { src ->
-            dest.outputStream().buffered().use { out ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = src.read(buf)
-                    if (n < 0) break
-                    written += n
-                    if (ShelfShareLimits.isFileTooLarge(written)) {
-                        throw ShelfFileTooLargeException(meta.name, maxOf(written, meta.sizeBytes))
-                    }
-                    out.write(buf, 0, n)
-                }
-            }
-        }
-        return StagedShelfFile(name = meta.name, mime = meta.mime, kind = kind, size = written, path = dest.absolutePath)
-    } catch (e: Exception) {
-        dest.delete()
-        throw e
-    }
 }
 
 @Composable
@@ -295,7 +183,7 @@ private fun AddToCategorySheetHost(
         val oversized = withContext(Dispatchers.IO) {
             if (uris.isNotEmpty()) {
                 for (u in uris) {
-                    val meta = probeUriMeta(ctx, u, mimeHint)
+                    val meta = SendPipeline.probeUriMeta(ctx, u, mimeHint)
                     if (meta.sizeBytes > 0L && ShelfShareLimits.isFileTooLarge(meta.sizeBytes)) {
                         return@withContext meta
                     }
@@ -320,34 +208,17 @@ private fun AddToCategorySheetHost(
     fun quickSendInstead() {
         phase = AddPhase.QuickSending
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                val queue = SendQueue(ctx)
-                var queued = 0
-                try {
-                    for (u in uris) {
-                        queue.stageUri(ctx, u, mimeHint, SendDelivery.QUICK)
-                        queued++
-                    }
-                    if (uris.isEmpty() && !sharedText.isNullOrBlank()) {
-                        queue.stageText(sharedText, SendDelivery.QUICK)
-                        queued++
-                    }
-                    if (queued > 0) SendScheduler.enqueueBackground(ctx)
-                    val msg = if (Device.onLocalNetwork(ctx)) "Queued for Quick Send" else waitingForPc(Settings(ctx))
-                    Result.success(msg)
-                } catch (e: IOException) {
-                    if (queued > 0) SendScheduler.enqueueBackground(ctx)
-                    Result.failure(e)
-                } catch (e: SecurityException) {
-                    if (queued > 0) SendScheduler.enqueueBackground(ctx)
-                    Result.failure(e)
-                }
+            val outcome = withContext(Dispatchers.IO) {
+                SendPipeline.quickSendUris(ctx, uris, mimeHint, sharedText)
             }
-            if (result.isSuccess) {
-                Toast.makeText(ctx, result.getOrNull() ?: "Queued for Quick Send", Toast.LENGTH_SHORT).show()
-                onDismiss()
-            } else {
-                phase = AddPhase.Error(result.exceptionOrNull()?.message ?: "Couldn't queue Quick Send")
+            when (outcome) {
+                is QuickSendOutcome.Queued, is QuickSendOutcome.PartialError -> {
+                    Toast.makeText(ctx, outcome.toastMessage(), Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                }
+                QuickSendOutcome.NotPaired -> phase = AddPhase.NotPaired
+                QuickSendOutcome.Empty -> phase = AddPhase.Error(outcome.toastMessage())
+                is QuickSendOutcome.Error -> phase = AddPhase.Error(outcome.message)
             }
         }
     }
@@ -356,67 +227,27 @@ private fun AddToCategorySheetHost(
         val categoryName = category?.name ?: newCategoryName
         phase = AddPhase.Saving(categoryName)
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                var enqueued = false
-                try {
-                    val db = ShelfDb(ctx)
-                    val stagedFiles = if (uris.isNotEmpty()) {
-                        // Stage & validate all URIs before inserting DB rows so a >50 MB item doesn't create an empty category.
-                        val list = mutableListOf<StagedShelfFile>()
-                        try {
-                            for (u in uris) {
-                                list += stageUriForShelf(ctx, u, mimeHint)
-                            }
-                            list
-                        } catch (e: Exception) {
-                            list.forEach { try { File(it.path).delete() } catch (_: Exception) {} }
-                            throw e
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    val categoryId = category?.id ?: db.enqueueCreateCategory(categoryName, CollectionPalette.first().first)
-                    if (stagedFiles.isNotEmpty()) {
-                        for (staged in stagedFiles) {
-                            db.enqueueAddFileItem(
-                                categoryId = categoryId,
-                                kind = staged.kind,
-                                name = staged.name,
-                                mime = staged.mime,
-                                size = staged.size,
-                                stagedPath = staged.path,
-                            )
-                        }
-                        enqueued = true
-                    } else if (!sharedText.isNullOrBlank()) {
-                        if (ShelfShareLimits.isTextTooLarge(sharedText)) {
-                            throw ShelfFileTooLargeException("Shared text", sharedText.toByteArray(Charsets.UTF_8).size.toLong())
-                        }
-                        val (kind, normalizedText) = ShelfSync.normalizeSharedText(sharedText)
-                        db.enqueueAddTextItem(categoryId, kind, normalizedText)
-                        enqueued = true
-                    }
-                    Result.success(Unit)
-                } catch (e: ShelfFileTooLargeException) {
-                    Result.failure(e)
-                } catch (e: IOException) {
-                    Result.failure(e)
-                } catch (e: SecurityException) {
-                    Result.failure(e)
-                } finally {
-                    if (enqueued) OutboxScheduler.checkSoon(ctx)
-                }
+            val outcome = withContext(Dispatchers.IO) {
+                SendPipeline.addUrisToCategory(
+                    ctx = ctx,
+                    uris = uris,
+                    resolveCategory = { db ->
+                        val categoryId = category?.id ?: db.enqueueCreateCategory(categoryName, CollectionPalette.first().first)
+                        categoryId to categoryName
+                    },
+                    mimeHint = mimeHint,
+                    sharedText = sharedText,
+                )
             }
-            if (result.isSuccess) {
-                Toast.makeText(ctx, "Added to $categoryName", Toast.LENGTH_SHORT).show()
-                onDismiss()
-            } else {
-                val err = result.exceptionOrNull()
-                phase = if (err is ShelfFileTooLargeException) {
-                    AddPhase.TooLarge(err.fileName, err.sizeBytes)
-                } else {
-                    AddPhase.Error(err?.message ?: "Couldn't add clip")
+            when (outcome) {
+                is CategoryAddOutcome.Added -> {
+                    Toast.makeText(ctx, outcome.toastMessage(), Toast.LENGTH_SHORT).show()
+                    onDismiss()
                 }
+                is CategoryAddOutcome.TooLarge -> phase = AddPhase.TooLarge(outcome.fileName, outcome.sizeBytes)
+                CategoryAddOutcome.NotPaired -> phase = AddPhase.NotPaired
+                CategoryAddOutcome.Empty -> phase = AddPhase.Error(outcome.toastMessage())
+                is CategoryAddOutcome.Error -> phase = AddPhase.Error(outcome.message)
             }
         }
     }

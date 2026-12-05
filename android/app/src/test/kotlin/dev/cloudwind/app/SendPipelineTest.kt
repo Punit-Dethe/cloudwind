@@ -1,0 +1,283 @@
+package dev.cloudwind.app
+
+import dev.cloudwind.core.ShelfSync
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SendPipelineTest {
+    @Test
+    fun quick_send_picker_empty_and_unpaired_do_not_schedule_work() {
+        var scheduled = 0
+
+        val empty = enqueueQuickSendItems(
+            items = emptyList<String>(),
+            hasPairing = true,
+            onLocalNetwork = true,
+            pcName = "Studio PC",
+            stageItem = { error("should not stage") },
+            onScheduleBackground = { scheduled++ },
+        )
+        assertEquals(QuickSendOutcome.Empty, empty)
+        assertEquals(0, scheduled)
+
+        val unpaired = enqueueQuickSendItems(
+            items = listOf("a.jpg"),
+            hasPairing = false,
+            onLocalNetwork = true,
+            pcName = "Studio PC",
+            stageItem = { error("should not stage") },
+            onScheduleBackground = { scheduled++ },
+        )
+        assertEquals(QuickSendOutcome.NotPaired, unpaired)
+        assertEquals("Open Slipstream to pair your PC first", unpaired.toastMessage())
+        assertEquals(0, scheduled)
+    }
+
+    @Test
+    fun quick_send_picker_stages_files_into_send_queue_and_schedules_once() {
+        val dir = Files.createTempDirectory("cw-picker-send").toFile()
+        try {
+            val queue = SendQueue(dir)
+            var scheduled = 0
+            val src1 = File(dir, "pick1.tmp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val src2 = File(dir, "pick2.tmp").apply { writeBytes(byteArrayOf(4, 5, 6, 7)) }
+
+            val multiOnline = enqueueQuickSendItems(
+                items = listOf("photo.jpg" to src1, "notes.pdf" to src2),
+                hasPairing = true,
+                onLocalNetwork = true,
+                pcName = "Studio PC",
+                stageItem = { (name, file) -> queue.enqueueStagedFile(name, file, SendDelivery.QUICK) },
+                onScheduleBackground = { scheduled++ },
+            )
+            assertEquals(QuickSendOutcome.Queued(2, onLocalNetwork = true, pcName = "Studio PC"), multiOnline)
+            assertEquals("Queued 2 items for Quick Send", multiOnline.toastMessage())
+            assertEquals(1, scheduled)
+            val queuedJobs = SendQueue(dir).list()
+            assertEquals(listOf("photo.jpg", "notes.pdf"), queuedJobs.map { it.name })
+            assertTrue(queuedJobs.all { it.delivery == SendDelivery.QUICK })
+
+            val src3 = File(dir, "pick3.tmp").apply { writeBytes(byteArrayOf(9)) }
+            val singleOffline = enqueueQuickSendItems(
+                items = listOf("clip.mp4" to src3),
+                hasPairing = true,
+                onLocalNetwork = false,
+                pcName = "Studio PC",
+                stageItem = { (name, file) -> queue.enqueueStagedFile(name, file, SendDelivery.QUICK) },
+                onScheduleBackground = { scheduled++ },
+            )
+            assertEquals(QuickSendOutcome.Queued(1, onLocalNetwork = false, pcName = "Studio PC"), singleOffline)
+            assertEquals("Waiting for Studio PC on your Wi-Fi", singleOffline.toastMessage())
+            assertEquals(2, scheduled)
+
+            val singleOnline = QuickSendOutcome.Queued(1, onLocalNetwork = true, pcName = null)
+            assertEquals("Queued for Quick Send", singleOnline.toastMessage())
+            assertEquals(
+                "Waiting for your PC on your Wi-Fi",
+                QuickSendOutcome.Queued(1, onLocalNetwork = false, pcName = "   ").toastMessage(),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun quick_send_picker_partial_failure_schedules_only_when_some_items_staged() {
+        var scheduled = 0
+        val firstFail = enqueueQuickSendItems(
+            items = listOf("bad.bin"),
+            hasPairing = true,
+            onLocalNetwork = true,
+            pcName = "Studio PC",
+            stageItem = { throw IOException("Not enough free space on phone") },
+            onScheduleBackground = { scheduled++ },
+        )
+        assertEquals(QuickSendOutcome.Error("Not enough free space on phone"), firstFail)
+        assertEquals(0, scheduled)
+
+        val partialIo = enqueueQuickSendItems(
+            items = listOf("ok.jpg", "broken.jpg", "never.jpg"),
+            hasPairing = true,
+            onLocalNetwork = true,
+            pcName = "Studio PC",
+            stageItem = { if (it == "broken.jpg") throw IOException("boom") },
+            onScheduleBackground = { scheduled++ },
+        )
+        assertEquals(
+            QuickSendOutcome.PartialError(1, "Queued 1. Couldn't read the remaining items."),
+            partialIo,
+        )
+        assertEquals(1, scheduled)
+
+        val partialSec = enqueueQuickSendItems(
+            items = listOf("ok1.jpg", "ok2.jpg", "denied.jpg"),
+            hasPairing = true,
+            onLocalNetwork = true,
+            pcName = "Studio PC",
+            stageItem = { if (it == "denied.jpg") throw SecurityException("revoked") },
+            onScheduleBackground = { scheduled++ },
+        )
+        assertEquals(
+            QuickSendOutcome.PartialError(2, "Queued 2. Couldn't access the remaining items."),
+            partialSec,
+        )
+        assertEquals(2, scheduled)
+    }
+
+    @Test
+    fun category_add_stages_all_files_enqueues_ops_and_triggers_sync() {
+        val enqueued = mutableListOf<Pair<String, StagedShelfFile>>()
+        var syncTriggered = 0
+
+        val outcome = enqueueCategoryItems(
+            items = listOf("a.png" to "image/png", "b.pdf" to "application/pdf"),
+            hasPairing = true,
+            resolveCategory = { "cat-1" to "Assets" },
+            stageItem = { (name, mime) ->
+                StagedShelfFile(
+                    name = name,
+                    mime = mime,
+                    kind = shelfKindForMime(mime),
+                    size = 1024L,
+                    path = "/tmp/$name.bin",
+                )
+            },
+            cleanupStaged = { error("no cleanup expected on success") },
+            enqueueFile = { catId, staged -> enqueued += catId to staged },
+            onEnqueued = { syncTriggered++ },
+        )
+
+        assertEquals(CategoryAddOutcome.Added(count = 2, categoryId = "cat-1", categoryName = "Assets"), outcome)
+        assertEquals("Added 2 items to Assets", outcome.toastMessage())
+        assertEquals(1, syncTriggered)
+        assertEquals(2, enqueued.size)
+        assertEquals("cat-1", enqueued[0].first)
+        assertEquals(ShelfSync.KIND_IMAGE, enqueued[0].second.kind)
+        assertEquals(ShelfSync.KIND_FILE, enqueued[1].second.kind)
+        assertEquals(
+            "Added to Assets",
+            CategoryAddOutcome.Added(1, "cat-1", "Assets").toastMessage(),
+        )
+    }
+
+    @Test
+    fun category_add_oversized_file_cleans_up_prior_staged_files_without_creating_category() {
+        val dir = Files.createTempDirectory("cw-cat-limit").toFile()
+        try {
+            val firstTemp = File(dir, "first.bin").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            var categoryResolved = false
+            var enqueuedCount = 0
+            var syncTriggered = 0
+
+            val outcome = enqueueCategoryItems(
+                items = listOf("small.jpg", "huge.mp4"),
+                hasPairing = true,
+                resolveCategory = {
+                    categoryResolved = true
+                    "cat-new" to "Assets"
+                },
+                stageItem = { name ->
+                    if (name == "huge.mp4") {
+                        throw ShelfFileTooLargeException("huge.mp4", 60L * 1024 * 1024)
+                    }
+                    StagedShelfFile(name, "image/jpeg", ShelfSync.KIND_IMAGE, 3L, firstTemp.absolutePath)
+                },
+                enqueueFile = { _, _ -> enqueuedCount++ },
+                onEnqueued = { syncTriggered++ },
+            )
+
+            assertEquals(CategoryAddOutcome.TooLarge("huge.mp4", 60L * 1024 * 1024), outcome)
+            assertFalse("Staged temp file from earlier item must be cleaned up", firstTemp.exists())
+            assertFalse("Category must not be resolved/created when validation fails", categoryResolved)
+            assertEquals(0, enqueuedCount)
+            assertEquals(0, syncTriggered)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun category_add_error_cleans_up_staged_files_and_handles_empty_or_unpaired() {
+        val cleaned = mutableListOf<String>()
+        var syncTriggered = 0
+
+        val err = enqueueCategoryItems(
+            items = listOf("one.txt", "two.txt"),
+            hasPairing = true,
+            resolveCategory = { error("must not resolve on staging failure") },
+            stageItem = { name ->
+                if (name == "two.txt") throw SecurityException("denied")
+                StagedShelfFile(name, "text/plain", ShelfSync.KIND_FILE, 10L, "/tmp/$name")
+            },
+            cleanupStaged = { cleaned += it.path },
+            enqueueFile = { _, _ -> error("must not enqueue") },
+            onEnqueued = { syncTriggered++ },
+        )
+        assertEquals(CategoryAddOutcome.Error("Couldn't access selected items"), err)
+        assertEquals(listOf("/tmp/one.txt"), cleaned)
+        assertEquals(0, syncTriggered)
+
+        val empty = enqueueCategoryItems(
+            items = emptyList<String>(),
+            hasPairing = true,
+            resolveCategory = { "c1" to "Assets" },
+            stageItem = { error("no-op") },
+            enqueueFile = { _, _ -> error("no-op") },
+            onEnqueued = { syncTriggered++ },
+        )
+        assertEquals(CategoryAddOutcome.Empty, empty)
+
+        val unpaired = enqueueCategoryItems(
+            items = listOf("a.txt"),
+            hasPairing = false,
+            resolveCategory = { "c1" to "Assets" },
+            stageItem = { error("no-op") },
+            enqueueFile = { _, _ -> error("no-op") },
+            onEnqueued = { syncTriggered++ },
+        )
+        assertEquals(CategoryAddOutcome.NotPaired, unpaired)
+        assertEquals(0, syncTriggered)
+    }
+
+    @Test
+    fun shelf_kind_for_mime_classifies_images_and_files() {
+        assertEquals(ShelfSync.KIND_IMAGE, shelfKindForMime("image/jpeg"))
+        assertEquals(ShelfSync.KIND_IMAGE, shelfKindForMime("IMAGE/PNG"))
+        assertEquals(ShelfSync.KIND_FILE, shelfKindForMime("video/mp4"))
+        assertEquals(ShelfSync.KIND_FILE, shelfKindForMime("application/pdf"))
+        assertEquals(ShelfSync.KIND_FILE, shelfKindForMime(null))
+    }
+
+    @Test
+    fun instant_receive_notification_title_formats_connected_waiting_and_fallback() {
+        assertEquals(
+            "Slipstream is connected to Studio PC",
+            instantReceiveNotificationTitle(connected = true, pcName = "Studio PC"),
+        )
+        assertEquals(
+            "Slipstream is connected to Studio PC",
+            instantReceiveNotificationTitle(connected = true, pcName = "  Studio PC  "),
+        )
+        assertEquals(
+            "Slipstream is connected to your PC",
+            instantReceiveNotificationTitle(connected = true, pcName = null),
+        )
+        assertEquals(
+            "Slipstream is connected to your PC",
+            instantReceiveNotificationTitle(connected = true, pcName = "   "),
+        )
+        assertEquals(
+            "Slipstream is waiting for Studio PC",
+            instantReceiveNotificationTitle(connected = false, pcName = "Studio PC"),
+        )
+        assertEquals(
+            "Slipstream is waiting for your PC",
+            instantReceiveNotificationTitle(connected = false, pcName = ""),
+        )
+    }
+}

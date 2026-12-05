@@ -1,6 +1,7 @@
 package dev.cloudwind.app
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.cloudwind.core.LanInvalidPairToken
@@ -477,6 +478,44 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             shelfDb.deleteQuarantinedOp(opId, deleteStagedFile = true)
             refreshShelf()
+        }
+    }
+
+    /** Sends picked files through the same Quick Send pipeline as the system Share sheet. */
+    fun quickSendPickedFiles(uris: List<Uri>, onResult: (String) -> Unit = {}) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                SendPipeline.quickSendUris(getApplication(), uris)
+            }
+            if (outcome != QuickSendOutcome.Empty) {
+                onResult(outcome.toastMessage())
+            }
+        }
+    }
+
+    /** Adds picked files directly into a synced category via the same pipeline as the Share sheet. */
+    fun addPickedFilesToCategory(
+        categoryId: String,
+        categoryName: String,
+        uris: List<Uri>,
+        onResult: (CategoryAddOutcome) -> Unit = {},
+    ) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                val res = SendPipeline.addUrisToCategory(
+                    ctx = getApplication(),
+                    uris = uris,
+                    resolveCategory = { categoryId to categoryName },
+                )
+                if (res is CategoryAddOutcome.Added) {
+                    refreshShelf(force = true)
+                    replayNudge.trySend(Unit)
+                }
+                res
+            }
+            onResult(outcome)
         }
     }
 
