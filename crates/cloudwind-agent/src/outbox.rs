@@ -1586,8 +1586,12 @@ impl Outbox {
             }
         }
 
-        // Fast path: inline-only batches require zero file I/O and commit immediately.
-        if !needs_worker {
+        // Don't let inline sends overtake files still being prepared for the same phone.
+        let follows_staging = state
+            .staging
+            .iter()
+            .any(|entry| targets.contains(&entry.device_id));
+        if !needs_worker && !follows_staging {
             let mut prepared = Vec::with_capacity(validated.len() * targets.len());
             for v in validated {
                 let StagedPayload::InlineText { kind, text } = v.payload else {
@@ -2156,6 +2160,48 @@ mod tests {
         outbox.wait_staging_idle();
         assert_eq!(fs::read_dir(&outbox.inner.dir).unwrap().count(), 0);
         assert!(outbox.list("dev-a", Duration::ZERO).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn offline_queue_keeps_file_and_inline_order_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, b"first").unwrap();
+        let outbox = Outbox::open(dir.path()).unwrap();
+        let device = dev("dev-a");
+        let now = now_secs();
+        let first = outbox
+            .enqueue_for_at(&device, vec![file(&source, "first.txt")], now)
+            .unwrap();
+        let second = outbox
+            .enqueue_for_at(&device, vec![Outgoing::Text("second".into())], now)
+            .unwrap();
+        outbox.wait_staging_idle();
+        assert_eq!(outbox.progress(&first).unwrap().state, SendState::Queued);
+        assert_eq!(outbox.progress(&second).unwrap().state, SendState::Queued);
+        // An interrupted fetch without an acknowledgement remains retryable.
+        let listing = outbox.list("dev-a", Duration::ZERO).unwrap();
+        let [first, second] = listing.items.as_slice() else {
+            panic!("two queued items")
+        };
+        assert_eq!(first.name.as_deref(), Some("first.txt"));
+        assert_eq!(second.text.as_deref(), Some("second"));
+        let ids = [first.id.clone(), second.id.clone()];
+        drop(outbox);
+        let outbox = Outbox::open(dir.path()).unwrap();
+        let retry = outbox.list("dev-a", Duration::ZERO).unwrap();
+        assert_eq!(
+            retry.items.iter().map(|item| &item.id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
+        );
+        for id in ids {
+            outbox.ack("dev-a", &id).unwrap();
+        }
+        assert!(outbox
+            .list("dev-a", Duration::ZERO)
+            .unwrap()
+            .items
+            .is_empty());
     }
 
     #[test]

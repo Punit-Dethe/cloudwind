@@ -91,25 +91,26 @@ export component QuickSendBox inherits Rectangle {
     callback drop-on-quick-send();
     callback dismiss-send-status();
 
-    private property <bool> qs-hot: (root.hovered-drop-target == "quick-send" || qs-ta.has-hover)
-        && root.has-sendable-device && !root.send-status.active;
+    private property <bool> qs-hot: (root.hovered-drop-target == "quick-send"
+        || (qs-ta.has-hover && !root.send-status.active))
+        && root.has-sendable-device;
 
     horizontal-stretch: 0;
     width: root.quick-size;
     height: root.quick-size;
     border-radius: Theme.radius-card;
     background:
+        root.qs-hot ? #0a84ff47 :
         root.send-status.active ? Theme.card-bg :
         !root.has-sendable-device ? Theme.card-surface-subtle :
-        root.qs-hot ? #0a84ff47 :
         #0a84ff1f;
     border-width: 1px;
     border-color:
+        root.qs-hot ? Theme.accent :
         root.send-status.is-error ? #ff453a99 :
         root.send-status.is-done ? #30d15899 :
         root.send-status.active ? #0a84ff66 :
         !root.has-sendable-device ? Theme.drop-zone-border :
-        root.qs-hot ? Theme.accent :
         #0a84ff66;
 
     animate background, border-color { duration: Theme.anim-med; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
@@ -119,9 +120,9 @@ export component QuickSendBox inherits Rectangle {
 
     qs-ta := TouchArea {
         enabled: root.has-sendable-device || root.send-status.active;
-        mouse-cursor: root.has-sendable-device && !root.send-status.active ? pointer : default;
+        mouse-cursor: root.has-sendable-device ? pointer : default;
         clicked => {
-            if root.has-sendable-device && !root.send-status.active { root.drop-on-quick-send(); }
+            if root.has-sendable-device { root.drop-on-quick-send(); }
         }
     }
 
@@ -174,7 +175,7 @@ export component QuickSendBox inherits Rectangle {
             text:
                 root.send-status.active ? (
                     root.send-status.is-error ? root.send-status.detail :
-                    root.send-status.queued ? "when phone checks in" :
+                    root.send-status.queued ? (root.send-status.detail == "" ? "when phone checks in" : root.send-status.detail) :
                     root.send-status.target-alias == "" ? "" :
                     "to " + root.send-status.target-alias
                 ) :

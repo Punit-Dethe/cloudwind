@@ -18,6 +18,7 @@ export component StatusNotch inherits Window {
     in property <NotchEdge> edge: NotchEdge.top;
     // "Received from" / "Sent to" (or "Received" / "Sent" with no device name).
     in property <string> lead;
+    in property <int> notice-icon: 0;
     // The device name, drawn brighter after `lead`. Empty hides it.
     in property <string> device;
     // Drives the drop-down (true) and the retract (false).
@@ -78,11 +79,33 @@ export component StatusNotch inherits Window {
                 width: 20px;
                 height: 20px;
                 border-radius: 10px;
-                background: Theme.green-tint;
+                background: root.notice-icon == 2 ? #53232d : root.notice-icon == 1 ? #28344b : Theme.green-tint;
                 opacity: min(1, root.tick * 2.5);
 
                 // Wipe the check in from its left end so it reads as being drawn.
-                Rectangle {
+                if root.notice-icon == 1 : HorizontalLayout {
+                    x: (parent.width - 11px) / 2;
+                    y: (parent.height - 3px) / 2;
+                    width: 11px;
+                    height: 3px;
+                    spacing: 1px;
+                    for dot in 3 : Rectangle {
+                        width: 3px;
+                        height: 3px;
+                        border-radius: 1.5px;
+                        background: #b8ceff;
+                    }
+                }
+                if root.notice-icon == 2 : Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "!";
+                    color: #ff929c;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if root.notice-icon == 0 : Rectangle {
                     x: 0px;
                     y: 0px;
                     width: parent.width * clamp((root.tick - 0.15) / 0.85, 0, 1);

@@ -53,18 +53,33 @@ fn success_clears_itself_and_errors_stay_until_dismissed() {
     let succeeded = Rc::new(RefCell::new(Vec::<String>::new()));
     {
         let succeeded = succeeded.clone();
-        ctrl.on_send_succeeded(move |alias| succeeded.borrow_mut().push(alias.to_owned()));
+        ctrl.on_send_notice(move |notice, alias| {
+            if notice == cloudwind_shelf_ui::StatusNotice::SentItems(3) {
+                succeeded.borrow_mut().push(alias.to_owned());
+            }
+        });
     }
 
-    // 1. A send that completes: progress, then "Sent to Pixel 8", then nothing.
+    // 1. A send that completes: progress, then "Sent 3 items to Pixel 8", then nothing.
     let device = api
         .devices()
         .into_iter()
         .find(|d| d.can_send())
         .expect("a sendable fake device");
     let item: ItemId = api.store().list(&Query::All, 1, 0)[0].id.clone();
-    let handle = api.send_to_device(&device.id, &[item]);
-    ctrl.track_send("Pixel 8".into(), handle);
+    for _ in 0..3 {
+        let handle = api.send_to_device(&device.id, std::slice::from_ref(&item));
+        ctrl.track_send("Pixel 8".into(), handle);
+    }
+    assert_eq!(
+        ctrl.window().get_send_status().state_label.as_str(),
+        "Added to queue · 3 waiting"
+    );
+    run_for(500);
+    assert_eq!(
+        ctrl.window().get_send_status().state_label.as_str(),
+        "Sending 1 of 3"
+    );
     let status = ctrl.window().get_send_status();
     assert!(status.active && !status.finished, "starts in progress");
 
@@ -74,11 +89,11 @@ fn success_clears_itself_and_errors_stay_until_dismissed() {
 
     // The fake finishes after five polls (450 ms apart); stop just after it reports Done.
     let mut saw_sent = false;
-    for _ in 0..12 {
+    for _ in 0..28 {
         run_for(250);
         let status = ctrl.window().get_send_status();
         if status.is_done {
-            assert_eq!(status.state_label.as_str(), "Sent to Pixel 8");
+            assert_eq!(status.state_label.as_str(), "Sent 3 items to Pixel 8");
             assert!(ctrl.send_auto_clear_pending(), "a success schedules its own clear");
             saw_sent = true;
             break;

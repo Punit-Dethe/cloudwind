@@ -196,6 +196,7 @@ enum Reveal {
     /// A click on the status notch: like `Browse`, and a "Received from" notch also shows the
     /// item that arrived.
     Notch(Option<ItemId>),
+    SendFailure,
 }
 
 /// The small "Received from" / "Sent to" notch shown while the shelf is closed. Its own
@@ -204,6 +205,7 @@ struct StatusNotchWindow {
     ui: StatusNotch,
     /// The arrived item a click should show in the shelf.
     item: RefCell<Option<ItemId>>,
+    failed: Cell<bool>,
 }
 
 struct Host {
@@ -344,11 +346,11 @@ impl Host {
     }
 
     /// A Quick Send finished. With the shelf open its own status pill says so.
-    fn sent(&self, alias: &str) {
+    fn send_notice(&self, notice: StatusNotice, alias: &str) {
         if self.is_shown() || self.pending.borrow().is_some() {
             return;
         }
-        self.show_notch(StatusNotice::Sent, alias, None);
+        self.show_notch(notice, alias, None);
     }
 
     fn show_notch(&self, notice: StatusNotice, device: &str, item: Option<ItemId>) {
@@ -377,6 +379,7 @@ impl Host {
             },
         };
         notch.item.replace(item);
+        notch.failed.set(notice == StatusNotice::Failed);
         notch.ui.set_shown(true);
         self.hold_notch(NOTCH_HOLD);
     }
@@ -434,7 +437,16 @@ impl Host {
             .borrow()
             .as_ref()
             .and_then(|notch| notch.item.borrow().clone());
-        self.reveal(Reveal::Notch(item));
+        let failed = self
+            .notch
+            .borrow()
+            .as_ref()
+            .is_some_and(|notch| notch.failed.get());
+        self.reveal(if failed {
+            Reveal::SendFailure
+        } else {
+            Reveal::Notch(item)
+        });
     }
 }
 
@@ -468,6 +480,7 @@ impl StatusNotchWindow {
         Ok(Rc::new(Self {
             ui,
             item: RefCell::new(None),
+            failed: Cell::new(false),
         }))
     }
 }
@@ -556,9 +569,9 @@ impl DesktopWindow {
         });
 
         // A send the user closed the shelf on still finishes: say so with the "Sent to" notch.
-        window.controller.on_send_succeeded(|alias| {
+        window.controller.on_send_notice(|notice, alias| {
             let alias = alias.to_owned();
-            queue(move |host| host.sent(&alias));
+            queue(move |host| host.send_notice(notice, &alias));
         });
 
         // The preview panel grows or shrinks the canvas. Resize after the current event (a click
@@ -616,6 +629,7 @@ impl DesktopWindow {
         }
         let drag = matches!(reason, Reveal::Drag);
         let hotkey = matches!(reason, Reveal::Hotkey);
+        let send_failure = matches!(reason, Reveal::SendFailure);
         // An arrival can update the model while the user is already working in the shelf.
         if matches!(reason, Reveal::Arrival(_))
             && was_shown
@@ -655,7 +669,7 @@ impl DesktopWindow {
                 }
                 (MonitorChoice::UnderCursor, false)
             }
-            Reveal::Browse | Reveal::Hotkey | Reveal::Drag => {
+            Reveal::Browse | Reveal::Hotkey | Reveal::Drag | Reveal::SendFailure => {
                 self.arrival_idle.set(None);
                 (MonitorChoice::UnderCursor, false)
             }
@@ -668,6 +682,9 @@ impl DesktopWindow {
         }
         if !was_shown {
             self.controller.resume();
+        }
+        if send_failure {
+            self.controller.show_send_failure();
         }
         let reduced = !client_area_animations();
         self.controller.set_reduced_motion(reduced);
@@ -899,6 +916,7 @@ impl DesktopWindow {
             || ui.get_adding_category()
             || ui.get_show_about()
             || ui.get_mode() == UiShelfMode::Drag
+            || ui.get_reorder_source() >= 0
             || self.controller.is_dragging()
             || self.outside_press.get()
             || self.drop_pending.get()
@@ -1141,22 +1159,17 @@ impl DesktopWindow {
         if target.is_empty() || !self.shown.get() || self.drop_pending.get() {
             return;
         }
-        let action = match target.as_str() {
-            "quick-send" => {
-                let status = self.ui().get_send_status();
-                if status.active && !status.finished {
-                    self.show_drop_error("A transfer is already in progress");
-                    return;
-                }
-                let Some(device) = self.controller.selected_device() else {
-                    self.show_drop_error("Pair your phone to send");
-                    return;
-                };
-                DropAction::Send(device, self.ui().get_selected_device_alias().to_string())
-            }
-            "history" => DropAction::Save(None),
-            category => DropAction::Save(Some(CategoryId(category.to_owned()))),
-        };
+        if target == "quick-send" {
+            let Some(device) = self.controller.selected_device() else {
+                self.show_drop_error("Pair your phone to send");
+                return;
+            };
+            let alias = self.ui().get_selected_device_alias().to_string();
+            let result = send_drop(&self.api, incoming, device);
+            self.controller.track_send(alias, result);
+            return;
+        }
+        let category = (target != "history").then(|| CategoryId(target.to_string()));
         let api = self.api.clone();
         self.drop_pending.set(true);
         if let Some(previous) = self.drop_worker.take() {
@@ -1165,20 +1178,17 @@ impl DesktopWindow {
         match thread::Builder::new()
             .name("shelf-drop".into())
             .spawn(move || {
-                let result = process_drop(&api, incoming, action);
+                let result = save_drop(&api, incoming, category.clone());
                 queue(move |_| {
                     with_window(|window| {
                         window.drop_pending.set(false);
                         match result {
-                            Ok(DropResult::Saved(category)) => {
+                            Ok(()) => {
                                 window.set_mode(ShelfMode::Normal);
                                 window.controller.select_tab(
                                     category.as_ref().map_or("history", CategoryId::as_str),
                                 );
                                 window.controller.show_toast("Saved to Shelf");
-                            }
-                            Ok(DropResult::Sending(alias, handle)) => {
-                                window.controller.track_send(alias, Ok(handle));
                             }
                             Err(err) => window.show_drop_error(format!("Drop failed: {err}")),
                         }
@@ -1313,27 +1323,14 @@ impl DropSink for NativeDropTarget {
     }
 }
 
-enum DropAction {
-    Send(cloudwind_shelf_core::DeviceId, String),
-    Save(Option<CategoryId>),
-}
+fn drop_input(
+    incoming: IncomingDrag,
+    source: Option<cloudwind_shelf_core::SourceApp>,
+) -> cloudwind_shelf_core::capture::CaptureInput {
+    use cloudwind_shelf_core::capture::{CaptureFile, CaptureImage, CaptureInput};
 
-enum DropResult {
-    Sending(String, SendHandle),
-    Saved(Option<CategoryId>),
-}
-
-fn process_drop(
-    api: &AgentShelfApi,
-    mut incoming: IncomingDrag,
-    action: DropAction,
-) -> Result<DropResult> {
-    use cloudwind_shelf_core::capture::{
-        encode_rgba_to_png, CaptureFile, CaptureImage, CaptureInput,
-    };
-
-    let input = CaptureInput {
-        source: if matches!(&action, DropAction::Save(_)) { incoming.take_source_app() } else { None },
+    CaptureInput {
+        source,
         files: incoming
             .files
             .into_iter()
@@ -1346,37 +1343,46 @@ fn process_drop(
             rgba: image.rgba,
         }),
         ..Default::default()
-    };
-    match action {
-        DropAction::Save(category) => {
-            api.save_drop(&input, category.clone())?;
-            Ok(DropResult::Saved(category))
-        }
-        DropAction::Send(device, alias) => {
-            let items = if !input.files.is_empty() {
-                outgoing_files(&input)
-            } else if let Some(image) = &input.image {
-                vec![Outgoing::Png(encode_rgba_to_png(image)?)]
-            } else {
-                input
-                    .text
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|text| {
-                        if cloudwind_shelf_core::detect_kind(&text)
-                            == cloudwind_shelf_core::Kind::Link
-                        {
-                            Outgoing::Link(text)
-                        } else {
-                            Outgoing::Text(text)
-                        }
-                    })
-                    .into_iter()
-                    .collect()
-            };
-            let handle = api.send_items(&device, items)?;
-            Ok(DropResult::Sending(alias, handle))
-        }
     }
+}
+
+fn save_drop(
+    api: &AgentShelfApi,
+    mut incoming: IncomingDrag,
+    category: Option<CategoryId>,
+) -> Result<()> {
+    let source = incoming.take_source_app();
+    api.save_drop(&drop_input(incoming, source), category)?;
+    Ok(())
+}
+
+fn send_drop(
+    api: &AgentShelfApi,
+    incoming: IncomingDrag,
+    device: cloudwind_shelf_core::DeviceId,
+) -> cloudwind_shelf_core::Result<SendHandle> {
+    let input = drop_input(incoming, None);
+    let items = if !input.files.is_empty() {
+        outgoing_files(&input)
+    } else if let Some(image) = input.image {
+        vec![Outgoing::Png(
+            cloudwind_shelf_core::capture::encode_rgba_to_png(&image)?,
+        )]
+    } else {
+        input
+            .text
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| {
+                if cloudwind_shelf_core::detect_kind(&text) == cloudwind_shelf_core::Kind::Link {
+                    Outgoing::Link(text)
+                } else {
+                    Outgoing::Text(text)
+                }
+            })
+            .into_iter()
+            .collect()
+    };
+    api.send_items(&device, items)
 }
 
 fn outgoing_files(input: &cloudwind_shelf_core::capture::CaptureInput) -> Vec<Outgoing> {

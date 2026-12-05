@@ -5,6 +5,7 @@
 
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -13,8 +14,8 @@ use std::{
 use cloudwind_platform::{start_drag, ShelfWindowHandle};
 use cloudwind_shelf_core::{
     CardSize, Category, CategoryId, Counts, DeviceId, Item, ItemId, ItemStore, Kind, Lane, Payload,
-    Result, SendHandle, SendProgress, ShelfApi, ShelfEdge, StorageHealth, StorageHealthKind,
-    TypeFilter,
+    Result, SendHandle, SendProgress, SendState, ShelfApi, ShelfEdge, StorageHealth,
+    StorageHealthKind, TypeFilter,
 };
 pub use slint;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
@@ -35,8 +36,7 @@ pub use notch_motion::NotchMotion;
 use adapter::{
     build_category_options, build_device_chips, build_filter_chips, build_send_status,
     build_tab_chips, category_swatch_rows, empty_send_status, empty_state_copy, item_to_card_data,
-    send_status_lifetime, virtualized_window, ActiveTab, SelectionState, SendStatusLifetime,
-    SEND_SUCCESS_LINGER,
+    virtualized_window, ActiveTab, SelectionState, SEND_SUCCESS_LINGER,
 };
 use format::{drag_payload_for_items, make_category_id};
 use placeholder::ThumbnailCache;
@@ -114,14 +114,23 @@ impl ToastKind {
 /// How long a delete can be undone. The items stay in the store (hidden) until then.
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
 
-/// Host hook for a finished send, called with the target device's name.
-type SendSucceededHook = Rc<dyn Fn(&str)>;
+type SendNoticeHook = Rc<dyn Fn(StatusNotice, &str)>;
 
-struct ActiveTransfer {
+struct TrackedSend {
     handle: SendHandle,
-    target_alias: String,
-    // The success hook already ran for this transfer.
-    success_reported: bool,
+    alias: String,
+    item: Option<ItemId>,
+}
+
+#[derive(Default)]
+struct SendQueue {
+    pending: VecDeque<TrackedSend>,
+    completed: usize,
+    delivered: u32,
+    target: Option<String>,
+    failure: Option<(SendStatusData, Option<ItemId>)>,
+    waiting: bool,
+    wait_polls: u32,
 }
 
 /// Duration of each half of the pill-row staggered swap (fade-out phase, then fade-in phase).
@@ -277,14 +286,14 @@ struct ControllerState {
     selection: SelectionState,
     thumbs: ThumbnailCache,
     selected_device: Option<DeviceId>,
-    active_transfer: Option<ActiveTransfer>,
+    send_queue: SendQueue,
     poll_timer: Timer,
     // Returns the shelf to its normal state shortly after a send succeeds.
     send_clear_timer: Timer,
     // Host hook run whenever the send status goes away (auto-clear or dismiss).
     on_send_cleared: Option<Rc<dyn Fn()>>,
     // Host hook run once when a transfer finishes successfully, with the target's name.
-    on_send_succeeded: Option<SendSucceededHook>,
+    on_send_notice: Option<SendNoticeHook>,
     refresh_timer: Timer,
     toast_timer: Timer,
     // Deleted items waiting out the Undo window: hidden from the shelf, removed from the store
@@ -818,10 +827,6 @@ impl ControllerState {
     fn start_send(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow, item_ids: Vec<ItemId>) {
         let (target_alias, result) = {
             let mut st = state_rc.borrow_mut();
-            if window.get_send_status().active && !window.get_send_status().finished {
-                st.show_toast(window, "A transfer is already in progress");
-                return;
-            }
             st.sync_devices(window);
             let Some(dev_id) = st.selected_device.clone() else {
                 st.show_toast(window, "Pair your phone to send");
@@ -831,136 +836,188 @@ impl ControllerState {
             let res = st.api.send_to_device(&dev_id, &item_ids);
             (alias, res)
         };
-        Self::track_send(state_rc, window, target_alias, result);
+        Self::track_send(
+            state_rc,
+            window,
+            target_alias,
+            result,
+            item_ids.into_iter().next(),
+        );
     }
 
     fn track_send(
-        state_rc: &Rc<RefCell<Self>>,
+        state: &Rc<RefCell<Self>>,
         window: &ShelfWindow,
-        target_alias: String,
-        result: Result<SendHandle>,
+        alias: String,
+        handle: Result<SendHandle>,
+        item: Option<ItemId>,
     ) {
-        {
-            let st = state_rc.borrow();
-            st.poll_timer.stop();
-            st.send_clear_timer.stop();
+        let mut st = state.borrow_mut();
+        st.send_clear_timer.stop();
+        let idle = st.send_queue.pending.is_empty();
+        if idle {
+            st.send_queue = SendQueue::default();
         }
-        match result {
-            Ok(handle) => {
-                let initial_progress = state_rc.borrow().api.send_progress(&handle);
-                state_rc.borrow_mut().active_transfer = Some(ActiveTransfer {
-                    handle,
-                    target_alias: target_alias.clone(),
-                    success_reported: false,
-                });
-                Self::apply_send_progress(state_rc, window, &target_alias, &initial_progress);
-
-                if send_status_lifetime(&initial_progress.state) == SendStatusLifetime::InProgress {
-                    let weak = window.as_weak();
-                    let state_for_timer = Rc::downgrade(state_rc);
-                    state_rc.borrow().poll_timer.start(
-                        TimerMode::Repeated,
-                        Duration::from_millis(450),
-                        move || {
-                            let (Some(w), Some(state_for_timer)) =
-                                (weak.upgrade(), state_for_timer.upgrade())
-                            else {
-                                return;
-                            };
-                            let progress_update = {
-                                let st = state_for_timer.borrow();
-                                st.active_transfer.as_ref().map(|t| {
-                                    (t.target_alias.clone(), st.api.send_progress(&t.handle))
-                                })
-                            };
-                            if let Some((alias, progress)) = progress_update {
-                                Self::apply_send_progress(&state_for_timer, &w, &alias, &progress);
-                            } else {
-                                state_for_timer.borrow().poll_timer.stop();
-                            }
-                        },
-                    );
-                }
-            }
+        let handle = match handle {
+            Ok(handle) => handle,
             Err(err) => {
-                // A send that could not start is an error like any other: compact, sticky until
-                // dismissed or replaced by the next send.
-                state_rc.borrow_mut().active_transfer = None;
-                let failed = SendProgress {
-                    state: cloudwind_shelf_core::SendState::Failed(err.to_string()),
-                    bytes_sent: 0,
-                    bytes_total: 0,
-                    items_done: 0,
-                    items_total: 0,
-                };
-                window.set_send_status(build_send_status(&target_alias, &failed));
+                let status = build_send_status(
+                    &alias,
+                    &SendProgress {
+                        state: SendState::Failed(err.to_string()),
+                        bytes_sent: 0,
+                        bytes_total: 0,
+                        items_done: 0,
+                        items_total: 0,
+                    },
+                );
+                window.set_send_status(status.clone());
+                st.send_queue.failure = Some((status, item));
+                if let Some(hook) = &st.on_send_notice {
+                    hook(StatusNotice::Failed, &alias);
+                }
+                return;
+            }
+        };
+        let queue = &mut st.send_queue;
+        queue.pending.push_back(TrackedSend {
+            handle,
+            alias,
+            item,
+        });
+        if idle {
+            drop(st);
+            Self::poll_send(state, window);
+        } else {
+            let mut status = window.get_send_status();
+            update_queue_label(&mut status, queue.completed, queue.pending.len());
+            window.set_send_status(status);
+            if queue.failure.is_none() {
+                let waiting = queue.pending.len() - usize::from(!queue.waiting);
+                if let Some(hook) = &st.on_send_notice {
+                    hook(StatusNotice::Queued(waiting), "");
+                }
             }
         }
     }
 
-    /// Show a progress snapshot for the active transfer. Successes clear themselves after
-    /// [`SEND_SUCCESS_LINGER`]; errors stay until dismissed.
-    fn apply_send_progress(
-        state_rc: &Rc<RefCell<Self>>,
-        window: &ShelfWindow,
-        alias: &str,
-        progress: &SendProgress,
-    ) {
-        window.set_send_status(build_send_status(alias, progress));
-        if progress.state == cloudwind_shelf_core::SendState::Done {
-            let hook = {
-                let mut st = state_rc.borrow_mut();
-                let first = st
-                    .active_transfer
-                    .as_mut()
-                    .is_some_and(|t| !std::mem::replace(&mut t.success_reported, true));
-                if first {
-                    st.on_send_succeeded.clone()
+    fn poll_send(state: &Rc<RefCell<Self>>, window: &ShelfWindow) {
+        let mut st = state.borrow_mut();
+        let hook = st.on_send_notice.clone();
+        let api = st.api.clone();
+        let queue = &mut st.send_queue;
+        while let Some(head) = queue.pending.front() {
+            let progress = api.send_progress(&head.handle);
+            let mut status = build_send_status(&head.alias, &progress);
+            if !progress.state.is_finished() {
+                let count = queue.pending.len();
+                let waiting = progress.state == SendState::Queued;
+                if waiting && !queue.waiting && queue.failure.is_none() {
+                    if let Some(hook) = &hook {
+                        hook(StatusNotice::Queued(count), "");
+                    }
+                }
+                queue.waiting = waiting;
+                let delay = if waiting {
+                    queue.wait_polls = (queue.wait_polls + 1).min(4);
+                    450 << (queue.wait_polls - 1)
                 } else {
-                    None
+                    queue.wait_polls = 0;
+                    450
+                };
+                update_queue_label(&mut status, queue.completed, count);
+                if let Some((failed, _)) = &queue.failure {
+                    status = failed.clone();
                 }
-            };
-            if let Some(hook) = hook {
-                hook(alias);
-            }
-        }
-        let st = state_rc.borrow();
-        match send_status_lifetime(&progress.state) {
-            SendStatusLifetime::InProgress => st.send_clear_timer.stop(),
-            SendStatusLifetime::Sticky => {
-                st.poll_timer.stop();
-                st.send_clear_timer.stop();
-            }
-            SendStatusLifetime::AutoClear => {
-                st.poll_timer.stop();
-                if st.send_clear_timer.running() {
-                    return;
-                }
-                let handle = st.active_transfer.as_ref().map(|t| t.handle.clone());
+                window.set_send_status(status);
                 let weak = window.as_weak();
-                let state_weak = Rc::downgrade(state_rc);
-                st.send_clear_timer
-                    .start(TimerMode::SingleShot, SEND_SUCCESS_LINGER, move || {
-                        let (Some(w), Some(state)) = (weak.upgrade(), state_weak.upgrade()) else {
-                            return;
-                        };
-                        let same = state.borrow().active_transfer.as_ref().map(|t| t.handle.clone())
-                            == handle;
-                        if same {
-                            Self::clear_send_status(&state, &w);
+                let state = Rc::downgrade(state);
+                st.poll_timer.start(
+                    TimerMode::SingleShot,
+                    Duration::from_millis(delay),
+                    move || {
+                        if let (Some(w), Some(state)) = (weak.upgrade(), state.upgrade()) {
+                            Self::poll_send(&state, &w);
                         }
-                    });
+                    },
+                );
+                return;
             }
+
+            let head = queue.pending.pop_front().expect("queue head");
+            queue.completed += 1;
+            queue.waiting = false;
+            queue.wait_polls = 0;
+            if status.is_error {
+                queue.failure = Some((status.clone(), head.item));
+                if let Some(hook) = &hook {
+                    hook(StatusNotice::Failed, &head.alias);
+                }
+            }
+            if progress.items_done > 0 {
+                queue.delivered += progress.items_done;
+                let target = queue.target.get_or_insert_with(|| head.alias.clone());
+                if *target != head.alias {
+                    target.clear();
+                }
+            }
+            if !queue.pending.is_empty() {
+                continue;
+            }
+
+            if let Some((failed, _)) = &queue.failure {
+                window.set_send_status(failed.clone());
+                return;
+            }
+            if queue.delivered > 0 {
+                let target = queue.target.as_deref().unwrap_or_default();
+                let notice = if queue.delivered == 1 {
+                    StatusNotice::Sent
+                } else {
+                    StatusNotice::SentItems(queue.delivered)
+                };
+                status = build_send_status(
+                    target,
+                    &SendProgress {
+                        state: SendState::Done,
+                        ..progress
+                    },
+                );
+                let (lead, device) = status_notch_text(notice, target);
+                status.state_label = if device.is_empty() {
+                    lead
+                } else {
+                    format!("{lead} {device}")
+                }
+                .into();
+                if let Some(hook) = &hook {
+                    hook(notice, target);
+                }
+            }
+            window.set_send_status(status);
+            let weak = window.as_weak();
+            let state = Rc::downgrade(state);
+            st.send_clear_timer
+                .start(TimerMode::SingleShot, SEND_SUCCESS_LINGER, move || {
+                    if let (Some(w), Some(state)) = (weak.upgrade(), state.upgrade()) {
+                        Self::clear_send_status(&state, &w);
+                    }
+                });
+            return;
         }
     }
 
-    /// Drop the send status (and the transfer it tracks) and tell the host.
-    fn clear_send_status(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow) {
+    fn clear_send_status(state: &Rc<RefCell<Self>>, window: &ShelfWindow) {
         let hook = {
-            let mut st = state_rc.borrow_mut();
-            st.poll_timer.stop();
+            let mut st = state.borrow_mut();
+            st.send_queue.failure = None;
+            if !st.send_queue.pending.is_empty() {
+                drop(st);
+                Self::poll_send(state, window);
+                return;
+            }
             st.send_clear_timer.stop();
-            st.active_transfer = None;
+            st.send_queue = SendQueue::default();
             st.on_send_cleared.clone()
         };
         window.set_send_status(empty_send_status());
@@ -968,6 +1025,35 @@ impl ControllerState {
             hook();
         }
     }
+}
+
+fn reorder_target(pills: &[Option<(f32, f32)>], count: usize, source: usize, center: f32) -> usize {
+    // Model index zero is All. The other built-in pills sit outside this model.
+    if source == 0 || source >= count {
+        return source;
+    }
+    let mut target = 1;
+    for (index, geometry) in pills.iter().take(count).enumerate().skip(1) {
+        if index != source && geometry.is_some_and(|(x, width)| center > x + width / 2.0) {
+            target += 1;
+        }
+    }
+    target
+}
+
+fn update_queue_label(status: &mut SendStatusData, completed: usize, pending: usize) {
+    let label = if status.queued {
+        status.detail = format!("{pending} waiting").into();
+        format!("Added to queue · {pending} waiting")
+    } else if completed + pending > 1 && !status.finished {
+        let sending = format!("Sending {} of {}", completed + 1, completed + pending);
+        status.verb = sending.clone().into();
+        sending
+    } else {
+        return;
+    };
+    status.state_label = label.into();
+    status.full_text = status.state_label.clone();
 }
 
 fn storage_error_copy(health: &StorageHealth, fallback_err: Option<&str>) -> (String, String) {
@@ -1045,11 +1131,11 @@ impl ShelfController {
             selection: SelectionState::default(),
             thumbs: ThumbnailCache::new(),
             selected_device: None,
-            active_transfer: None,
+            send_queue: SendQueue::default(),
             poll_timer: Timer::default(),
             send_clear_timer: Timer::default(),
             on_send_cleared: None,
-            on_send_succeeded: None,
+            on_send_notice: None,
             refresh_timer: Timer::default(),
             toast_timer: Timer::default(),
             pending_delete: Vec::new(),
@@ -1079,6 +1165,34 @@ impl ShelfController {
                     pills.resize(index + 1, None);
                 }
                 pills[index] = Some((x, width));
+            });
+        }
+        {
+            let pills = Rc::clone(&pill_geometry);
+            let weak = window.as_weak();
+            window.on_tab_reorder_target(move |source, center| {
+                let Some(w) = weak.upgrade() else {
+                    return source;
+                };
+                let count = w.get_tabs().row_count();
+                reorder_target(&pills.borrow(), count, source as usize, center) as i32
+            });
+        }
+        {
+            let state = Rc::downgrade(&state);
+            let weak = window.as_weak();
+            window.on_category_reordered(move |id, anchor| {
+                if let (Some(st), Some(w)) = (state.upgrade(), weak.upgrade()) {
+                    let mut st = st.borrow_mut();
+                    let result = st.api.store().reorder_category(
+                        &CategoryId(id.to_string()),
+                        &CategoryId(anchor.to_string()),
+                    );
+                    match result {
+                        Ok(()) => st.reload_all(&w),
+                        Err(err) => st.show_error(&w, err.to_string()),
+                    }
+                }
             });
         }
         let controller = Self {
@@ -1136,6 +1250,8 @@ impl ShelfController {
 
     /// Suspend store refreshes and release models and cached images when hidden.
     pub fn suspend(&self) {
+        self.window.set_reorder_source(-1);
+        self.window.set_reorder_target(-1);
         let mut state = self.state.borrow_mut();
         // A hidden shelf can't offer Undo any more.
         state.commit_pending_delete(&self.window);
@@ -1187,10 +1303,7 @@ impl ShelfController {
         if let Some(tab) = tab_drop::drop_target_at(&row, &pills, &categories, item, x, y) {
             return Some(tab.to_owned());
         }
-        let status = self.window.get_send_status();
-        (over_send_box
-            && self.window.get_has_sendable_device()
-            && (!status.active || status.finished))
+        (over_send_box && self.window.get_has_sendable_device())
             .then(|| tab_drop::CARD_SEND_TARGET.to_owned())
     }
 
@@ -1376,7 +1489,7 @@ impl ShelfController {
 
     /// Display progress for a transfer started by a native drop.
     pub fn track_send(&self, alias: String, result: Result<SendHandle>) {
-        ControllerState::track_send(&self.state, &self.window, alias, result);
+        ControllerState::track_send(&self.state, &self.window, alias, result, None);
     }
 
     /// Run `hook` whenever the send status goes away: a success clearing itself after
@@ -1386,11 +1499,39 @@ impl ShelfController {
         self.state.borrow_mut().on_send_cleared = Some(Rc::new(hook));
     }
 
-    /// Run `hook` once per transfer when it finishes successfully, with the target device's
-    /// name. Transfers keep being tracked while the shelf is hidden, so the host can show the
-    /// "Sent to" notch for a send the user walked away from.
-    pub fn on_send_succeeded(&self, hook: impl Fn(&str) + 'static) {
-        self.state.borrow_mut().on_send_succeeded = Some(Rc::new(hook));
+    pub fn on_send_notice(&self, hook: impl Fn(StatusNotice, &str) + 'static) {
+        self.state.borrow_mut().on_send_notice = Some(Rc::new(hook));
+    }
+
+    pub fn show_send_failure(&self) {
+        let failure = self.state.borrow().send_queue.failure.clone();
+        if let Some((status, item)) = failure {
+            if let Some(id) = item {
+                let item = self.state.borrow().api.store().get(&id);
+                if let Some(item) = item {
+                    let tab = item.category.as_ref().map_or(
+                        if item.lane == Lane::QuickSend {
+                            "quick-send"
+                        } else {
+                            "history"
+                        },
+                        CategoryId::as_str,
+                    );
+                    self.window.set_search_query("".into());
+                    self.window.invoke_search_changed("".into());
+                    self.select_tab(tab);
+                    self.select_type_filter(None);
+                    let mut st = self.state.borrow_mut();
+                    if let Some(index) = st.items.iter().position(|it| it.id == id) {
+                        st.selection.focused_index = index;
+                        st.sync_visible_cards(&self.window);
+                        drop(st);
+                        self.window.invoke_ensure_card_visible(index as i32);
+                    }
+                }
+            }
+            self.window.set_send_status(status);
+        }
     }
 
     /// Whether a success is waiting to clear itself (for tests).
@@ -2212,12 +2353,12 @@ impl ShelfController {
                     if !status.active {
                         return;
                     }
-                    if status.finished || status.queued {
+                    if status.finished {
                         ControllerState::clear_send_status(&st, &w);
                     } else {
                         let s = st.borrow();
-                        if let Some(transfer) = &s.active_transfer {
-                            if let Err(err) = s.api.cancel_send(&transfer.handle) {
+                        if let Some(send) = s.send_queue.pending.front() {
+                            if let Err(err) = s.api.cancel_send(&send.handle) {
                                 s.show_error(&w, err.to_string());
                             }
                         }
@@ -2589,6 +2730,9 @@ pub enum StatusNotice {
     Received,
     /// A Quick Send finished.
     Sent,
+    SentItems(u32),
+    Queued(usize),
+    Failed,
 }
 
 /// The notch's two text runs: `("Received from", "Pixel 8")`, or just `("Received", "")` when the
@@ -2597,13 +2741,21 @@ pub fn status_notch_text(notice: StatusNotice, device: &str) -> (String, String)
     let device = device.split_whitespace().collect::<Vec<_>>().join(" ");
     let named = !device.is_empty() && device != cloudwind_shelf_core::Origin::THIS_PC;
     let (lead, bare) = match notice {
-        StatusNotice::Received => ("Received from", "Received"),
-        StatusNotice::Sent => ("Sent to", "Sent"),
+        StatusNotice::Received => ("Received from".into(), "Received".into()),
+        StatusNotice::Sent => ("Sent to".into(), "Sent".into()),
+        StatusNotice::SentItems(count) => (
+            format!("Sent {count} items to"),
+            format!("Sent {count} items"),
+        ),
+        StatusNotice::Queued(count) => {
+            return (format!("Added to queue · {count} waiting"), String::new())
+        }
+        StatusNotice::Failed => ("Couldn't send to".into(), "Couldn't send".into()),
     };
     if named {
-        (lead.to_owned(), device)
+        (lead, device)
     } else {
-        (bare.to_owned(), String::new())
+        (bare, String::new())
     }
 }
 
@@ -2622,6 +2774,11 @@ pub fn configure_status_notch(
         ShelfEdge::Bottom => NotchEdge::Bottom,
         ShelfEdge::Left => NotchEdge::Left,
         ShelfEdge::Right => NotchEdge::Right,
+    });
+    notch.set_notice_icon(match notice {
+        StatusNotice::Queued(_) => 1,
+        StatusNotice::Failed => 2,
+        _ => 0,
     });
     notch.set_lead(lead.into());
     notch.set_device(device.into());
@@ -2646,6 +2803,114 @@ mod tests {
     };
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn collection_pill_click_and_drag_use_different_paths() {
+        use slint::platform::{
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
+        };
+
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
+        let api = Arc::new(FakeShelfApi::with_now(NOW));
+        let ui = ShelfWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(
+            ui.get_shelf_canvas_width(),
+            ui.get_shelf_canvas_height(),
+        ));
+        let ctrl = ShelfController::attach_deterministic(ui, api.clone(), NOW);
+        ctrl.set_reduced_motion(true);
+        let ui = ctrl.window();
+        ui.show().unwrap();
+        let categories = api.store().categories();
+        let center = |id: &CategoryId| {
+            let (row, pills) = ctrl.tab_row_geometry();
+            let pill = pills.iter().find(|pill| pill.id == id.0).unwrap();
+            row.origin_x + pill.x + pill.width / 2.0
+        };
+        let from = center(&categories[0].id);
+        let at = |x| {
+            slint::LogicalPosition::new(x, ui.get_tab_row_y() + ui.get_tab_row_height() / 2.0)
+        };
+        let win = ui.window();
+        let moved = |x| win.dispatch_event(WindowEvent::PointerMoved { position: at(x) });
+        let press = |x, button| {
+            win.dispatch_event(WindowEvent::PointerPressed {
+                position: at(x),
+                button,
+            })
+        };
+        let release = |x, button| {
+            win.dispatch_event(WindowEvent::PointerReleased {
+                position: at(x),
+                button,
+            })
+        };
+
+        moved(from);
+        press(from, PointerEventButton::Right);
+        release(from, PointerEventButton::Right);
+        assert!(ui.get_pill_menu_open());
+        ui.set_pill_menu_open(false);
+
+        press(from, PointerEventButton::Left);
+        moved(from + 3.0);
+        assert_eq!(ui.get_reorder_source(), -1);
+        release(from + 3.0, PointerEventButton::Left);
+        assert_eq!(ui.get_active_tab_id().as_str(), categories[0].id.as_str());
+
+        let from = center(&categories[0].id);
+        let to = center(&categories[2].id) + 10.0;
+        moved(from);
+        press(from, PointerEventButton::Left);
+        moved(to);
+        assert_eq!(ui.get_reorder_source(), 1);
+        assert!(ui.get_reorder_target() >= 3);
+        release(to, PointerEventButton::Left);
+        assert_eq!(ui.get_reorder_source(), -1);
+        assert_eq!(ui.get_tabs().row_data(0).unwrap().id.as_str(), "history");
+        assert_eq!(api.store().categories()[2].id, categories[0].id);
+    }
+
+    #[test]
+    fn reorder_target_clamps_to_collections_and_uses_original_centers() {
+        let pills = [
+            Some((0., 30.)),
+            Some((40., 55.)),
+            Some((100., 80.)),
+            Some((190., 40.)),
+        ];
+        assert_eq!(reorder_target(&pills, pills.len(), 0, 200.0), 0);
+        assert_eq!(reorder_target(&pills, pills.len(), 2, 10.0), 1);
+        assert_eq!(reorder_target(&pills, pills.len(), 1, 130.0), 1);
+        assert_eq!(reorder_target(&pills, pills.len(), 1, 141.0), 2);
+        assert_eq!(reorder_target(&pills, pills.len(), 1, 400.0), 3);
+    }
+
+    #[test]
+    fn queue_notch_copy_matches_each_state() {
+        assert_eq!(
+            status_notch_text(StatusNotice::Queued(2), "Pixel 8"),
+            ("Added to queue · 2 waiting".into(), String::new())
+        );
+        assert_eq!(
+            status_notch_text(StatusNotice::SentItems(3), "Pixel 8"),
+            ("Sent 3 items to".into(), "Pixel 8".into())
+        );
+        assert_eq!(
+            status_notch_text(StatusNotice::Failed, "Pixel 8"),
+            ("Couldn't send to".into(), "Pixel 8".into())
+        );
+    }
 
     #[test]
     fn status_notch_text_names_the_device_or_falls_back() {

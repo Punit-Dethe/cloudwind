@@ -289,6 +289,25 @@ impl ItemStore for FakeStore {
         v
     }
 
+    fn reorder_category(&self, id: &CategoryId, anchor: &CategoryId) -> Result<()> {
+        let mut st = self.lock();
+        st.categories.sort_by(|a, b| {
+            a.position
+                .cmp(&b.position)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let ids = st.categories.iter().map(|cat| cat.id.clone()).collect();
+        let order = crate::store::move_category(ids, id, anchor)?;
+        for cat in &mut st.categories {
+            cat.position = order
+                .iter()
+                .position(|id| id == &cat.id)
+                .expect("present category") as u32;
+        }
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
     fn upsert_category(&self, mut c: Category) -> Result<()> {
         if c.name.trim().is_empty() {
             return Err(ShelfError::InvalidInput("category name is empty".into()));
