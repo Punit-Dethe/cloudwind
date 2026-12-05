@@ -192,6 +192,9 @@ impl ShelfRuntime {
                 return Err(err.into());
             }
         };
+        if store.prune_startup_recovery_sets(state_dir).is_err() {
+            eprintln!("warning: shelf recovery cleanup deferred");
+        }
         let initial_health = store.health();
         runtime.set_shelf_health(initial_health.clone());
         if let Some(notice) = initial_health.banner_text() {

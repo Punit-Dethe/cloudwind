@@ -688,11 +688,16 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         .with_shelf_store(rt.shelf_bridge.get().map(|b| b.store().clone()))
         .with_shelf_sync(shelf.as_ref().map(|shelf| shelf.sync()));
     let receiver = Arc::new(receiver);
+    if let Err(err) = receiver.sweep_expired_partials(std::time::SystemTime::now()) {
+        eprintln!("warning: LAN upload cleanup deferred ({:?})", err.kind());
+    }
+    let mut last_partial_sweep = std::time::Instant::now();
+    let lan_receiver = receiver.clone();
     let lan_srv_thread = lan_server.clone();
     std::thread::Builder::new()
         .name("lan-srv".into())
         .stack_size(256 * 1024)
-        .spawn(move || lan::serve(receiver, lan_srv_thread))?;
+        .spawn(move || lan::serve(lan_receiver, lan_srv_thread))?;
 
     if let Some(srv) = &ui_server {
         let rt_web = rt.clone();
@@ -715,6 +720,12 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         .stack_size(256 * 1024)
         .spawn(move || {
             loop {
+                if last_partial_sweep.elapsed() >= Duration::from_secs(3600) {
+                    if let Err(err) = receiver.sweep_expired_partials(std::time::SystemTime::now()) {
+                        eprintln!("warning: LAN upload cleanup deferred ({:?})", err.kind());
+                    }
+                    last_partial_sweep = std::time::Instant::now();
+                }
                 let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 #[cfg(feature = "shelf")]
                 if let Some(outbox) = rt_maintenance.outbox.get() {

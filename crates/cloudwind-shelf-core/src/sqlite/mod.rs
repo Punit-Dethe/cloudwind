@@ -29,6 +29,7 @@
 
 mod library;
 mod maintenance;
+mod recovery;
 mod schema;
 mod sync;
 #[cfg(test)]
@@ -395,7 +396,7 @@ impl SqliteStore {
     ///
     /// If the database is corrupt (detected at open or via `PRAGMA quick_check(1)` after an open
     /// error or a previous run's error marker), the database and its WAL/SHM files are moved aside
-    /// to `shelf.corrupt-<timestamp>.db*` (never deleted), a fresh database is created, and the
+    /// to `shelf.corrupt-<timestamp>.db*`, a fresh database is created, and the
     /// recovery is recorded in [`Self::health`]. Owned payload files under `shelf_dir` are left
     /// untouched.
     pub fn open(db_path: &Path, shelf_dir: &Path) -> Result<Self> {
@@ -884,49 +885,54 @@ impl SqliteStore {
         if candidates.is_empty() {
             return Ok(());
         }
-        // One query for the entire candidate batch, and no deletion after a failed read.
-        let query_res: Result<()> = (|| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT file_path, thumb, link_image FROM items
-                     WHERE file_path IS NOT NULL OR thumb IS NOT NULL OR link_image IS NOT NULL",
-                )
-                .db()?;
-            let mut rows = stmt.query([]).db()?;
-            while let Some(row) = rows.next().db()? {
-                if candidates.is_empty() {
-                    return Ok(());
-                }
-                for idx in 0..3 {
-                    if let Some(path) = row.get::<_, Option<String>>(idx).db()? {
-                        let path = Path::new(&path);
-                        let protected =
-                            path.ancestors()
-                                .skip(1)
-                                .filter_map(Path::file_name)
-                                .any(|name| {
-                                    candidates
-                                        .remove(&name.to_string_lossy().to_ascii_lowercase())
-                                        .is_some()
-                                });
-                        if !protected {
-                            if let Ok(resolved) = fs::canonicalize(path) {
-                                for name in
-                                    resolved.ancestors().skip(1).filter_map(Path::file_name)
-                                {
-                                    candidates
-                                        .remove(&name.to_string_lossy().to_ascii_lowercase());
-                                }
+        let query_res = Self::exclude_referenced_blobs(&conn, &mut candidates);
+        self.observe(query_res, false)?;
+        for path in candidates.into_values() {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(())
+    }
+
+    // One query for the entire candidate batch. On a failed read, callers skip deletion.
+    fn exclude_referenced_blobs(
+        conn: &Connection,
+        candidates: &mut std::collections::HashMap<String, PathBuf>,
+    ) -> Result<()> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT file_path, thumb, link_image FROM items
+                 WHERE file_path IS NOT NULL OR thumb IS NOT NULL OR link_image IS NOT NULL",
+            )
+            .db()?;
+        let mut rows = stmt.query([]).db()?;
+        while let Some(row) = rows.next().db()? {
+            if candidates.is_empty() {
+                return Ok(());
+            }
+            for idx in 0..3 {
+                if let Some(path) = row.get::<_, Option<String>>(idx).db()? {
+                    let path = Path::new(&path);
+                    let protected =
+                        path.ancestors()
+                            .skip(1)
+                            .filter_map(Path::file_name)
+                            .any(|name| {
+                                candidates
+                                    .remove(&name.to_string_lossy().to_ascii_lowercase())
+                                    .is_some()
+                            });
+                    if !protected {
+                        if let Ok(resolved) = fs::canonicalize(path) {
+                            for name in
+                                resolved.ancestors().skip(1).filter_map(Path::file_name)
+                            {
+                                candidates
+                                    .remove(&name.to_string_lossy().to_ascii_lowercase());
                             }
                         }
                     }
                 }
             }
-            Ok(())
-        })();
-        self.observe(query_res, false)?;
-        for path in candidates.into_values() {
-            let _ = fs::remove_dir_all(path);
         }
         Ok(())
     }
@@ -1799,7 +1805,8 @@ fn read_recovered_at(conn: &Connection) -> Option<SystemTime> {
         .flatten()?
         .parse()
         .ok()?;
-    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+    // The marker has second precision. Preserve blobs from the whole recovery second.
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs.checked_add(1)?))
 }
 
 fn run_quick_check(conn: &Connection) -> Result<()> {
