@@ -426,6 +426,7 @@ impl RawSnapshot {
                 .or_else(|| {
                     (!self.excluded).then(|| SourceApp {
                         name: "Clipboard".into(),
+                        key: None,
                         icon_png: None,
                     })
                 }),

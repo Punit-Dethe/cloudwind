@@ -435,6 +435,7 @@ fn main() -> anyhow::Result<()> {
         let origin = || {
             Origin::pc(Some(SourceApp {
                 name: "Firefox".into(),
+                key: None,
                 icon_png: None,
             }))
         };
@@ -624,6 +625,7 @@ fn main() -> anyhow::Result<()> {
         let origin = |app: &str| {
             Origin::pc(Some(SourceApp {
                 name: app.into(),
+                key: None,
                 icon_png: source_icons.as_ref().and_then(|dir| fs::read(dir.join(format!("{app}.png"))).ok()),
             }))
         };

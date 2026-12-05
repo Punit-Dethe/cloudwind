@@ -12,6 +12,7 @@ use crate::{
     error::Result,
     model::{CategoryId, ItemId},
     retention::RetentionPolicy,
+    routing::CaptureRule,
     store::ItemStore,
 };
 
@@ -149,6 +150,9 @@ pub struct ShelfSettings {
     pub retention: RetentionPolicy,
     /// Fetch link titles / preview images (outbound requests; opt-in only).
     pub link_preview_opt_in: bool,
+    /// Ordered per-app capture routing rules (first enabled match wins).
+    #[serde(default)]
+    pub capture_rules: Vec<CaptureRule>,
 }
 
 impl Default for ShelfSettings {
@@ -164,6 +168,7 @@ impl Default for ShelfSettings {
             clipboard_capture: false,
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
+            capture_rules: Vec::new(),
         }
     }
 }

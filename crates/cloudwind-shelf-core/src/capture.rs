@@ -28,7 +28,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{Result, ShelfError},
     kind::kind_for_file,
-    model::{Item, Kind, Lane, NewItem, Origin, Payload, SourceApp},
+    model::{CategoryId, Item, Kind, Lane, NewItem, Origin, Payload, SourceApp},
+    routing::{match_capture_rule, CaptureRule},
     store::ItemStore,
 };
 
@@ -86,6 +87,9 @@ pub struct CapturePolicy {
     /// Copy file lists whose combined size is `<=` this limit into app-owned storage; store
     /// external file references otherwise.
     pub copy_files_up_to_bytes: u64,
+    /// Ordered per-app capture routing rules (first enabled match wins).
+    #[serde(default)]
+    pub rules: Vec<CaptureRule>,
 }
 
 impl Default for CapturePolicy {
@@ -97,6 +101,7 @@ impl Default for CapturePolicy {
             max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             copy_files_up_to_bytes: DEFAULT_COPY_FILES_UP_TO_BYTES,
+            rules: Vec::new(),
         }
     }
 }
@@ -666,14 +671,21 @@ pub fn execute_capture_in_category<S: ItemStore + ?Sized, W: OwnedFileWriter + ?
     input: &CaptureInput,
     policy: &CapturePolicy,
     now: u64,
-    category: Option<crate::CategoryId>,
+    category: Option<CategoryId>,
 ) -> Result<CaptureOutcome> {
+    let rules = if category.is_some() {
+        &[][..]
+    } else {
+        policy.rules.as_slice()
+    };
     execute_plan(
         store,
         writer,
         plan_capture(input, policy, now),
         policy,
         category,
+        rules,
+        |_| {},
     )
 }
 
@@ -681,9 +693,24 @@ pub fn execute_capture_in_category<S: ItemStore + ?Sized, W: OwnedFileWriter + ?
 pub fn execute_owned_capture<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
     store: &S,
     writer: &W,
-    mut input: CaptureInput,
+    input: CaptureInput,
     policy: &CapturePolicy,
     now: u64,
+) -> Result<CaptureOutcome> {
+    execute_owned_capture_with_rules(store, writer, input, policy, &policy.rules, now, |_| {})
+}
+
+/// Consume a listener snapshot and apply borrowed routing rules without cloning them per capture.
+/// If a matching rule's target category was deleted, `on_missing_category` is invoked and the item
+/// falls back to uncategorized History with no data loss.
+pub fn execute_owned_capture_with_rules<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
+    store: &S,
+    writer: &W,
+    mut input: CaptureInput,
+    policy: &CapturePolicy,
+    rules: &[CaptureRule],
+    now: u64,
+    on_missing_category: impl FnMut(&CategoryId),
 ) -> Result<CaptureOutcome> {
     let image = input.image.take();
     execute_plan(
@@ -692,6 +719,8 @@ pub fn execute_owned_capture<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>
         plan_capture_with_image(&input, image, policy, now),
         policy,
         None,
+        rules,
+        on_missing_category,
     )
 }
 
@@ -700,7 +729,9 @@ fn execute_plan<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
     writer: &W,
     decision: CaptureDecision,
     policy: &CapturePolicy,
-    category: Option<crate::CategoryId>,
+    category: Option<CategoryId>,
+    rules: &[CaptureRule],
+    mut on_missing_category: impl FnMut(&CategoryId),
 ) -> Result<CaptureOutcome> {
     let planned = match decision {
         CaptureDecision::Skip(reason) => return Ok(CaptureOutcome::Skipped(reason)),
@@ -711,8 +742,46 @@ fn execute_plan<S: ItemStore + ?Sized, W: OwnedFileWriter + ?Sized>(
     let mut remaining = policy.copy_files_up_to_bytes;
 
     for action in planned {
-        let store_item = |item: NewItem, owned: Option<&Path>| {
-            let result = store.insert_with_status(item.in_category(category.clone()), true);
+        let mut store_item = |item: NewItem, owned: Option<&Path>| {
+            let routed = if let Some(explicit) = &category {
+                (Some(explicit.clone()), false, false)
+            } else if let Some(rule) = match_capture_rule(
+                rules,
+                item.origin.app.as_ref().and_then(|a| a.key.as_deref()),
+                item.kind,
+                &item.payload,
+            ) {
+                (Some(rule.category.clone()), !rule.keep_in_history, true)
+            } else {
+                (None, false, false)
+            };
+            let (target_cat, hidden, from_rule) = routed;
+            let result = if from_rule {
+                let Some(missing_id) = target_cat.as_ref() else {
+                    unreachable!()
+                };
+                match store.insert_with_status(
+                    item.clone()
+                        .in_category(target_cat.clone())
+                        .hidden_from_history(hidden),
+                    true,
+                ) {
+                    Err(ShelfError::CategoryNotFound(_)) => {
+                        // Deleted category: fall back to History so no captured item is ever lost.
+                        on_missing_category(missing_id);
+                        store.insert_with_status(
+                            item.in_category(None).hidden_from_history(false),
+                            true,
+                        )
+                    }
+                    other => other,
+                }
+            } else {
+                store.insert_with_status(
+                    item.in_category(target_cat).hidden_from_history(hidden),
+                    true,
+                )
+            };
             if !matches!(&result, Ok((_, true))) {
                 if let Some(path) = owned {
                     writer.discard_written_file(path);
@@ -1126,6 +1195,7 @@ mod tests {
             text: Some(s.to_owned()),
             source: Some(SourceApp {
                 name: "Notepad".into(),
+                key: Some(r"exe:c:\windows\system32\notepad.exe".into()),
                 icon_png: None,
             }),
             ..Default::default()
@@ -1227,6 +1297,7 @@ mod tests {
         let mut pw = input;
         pw.source = Some(SourceApp {
             name: "KeePassXC.exe".into(),
+            key: None,
             icon_png: None,
         });
         assert_eq!(
@@ -1681,5 +1752,151 @@ mod tests {
         };
         assert!(path.starts_with(store.shelf_dir()));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn capture_pipeline_routes_by_app_kind_history_flag_and_deleted_category_fallback() {
+        use crate::{Category, Query, TypeFilter, UNKNOWN_CLIPBOARD_KEY};
+
+        let store = FakeStore::new();
+        store
+            .upsert_category(Category {
+                id: "cat-stt".into(),
+                name: "STT".into(),
+                position: 0,
+            })
+            .unwrap();
+        store
+            .upsert_category(Category {
+                id: "cat-links".into(),
+                name: "Links".into(),
+                position: 1,
+            })
+            .unwrap();
+
+        let zen_key = r"exe:c:\program files\zen browser\zen.exe";
+        let mut policy = active_policy();
+        policy.rules = vec![
+            CaptureRule {
+                app_key: zen_key.into(),
+                app_name: "Zen".into(),
+                kind: Some(TypeFilter::Link),
+                category: "cat-links".into(),
+                keep_in_history: true,
+                enabled: true,
+            },
+            CaptureRule {
+                app_key: UNKNOWN_CLIPBOARD_KEY.into(),
+                app_name: "Clipboard (unknown app)".into(),
+                kind: Some(TypeFilter::Text),
+                category: "cat-stt".into(),
+                keep_in_history: false,
+                enabled: true,
+            },
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = move |name: &str, data: &[u8]| -> Result<PathBuf> {
+            let path = dir.path().join(name);
+            fs::write(&path, data)?;
+            Ok(path)
+        };
+
+        // 1. Neutral "Clipboard" text routes into STT and stays out of History.
+        let stt_in = CaptureInput {
+            sequence: 1,
+            text: Some("hello from dictation".into()),
+            source: Some(SourceApp {
+                name: "Clipboard".into(),
+                key: None,
+                icon_png: None,
+            }),
+            ..Default::default()
+        };
+        let CaptureOutcome::Stored(res) =
+            execute_capture(&store, &writer, &stt_in, &policy, 100).unwrap()
+        else {
+            panic!("expected Stored");
+        };
+        assert_eq!(res[0].item.category.as_ref().map(|c| c.as_str()), Some("cat-stt"));
+        assert!(res[0].item.hidden_from_history);
+        assert_eq!(store.list(&Query::Category("cat-stt".into()), 10, 0).len(), 1);
+        assert_eq!(store.list(&Query::Lane(Lane::Clipboard), 10, 0).len(), 0);
+        assert_eq!(store.counts().clipboard, 0);
+        assert_eq!(store.counts().category(&"cat-stt".into()), 1);
+
+        // 2. Zen link routes into Links and ALSO stays in History (keep_in_history = true).
+        let zen_link = CaptureInput {
+            sequence: 2,
+            text: Some("https://zen-browser.app".into()),
+            source: Some(SourceApp {
+                name: "Zen".into(),
+                key: Some(zen_key.into()),
+                icon_png: None,
+            }),
+            ..Default::default()
+        };
+        let CaptureOutcome::Stored(res) =
+            execute_capture(&store, &writer, &zen_link, &policy, 101).unwrap()
+        else {
+            panic!("expected Stored");
+        };
+        assert_eq!(res[0].item.category.as_ref().map(|c| c.as_str()), Some("cat-links"));
+        assert!(!res[0].item.hidden_from_history);
+        assert_eq!(store.list(&Query::Lane(Lane::Clipboard), 10, 0).len(), 1);
+        assert_eq!(store.counts().clipboard, 1);
+
+        // 3. Zen plain text does not match the Link rule -> lands in History uncategorized.
+        let zen_text = CaptureInput {
+            sequence: 3,
+            text: Some("normal text from zen".into()),
+            source: Some(SourceApp {
+                name: "Zen".into(),
+                key: Some(zen_key.into()),
+                icon_png: None,
+            }),
+            ..Default::default()
+        };
+        let CaptureOutcome::Stored(res) =
+            execute_capture(&store, &writer, &zen_text, &policy, 102).unwrap()
+        else {
+            panic!("expected Stored");
+        };
+        assert_eq!(res[0].item.category, None);
+        assert!(!res[0].item.hidden_from_history);
+        assert_eq!(store.counts().clipboard, 2);
+
+        // 4. Delete STT category -> existing routed item becomes visible in History (no data loss),
+        //    and a new capture matching the stale rule falls back to History and reports the missing id.
+        assert!(store.delete_category(&"cat-stt".into()).unwrap());
+        assert_eq!(store.counts().clipboard, 3);
+
+        let stt_after = CaptureInput {
+            sequence: 4,
+            text: Some("dictated after delete".into()),
+            source: Some(SourceApp {
+                name: "Clipboard".into(),
+                key: None,
+                icon_png: None,
+            }),
+            ..Default::default()
+        };
+        let mut missing = Vec::new();
+        let CaptureOutcome::Stored(res) = execute_owned_capture_with_rules(
+            &store,
+            &writer,
+            stt_after,
+            &policy,
+            &policy.rules,
+            103,
+            |cat| missing.push(cat.clone()),
+        )
+        .unwrap() else {
+            panic!("expected Stored");
+        };
+        assert_eq!(missing, vec![CategoryId("cat-stt".into())]);
+        assert_eq!(res[0].item.category, None);
+        assert!(!res[0].item.hidden_from_history);
+        assert_eq!(store.counts().clipboard, 4);
     }
 }

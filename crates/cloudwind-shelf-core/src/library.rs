@@ -35,7 +35,7 @@ impl LibraryTab {
 
     pub fn matches(&self, item: &Item) -> bool {
         match self {
-            LibraryTab::History => item.lane == Lane::Clipboard,
+            LibraryTab::History => item.lane == Lane::Clipboard && !item.hidden_from_history,
             LibraryTab::Favorites => item.favorite,
             LibraryTab::All => true,
             LibraryTab::QuickSend => item.lane == Lane::QuickSend,
@@ -60,6 +60,26 @@ pub enum TypeFilter {
 }
 
 impl TypeFilter {
+    pub const ALL: [TypeFilter; 6] = [
+        TypeFilter::Text,
+        TypeFilter::Link,
+        TypeFilter::Image,
+        TypeFilter::File,
+        TypeFilter::Color,
+        TypeFilter::Code,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TypeFilter::Text => "text",
+            TypeFilter::Link => "link",
+            TypeFilter::Image => "image",
+            TypeFilter::File => "file",
+            TypeFilter::Color => "color",
+            TypeFilter::Code => "code",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "text" => TypeFilter::Text,
@@ -83,9 +103,13 @@ impl TypeFilter {
         }
     }
 
+    pub fn matches_payload(self, kind: Kind, payload: &Payload) -> bool {
+        self.kinds().contains(&kind)
+            && (self != TypeFilter::Code || matches!(payload, Payload::Text(t) if looks_like_code(t)))
+    }
+
     pub fn matches(self, item: &Item) -> bool {
-        self.kinds().contains(&item.kind)
-            && (self != TypeFilter::Code || matches!(&item.payload, Payload::Text(t) if looks_like_code(t)))
+        self.matches_payload(item.kind, &item.payload)
     }
 }
 
@@ -127,9 +151,10 @@ pub fn looks_like_code(text: &str) -> bool {
     if text.is_empty() || text.len() > 200_000 {
         return false;
     }
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).take(200).collect();
+    let mut line_count = 0usize;
     let mut score = 0usize;
-    for line in &lines {
+    for line in text.lines().filter(|l| !l.trim().is_empty()).take(200) {
+        line_count += 1;
         let t = line.trim();
         if LINE_STARTS.iter().any(|p| t.starts_with(p)) {
             score += 2;
@@ -147,11 +172,11 @@ pub fn looks_like_code(text: &str) -> bool {
             score += 1;
         }
     }
-    if lines.len() <= 1 {
+    if line_count <= 1 {
         score >= 2
     } else {
         // Most lines need some signal; prose with an occasional semicolon stays text.
-        score * 2 >= lines.len() * 3
+        score * 2 >= line_count * 3
     }
 }
 

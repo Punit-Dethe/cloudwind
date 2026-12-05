@@ -80,6 +80,7 @@ fn main() -> anyhow::Result<()> {
                 text,
                 Origin::pc(Some(SourceApp {
                     name: "Windows Terminal".into(),
+                    key: None,
                     icon_png: None,
                 })),
                 now.saturating_sub(3600 + idx * 17),

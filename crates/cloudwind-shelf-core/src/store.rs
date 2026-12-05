@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::Result,
     health::StorageHealth,
-    model::{Category, CategoryId, Item, ItemId, Lane, NewItem, Payload},
+    model::{Category, CategoryId, Item, ItemId, Lane, NewItem, Payload, SourceApp},
     retention::RetentionPolicy,
 };
 
@@ -51,6 +51,9 @@ impl Query {
     /// `Search` differently (FTS5), but every other variant must match this exactly.
     pub fn matches(&self, item: &Item) -> bool {
         match self {
+            Query::Lane(Lane::Clipboard) => {
+                item.lane == Lane::Clipboard && !item.hidden_from_history
+            }
             Query::Lane(l) => item.lane == *l,
             Query::Category(c) => item.category.as_ref() == Some(c),
             Query::Favorites => item.favorite,
@@ -108,7 +111,8 @@ impl Counts {
             c.all += 1;
             match it.lane {
                 Lane::QuickSend => c.quick_send += 1,
-                Lane::Clipboard => c.clipboard += 1,
+                Lane::Clipboard if !it.hidden_from_history => c.clipboard += 1,
+                Lane::Clipboard => {}
             }
             if it.favorite {
                 c.favorites += 1;
@@ -201,6 +205,11 @@ pub trait ItemStore: Send + Sync {
     fn try_categories(&self) -> Result<Vec<Category>> {
         Ok(self.categories())
     }
+
+    /// Recently seen local source applications with stable keys, newest first.
+    fn recent_source_apps(&self, _limit: usize) -> Vec<SourceApp> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +262,7 @@ mod tests {
         let mut it = item("a", Lane::Clipboard, "Hello World");
         it.origin.app = Some(SourceApp {
             name: "Notepad".into(),
+            key: None,
             icon_png: None,
         });
         assert!(Query::All.matches(&it));

@@ -105,7 +105,11 @@ impl SourceProcess {
             })
             .ok()
         });
-        let app = SourceApp { name, icon_png };
+        let app = SourceApp {
+            name,
+            key: Some(stable_app_key(path, aumid)),
+            icon_png,
+        };
         CACHE.with_borrow_mut(|cache| {
             if cache.len() == CACHE_CAPACITY {
                 cache.pop_front();
@@ -168,6 +172,15 @@ pub(super) fn normalize_exe_path(path: &Path) -> String {
             .to_owned()
     };
     stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Stable app identity key stored alongside [`SourceApp`] for capture routing rules.
+pub(super) fn stable_app_key(path: &Path, aumid: Option<&str>) -> String {
+    if let Some(aumid) = aumid.map(str::trim).filter(|id| !id.is_empty()) {
+        format!("aumid:{}", aumid.to_ascii_lowercase())
+    } else {
+        format!("exe:{}", normalize_exe_path(path))
+    }
 }
 
 fn exe_stem(normalized_path: &str) -> &str {
