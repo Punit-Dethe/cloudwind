@@ -1,14 +1,21 @@
-// Send page: fast two-way phone <-> PC transfer (WP-D2).
+// Send page: refined minimal two-way phone <-> PC transfer aligned with Slipstream Shelf's dark aesthetic.
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
 import {
+    CopyIcon,
+    FolderIcon,
+    LinkIcon,
+    OpenIcon,
+    PhoneIcon,
+    SaveIcon,
+    SendIcon,
+    TrashIcon,
+} from "../../../cloudwind-shelf-ui/ui/icons.slint";
+import {
+    ButtonFocus,
+    FeedbackBar,
+    Hairline,
     SectionHeader,
     SurfaceCard,
-    Hairline,
-    PillButton,
-    StatusPill,
-    DarkInput,
-    SegChoice,
-    FeedbackBar,
 } from "../settings/controls.slint";
 
 export struct SendTarget {
@@ -53,7 +60,6 @@ export global SendState {
 
     in-out property <string> compose-text: "";
 
-
     in-out property <[OutgoingItemView]> outgoing: [];
     in-out property <[ReceivedItemView]> received: [];
     // "all" | "quick" | "saved"
@@ -73,7 +79,6 @@ export global SendState {
 
     callback cancel-outgoing(string);
 
-
     callback set-received-filter(string);
     callback save-drop(string);
     callback open-drop(string);
@@ -82,58 +87,331 @@ export global SendState {
     callback open-received-folder();
 }
 
-component DeviceChip inherits Rectangle {
+// ---- Crisp local vector icons (24x24 viewbox, zero raster assets) ----
+
+component UploadGlyph inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 18px;
+    height: 18px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.6px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 12 16 V 5 M 7.5 9.5 L 12 5 L 16.5 9.5 M 4.5 16.5 V 18.5 A 1.5 1.5 0 0 0 6 20 H 18 A 1.5 1.5 0 0 0 19.5 18.5 V 16.5";
+    }
+}
+
+component RefreshGlyph inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 13px;
+    height: 13px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.6px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 20 12 A 8 8 0 1 1 17.5 6.2 M 20 4 V 8.5 H 15.5";
+    }
+}
+
+component FileDocGlyph inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 15px;
+    height: 15px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 14 3 H 7 A 2 2 0 0 0 5 5 V 19 A 2 2 0 0 0 7 21 H 17 A 2 2 0 0 0 19 19 V 8 Z M 14 3 V 8 H 19";
+    }
+}
+
+component TextNoteGlyph inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 15px;
+    height: 15px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        commands: "M 5 7 H 19 M 5 12 H 19 M 5 17 H 13";
+    }
+}
+
+component InboxGlyph inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 18px;
+    height: 18px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 4 13 L 6.2 5.5 A 1.5 1.5 0 0 1 7.6 4.5 H 16.4 A 1.5 1.5 0 0 1 17.8 5.5 L 20 13 V 18 A 2 2 0 0 1 18 20 H 6 A 2 2 0 0 1 4 18 Z M 4 13 H 9 L 10.5 15.5 H 13.5 L 15 13 H 20";
+    }
+}
+
+// ---- Reusable monochrome Send controls (Shelf pill language) ----
+
+component ActionPill inherits Rectangle {
+    in property <string> label;
+    // "primary" (solid white, black text) | "secondary" (quiet charcoal) | "subtle" (low-profile dark) | "danger-hover" (calm at rest, red on hover)
+    in property <string> tone: "secondary";
+    in property <bool> enabled: true;
+    in property <length> pill-height: 32px;
+    in property <length> hpad: 14px;
+    in property <bool> has-icon: false;
+    callback clicked();
+
+    out property <bool> hovered: ta.has-hover;
+    out property <bool> pressed: ta.pressed;
+
+    height: root.pill-height;
+    horizontal-stretch: 0;
+    border-radius: root.pill-height / 2;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: root.tone == "primary"
+        ? (ta.pressed ? #d4d4d8 : ta.has-hover ? #ffffff : #f2f2f4)
+        : root.tone == "danger-hover"
+        ? (ta.pressed ? #ff453a38 : ta.has-hover ? Theme.red-tint : Theme.tab-bg)
+        : root.tone == "subtle"
+        ? (ta.pressed ? #26262a : ta.has-hover ? Theme.tab-hover : #19191c)
+        : (ta.pressed ? #2e2e32 : ta.has-hover ? Theme.tab-hover : Theme.tab-bg);
+    border-width: focus.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent;
+    animate background { duration: 110ms; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
+    focus := ButtonFocus { enabled: root.enabled; activate => { root.clicked(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { focus.focus(); root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.hpad;
+        padding-right: root.hpad;
+        spacing: root.has-icon ? 6px : 0px;
+        alignment: center;
+
+        Rectangle {
+            width: root.has-icon ? 13px : 0px;
+            height: root.has-icon ? 13px : 0px;
+            y: (parent.height - self.height) / 2;
+            visible: root.has-icon;
+            @children
+        }
+
+        Text {
+            text: root.label;
+            color: root.tone == "primary" ? #000000
+                : root.tone == "danger-hover" ? (ta.has-hover || ta.pressed ? Theme.red : Theme.ink-2)
+                : (ta.has-hover ? Theme.ink : Theme.tab-ink);
+            font-family: Theme.font-sans;
+            font-size: 12px;
+            font-weight: root.tone == "primary" ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component RowIconButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> danger: false;
+    callback clicked();
+
+    out property <bool> hovered: ta.has-hover;
+
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    background: root.danger
+        ? (ta.pressed ? #ff453a38 : ta.has-hover ? Theme.red-tint : #1a1a1d)
+        : (ta.pressed ? #2c2c30 : ta.has-hover ? Theme.tab-hover : #1a1a1d);
+    border-width: focus.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent;
+    animate background { duration: 100ms; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+
+    focus := ButtonFocus { activate => { root.clicked(); } }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.clicked(); }
+    }
+
+    Tooltip {
+        Text {
+            text: root.label;
+            color: Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 11.5px;
+        }
+    }
+
+    @children
+}
+
+// Target device pill matching the Shelf's monochrome pill language:
+// dark grey when inactive, crisp solid white with black text when selected.
+component DevicePill inherits Rectangle {
     in property <SendTarget> target;
     in property <bool> selected;
     callback clicked();
 
-    height: 44px;
-    max-width: 200px;
-    border-radius: 12px;
-    background: root.selected ? Theme.accent-tint : ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
-    border-width: 1px;
-    border-color: root.selected ? Theme.accent : #ffffff16;
-    opacity: root.target.can-send ? 1.0 : 0.55;
+    height: 36px;
+    max-width: 260px;
+    border-radius: 18px;
+    background: root.selected ? Theme.tab-active-bg
+        : ta.has-hover ? Theme.tab-hover
+        : Theme.tab-bg;
+    border-width: focus.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent;
+    opacity: root.target.can-send ? 1.0 : 0.5;
+    animate background { duration: Theme.anim-fast; }
+
+    accessible-role: button;
+    accessible-label: root.target.name + ", " + root.target.subtitle;
+
+    focus := ButtonFocus { activate => { root.clicked(); } }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.clicked(); }
+    }
 
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 14px;
-        spacing: 9px;
+        spacing: 7px;
         alignment: start;
 
-        Rectangle {
-            width: 8px;
-            height: 8px;
+        PhoneIcon {
             y: (parent.height - self.height) / 2;
-            border-radius: 4px;
-            background: root.target.online ? Theme.green
-                : Theme.orange;
+            width: 13px;
+            height: 13px;
+            icon-color: root.selected ? Theme.tab-active-fg : Theme.ink-2;
         }
 
-        VerticalLayout {
-            alignment: center;
-            spacing: 1px;
-            Text {
-                text: root.target.name;
-                overflow: elide;
-                color: root.selected ? #ffffff : Theme.ink;
-                font-family: Theme.font-sans;
-                font-size: 12.5px;
-                font-weight: 600;
-            }
-            Text {
-                text: root.target.subtitle;
-                overflow: elide;
-                color: root.selected ? #b9dcff : Theme.ink-2;
-                font-family: Theme.font-sans;
-                font-size: 10.5px;
-            }
+        Text {
+            text: root.target.name;
+            overflow: elide;
+            color: root.selected ? Theme.tab-active-fg : Theme.tab-ink;
+            font-family: Theme.font-sans;
+            font-size: 12.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.target.online ? Theme.green : Theme.orange;
+        }
+
+        if root.target.subtitle != "": Text {
+            text: root.target.subtitle;
+            overflow: elide;
+            color: root.selected ? Theme.tab-active-count : Theme.tab-count;
+            font-family: Theme.font-sans;
+            font-size: 11px;
+            font-weight: 500;
+            vertical-alignment: center;
         }
     }
+}
 
+// Shelf-style filter pill: solid white when active, quiet charcoal when inactive.
+component FilterPill inherits Rectangle {
+    in property <string> label;
+    in property <int> count: -1;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: Theme.tab-height;
+    border-radius: Theme.tab-height / 2;
+    background: root.active ? Theme.tab-active-bg
+        : ta.has-hover ? Theme.tab-hover
+        : Theme.tab-bg;
+    border-width: focus.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent;
+    animate background { duration: Theme.anim-fast; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+
+    focus := ButtonFocus { activate => { root.clicked(); } }
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => { focus.focus(); root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.tab-pad-x;
+        padding-right: Theme.tab-pad-x;
+        spacing: 5px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.tab-active-fg : ta.has-hover ? Theme.ink : Theme.tab-ink;
+            font-family: Theme.font-sans;
+            font-size: Theme.tab-font-size;
+            font-weight: Theme.tab-font-weight;
+            vertical-alignment: center;
+        }
+
+        if root.count >= 0: Text {
+            text: root.count;
+            color: root.active ? Theme.tab-active-count : Theme.tab-count;
+            font-family: Theme.font-sans;
+            font-size: Theme.tab-count-size;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -149,36 +427,47 @@ export component SendPage inherits Rectangle {
 
         content := VerticalLayout {
             width: parent.width;
-            padding: 28px;
-            spacing: 20px;
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 20px;
+            padding-bottom: 28px;
+            spacing: 22px;
             alignment: start;
 
-            // Header row
+            // Header
             HorizontalLayout {
                 alignment: space-between;
+                spacing: 12px;
+
                 VerticalLayout {
                     spacing: 3px;
                     Text {
                         text: "Send";
                         color: Theme.ink;
                         font-family: Theme.font-sans;
-                        font-size: 24px;
+                        font-size: 22px;
                         font-weight: 600;
+                        letter-spacing: -0.3px;
                     }
                     Text {
                         wrap: word-wrap;
-                        text: "Fast two-way transfer between this PC and your phone";
+                        text: "Fast LAN transfer between this PC and your phone";
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
                         font-size: 12.5px;
                     }
                 }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    PillButton {
+
+                VerticalLayout {
+                    alignment: center;
+                    refresh-btn := ActionPill {
                         label: "Refresh";
+                        tone: "secondary";
+                        pill-height: 28px;
+                        hpad: 12px;
+                        has-icon: true;
                         clicked => { SendState.refresh(); }
+                        RefreshGlyph { icon-color: refresh-btn.hovered ? Theme.ink : Theme.ink-2; }
                     }
                 }
             }
@@ -188,9 +477,10 @@ export component SendPage inherits Rectangle {
                 is-error: SendState.feedback-error;
             }
 
-            // Target device selector strip
+            // 1. Target device picker + unified send composer
             VerticalLayout {
-                spacing: 10px;
+                spacing: 12px;
+
                 SectionHeader { title: "SEND TO"; }
 
                 if SendState.targets.length > 0: Flickable {
@@ -198,9 +488,9 @@ export component SendPage inherits Rectangle {
                     content-width: max(self.width, target-row.preferred-width);
                     content-height: self.height;
                     target-row := HorizontalLayout {
-                        spacing: 10px;
+                        spacing: 8px;
                         alignment: start;
-                        for target in SendState.targets: DeviceChip {
+                        for target in SendState.targets: DevicePill {
                             target: target;
                             selected: target.id == SendState.selected-target-id;
                             clicked => { SendState.select-target(target.id); }
@@ -211,193 +501,562 @@ export component SendPage inherits Rectangle {
                 if SendState.targets.length == 0: SurfaceCard {
                     HorizontalLayout {
                         padding: 16px;
+                        spacing: 14px;
                         alignment: space-between;
-                        VerticalLayout {
-                            spacing: 3px;
-                            Text {
-                                wrap: word-wrap;
-                                text: SendState.phone-paired
-                                    ? "Waiting for your phone to check in on Wi-Fi"
-                                    : "No send target connected yet";
-                                color: Theme.ink;
-                                font-family: Theme.font-sans;
-                                font-size: 13px;
-                                font-weight: 500;
-                            }
-                            Text {
-                                wrap: word-wrap;
-                                text: SendState.phone-paired
-                                    ? "Open Cloudwind on your phone on the same Wi-Fi."
-                                    : "Pair your Android phone in Devices to start sending.";
-                                color: Theme.ink-2;
-                                font-family: Theme.font-sans;
-                                font-size: 12px;
-                            }
-                        }
-                        PillButton {
-                            label: "Open Devices";
-                            clicked => { SendState.open-devices(); }
-                        }
-                    }
-                }
-            }
 
-            // Hero Drop Zone + quick compose
-            VerticalLayout {
-                spacing: 10px;
-
-                Rectangle {
-                    min-height: 158px;
-                    border-radius: 16px;
-                    background: SendState.drag-active ? #0a84ff1c : Theme.drop-zone-bg;
-                    border-width: SendState.drag-active ? 2px : 1px;
-                    border-color: SendState.drag-active ? Theme.accent : #ffffff1c;
-                    animate background { duration: 120ms; }
-                    animate border-color { duration: 120ms; }
-
-                    VerticalLayout {
-                        padding: 24px;
-                        spacing: 12px;
-                        alignment: center;
-
-                        // Minimalist drop glyph badge
                         HorizontalLayout {
-                            alignment: center;
+                            spacing: 12px;
+                            horizontal-stretch: 1;
+
                             Rectangle {
-                                width: 42px;
-                                height: 42px;
-                                border-radius: 21px;
-                                background: SendState.drag-active ? Theme.accent-tint : Theme.chip-bg;
+                                width: 38px;
+                                height: 38px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 19px;
+                                background: #1e1e21;
                                 border-width: 1px;
-                                border-color: SendState.drag-active ? Theme.accent : #ffffff18;
+                                border-color: #ffffff10;
+                                PhoneIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 15px;
+                                    height: 15px;
+                                    icon-color: Theme.ink-2;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                alignment: center;
+                                horizontal-stretch: 1;
                                 Text {
-                                    text: "↑";
-                                    color: SendState.drag-active ? Theme.accent : Theme.ink;
+                                    wrap: word-wrap;
+                                    text: SendState.phone-paired
+                                        ? "Waiting for your phone on Wi-Fi"
+                                        : "No paired device yet";
+                                    color: Theme.ink;
                                     font-family: Theme.font-sans;
-                                    font-size: 18px;
+                                    font-size: 13.5px;
                                     font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    wrap: word-wrap;
+                                    text: SendState.phone-paired
+                                        ? "Open Slipstream on your phone on the same Wi-Fi."
+                                        : "Pair your Android phone in Settings to start sending.";
+                                    color: Theme.ink-2;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
                                 }
                             }
                         }
 
                         VerticalLayout {
-                            spacing: 4px;
-                            Text {
-                                text: SendState.drag-active
-                                    ? (SendState.drag-label != "" ? SendState.drag-label : "Release to send")
-                                    : "Drop files, text or links to send";
-                                color: Theme.ink;
-                                font-family: Theme.font-sans;
-                                font-size: 16px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                            }
-                            Text {
-                                overflow: elide;
-                                text: SendState.has-selected-target
-                                    ? ("Target: " + SendState.selected-target-name + " · " + SendState.selected-target-hint)
-                                    : "Select a device above, then drop files, text, or links anywhere in this window";
-                                color: Theme.ink-2;
-                                font-family: Theme.font-sans;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 10px;
                             alignment: center;
-                            PillButton {
-                                label: "Choose files…";
-                                variant: "primary";
-                                enabled: SendState.has-selected-target;
-                                btn-height: 32px;
-                                hpad: 16px;
-                                clicked => { SendState.choose-files(); }
-                            }
-                            PillButton {
-                                label: "Paste & send";
-                                variant: "default";
-                                enabled: SendState.has-selected-target;
-                                btn-height: 32px;
-                                hpad: 16px;
-                                clicked => { SendState.paste-and-send(); }
+                            ActionPill {
+                                label: SendState.phone-paired ? "Device settings" : "Pair phone";
+                                tone: "primary";
+                                pill-height: 30px;
+                                hpad: 14px;
+                                clicked => { SendState.open-devices(); }
                             }
                         }
                     }
                 }
 
-                // Quick text / link send bar
-                SurfaceCard {
-                    HorizontalLayout {
-                        padding: 10px;
-                        spacing: 10px;
+                // Unified Send Composer (drop zone + integrated quick message/link bar)
+                Rectangle {
+                    border-radius: 16px;
+                    clip: true;
+                    background: SendState.drag-active ? #0a84ff16 : #121214;
+                    border-width: SendState.drag-active ? 1.5px : 1px;
+                    border-color: SendState.drag-active ? Theme.accent : #ffffff12;
+                    animate background { duration: 120ms; }
+                    animate border-color { duration: 120ms; }
 
-                        DarkInput {
-                            horizontal-stretch: 1;
-                            text <=> SendState.compose-text;
-                            placeholder: "Type a message or paste a URL to send…";
-                            enabled: SendState.has-selected-target;
-                            accepted(t) => { SendState.send-compose(t); }
+                    VerticalLayout {
+                        spacing: 0px;
+
+                        // Drop canvas
+                        VerticalLayout {
+                            padding-left: 24px;
+                            padding-right: 24px;
+                            padding-top: 26px;
+                            padding-bottom: 24px;
+                            spacing: 14px;
+                            alignment: center;
+
+                            // Crisp vector upload badge
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 44px;
+                                    height: 44px;
+                                    border-radius: 22px;
+                                    background: SendState.drag-active ? Theme.accent : #1c1c20;
+                                    border-width: 1px;
+                                    border-color: SendState.drag-active ? Theme.accent : #ffffff14;
+                                    animate background { duration: 120ms; }
+                                    UploadGlyph {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 18px;
+                                        height: 18px;
+                                        icon-color: SendState.drag-active ? #ffffff : Theme.ink;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 5px;
+                                Text {
+                                    text: SendState.drag-active
+                                        ? (SendState.drag-label != "" ? SendState.drag-label : "Release to send")
+                                        : "Drop files, text, or links";
+                                    color: Theme.ink;
+                                    font-family: Theme.font-sans;
+                                    font-size: 15.5px;
+                                    font-weight: 600;
+                                    letter-spacing: -0.2px;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    overflow: elide;
+                                    text: SendState.has-selected-target
+                                        ? ("To " + SendState.selected-target-name + " · " + SendState.selected-target-hint)
+                                        : "Pair or select a device above, then drop anything into this window";
+                                    color: SendState.drag-active ? #ffffffc8 : Theme.ink-2;
+                                    font-family: Theme.font-sans;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: center;
+                                opacity: SendState.drag-active ? 0.35 : 1.0;
+                                animate opacity { duration: 120ms; }
+                                ActionPill {
+                                    label: "Choose files…";
+                                    tone: "primary";
+                                    enabled: SendState.has-selected-target;
+                                    pill-height: 32px;
+                                    hpad: 16px;
+                                    has-icon: true;
+                                    clicked => { SendState.choose-files(); }
+                                    UploadGlyph { width: 13px; height: 13px; icon-color: #000000; }
+                                }
+                                paste-btn := ActionPill {
+                                    label: "Paste & send";
+                                    tone: "secondary";
+                                    enabled: SendState.has-selected-target;
+                                    pill-height: 32px;
+                                    hpad: 16px;
+                                    has-icon: true;
+                                    clicked => { SendState.paste-and-send(); }
+                                    CopyIcon { width: 13px; height: 13px; icon-color: paste-btn.hovered ? Theme.ink : Theme.ink-2; }
+                                }
+                            }
                         }
 
-                        PillButton {
-                            label: "Send";
-                            variant: "primary";
-                            enabled: SendState.has-selected-target && SendState.compose-text != "";
-                            btn-height: 32px;
-                            hpad: 16px;
-                            clicked => { SendState.send-compose(SendState.compose-text); }
+                        Hairline { }
+
+                        // Integrated quick text / URL bar
+                        Rectangle {
+                            height: 48px;
+                            background: SendState.drag-active ? transparent : (compose-ti.has-focus ? #0f0f12 : #0b0b0d);
+                            animate background { duration: 100ms; }
+
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 10px;
+                                spacing: 10px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 100%;
+                                    clip: true;
+
+                                    if SendState.compose-text == "": Text {
+                                        x: 0px;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        text: "Send a note or link…";
+                                        color: Theme.ink-3;
+                                        font-family: Theme.font-sans;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    compose-ti := TextInput {
+                                        x: 0px;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        text <=> SendState.compose-text;
+                                        enabled: SendState.has-selected-target;
+                                        color: Theme.ink;
+                                        selection-background-color: Theme.accent-tint;
+                                        selection-foreground-color: #ffffff;
+                                        font-family: Theme.font-sans;
+                                        font-size: 13px;
+                                        single-line: true;
+                                        vertical-alignment: center;
+                                        accepted => { SendState.send-compose(self.text); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    ActionPill {
+                                        label: "Send";
+                                        tone: SendState.has-selected-target && SendState.compose-text != "" ? "primary" : "secondary";
+                                        enabled: SendState.has-selected-target && SendState.compose-text != "";
+                                        pill-height: 30px;
+                                        hpad: 14px;
+                                        has-icon: true;
+                                        clicked => { SendState.send-compose(SendState.compose-text); }
+                                        SendIcon {
+                                            width: 12px;
+                                            height: 12px;
+                                            icon-color: SendState.has-selected-target && SendState.compose-text != "" ? #000000 : Theme.ink-2;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // Outgoing queue
+            // 2. Outgoing transfers
             if SendState.outgoing.length > 0: VerticalLayout {
                 spacing: 10px;
                 SectionHeader {
-                    title: "OUTGOING QUEUE";
+                    title: "OUTGOING";
                     badge: SendState.outgoing.length;
                 }
 
                 SurfaceCard {
+                    background: #141416;
                     VerticalLayout {
                         for item[idx] in SendState.outgoing: VerticalLayout {
                             if idx > 0: Hairline { }
                             VerticalLayout {
-                                padding: 14px;
-                                spacing: 8px;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                spacing: 10px;
 
                                 HorizontalLayout {
                                     spacing: 12px;
                                     alignment: space-between;
 
                                     HorizontalLayout {
-                                        spacing: 10px;
+                                        spacing: 12px;
                                         horizontal-stretch: 1;
 
-                                        StatusPill {
-                                            text: item.kind-label;
-                                            tone: "neutral";
+                                        // Kind icon tile
+                                        Rectangle {
+                                            width: 34px;
+                                            height: 34px;
                                             y: (parent.height - self.height) / 2;
+                                            border-radius: 9px;
+                                            background: #1d1d21;
+                                            border-width: 1px;
+                                            border-color: #ffffff10;
+                                            if item.kind-label == "FILE": FileDocGlyph {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                icon-color: Theme.ink;
+                                            }
+                                            if item.kind-label == "LINK": LinkIcon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                width: 15px;
+                                                height: 15px;
+                                                icon-color: Theme.ink;
+                                            }
+                                            if item.kind-label != "FILE" && item.kind-label != "LINK": TextNoteGlyph {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                icon-color: Theme.ink;
+                                            }
                                         }
 
                                         VerticalLayout {
                                             spacing: 2px;
+                                            alignment: center;
                                             horizontal-stretch: 1;
                                             Text {
                                                 text: item.title;
                                                 color: Theme.ink;
                                                 font-family: Theme.font-sans;
-                                                font-size: 13px;
+                                                font-size: 13.5px;
                                                 font-weight: 500;
                                                 overflow: elide;
                                             }
                                             Text {
                                                 text: item.target-name + " · " + item.size-text + " · " + item.status-text;
+                                                color: item.sending ? Theme.ink-2 : Theme.orange;
+                                                font-family: Theme.font-sans;
+                                                font-size: 11.5px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ActionPill {
+                                            label: "Cancel";
+                                            tone: "danger-hover";
+                                            pill-height: 26px;
+                                            hpad: 12px;
+                                            clicked => { SendState.cancel-outgoing(item.id); }
+                                        }
+                                    }
+                                }
+
+                                // Slim progress track (crisp white while actively transferring, warm amber when queued)
+                                Rectangle {
+                                    height: 3px;
+                                    border-radius: 1.5px;
+                                    background: #ffffff14;
+                                    Rectangle {
+                                        x: 0px;
+                                        width: parent.width * max(0.03, min(1.0, item.progress));
+                                        height: 3px;
+                                        border-radius: 1.5px;
+                                        background: item.sending ? #ffffffe6 : Theme.orange;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Received files
+            VerticalLayout {
+                spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+
+                    SectionHeader {
+                        title: "RECEIVED";
+                        badge: SendState.quick-count > 0 ? (SendState.quick-count + " expiring") : "";
+                        badge-fg: Theme.orange;
+                        badge-bg: #ff9f0a1c;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        FilterPill {
+                            label: "All";
+                            count: SendState.quick-count + SendState.saved-count;
+                            active: SendState.received-filter == "all";
+                            clicked => { SendState.set-received-filter("all"); }
+                        }
+                        FilterPill {
+                            label: "Quick Send";
+                            count: SendState.quick-count;
+                            active: SendState.received-filter == "quick";
+                            clicked => { SendState.set-received-filter("quick"); }
+                        }
+                        FilterPill {
+                            label: "Saved";
+                            count: SendState.saved-count;
+                            active: SendState.received-filter == "saved";
+                            clicked => { SendState.set-received-filter("saved"); }
+                        }
+
+                        Rectangle {
+                            width: 1px;
+                            height: 16px;
+                            y: (parent.height - self.height) / 2;
+                            background: #ffffff14;
+                        }
+
+                        folder-btn := ActionPill {
+                            label: "Open folder";
+                            tone: "secondary";
+                            pill-height: Theme.tab-height;
+                            hpad: 11px;
+                            has-icon: true;
+                            clicked => { SendState.open-received-folder(); }
+                            FolderIcon {
+                                width: 12.5px;
+                                height: 12.5px;
+                                icon-color: folder-btn.hovered ? Theme.ink : Theme.ink-2;
+                            }
+                        }
+                    }
+                }
+
+                if SendState.received.length == 0: SurfaceCard {
+                    background: #121214;
+                    VerticalLayout {
+                        padding: 32px;
+                        spacing: 10px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 38px;
+                                height: 38px;
+                                border-radius: 19px;
+                                background: #1c1c20;
+                                border-width: 1px;
+                                border-color: #ffffff0e;
+                                InboxGlyph {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    icon-color: Theme.ink-3;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 3px;
+                            Text {
+                                text: SendState.received-filter == "quick"
+                                    ? "No temporary Quick Send files"
+                                    : SendState.received-filter == "saved"
+                                    ? "No saved files yet"
+                                    : "Nothing received yet";
+                                color: Theme.ink-2;
+                                font-family: Theme.font-sans;
+                                font-size: 13px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                wrap: word-wrap;
+                                text: "Files sent from your phone with Quick Send or Save to PC appear here.";
+                                color: Theme.ink-3;
+                                font-family: Theme.font-sans;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                if SendState.received.length > 0: SurfaceCard {
+                    background: #141416;
+                    clip: true;
+                    VerticalLayout {
+                        for item[idx] in SendState.received: VerticalLayout {
+                            if idx > 0: Hairline { }
+                            row-rect := Rectangle {
+                                background: row-ta.has-hover ? #ffffff06 : transparent;
+                                animate background { duration: 90ms; }
+                                row-ta := TouchArea {
+                                    double-clicked => { SendState.open-drop(item.id); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    spacing: 12px;
+                                    alignment: space-between;
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        horizontal-stretch: 1;
+
+                                        // File icon tile with subtle status dot
+                                        Rectangle {
+                                            width: 34px;
+                                            height: 34px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 9px;
+                                            background: #1d1d21;
+                                            border-width: 1px;
+                                            border-color: #ffffff10;
+                                            FileDocGlyph {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                icon-color: Theme.ink-2;
+                                            }
+                                            Rectangle {
+                                                x: parent.width - 8px;
+                                                y: parent.height - 8px;
+                                                width: 6px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                background: item.is-quick ? Theme.orange : Theme.green;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 3px;
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                Text {
+                                                    text: item.name;
+                                                    color: Theme.ink;
+                                                    font-family: Theme.font-sans;
+                                                    font-size: 13.5px;
+                                                    font-weight: 500;
+                                                    overflow: elide;
+                                                    vertical-alignment: center;
+                                                }
+                                                if item.is-quick: Rectangle {
+                                                    height: 19px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 9.5px;
+                                                    background: #ff9f0a1c;
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        Text {
+                                                            text: item.expiry-text;
+                                                            color: Theme.orange;
+                                                            font-family: Theme.font-sans;
+                                                            font-size: 10.5px;
+                                                            font-weight: 600;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                if !item.is-quick: Rectangle {
+                                                    height: 19px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 9.5px;
+                                                    background: #ffffff0e;
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        Text {
+                                                            text: "Saved";
+                                                            color: Theme.ink-2;
+                                                            font-family: Theme.font-sans;
+                                                            font-size: 10.5px;
+                                                            font-weight: 500;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                overflow: elide;
+                                                text: item.size-text + " · " + item.source-label + " · " + item.age-text;
                                                 color: Theme.ink-2;
                                                 font-family: Theme.font-sans;
                                                 font-size: 11.5px;
@@ -408,173 +1067,56 @@ export component SendPage inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         HorizontalLayout {
-                                            spacing: 8px;
-                                            PillButton {
-                                                label: "Cancel";
-                                                variant: "danger";
-                                                btn-height: 26px;
-                                                clicked => { SendState.cancel-outgoing(item.id); }
+                                            spacing: 6px;
+                                            if item.is-quick: save-btn := ActionPill {
+                                                label: "Save";
+                                                tone: "secondary";
+                                                pill-height: 28px;
+                                                hpad: 11px;
+                                                has-icon: true;
+                                                clicked => { SendState.save-drop(item.id); }
+                                                SaveIcon {
+                                                    width: 12.5px;
+                                                    height: 12.5px;
+                                                    icon-color: save-btn.hovered ? Theme.ink : Theme.ink-2;
+                                                }
                                             }
-                                        }
-                                    }
-                                }
-
-                                // Progress track when active
-                                Rectangle {
-                                    height: 4px;
-                                    border-radius: 2px;
-                                    background: #ffffff12;
-                                    Rectangle {
-                                        x: 0px;
-                                        width: parent.width * max(0.04, min(1.0, item.progress));
-                                        height: 4px;
-                                        border-radius: 2px;
-                                        background: item.sending ? Theme.accent : Theme.orange;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Received files
-            VerticalLayout {
-                spacing: 10px;
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    SectionHeader {
-                        title: "RECEIVED";
-                        badge: SendState.quick-count > 0 ? (SendState.quick-count + " temporary") : "";
-                        badge-fg: Theme.orange;
-                        badge-bg: Theme.orange-tint;
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Rectangle {
-                            height: 30px;
-                            border-radius: 9px;
-                            background: Theme.card-surface-subtle;
-                            border-width: 1px;
-                            border-color: #ffffff10;
-                            HorizontalLayout {
-                                padding: 2px;
-                                spacing: 2px;
-                                SegChoice {
-                                    label: "All";
-                                    active: SendState.received-filter == "all";
-                                    clicked => { SendState.set-received-filter("all"); }
-                                }
-                                SegChoice {
-                                    label: "Quick Send (" + SendState.quick-count + ")";
-                                    active: SendState.received-filter == "quick";
-                                    clicked => { SendState.set-received-filter("quick"); }
-                                }
-                                SegChoice {
-                                    label: "Saved (" + SendState.saved-count + ")";
-                                    active: SendState.received-filter == "saved";
-                                    clicked => { SendState.set-received-filter("saved"); }
-                                }
-                            }
-                        }
-                        PillButton {
-                            label: "Open folder";
-                            clicked => { SendState.open-received-folder(); }
-                        }
-                    }
-                }
-
-                if SendState.received.length == 0: SurfaceCard {
-                    VerticalLayout {
-                        padding: 24px;
-                        spacing: 4px;
-                        Text {
-                            text: "Nothing received yet";
-                            color: Theme.ink-2;
-                            font-family: Theme.font-sans;
-                            font-size: 13px;
-                            font-weight: 500;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            wrap: word-wrap;
-                            text: "Files shared from your phone with Quick Send or Save to PC appear here.";
-                            color: Theme.ink-3;
-                            font-family: Theme.font-sans;
-                            font-size: 12px;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-
-                if SendState.received.length > 0: SurfaceCard {
-                    VerticalLayout {
-                        for item[idx] in SendState.received: VerticalLayout {
-                            if idx > 0: Hairline { }
-                            HorizontalLayout {
-                                padding: 14px;
-                                spacing: 12px;
-                                alignment: space-between;
-
-                                VerticalLayout {
-                                    spacing: 4px;
-                                    horizontal-stretch: 1;
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        Text {
-                                            text: item.name;
-                                            color: Theme.ink;
-                                            font-family: Theme.font-sans;
-                                            font-size: 13px;
-                                            font-weight: 500;
-                                            overflow: elide;
-                                            vertical-alignment: center;
-                                        }
-                                        if item.is-quick: StatusPill {
-                                            text: item.expiry-text;
-                                            tone: "orange";
-                                        }
-                                        if !item.is-quick: StatusPill {
-                                            text: "Saved";
-                                            tone: "green";
-                                        }
-                                    }
-                                    Text {
-                                        overflow: elide;
-                                        text: item.size-text + " · " + item.source-label + " · " + item.age-text;
-                                        color: Theme.ink-2;
-                                        font-family: Theme.font-sans;
-                                        font-size: 11.5px;
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        if item.is-quick: PillButton {
-                                            label: "Save";
-                                            variant: "success";
-                                            btn-height: 26px;
-                                            clicked => { SendState.save-drop(item.id); }
-                                        }
-                                        PillButton {
-                                            label: "Open";
-                                            btn-height: 26px;
-                                            clicked => { SendState.open-drop(item.id); }
-                                        }
-                                        PillButton {
-                                            label: "Show in folder";
-                                            btn-height: 26px;
-                                            clicked => { SendState.reveal-drop(item.id); }
-                                        }
-                                        if item.is-quick: PillButton {
-                                            label: "Delete";
-                                            variant: "danger";
-                                            btn-height: 26px;
-                                            clicked => { SendState.delete-drop(item.id); }
+                                            open-btn := ActionPill {
+                                                label: "Open";
+                                                tone: "subtle";
+                                                pill-height: 28px;
+                                                hpad: 11px;
+                                                has-icon: true;
+                                                clicked => { SendState.open-drop(item.id); }
+                                                OpenIcon {
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    icon-color: open-btn.hovered ? Theme.ink : Theme.ink-2;
+                                                }
+                                            }
+                                            reveal-btn := RowIconButton {
+                                                label: "Show in folder";
+                                                clicked => { SendState.reveal-drop(item.id); }
+                                                FolderIcon {
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                    width: 13px;
+                                                    height: 13px;
+                                                    icon-color: reveal-btn.hovered ? Theme.ink : Theme.ink-2;
+                                                }
+                                            }
+                                            if item.is-quick: del-btn := RowIconButton {
+                                                label: "Delete";
+                                                danger: true;
+                                                clicked => { SendState.delete-drop(item.id); }
+                                                TrashIcon {
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                    width: 13px;
+                                                    height: 13px;
+                                                    icon-color: del-btn.hovered ? Theme.red : Theme.ink-3;
+                                                }
+                                            }
                                         }
                                     }
                                 }

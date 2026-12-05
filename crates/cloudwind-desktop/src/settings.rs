@@ -302,7 +302,7 @@ pub fn attach(window: &MainWindow, api: Api) {
                         }
                         match warning {
                             Some(message) => set_feedback(&weak2, &message, true),
-                            None => set_feedback(&weak2, "Installed Cloudwind to Windows Apps", false),
+                            None => set_feedback(&weak2, "Installed Slipstream to Windows Apps", false),
                         }
                     }
                     Err(err) => set_feedback(&weak2, &format!("Install failed: {err}"), true),
@@ -437,7 +437,7 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
             snap.install_dir.as_deref().unwrap_or("Windows Apps")
         )
     } else {
-        "Install Cloudwind into Windows Start Menu and Installed Apps (no admin required).".into()
+        "Install Slipstream into Windows Start Menu and Installed Apps (no admin required).".into()
     };
     s.set_install_note(install_note.into());
 

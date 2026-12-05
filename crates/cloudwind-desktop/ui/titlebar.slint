@@ -1,0 +1,172 @@
+// Custom frameless window title bar with native Windows caption geometry and vector icons.
+import { Theme } from "../../cloudwind-shelf-ui/ui/theme.slint";
+
+export global TitleBarState {
+    in-out property <bool> maximized: false;
+    in-out property <bool> window-active: true;
+    // Driven by Win32 non-client hover/press when WM_NCHITTEST returns HTMAXBUTTON
+    // (enabling the native Windows 11 Snap Layouts flyout on hover).
+    in-out property <bool> max-hovered: false;
+    in-out property <bool> max-pressed: false;
+
+    callback minimize();
+    callback toggle-maximize();
+    callback close();
+    callback start-drag();
+}
+
+component MinimizeGlyph inherits Path {
+    in property <color> icon-color: #ffffff;
+    width: 10px;
+    height: 10px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 10;
+    viewbox-height: 10;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 1px;
+    commands: "M 0 5 H 10";
+}
+
+component MaximizeGlyph inherits Path {
+    in property <color> icon-color: #ffffff;
+    width: 10px;
+    height: 10px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 10;
+    viewbox-height: 10;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 1px;
+    commands: "M 0.5 0.5 H 9.5 V 9.5 H 0.5 Z";
+}
+
+component RestoreGlyph inherits Path {
+    in property <color> icon-color: #ffffff;
+    width: 10px;
+    height: 10px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 10;
+    viewbox-height: 10;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 1px;
+    commands: "M 0.5 2.5 H 7.5 V 9.5 H 0.5 Z M 2.5 2.5 V 0.5 H 9.5 V 7.5 H 7.5";
+}
+
+component CloseGlyph inherits Path {
+    in property <color> icon-color: #ffffff;
+    width: 10px;
+    height: 10px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 10;
+    viewbox-height: 10;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 1.1px;
+    stroke-line-cap: round;
+    commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+}
+
+component CaptionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> is-close: false;
+    in property <bool> external-hover: false;
+    in property <bool> external-pressed: false;
+    callback clicked();
+
+    out property <bool> hovered: root.external-hover || ta.has-hover;
+    out property <bool> down: root.external-pressed || ta.pressed;
+
+    width: 46px;
+    height: 36px;
+    background: root.is-close
+        ? (root.down ? #b02517 : root.hovered ? #c42b1c : transparent)
+        : (root.down ? #ffffff22 : root.hovered ? #ffffff14 : transparent);
+    animate background { duration: 90ms; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+
+    ta := TouchArea {
+        mouse-cursor: default;
+        clicked => { root.clicked(); }
+    }
+
+    @children
+}
+
+// Top drag strip and right-aligned Windows caption controls (46x36 each).
+// Keep the height (36px) and button width (46px) in sync with `src/titlebar.rs`.
+export component CustomTitleBar inherits Rectangle {
+    height: 36px;
+    background: transparent;
+
+    private property <color> glyph-color: TitleBarState.window-active ? #ffffffc8 : #ffffff59;
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // Drag region (on Windows, WM_NCHITTEST returns HTCAPTION across this strip;
+        // the TouchArea provides double-click/drag fallback on non-Windows).
+        Rectangle {
+            horizontal-stretch: 1;
+            background: transparent;
+            TouchArea {
+                double-clicked => { TitleBarState.toggle-maximize(); }
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                        TitleBarState.start-drag();
+                    }
+                }
+            }
+        }
+
+        // Minimize
+        min-btn := CaptionButton {
+            label: "Minimize";
+            clicked => { TitleBarState.minimize(); }
+            MinimizeGlyph {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                icon-color: min-btn.hovered || min-btn.down ? #ffffff : root.glyph-color;
+            }
+        }
+
+        // Maximize / Restore (Windows 11 Snap Layouts target via HTMAXBUTTON)
+        max-btn := CaptionButton {
+            label: TitleBarState.maximized ? "Restore" : "Maximize";
+            external-hover: TitleBarState.max-hovered;
+            external-pressed: TitleBarState.max-pressed;
+            clicked => { TitleBarState.toggle-maximize(); }
+            if !TitleBarState.maximized: MaximizeGlyph {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                icon-color: max-btn.hovered || max-btn.down ? #ffffff : root.glyph-color;
+            }
+            if TitleBarState.maximized: RestoreGlyph {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                icon-color: max-btn.hovered || max-btn.down ? #ffffff : root.glyph-color;
+            }
+        }
+
+        // Close (Windows red hover convention)
+        close-btn := CaptionButton {
+            label: "Close";
+            is-close: true;
+            clicked => { TitleBarState.close(); }
+            CloseGlyph {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                icon-color: close-btn.hovered || close-btn.down ? #ffffff : root.glyph-color;
+            }
+        }
+    }
+}

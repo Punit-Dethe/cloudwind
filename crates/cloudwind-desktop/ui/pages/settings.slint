@@ -1,6 +1,7 @@
 // Settings page: Shelf, Clipboard, Folders, Startup, and Recent activity.
 // The desktop app is the only Cloudwind UI (the web dashboard is retired); it is dark only.
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
+import { DevicesSection, DevicesState } from "devices.slint";
 import {
     SectionHeader,
     SurfaceCard,
@@ -209,7 +210,7 @@ export component SettingsPage inherits Rectangle {
                         font-weight: 600;
                     }
                     Text {
-                        text: "Shelf, clipboard history, folders and startup";
+                        text: "Devices, shelf, clipboard history, folders and startup";
                         wrap: word-wrap;
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
@@ -227,7 +228,7 @@ export component SettingsPage inherits Rectangle {
                         }
                         PillButton {
                             label: "Refresh";
-                            clicked => { SettingsState.refresh(); }
+                            clicked => { SettingsState.refresh(); DevicesState.refresh(); }
                         }
                     }
                 }
@@ -237,6 +238,9 @@ export component SettingsPage inherits Rectangle {
                 message: SettingsState.load-error != "" ? SettingsState.load-error : SettingsState.feedback;
                 is-error: SettingsState.load-error != "" || SettingsState.feedback-error;
             }
+
+            // 0. DEVICES (This PC, paired phones, and pairing QR)
+            DevicesSection { container-width: root.width; }
 
             // 1. SHELF & CLIPBOARD
             VerticalLayout {
@@ -516,7 +520,7 @@ export component SettingsPage inherits Rectangle {
                     VerticalLayout {
                         SettingRow {
                             title: "Start with Windows";
-                            subtitle: "Runs the Cloudwind background agent quietly in the system tray at login.";
+                            subtitle: "Runs the Slipstream background agent quietly in the system tray at login.";
                             ToggleSwitch {
                                 checked: SettingsState.start-on-login;
                                 y: (parent.height - self.height) / 2;
@@ -529,7 +533,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Windows Start Menu app";
                             subtitle: SettingsState.install-note != ""
                                 ? SettingsState.install-note
-                                : "Install Cloudwind into Start Menu and Installed Apps (no admin required).";
+                                : "Install Slipstream into Start Menu and Installed Apps (no admin required).";
                             PillButton {
                                 label: SettingsState.installed ? "Update App" : "Install App";
                                 btn-height: 30px;

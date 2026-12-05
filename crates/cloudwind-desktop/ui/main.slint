@@ -1,13 +1,16 @@
-// Cloudwind desktop app shell. Pages live in ui/pages/*.slint; each page is owned by one work package.
+// Slipstream desktop app shell. Pages live in ui/pages/*.slint.
 import { Theme } from "../../cloudwind-shelf-ui/ui/theme.slint";
+import { GridIcon, SendIcon } from "../../cloudwind-shelf-ui/ui/icons.slint";
 import { ButtonFocus, PathDisplay } from "settings/controls.slint";
+import { CustomTitleBar, TitleBarState } from "titlebar.slint";
 import { LibraryPage, LibraryState } from "pages/library.slint";
 import { SendPage, SendState, SendTarget, OutgoingItemView, ReceivedItemView } from "pages/send.slint";
-import { DevicesPage, DevicesState, PairedPhoneView } from "pages/devices.slint";
+import { DevicesState, PairedPhoneView } from "pages/devices.slint";
 import { SettingsPage, SettingsState, ActivityView } from "pages/settings.slint";
 
 export {
     PathDisplay,
+    TitleBarState,
     SendState,
     SendTarget,
     OutgoingItemView,
@@ -16,34 +19,73 @@ export {
     PairedPhoneView,
     SettingsState,
     ActivityView,
+    LibraryState,
+}
+
+component SettingsIcon inherits Rectangle {
+    in property <color> icon-color: #ffffff;
+    width: 14px;
+    height: 14px;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: "M 4 7 H 10 M 14 7 H 20 M 10 5 V 9 M 4 17 H 14 M 18 17 H 20 M 14 15 V 19 M 4 12 H 7 M 11 12 H 20 M 7 10 V 14";
+    }
 }
 
 component NavItem inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     callback clicked();
-    height: 32px;
-    border-radius: 8px;
-    background: active ? Theme.chip-active-bg : ta.has-hover ? Theme.chip-hover : transparent;
+
+    height: 34px;
+    border-radius: 9px;
+    background: root.active ? #1c1c1f : ta.has-hover ? #ffffff0b : transparent;
     border-width: focus.has-focus ? 1px : 0px;
     border-color: Theme.accent;
+    animate background { duration: 100ms; }
     accessible-role: button;
     accessible-label: root.label;
+
     focus := ButtonFocus { activate => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { focus.focus(); root.clicked(); } }
-    Text {
-        x: 12px;
-        text: root.label;
-        color: root.active ? Theme.ink : Theme.ink-2;
-        font-size: 13px;
-        vertical-alignment: center;
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 10px;
+        alignment: start;
+
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            @children
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.ink : ta.has-hover ? #ffffffd4 : Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
     }
 }
 
-export { LibraryState }
-
 export component MainWindow inherits Window {
-    title: "Cloudwind";
+    title: "Slipstream";
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 820px;
@@ -51,7 +93,7 @@ export component MainWindow inherits Window {
     // Dark only (no light mode or theme switch).
     background: #000000;
 
-    // "library" | "send" | "devices" | "settings"
+    // "library" | "send" | "settings"
     in-out property <string> page: "library";
     callback page-changed(string);
 
@@ -59,26 +101,95 @@ export component MainWindow inherits Window {
         x: 0px;
         width: 100%;
         height: 100%;
-        sidebar := VerticalLayout {
-            width: root.width < 950px ? 124px : 200px;
-            padding: 12px;
-            spacing: 4px;
-            alignment: start;
-            NavItem { label: "Library"; active: root.page == "library"; clicked => { root.page = "library"; root.page-changed("library"); } }
-            NavItem { label: "Send"; active: root.page == "send"; clicked => { root.page = "send"; root.page-changed("send"); } }
-            NavItem { label: "Devices"; active: root.page == "devices"; clicked => { root.page = "devices"; root.page-changed("devices"); } }
-            NavItem { label: "Settings"; active: root.page == "settings"; clicked => { root.page = "settings"; root.page-changed("settings"); } }
+
+        // Sidebar with wordmark aligned to the top 36px drag band
+        sidebar := Rectangle {
+            width: root.width < 950px ? 148px : 200px;
+            background: #060607;
+
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                spacing: 0px;
+                alignment: start;
+
+                // Top 36px wordmark band (part of the window drag region on Windows)
+                Rectangle {
+                    height: 36px;
+                    background: transparent;
+
+                    TouchArea {
+                        double-clicked => { TitleBarState.toggle-maximize(); }
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                TitleBarState.start-drag();
+                            }
+                        }
+                    }
+
+                    Text {
+                        x: 21px;
+                        height: 100%;
+                        text: "Slipstream";
+                        color: TitleBarState.window-active ? Theme.ink : Theme.ink-2;
+                        font-family: Theme.font-sans;
+                        font-size: 14px;
+                        font-weight: 600;
+                        letter-spacing: -0.2px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Navigation links
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 10px;
+                    padding-bottom: 12px;
+                    spacing: 3px;
+                    alignment: start;
+
+                    NavItem {
+                        label: "Library";
+                        active: root.page == "library";
+                        clicked => { root.page = "library"; root.page-changed("library"); }
+                        GridIcon { icon-color: root.page == "library" ? Theme.ink : Theme.ink-2; }
+                    }
+                    NavItem {
+                        label: "Send";
+                        active: root.page == "send";
+                        clicked => { root.page = "send"; root.page-changed("send"); }
+                        SendIcon { icon-color: root.page == "send" ? Theme.ink : Theme.ink-2; }
+                    }
+                    NavItem {
+                        label: "Settings";
+                        active: root.page == "settings";
+                        clicked => { root.page = "settings"; root.page-changed("settings"); }
+                        SettingsIcon { icon-color: root.page == "settings" ? Theme.ink : Theme.ink-2; }
+                    }
+                }
+            }
         }
+
         Rectangle {
             width: 1px;
             background: #ffffff10;
         }
-        Rectangle {
+
+        // Main pane: custom top title bar + active page
+        VerticalLayout {
             horizontal-stretch: 1;
-            if root.page == "library": LibraryPage { window-width: root.width; window-height: root.height; }
-            if root.page == "send": SendPage { }
-            if root.page == "devices": DevicesPage { }
-            if root.page == "settings": SettingsPage { }
+            spacing: 0px;
+
+            CustomTitleBar { }
+
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                if root.page == "library": LibraryPage { window-width: root.width; window-height: root.height; }
+                if root.page == "send": SendPage { }
+                if root.page == "settings": SettingsPage { }
+            }
         }
     }
 }

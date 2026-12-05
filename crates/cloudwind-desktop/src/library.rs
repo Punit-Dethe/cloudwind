@@ -796,13 +796,13 @@ impl Library {
             .as_ref()
             .filter(|h| !h.is_ok());
         let (title, body) = if st.offline {
-            ("Cloudwind isn't running", "Start Cloudwind. This window reconnects on its own.".to_owned())
+            ("Slipstream isn't running", "Start Slipstream. This window reconnects on its own.".to_owned())
         } else if let Some(health) = unhealthy {
             let title = match health.kind.as_str() {
                 "read_only_or_locked" => "Shelf storage is locked or read-only",
                 "disk_full" => "Disk is full",
                 "corrupt" => "Shelf database is unreadable",
-                "newer_schema" => "Update Cloudwind",
+                "newer_schema" => "Update Slipstream",
                 _ => "Shelf storage unavailable",
             };
             (title, health.banner_text().unwrap_or_default())
@@ -811,7 +811,7 @@ impl Library {
                 "Couldn't read Shelf storage",
                 st.storage_error
                     .clone()
-                    .unwrap_or_else(|| "Cloudwind couldn't read the shelf database. Your items were not deleted.".to_owned()),
+                    .unwrap_or_else(|| "Slipstream couldn't read the shelf database. Your items were not deleted.".to_owned()),
             )
         } else if !st.search.trim().is_empty() {
             ("No matches", format!("Nothing you copied matches \u{201c}{}\u{201d}.", st.search.trim()))
@@ -1608,7 +1608,7 @@ fn detail_from(s: &Summary, d: Option<&Detail>, st: &State) -> LibDetail {
                 out.file_status = match (d.file_exists, d.file_provenance.as_deref()) {
                     (false, _) => "File is unavailable",
                     (true, Some("referenced")) => "Referenced in place",
-                    (true, Some("owned")) => "Managed by Cloudwind",
+                    (true, Some("owned")) => "Managed by Slipstream",
                     _ => "",
                 }
                 .into();

@@ -4,12 +4,12 @@
 //! while the desktop app is already open brings the existing window to the front and
 //! switches it to the requested page instead of opening a duplicate window.
 
-/// Normalize a requested page argument into one of the four known page names.
+/// Normalize a requested page argument into one of the active top-level pages.
+/// Legacy `"devices"` requests route into `"settings"`, where Devices now lives.
 pub fn normalize_page(page: &str) -> &'static str {
     match page.trim() {
         "send" => "send",
-        "devices" => "devices",
-        "settings" => "settings",
+        "devices" | "settings" => "settings",
         _ => "library",
     }
 }
@@ -17,7 +17,6 @@ pub fn normalize_page(page: &str) -> &'static str {
 pub fn page_to_code(page: &str) -> usize {
     match normalize_page(page) {
         "send" => 1,
-        "devices" => 2,
         "settings" => 3,
         _ => 0,
     }
@@ -26,8 +25,7 @@ pub fn page_to_code(page: &str) -> usize {
 pub fn code_to_page(code: usize) -> &'static str {
     match code {
         1 => "send",
-        2 => "devices",
-        3 => "settings",
+        2 | 3 => "settings",
         _ => "library",
     }
 }
@@ -99,7 +97,7 @@ mod win {
 
     use super::{code_to_page, mutex_name_for_api, page_to_code, SingleInstanceGuard};
 
-    const WINDOW_TITLE: &str = "Cloudwind";
+    const WINDOW_TITLE: &str = "Slipstream";
     const SUBCLASS_ID: usize = 0x4357_4432; // "CWD2"
 
     static ACTIVATE_MSG: OnceLock<u32> = OnceLock::new();
@@ -197,9 +195,11 @@ mod tests {
 
     #[test]
     fn page_code_roundtrips_and_defaults_to_library() {
-        for page in ["library", "send", "devices", "settings"] {
+        for page in ["library", "send", "settings"] {
             assert_eq!(code_to_page(page_to_code(page)), page);
         }
+        assert_eq!(normalize_page("devices"), "settings");
+        assert_eq!(code_to_page(2), "settings");
         assert_eq!(normalize_page("unknown"), "library");
         assert_eq!(code_to_page(99), "library");
     }

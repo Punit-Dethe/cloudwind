@@ -9,6 +9,7 @@ mod library;
 mod send;
 mod settings;
 mod single_instance;
+mod titlebar;
 
 use std::time::Duration;
 use slint::{Timer, TimerMode};
@@ -52,6 +53,7 @@ fn main() -> anyhow::Result<()> {
 
     let _library = library::install(&window, library_backend, library::event_loop_poster());
 
+    titlebar::attach(&window);
     send::attach(&window, api.clone());
     devices::attach(&window, api.clone());
     settings::attach(&window, api.clone());
@@ -62,12 +64,17 @@ fn main() -> anyhow::Result<()> {
             let Some(w) = weak.upgrade() else { return };
             match next.as_str() {
                 "send" => send::refresh(&w),
-                "devices" => devices::refresh(&w),
-                "settings" => settings::refresh(&w),
+                "settings" => {
+                    settings::refresh(&w);
+                    devices::refresh(&w);
+                }
                 _ => {}
             }
         });
     }
+
+    // Trigger initial data load if launched directly on Send or Settings.
+    window.invoke_page_changed(window.get_page());
 
     let poll_timer = Timer::default();
     {
@@ -76,8 +83,10 @@ fn main() -> anyhow::Result<()> {
             let Some(w) = weak.upgrade() else { return };
             match w.get_page().as_str() {
                 "send" => send::refresh(&w),
-                "devices" => devices::refresh(&w),
-                "settings" => settings::refresh(&w),
+                "settings" => {
+                    settings::refresh(&w);
+                    devices::refresh(&w);
+                }
                 _ => {}
             }
         });
@@ -96,6 +105,7 @@ fn main() -> anyhow::Result<()> {
             if let Ok(winit) = win_bg.window().winit_window().await {
                 if let Ok(handle) = cloudwind_platform::ShelfWindowHandle::from_window(winit.as_ref()) {
                     if let Some(hwnd) = handle.hwnd() {
+                        titlebar::install_hwnd_hook(hwnd, &win_bg);
                         let weak_act = win_bg.as_weak();
                         single_instance::install_activate_hook(hwnd, move |target_page| {
                             let weak = weak_act.clone();
