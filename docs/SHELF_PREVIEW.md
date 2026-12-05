@@ -23,6 +23,8 @@ geometry, motion, loading), `src/preview_view.rs` (the controller glue and the l
 | Esc | Close menus, filter mode, then the Shelf | With focus, close menus and the add-category field first, then the **preview**, then the Shelf. Without focus, close the Shelf and preview together |
 | Header buttons | — | **Copy** (same copy/paste-back path as Enter), **Show in folder** and **Open with default app** (files), **Open in browser** (links), **Close** |
 | Video **Play** | — | Opens the default player |
+| Drag from the preview | — | Starts the item's native drag and closes the preview immediately |
+| Wheel over an image | — | Zooms between 1× and 2× around the pointer |
 
 Ctrl+click and Shift+click keep their multi-select meaning and never open the preview.
 
@@ -102,8 +104,10 @@ decode is in flight.
 
 ## Memory
 
-- One decoded raster at most (image, poster, SVG render, link image or favicon), at the body's pixel size, never the
-  source resolution. A 3840×2160 PNG becomes ≈ 1.7 MiB at 1.5× scale instead of 31.6 MiB.
+- One installed raster (image, poster, SVG render, link image or favicon), initially at the body's pixel size.
+  A 3840×2160 PNG becomes ≈ 1.7 MiB at 1.5× scale instead of 31.6 MiB.
+  The first zoom-in can replace it with a raster at up to twice the body's pixel dimensions, capped at 1536 px
+  on either side. The preview releases that raster on close.
 - Decoding goes through `preview::decode_bounded(path, side)`: the Windows Shell thumbnail
   (scaled WIC decode for images, the thumbnail provider for video posters), falling back to
   `cloudwind_shelf_core::thumbs::decode_thumbnail`. When the bounded-decode work in

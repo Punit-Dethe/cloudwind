@@ -161,6 +161,81 @@ component MediaImage inherits Image {
     image-fit: abs(self.box-ratio / max(0.001, self.image-ratio) - 1) < root.snap ? cover : contain;
 }
 
+component PreviewDragArea inherits TouchArea {
+    callback drag-started();
+    private property <length> down-x;
+    private property <length> down-y;
+    private property <bool> tracking;
+
+    pointer-event(ev) => {
+        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+            root.tracking = true;
+            root.down-x = self.mouse-x;
+            root.down-y = self.mouse-y;
+        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+            root.tracking = false;
+        } else if ev.kind == PointerEventKind.move && root.tracking
+                && (abs(self.mouse-x - root.down-x) > 6px || abs(self.mouse-y - root.down-y) > 6px) {
+            root.tracking = false;
+            root.drag-started();
+        }
+    }
+}
+
+component PreviewMedia inherits Rectangle {
+    in property <PreviewData> data;
+    callback drag-started();
+    callback sharpen-image();
+    private property <float> zoom: 1;
+    private property <length> offset-x;
+    private property <length> offset-y;
+    // Use the same fit as MediaImage to ignore wheel input over letterboxing.
+    private property <float> ratio: root.data.image.width / max(1, root.data.image.height);
+    private property <bool> cover: abs(root.width / max(1px, root.height) / max(0.001, root.ratio) - 1) < 0.03;
+    private property <length> image-width: !root.cover ? min(root.width, root.height * root.ratio)
+        : max(root.width, root.height * root.ratio);
+    private property <length> image-height: root.image-width / max(0.001, root.ratio);
+    private property <string> item-id: root.data.id;
+    changed item-id => {
+        root.zoom = 1;
+        root.offset-x = 0px;
+        root.offset-y = 0px;
+    }
+
+    border-radius: 10px;
+    clip: true;
+    background: Theme.card-surface-subtle;
+
+    if root.data.has-image : MediaImage {
+        x: root.offset-x;
+        y: root.offset-y;
+        width: root.width * root.zoom;
+        height: root.height * root.zoom;
+        source: root.data.image;
+    }
+
+    PreviewDragArea {
+        drag-started => { root.drag-started(); }
+        scroll-event(ev) => {
+            if root.data.kind != "image" || !root.data.active || !root.data.has-image || ev.delta-y == 0px
+                    || abs(self.mouse-x - root.offset-x - root.width * root.zoom / 2) > root.image-width * root.zoom / 2
+                    || abs(self.mouse-y - root.offset-y - root.height * root.zoom / 2) > root.image-height * root.zoom / 2 {
+                return reject;
+            }
+            let next = clamp(root.zoom * (1 + clamp(ev.delta-y / 300px, -0.2, 0.25)), 1, 2);
+            let factor = next / root.zoom;
+            root.offset-x = clamp(self.mouse-x + (root.offset-x - self.mouse-x) * factor, root.width * (1 - next), 0px);
+            root.offset-y = clamp(self.mouse-y + (root.offset-y - self.mouse-y) * factor, root.height * (1 - next), 0px);
+            root.zoom = next;
+            if next > 1 && factor > 1 {
+                root.sharpen-image();
+            }
+            accept
+        }
+    }
+    @children
+}
+
 export component PreviewPanel inherits Rectangle {
     in property <PreviewData> data;
     // Body opacity during a content switch (fade out, swap, fade in).
@@ -169,6 +244,8 @@ export component PreviewPanel inherits Rectangle {
     callback reveal-clicked();
     callback open-clicked();
     callback close-clicked();
+    callback drag-started();
+    callback sharpen-image();
 
     background: Theme.panel-bg;
     border-radius: 18px;
@@ -177,7 +254,9 @@ export component PreviewPanel inherits Rectangle {
     clip: true;
 
     // Swallow clicks on the panel background so they never reach the cards under it.
-    TouchArea { }
+    PreviewDragArea {
+        drag-started => { root.drag-started(); }
+    }
 
     VerticalLayout {
         padding: 12px;
@@ -244,14 +323,10 @@ export component PreviewPanel inherits Rectangle {
 
             // Images and video posters, letterboxed on a dark plate. While the bounded decode
             // runs the empty plate is the placeholder (most decodes finish within the fade).
-            if root.data.kind == "image" || root.data.kind == "video" : Rectangle {
-                border-radius: 10px;
-                clip: true;
-                background: Theme.card-surface-subtle;
-
-                if root.data.has-image : MediaImage {
-                    source: root.data.image;
-                }
+            if root.data.kind == "image" || root.data.kind == "video" : PreviewMedia {
+                data: root.data;
+                drag-started => { root.drag-started(); }
+                sharpen-image => { root.sharpen-image(); }
 
                 if root.data.kind == "video" && root.data.can-play : Rectangle {
                     width: 52px;
@@ -430,6 +505,7 @@ export component PreviewPanel inherits Rectangle {
                     }
                     markup := Flickable {
                         vertical-stretch: 1;
+                        mouse-drag-pan-enabled: false;
                         content-height: markup-text.height;
                         markup-text := Text {
                             y: 0px;
@@ -451,6 +527,7 @@ export component PreviewPanel inherits Rectangle {
                 spacing: 6px;
                 text-view := Flickable {
                     vertical-stretch: 1;
+                    mouse-drag-pan-enabled: false;
                     content-height: body-text.height;
                     body-text := Text {
                         y: 0px;

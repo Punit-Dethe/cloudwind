@@ -264,6 +264,22 @@ impl ShelfApi for AgentShelfApi {
         self.promote_quick_send(id)
     }
 
+    fn can_save(&self, item: &cloudwind_shelf_core::Item) -> bool {
+        if item.lane != Lane::QuickSend {
+            return false;
+        }
+        if item.expires_at.is_some() {
+            return true;
+        }
+        !item.favorite
+            && item.category.is_none()
+            && item.origin.device != cloudwind_shelf_core::Origin::THIS_PC
+            && self
+                .bridge
+                .drop_id_for(&item.id)
+                .is_some_and(|id| self.drops.was_saved_only_for_favorite(&id))
+    }
+
     fn set_favorite(&self, id: &ItemId, favorite: bool) -> Result<()> {
         let _settings = self.runtime.lock_settings();
         let drop_id = self.bridge.drop_id_for(id);
@@ -545,8 +561,18 @@ mod tests {
         assert!(item.favorite);
         assert_eq!(item.expires_at, None);
         assert_eq!(std::fs::read(recv.join("star.txt")).unwrap(), b"starred");
+        assert!(!api.can_save(&item));
         api.set_favorite(&id, false).unwrap();
-        assert!(!api.store().get(&id).unwrap().favorite);
+        let item = api.store().get(&id).unwrap();
+        assert!(!item.favorite);
+        assert!(api.can_save(&item));
+        api.promote(&id).unwrap();
+        assert!(!api.can_save(&api.store().get(&id).unwrap()));
+
+        // An explicit save remains in effect after another star/unstar cycle.
+        api.set_favorite(&id, true).unwrap();
+        api.set_favorite(&id, false).unwrap();
+        assert!(!api.can_save(&api.store().get(&id).unwrap()));
 
         std::fs::write(&source, b"gone").unwrap();
         let gone = drops

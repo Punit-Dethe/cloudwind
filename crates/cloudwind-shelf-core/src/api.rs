@@ -221,6 +221,11 @@ pub trait ShelfApi: Send + Sync {
     fn cancel_send(&self, h: &SendHandle) -> Result<()>;
     /// Save a Quick Send item permanently.
     fn promote(&self, id: &ItemId) -> Result<()>;
+
+    /// Whether the item can still be explicitly saved.
+    fn can_save(&self, item: &crate::Item) -> bool {
+        item.lane == crate::Lane::QuickSend && item.expires_at.is_some()
+    }
     /// Remove an item through the backend that owns its payload.
     fn delete(&self, id: &ItemId) -> Result<()>;
     fn set_favorite(&self, id: &ItemId, favorite: bool) -> Result<()> {
