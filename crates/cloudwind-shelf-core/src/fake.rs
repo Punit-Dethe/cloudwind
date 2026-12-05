@@ -132,6 +132,7 @@ impl ItemStore for FakeStore {
                 && item.created_at >= dup.created_at
             {
                 dup.created_at = item.created_at;
+                dup.origin = item.origin;
                 st.items.remove(index);
                 st.items.push(dup.clone());
                 st.emit(ShelfEvent::Changed(dup.id.clone()));

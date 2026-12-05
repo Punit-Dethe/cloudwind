@@ -85,7 +85,8 @@ const SEARCH_SEP: char = '\u{1f}';
 const FTS_MIN_CHARS: usize = 3;
 
 const COLS: &str = "id, kind, lane, ptype, text, file_path, file_name, file_size, mime, sha256, \
-    origin_device, app_name, app_icon, created_at, expires_at, favorite, category, thumb, \
+    origin_device, app_name, (SELECT png FROM source_icons WHERE id = items.source_icon_id), \
+    created_at, expires_at, favorite, category, thumb, \
     link_present, link_title, link_image, link_fetched_at";
 
 const ORDER_NEWEST: &str = "ORDER BY created_at DESC, COALESCE(refreshed_order, seq) DESC";
@@ -1055,7 +1056,7 @@ impl SqliteStore {
             let n = tx
                 .execute(
                     "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
-                        file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
+                        file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, source_icon_id=?13,
                         created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
                         link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
                         dedupe_key=?23, search_body=?24, is_code=?25,
@@ -1074,7 +1075,7 @@ impl SqliteStore {
                         c.sha256,
                         item.origin.device,
                         item.origin.app.as_ref().map(|a| &a.name),
-                        item.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+                        source_icon_id(&tx, item.origin.app.as_ref())?,
                         to_db(item.created_at),
                         item.expires_at.map(to_db),
                         item.favorite,
@@ -1138,7 +1139,7 @@ impl SqliteStore {
             let c = Cols::of(&updated)?;
             tx.execute(
                 "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
-                    file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, app_icon=?13,
+                    file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, source_icon_id=?13,
                     created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18
                  WHERE id=?1",
                 params![
@@ -1154,7 +1155,7 @@ impl SqliteStore {
                     c.sha256,
                     updated.origin.device,
                     updated.origin.app.as_ref().map(|a| &a.name),
-                    updated.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+                    source_icon_id(&tx, updated.origin.app.as_ref())?,
                     to_db(updated.created_at),
                     updated.expires_at.map(to_db),
                     dedupe_key(&updated.payload),
@@ -1342,6 +1343,14 @@ impl SqliteStore {
     }
 
     pub fn try_list_items(&self, q: &Query, limit: usize, offset: usize) -> Result<Vec<Item>> {
+        if let Query::TypedSearch { kind, search } = q {
+            let filter = crate::LibraryFilter {
+                kind: Some(*kind),
+                search: search.clone(),
+                ..Default::default()
+            };
+            return self.library_page(&filter, limit, offset).map(|page| page.items);
+        }
         let res = (|| -> rusqlite::Result<Vec<Item>> {
             let conn = self.lock();
             let (filter, arg): (&str, Option<Box<dyn ToSql>>) = match q {
@@ -1349,6 +1358,7 @@ impl SqliteStore {
                 Query::Lane(l) => ("WHERE lane = ?3", Some(Box::new(l.as_str()))),
                 Query::Category(c) => ("WHERE category = ?3", Some(Box::new(c.0.clone()))),
                 Query::Favorites => ("WHERE favorite = 1", None),
+                Query::TypedSearch { .. } => unreachable!("handled by library_page"),
                 Query::Search(needle) => {
                     let n = needle.trim().to_lowercase();
                     if n.is_empty() {
@@ -1607,13 +1617,33 @@ fn next_id(conn: &Connection) -> Result<(i64, ItemId)> {
     Ok((next, ItemId(format!("it-{next:012}-{suffix}"))))
 }
 
+/// Called in the same write transaction as the referencing item.
+fn source_icon_id(conn: &Connection, app: Option<&SourceApp>) -> Result<Option<i64>> {
+    let Some((name, png)) = app.and_then(|app| Some((&app.name, app.icon_png.as_ref()?))) else {
+        return Ok(None);
+    };
+    if let Some(id) = conn.query_row(
+        "SELECT id FROM source_icons WHERE app_name = ?1 AND png = ?2",
+        params![name, png],
+        |row| row.get(0),
+    ).optional().db()? {
+        return Ok(Some(id));
+    }
+    let id = conn.query_row(
+        "INSERT INTO source_icons(app_name, png) VALUES (?1, ?2) RETURNING id",
+        params![name, png],
+        |row| row.get(0),
+    ).db()?;
+    Ok(Some(id))
+}
+
 fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Result<Item> {
     let (seq, id) = next_id(conn)?;
     let item = Item::from_new(id, n);
     let c = Cols::of(&item)?;
     conn.execute(
         "INSERT INTO items (seq, id, kind, lane, ptype, text, file_path, file_name, file_size, mime,
-            sha256, origin_device, app_name, app_icon, created_at, expires_at, favorite, category,
+            sha256, origin_device, app_name, source_icon_id, created_at, expires_at, favorite, category,
             thumb, link_present, link_title, link_image, link_fetched_at, dedupe_key, search_body,
             external_id, is_code)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
@@ -1632,7 +1662,7 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
             c.sha256,
             item.origin.device,
             item.origin.app.as_ref().map(|a| &a.name),
-            item.origin.app.as_ref().and_then(|a| a.icon_png.as_ref()),
+            source_icon_id(conn, item.origin.app.as_ref())?,
             to_db(item.created_at),
             item.expires_at.map(to_db),
             item.favorite,
@@ -1935,6 +1965,20 @@ impl ItemStore for SqliteStore {
                             params![to_db(dup.created_at), order, dup.id.0],
                         )
                         .db()?;
+                        if dup.origin.app != item.origin.app {
+                            dup.origin = item.origin;
+                            tx.execute(
+                                "UPDATE items SET app_name = ?1, source_icon_id = ?2,
+                                    search_body = ?3 WHERE id = ?4",
+                                params![
+                                    dup.origin.app.as_ref().map(|app| &app.name),
+                                    source_icon_id(&tx, dup.origin.app.as_ref())?,
+                                    search_body(&dup),
+                                    dup.id.0,
+                                ],
+                            )
+                            .db()?;
+                        }
                         tx.commit().db()?;
                         self.emit([ShelfEvent::Changed(dup.id.clone())]);
                     }
