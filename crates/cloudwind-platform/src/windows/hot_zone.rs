@@ -10,10 +10,7 @@ use windows::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
-            Gdi::{
-                GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
-                MONITOR_DEFAULTTONULL,
-            },
+            Gdi::{MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONULL},
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -184,9 +181,7 @@ impl Position {
             unsafe { GetPhysicalCursorPos(&mut cursor) }
                 .map_err(os_error("GetPhysicalCursorPos"))?;
             let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL) };
-            monitor_bounds(monitor)
-                .filter(|&bounds| !fullscreen_on(monitor, bounds))
-                .and_then(|bounds| drag_strip(bounds, self.edge, self.thickness))
+            strip_on(monitor, self.edge, self.thickness)
         } else {
             None
         };
@@ -271,11 +266,8 @@ pub(crate) fn create_hot_zone(
                 y: point.y,
             };
             let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL) };
-            let accepted = monitor_bounds(monitor).is_some_and(|bounds| {
-                !fullscreen_on(monitor, bounds)
-                    && drag_strip(bounds, edge, thickness_px)
-                        .is_some_and(|rect| rect.contains(point))
-            });
+            let accepted =
+                strip_on(monitor, edge, thickness_px).is_some_and(|rect| rect.contains(point));
             if trace_enabled() {
                 eprintln!("Shelf hot-zone DragEnter at {point:?}: accepted={accepted}");
             }
@@ -372,17 +364,24 @@ fn trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("CLOUDWIND_SHELF_DRAG_TRACE").is_some())
 }
 
-fn monitor_bounds(monitor: HMONITOR) -> Option<Rect> {
+/// The drag strip on `monitor` for a shelf on `edge`: against the effective work area, so a
+/// taskbar on that edge (docked or auto-hide) keeps its own drag targets. `None` without a
+/// monitor or while a fullscreen window covers it.
+fn strip_on(monitor: HMONITOR, edge: Edge, thickness_px: u32) -> Option<Rect> {
     if monitor.is_invalid() {
         return None;
     }
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe { GetMonitorInfoW(monitor, &mut info) }
-        .as_bool()
-        .then(|| rect(info.rcMonitor))
+    let metrics = super::monitor_metrics(monitor.0).ok()?;
+    if fullscreen_on(monitor, metrics.monitor) {
+        return None;
+    }
+    drag_strip(
+        metrics.monitor,
+        metrics.work,
+        edge,
+        thickness_px,
+        metrics.scale,
+    )
 }
 
 fn fullscreen_on(monitor: HMONITOR, bounds: Rect) -> bool {

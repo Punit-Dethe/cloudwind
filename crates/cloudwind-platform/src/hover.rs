@@ -6,7 +6,10 @@
 
 use std::time::Duration;
 
-use crate::{Point, Rect};
+use crate::{
+    geometry::{along, depth as geometry_depth, edge_is_physical, edge_strip},
+    Edge, Point, Rect,
+};
 
 /// Half-width of the top-center hover activation band in logical pixels (total width = 300 px,
 /// matching the collapsed notch footprint).
@@ -71,50 +74,101 @@ fn scale_len(len: u32, scale: f32) -> u32 {
         .min(f64::from(u32::MAX)) as u32
 }
 
+/// Activation strip depth (logical px) where the shelf's edge is not the monitor's physical
+/// edge (a taskbar or another monitor lies beyond it): the pointer is not stopped there, so a
+/// 3 px strip would be too hard to rest in.
+pub const INTERNAL_EDGE_HEIGHT_LOGICAL: u32 = 8;
+
 /// Top-center activation band in physical pixels on `monitor` at per-monitor `scale` (1.0 = 96 DPI).
 pub fn hover_activation_band(monitor: Rect, scale: f32, config: HoverBandConfig) -> Rect {
-    if monitor.width == 0 || monitor.height == 0 {
-        return Rect::new(monitor.x, monitor.y, 0, 0);
+    hover_activation_band_on(monitor, monitor, Edge::Top, scale, config)
+}
+
+/// The activation band for a shelf mounted on `edge`: centered along the (effective) work
+/// area's edge and lying just inside it, so a taskbar docked on that edge is never part of it
+/// (hovering the taskbar's centered icons must not open the shelf). It is the same size as the
+/// top-center band (300 x 3 logical px), and deeper ([`INTERNAL_EDGE_HEIGHT_LOGICAL`]) where
+/// the edge is not the monitor's physical edge. The corners are never part of it.
+pub fn hover_activation_band_on(
+    monitor: Rect,
+    work: Rect,
+    edge: Edge,
+    scale: f32,
+    config: HoverBandConfig,
+) -> Rect {
+    if monitor.width == 0 || monitor.height == 0 || work.width == 0 || work.height == 0 {
+        return Rect::new(work.x, work.y, 0, 0);
     }
-    let width = scale_len(config.half_width_logical.saturating_mul(2), scale)
+    let (start, len) = along(work, edge);
+    let band_len = scale_len(config.half_width_logical.saturating_mul(2), scale)
         .max(1)
-        .min(monitor.width);
-    let min_height = 2u32.min(monitor.height);
-    let height = scale_len(config.edge_height_logical, scale)
-        .max(min_height)
-        .min(monitor.height);
-    let x = i64::from(monitor.x) + i64::from(monitor.width - width) / 2;
-    Rect::new(x as i32, monitor.y, width, height)
+        .min(len);
+    let mut depth_logical = config.edge_height_logical;
+    if !edge_is_physical(monitor, work, edge) {
+        depth_logical = depth_logical.max(INTERNAL_EDGE_HEIGHT_LOGICAL);
+    }
+    let room = geometry_depth(work, edge);
+    let band_depth = scale_len(depth_logical, scale)
+        .max(2u32.min(room))
+        .min(room);
+    edge_strip(
+        work,
+        edge,
+        start + i64::from(len - band_len) / 2,
+        band_len,
+        band_depth,
+    )
 }
 
 /// Hysteresis exit zone in physical pixels: after a hover triggers or is cancelled by a click/drag,
 /// the pointer must leave this slightly larger top-center region before hover re-arms.
 pub fn hover_exit_band(monitor: Rect, scale: f32, config: HoverBandConfig) -> Rect {
-    if monitor.width == 0 || monitor.height == 0 {
-        return Rect::new(monitor.x, monitor.y, 0, 0);
+    hover_exit_band_on(monitor, monitor, Edge::Top, scale, config)
+}
+
+/// [`hover_exit_band`] for a shelf mounted on `edge` of `work`.
+pub fn hover_exit_band_on(
+    monitor: Rect,
+    work: Rect,
+    edge: Edge,
+    scale: f32,
+    config: HoverBandConfig,
+) -> Rect {
+    if monitor.width == 0 || monitor.height == 0 || work.width == 0 || work.height == 0 {
+        return Rect::new(work.x, work.y, 0, 0);
     }
-    let band = hover_activation_band(monitor, scale, config);
-    let margin = scale_len(config.exit_margin_logical, scale);
-    let left = (i64::from(band.x) - i64::from(margin)).max(i64::from(monitor.x));
-    let right = (band.right() + i64::from(margin)).min(monitor.right());
-    let height = band.height.saturating_add(margin).min(monitor.height);
-    Rect::new(
-        left as i32,
-        monitor.y,
-        (right - left).max(0) as u32,
-        height,
-    )
+    let band = hover_activation_band_on(monitor, work, edge, scale, config);
+    let margin = i64::from(scale_len(config.exit_margin_logical, scale));
+    let (work_start, work_len) = along(work, edge);
+    let (band_start, band_len) = along(band, edge);
+    let lo = (band_start - margin).max(work_start);
+    let hi = (band_start + i64::from(band_len) + margin).min(work_start + i64::from(work_len));
+    let depth = (i64::from(geometry_depth(band, edge)) + margin)
+        .min(i64::from(geometry_depth(work, edge))) as u32;
+    edge_strip(work, edge, lo, (hi - lo).max(0) as u32, depth)
 }
 
 /// Full-width vertical approach zone at the top of `monitor` where adaptive polling speeds up.
 pub fn hover_approach_band(monitor: Rect, scale: f32, config: HoverBandConfig) -> Rect {
-    if monitor.width == 0 || monitor.height == 0 {
-        return Rect::new(monitor.x, monitor.y, 0, 0);
+    hover_approach_band_on(monitor, monitor, Edge::Top, scale, config)
+}
+
+/// [`hover_approach_band`] along the whole `edge` of `work`.
+pub fn hover_approach_band_on(
+    monitor: Rect,
+    work: Rect,
+    edge: Edge,
+    scale: f32,
+    config: HoverBandConfig,
+) -> Rect {
+    if monitor.width == 0 || monitor.height == 0 || work.width == 0 || work.height == 0 {
+        return Rect::new(work.x, work.y, 0, 0);
     }
-    let height = scale_len(config.approach_height_logical, scale)
+    let (start, len) = along(work, edge);
+    let depth = scale_len(config.approach_height_logical, scale)
         .max(1)
-        .min(monitor.height);
-    Rect::new(monitor.x, monitor.y, monitor.width, height)
+        .min(geometry_depth(work, edge));
+    edge_strip(work, edge, start, len, depth)
 }
 
 /// Expanded keep-open bounds around the real shelf window rect (`shelf_rect`) plus DPI-scaled
@@ -126,15 +180,35 @@ pub fn hover_keep_open_rect(
     scale: f32,
     margin_logical: u32,
 ) -> Rect {
+    hover_keep_open_rect_on(shelf_rect, monitor_rect, Edge::Top, scale, margin_logical)
+}
+
+/// [`hover_keep_open_rect`] for a shelf mounted on `edge`: the side facing that edge extends
+/// to the monitor's edge.
+pub fn hover_keep_open_rect_on(
+    shelf_rect: Rect,
+    monitor_rect: Option<Rect>,
+    edge: Edge,
+    scale: f32,
+    margin_logical: u32,
+) -> Rect {
     let margin = i64::from(scale_len(margin_logical, scale));
-    let left = (i64::from(shelf_rect.x) - margin).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-    let right = (shelf_rect.right() + margin).clamp(left, i64::from(i32::MAX));
+    let mut left = i64::from(shelf_rect.x) - margin;
     let mut top = i64::from(shelf_rect.y) - margin;
+    let mut right = shelf_rect.right() + margin;
+    let mut bottom = shelf_rect.bottom() + margin;
     if let Some(mon) = monitor_rect {
-        top = top.min(i64::from(mon.y));
+        match edge {
+            Edge::Top => top = top.min(i64::from(mon.y)),
+            Edge::Bottom => bottom = bottom.max(mon.bottom()),
+            Edge::Left => left = left.min(i64::from(mon.x)),
+            Edge::Right => right = right.max(mon.right()),
+        }
     }
-    top = top.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-    let bottom = (shelf_rect.bottom() + margin).clamp(top, i64::from(i32::MAX));
+    let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let (left, top) = (clamp(left), clamp(top));
+    let right = right.clamp(left, i64::from(i32::MAX));
+    let bottom = bottom.clamp(top, i64::from(i32::MAX));
     Rect::new(
         left as i32,
         top as i32,
@@ -239,6 +313,10 @@ pub enum HoverState {
 pub struct HoverSample {
     pub cursor: Point,
     pub monitor: Rect,
+    /// The monitor's effective work area (see `effective_work_area`).
+    pub work: Rect,
+    /// The edge the shelf is mounted on.
+    pub edge: Edge,
     pub scale: f32,
     /// True if any mouse button is currently held OR was pressed since the previous dwell tick.
     pub button_active: bool,
@@ -283,8 +361,15 @@ impl HoverTriggerMachine {
     }
 
     pub fn step(&mut self, sample: HoverSample, now: Duration, delay: Duration) -> HoverAction {
-        let band = hover_activation_band(sample.monitor, sample.scale, self.config);
-        let exit_band = hover_exit_band(sample.monitor, sample.scale, self.config);
+        let band = hover_activation_band_on(
+            sample.monitor,
+            sample.work,
+            sample.edge,
+            sample.scale,
+            self.config,
+        );
+        let exit_band =
+            hover_exit_band_on(sample.monitor, sample.work, sample.edge, sample.scale, self.config);
         let in_band = band.contains(sample.cursor);
         let in_exit = exit_band.contains(sample.cursor);
 
@@ -384,6 +469,8 @@ pub struct AutoCloseSample {
     pub engaged: bool,
     pub shelf_rect: Option<Rect>,
     pub monitor_rect: Option<Rect>,
+    /// The edge the shelf is mounted on; the keep-open bounds reach that monitor edge.
+    pub edge: Edge,
     pub scale: f32,
 }
 
@@ -434,9 +521,10 @@ impl HoverAutoCloseMachine {
             self.state = AutoCloseState::Watching;
             return AutoCloseAction::None;
         };
-        let keep_open = hover_keep_open_rect(
+        let keep_open = hover_keep_open_rect_on(
             shelf_rect,
             sample.monitor_rect,
+            sample.edge,
             sample.scale,
             self.margin_logical,
         );
@@ -610,6 +698,8 @@ mod tests {
         let sample = |x, y| HoverSample {
             cursor: Point { x, y },
             monitor: FHD,
+            work: FHD,
+            edge: Edge::Top,
             scale: 1.0,
             button_active: false,
             suppressed: false,
@@ -660,6 +750,8 @@ mod tests {
         let sample = |x, y, button| HoverSample {
             cursor: Point { x, y },
             monitor: FHD,
+            work: FHD,
+            edge: Edge::Top,
             scale: 1.0,
             button_active: button,
             suppressed: false,
@@ -720,6 +812,8 @@ mod tests {
         let mk = |mon, x, y, suppressed| HoverSample {
             cursor: Point { x, y },
             monitor: mon,
+            work: mon,
+            edge: Edge::Top,
             scale: 1.0,
             button_active: false,
             suppressed,
@@ -772,6 +866,7 @@ mod tests {
             engaged,
             shelf_rect: visible.then_some(shelf),
             monitor_rect: Some(FHD),
+            edge: Edge::Top,
             scale: 1.0,
         };
 
@@ -863,6 +958,8 @@ mod tests {
                 HoverSample {
                     cursor: Point { x: 960, y: 0 },
                     monitor: FHD,
+                    work: FHD,
+                    edge: Edge::Top,
                     scale: 1.0,
                     button_active: false,
                     suppressed: false,
@@ -879,6 +976,8 @@ mod tests {
                 HoverSample {
                     cursor: Point { x: 960, y: 0 },
                     monitor: FHD,
+                    work: FHD,
+                    edge: Edge::Top,
                     scale: 1.0,
                     button_active: false,
                     suppressed: false,
@@ -896,6 +995,8 @@ mod tests {
                 HoverSample {
                     cursor: Point { x: 960, y: 0 },
                     monitor: FHD,
+                    work: FHD,
+                    edge: Edge::Top,
                     scale: 1.0,
                     button_active: false,
                     suppressed: false,
@@ -921,6 +1022,7 @@ mod tests {
                     engaged: false,
                     shelf_rect: None,
                     monitor_rect: Some(left_mon),
+                    edge: Edge::Top,
                     scale: 1.5,
                 },
                 ms(0),
@@ -939,6 +1041,7 @@ mod tests {
                     engaged: false,
                     shelf_rect: Some(left_shelf),
                     monitor_rect: Some(left_mon),
+                    edge: Edge::Top,
                     scale: 1.5,
                 },
                 ms(100),
@@ -957,6 +1060,7 @@ mod tests {
                     engaged: false,
                     shelf_rect: Some(left_shelf),
                     monitor_rect: Some(left_mon),
+                    edge: Edge::Top,
                     scale: 1.5,
                 },
                 ms(200),
@@ -973,6 +1077,7 @@ mod tests {
                     engaged: false,
                     shelf_rect: Some(left_shelf),
                     monitor_rect: Some(left_mon),
+                    edge: Edge::Top,
                     scale: 1.5,
                 },
                 ms(600),
@@ -1004,5 +1109,141 @@ mod tests {
             choose_poll_interval(true, false, true, ms(0), ms(100)),
             POLL_IDLE_FAR
         );
+    }
+
+    #[test]
+    fn edge_bands_follow_the_shelf_edge_and_skip_taskbars_and_corners() {
+        let cfg = HoverBandConfig::default();
+        // No taskbar: the band hugs the physical edge, centered, 300 x 3.
+        assert_eq!(
+            hover_activation_band_on(FHD, FHD, Edge::Bottom, 1.0, cfg),
+            Rect::new(810, 1077, 300, 3)
+        );
+        assert_eq!(
+            hover_activation_band_on(FHD, FHD, Edge::Left, 1.0, cfg),
+            Rect::new(0, 390, 3, 300)
+        );
+        assert_eq!(
+            hover_activation_band_on(FHD, FHD, Edge::Right, 1.0, cfg),
+            Rect::new(1917, 390, 3, 300)
+        );
+        // Top with the default arguments is unchanged.
+        assert_eq!(
+            hover_activation_band_on(FHD, FHD, Edge::Top, 1.0, cfg),
+            hover_activation_band(FHD, 1.0, cfg)
+        );
+
+        // Bottom taskbar, bottom shelf: the band sits just above the taskbar (8 px deep, since
+        // the pointer is not stopped there) and the taskbar's centered icons never open it.
+        let work = Rect::new(0, 0, 1920, 1032);
+        let band = hover_activation_band_on(FHD, work, Edge::Bottom, 1.0, cfg);
+        assert_eq!(band, Rect::new(810, 1024, 300, 8));
+        assert!(!band.contains(Point { x: 960, y: 1079 }));
+        assert!(!band.contains(Point { x: 960, y: 1040 }));
+        assert!(band.contains(Point { x: 960, y: 1031 }));
+
+        // Left taskbar at 150%: band starts at the taskbar's inner edge, 12 px deep, 450 long.
+        let mon = Rect::new(0, 0, 2560, 1440);
+        let work = Rect::new(93, 0, 2467, 1440);
+        let band = hover_activation_band_on(mon, work, Edge::Left, 1.5, cfg);
+        assert_eq!(band, Rect::new(93, 495, 12, 450));
+
+        // Corners are never part of any band.
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            let band = hover_activation_band_on(FHD, FHD, edge, 1.0, cfg);
+            for corner in [
+                Point { x: 0, y: 0 },
+                Point { x: 1919, y: 0 },
+                Point { x: 0, y: 1079 },
+                Point { x: 1919, y: 1079 },
+            ] {
+                assert!(!band.contains(corner), "{edge:?} {corner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn exit_and_approach_bands_mirror_the_top_logic_per_edge() {
+        let cfg = HoverBandConfig::default();
+        assert_eq!(
+            hover_exit_band_on(FHD, FHD, Edge::Right, 1.0, cfg),
+            Rect::new(1907, 380, 13, 320)
+        );
+        assert_eq!(
+            hover_exit_band_on(FHD, FHD, Edge::Bottom, 1.0, cfg),
+            Rect::new(800, 1067, 320, 13)
+        );
+        assert_eq!(
+            hover_approach_band_on(FHD, FHD, Edge::Left, 1.0, cfg),
+            Rect::new(0, 0, 120, 1080)
+        );
+        let work = Rect::new(0, 0, 1920, 1032);
+        assert_eq!(
+            hover_approach_band_on(FHD, work, Edge::Bottom, 1.0, cfg),
+            Rect::new(0, 912, 1920, 120)
+        );
+    }
+
+    #[test]
+    fn dwell_triggers_on_a_side_edge() {
+        let mut m = HoverTriggerMachine::new(HoverBandConfig::default());
+        let sample = |x, y| HoverSample {
+            cursor: Point { x, y },
+            monitor: FHD,
+            work: FHD,
+            edge: Edge::Right,
+            scale: 1.0,
+            button_active: false,
+            suppressed: false,
+            shelf_visible: false,
+        };
+        // Resting at the top center does nothing for a right-edge shelf.
+        assert_eq!(m.step(sample(960, 0), ms(0), DELAY), HoverAction::None);
+        assert_eq!(m.step(sample(960, 0), ms(500), DELAY), HoverAction::None);
+        assert_eq!(m.state(), HoverState::Idle);
+        // Resting at the right edge's center does.
+        assert_eq!(m.step(sample(1919, 540), ms(600), DELAY), HoverAction::None);
+        assert_eq!(
+            m.step(sample(1919, 541), ms(820), DELAY),
+            HoverAction::Trigger {
+                point: Point { x: 1919, y: 541 }
+            }
+        );
+        // Leaving the exit band (13 px from the edge) re-arms.
+        assert_eq!(m.step(sample(1900, 541), ms(900), DELAY), HoverAction::None);
+        assert_eq!(m.state(), HoverState::Idle);
+    }
+
+    #[test]
+    fn keep_open_bridges_to_the_mounted_edge() {
+        // Right-edge shelf with a right taskbar between it and the monitor edge.
+        let shelf = Rect::new(1546, 60, 312, 960);
+        let keep = hover_keep_open_rect_on(shelf, Some(FHD), Edge::Right, 1.0, 24);
+        assert_eq!(keep, Rect::new(1522, 36, 398, 1008));
+        assert!(keep.contains(Point { x: 1919, y: 540 }));
+        assert!(!keep.contains(Point { x: 1521, y: 540 }));
+        // Bottom shelf reaches down to the monitor bottom; left shelf to its left.
+        let keep = hover_keep_open_rect_on(Rect::new(500, 800, 920, 222), Some(FHD), Edge::Bottom, 1.0, 24);
+        assert_eq!(keep.bottom(), 1080);
+        assert_eq!(keep.y, 776);
+        let keep = hover_keep_open_rect_on(Rect::new(70, 60, 312, 960), Some(FHD), Edge::Left, 1.0, 24);
+        assert_eq!((keep.x, keep.right()), (0, 406));
+
+        // The auto-close machine uses the edge: leaving to the left of a right-edge shelf closes.
+        let mut m = HoverAutoCloseMachine::new(24);
+        let sample = |x| AutoCloseSample {
+            cursor: Point { x, y: 540 },
+            shelf_visible: true,
+            opened_by_hover: true,
+            engaged: false,
+            shelf_rect: Some(shelf),
+            monitor_rect: Some(FHD),
+            edge: Edge::Right,
+            scale: 1.0,
+        };
+        assert_eq!(m.step(sample(1919), ms(0), CLOSE_DELAY), AutoCloseAction::None);
+        assert_eq!(m.state(), AutoCloseState::Watching);
+        assert_eq!(m.step(sample(1000), ms(10), CLOSE_DELAY), AutoCloseAction::None);
+        assert_eq!(m.step(sample(1000), ms(410), CLOSE_DELAY), AutoCloseAction::Close);
     }
 }

@@ -1,4 +1,4 @@
-//! Windows top-center hover trigger and hover auto-close monitor.
+//! Windows edge hover trigger (the center of the shelf's edge) and hover auto-close monitor.
 //!
 //! Uses a single lightweight background thread with adaptive `GetPhysicalCursorPos` polling:
 //! - Idle far from the top edge: 150 ms (~6.6 wakes/s, 1 syscall/wake, ~0% CPU).
@@ -47,12 +47,12 @@ use windows_sys::Win32::{
 
 use crate::{
     hover::{
-        choose_poll_interval, hover_activation_band, hover_approach_band, hover_exit_band,
-        should_suppress_hover, AutoCloseAction, AutoCloseSample, HoverAction,
+        choose_poll_interval, hover_activation_band_on, hover_approach_band_on,
+        hover_exit_band_on, should_suppress_hover, AutoCloseAction, AutoCloseSample, HoverAction,
         HoverAutoCloseMachine, HoverSample, HoverState, HoverTriggerMachine, SuppressContext,
         POLL_IDLE_FAR,
     },
-    top_center_rect, HoverZoneConfig, HoverZoneHost, Point, Rect, Result, Size,
+    anchored_rect, Edge, HoverZoneConfig, HoverZoneHost, Point, Rect, Result, Size,
 };
 
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -127,6 +127,8 @@ pub(crate) fn create_hover_zone(
 struct CachedMonitor {
     handle: HMONITOR,
     bounds: Rect,
+    /// Effective work area (taskbars excluded, auto-hide included).
+    work: Rect,
     scale: f32,
     refreshed_at: Duration,
 }
@@ -179,7 +181,12 @@ fn run_loop(
             let (shelf_rect, shelf_monitor, shelf_scale) = window_state
                 .hwnd
                 .map(|raw| {
-                    shelf_bounds_and_monitor(raw as HWND, window_state.notch_size, cached_monitor)
+                    shelf_bounds_and_monitor(
+                        raw as HWND,
+                        window_state.notch_size,
+                        window_state.edge,
+                        cached_monitor,
+                    )
                 })
                 .unwrap_or((None, None, monitor.map_or(1.0, |m| m.scale)));
             if auto_close.step(
@@ -190,6 +197,7 @@ fn run_loop(
                     engaged: window_state.engaged,
                     shelf_rect,
                     monitor_rect: shelf_monitor,
+                    edge: window_state.edge,
                     scale: shelf_scale,
                 },
                 now,
@@ -207,6 +215,7 @@ fn run_loop(
                     engaged: false,
                     shelf_rect: None,
                     monitor_rect: None,
+                    edge: window_state.edge,
                     scale: 1.0,
                 },
                 now,
@@ -214,13 +223,14 @@ fn run_loop(
             );
         }
 
-        // Top-center hover trigger tracking.
+        // Edge-center hover trigger tracking.
+        let edge = window_state.edge;
         let mut in_approach = false;
         let mut suppressed = false;
         if let Some(mon) = monitor {
-            let approach = hover_approach_band(mon.bounds, mon.scale, config.band);
-            let band = hover_activation_band(mon.bounds, mon.scale, config.band);
-            let exit = hover_exit_band(mon.bounds, mon.scale, config.band);
+            let approach = hover_approach_band_on(mon.bounds, mon.work, edge, mon.scale, config.band);
+            let band = hover_activation_band_on(mon.bounds, mon.work, edge, mon.scale, config.band);
+            let exit = hover_exit_band_on(mon.bounds, mon.work, edge, mon.scale, config.band);
             in_approach = approach.contains(cursor);
             let in_band = band.contains(cursor);
             let in_exit = exit.contains(cursor);
@@ -231,6 +241,8 @@ fn run_loop(
                     HoverSample {
                         cursor,
                         monitor: mon.bounds,
+                        work: mon.work,
+                        edge,
                         scale: mon.scale,
                         button_active: false,
                         suppressed: false,
@@ -252,6 +264,8 @@ fn run_loop(
                     HoverSample {
                         cursor,
                         monitor: mon.bounds,
+                        work: mon.work,
+                        edge,
                         scale: mon.scale,
                         button_active,
                         suppressed,
@@ -268,6 +282,8 @@ fn run_loop(
                     HoverSample {
                         cursor,
                         monitor: mon.bounds,
+                        work: mon.work,
+                        edge,
                         scale: mon.scale,
                         button_active: false,
                         suppressed: false,
@@ -327,11 +343,15 @@ fn resolve_monitor(
             MONITOR_DEFAULTTONULL,
         )
     };
-    let info = monitor_info(handle)?;
+    if handle.is_null() {
+        return None;
+    }
+    let metrics = super::monitor_metrics(handle).ok()?;
     let entry = CachedMonitor {
         handle,
-        bounds: info.0,
-        scale: info.1,
+        bounds: metrics.monitor,
+        work: metrics.work,
+        scale: metrics.scale,
         refreshed_at: now,
     };
     *cache = Some(entry);
@@ -365,13 +385,14 @@ fn monitor_info(handle: HMONITOR) -> Option<(Rect, f32)> {
 fn shelf_bounds_and_monitor(
     hwnd: HWND,
     notch_size: Option<Size>,
+    edge: Edge,
     cached_cursor_monitor: Option<CachedMonitor>,
 ) -> (Option<Rect>, Option<Rect>, f32) {
     if hwnd.is_null() || unsafe { IsWindowVisible(hwnd) } == 0 {
         return (None, None, cached_cursor_monitor.map_or(1.0, |m| m.scale));
     }
     let shelf_rect = extended_or_window_rect(hwnd)
-        .map(|canvas| notch_size.map_or(canvas, |size| top_center_rect(canvas, size, 1.0)));
+        .map(|canvas| notch_size.map_or(canvas, |size| anchored_rect(canvas, size, edge)));
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
     if let Some(cached) = cached_cursor_monitor {
         if cached.handle == hmon {
@@ -509,6 +530,7 @@ mod tests {
                 engaged: self.engaged.load(Ordering::Relaxed),
                 hwnd: None,
                 notch_size: None,
+                edge: Edge::Top,
             }
         }
 

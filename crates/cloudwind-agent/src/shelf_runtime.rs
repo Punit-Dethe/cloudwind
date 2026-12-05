@@ -1,7 +1,7 @@
 //! Shelf lifetime and native input registration. The UI handle can queue work on any UI loop.
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicIsize, AtomicU64};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicU8};
 use std::{
     path::Path,
     sync::{
@@ -63,6 +63,9 @@ pub(crate) struct HoverStateSnapshot {
     engaged: AtomicBool,
     hwnd: AtomicIsize,
     notch_size: AtomicU64,
+    /// `ShelfEdge` as 0..=3 (top, bottom, left, right); valid while hidden too, since the hover
+    /// watcher needs the edge to find its band.
+    edge: AtomicU8,
 }
 
 #[cfg(windows)]
@@ -74,6 +77,7 @@ impl HoverStateSnapshot {
             engaged: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
             notch_size: AtomicU64::new(0),
+            edge: AtomicU8::new(0),
         }
     }
 
@@ -99,7 +103,19 @@ impl HoverStateSnapshot {
         self.notch_size.store(packed, Ordering::Release);
     }
 
+    pub(crate) fn set_edge(&self, edge: cloudwind_shelf_core::ShelfEdge) {
+        use cloudwind_shelf_core::ShelfEdge;
+        let raw = match edge {
+            ShelfEdge::Top => 0,
+            ShelfEdge::Bottom => 1,
+            ShelfEdge::Left => 2,
+            ShelfEdge::Right => 3,
+        };
+        self.edge.store(raw, Ordering::Release);
+    }
+
     pub(crate) fn read(&self) -> cloudwind_platform::HoverWindowState {
+        use cloudwind_platform::Edge;
         let visible = self.visible.load(Ordering::Acquire);
         let raw_hwnd = self.hwnd.load(Ordering::Acquire);
         let packed = self.notch_size.load(Ordering::Acquire);
@@ -112,6 +128,12 @@ impl HoverStateSnapshot {
                 width: (packed >> 32) as u32,
                 height: packed as u32,
             }),
+            edge: match self.edge.load(Ordering::Acquire) {
+                1 => Edge::Bottom,
+                2 => Edge::Left,
+                3 => Edge::Right,
+                _ => Edge::Top,
+            },
         }
     }
 }
@@ -422,7 +444,8 @@ mod windows {
                     let hotkey = s.enabled.then_some(s.hotkey.as_str());
                     let hotkey_change =
                         (hotkey != self.hotkey_spec.as_deref()).then(|| hotkey.map(str::to_owned));
-                    let edge = (s.enabled && s.hot_zone_enabled).then_some(s.hot_zone_edge);
+                    // The drag strip follows the shelf's position (live: a change rebuilds it).
+                    let edge = (s.enabled && s.hot_zone_enabled).then_some(s.position);
                     let hover_enabled = s.enabled && s.hover_open_enabled;
                     let hover_delay_ms = clamp_hover_open_delay_ms(s.hover_open_delay_ms);
                     (hotkey_change, edge, hover_enabled, hover_delay_ms)

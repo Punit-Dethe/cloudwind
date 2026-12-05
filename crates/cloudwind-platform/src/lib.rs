@@ -35,10 +35,14 @@ pub mod geometry;
 pub mod hotkey;
 pub mod hover;
 
-pub use geometry::{hot_zone_rect, monitor_for_point, top_center_rect, Edge, Point, Rect, Size};
+pub use geometry::{
+    anchored_rect, edge_rect, effective_work_area, hot_zone_rect, monitor_for_point,
+    top_center_rect, work_extent_logical, Edge, Point, Rect, Size,
+};
 pub use hotkey::{parse_hotkey, HotkeySpec, Modifiers};
 pub use hover::{
-    hover_activation_band, hover_approach_band, hover_exit_band, hover_keep_open_rect,
+    hover_activation_band, hover_activation_band_on, hover_approach_band, hover_approach_band_on,
+    hover_exit_band, hover_exit_band_on, hover_keep_open_rect, hover_keep_open_rect_on,
     should_suppress_hover, HoverBandConfig, DEFAULT_AUTO_CLOSE_DELAY,
 };
 
@@ -49,7 +53,8 @@ mod win;
 use win as imp;
 #[cfg(windows)]
 pub use win::{
-    client_area_animations, place_notch_top_center, wait_for_compositor_frame, LayeredSurface,
+    client_area_animations, place_notch, place_notch_top_center, shelf_monitor,
+    wait_for_compositor_frame, LayeredSurface,
 };
 
 #[cfg(not(windows))]
@@ -158,6 +163,25 @@ pub enum MonitorChoice {
     UnderCursor,
     /// The monitor containing this physical screen point.
     ContainingPoint(Point),
+}
+
+/// One monitor as the shelf sees it, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorMetrics {
+    /// Full display bounds (`rcMonitor`).
+    pub monitor: Rect,
+    /// The work area without any taskbar or app bar, including an auto-hide taskbar
+    /// (see [`effective_work_area`]). The shelf, its hover band and its drag strip stay inside.
+    pub work: Rect,
+    /// Effective DPI / 96.
+    pub scale: f32,
+}
+
+impl MonitorMetrics {
+    /// The work area in logical pixels as (length along `edge`, depth across it).
+    pub fn work_extent_logical(&self, edge: Edge) -> (f32, f32) {
+        work_extent_logical(self.work, self.scale, edge)
+    }
 }
 
 /// An RGBA8 image (row-major, no padding).
@@ -345,8 +369,10 @@ pub struct HoverWindowState {
     pub engaged: bool,
     /// Native window handle (Win32 `HWND` as `isize`), if created.
     pub hwnd: Option<isize>,
-    /// Physical size of the visible notch, centered on and flush with the HWND's top edge.
+    /// Physical size of the visible notch, centered along and flush with the HWND's `edge`.
     pub notch_size: Option<Size>,
+    /// The edge the shelf is mounted on (its hover band, keep-open bounds and notch anchor).
+    pub edge: Edge,
 }
 
 /// Host callbacks for [`create_hover_zone`]. Methods are called from the hover watcher thread and
