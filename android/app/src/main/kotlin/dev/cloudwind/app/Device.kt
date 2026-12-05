@@ -6,11 +6,9 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.os.BatteryManager
 import android.os.Build
 import androidx.work.Constraints
 import androidx.work.NetworkType
-import dev.cloudwind.core.Conditions
 import dev.cloudwind.core.Ipv4Subnet
 import dev.cloudwind.core.LanDiscovery
 import java.net.Inet4Address
@@ -186,18 +184,4 @@ object Device {
             NetworkType.UNMETERED,
         )
         .build()
-
-    fun conditions(ctx: Context, lanReachable: Boolean): Conditions {
-        val cm = ctx.getSystemService(ConnectivityManager::class.java)
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
-        val internet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        // "Wi-Fi" here means a local connection that isn't metered, so a phone hotspot doesn't count.
-        val localCaps = localNetwork(ctx)?.let { cm.getNetworkCapabilities(it) } ?: caps
-        val unmeteredLocal = localCaps != null && localCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
-            (localCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || localCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
-        val bm = ctx.getSystemService(BatteryManager::class.java)
-        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).let { if (it in 0..100) it else 100 }
-        return Conditions(lanReachable, internet, unmeteredLocal, bm.isCharging, pct)
-    }
 }

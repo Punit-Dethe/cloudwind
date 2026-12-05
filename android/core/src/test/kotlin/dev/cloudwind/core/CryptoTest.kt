@@ -106,15 +106,6 @@ class PairingTest {
     private val goodKey = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { it.toByte() })
 
     @Test
-    fun parses_agent_output() {
-        val p = Pairing.parse(code("""{"v":1,"key":"$goodKey","url":"https://cw.example.workers.dev/","token":"abc"}"""))!!
-        assertEquals("https://cw.example.workers.dev", p.url)
-        assertEquals("abc", p.token)
-        assertContentEquals(ByteArray(32) { it.toByte() }, p.key)
-        assertFalse(p.toString().contains("abc"))
-    }
-
-    @Test
     fun parses_compact_lan_offer_without_a_library_key() {
         // The encoded fingerprint and packed addresses match the Rust QR size test.
         val f = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 0xab.toByte() })
@@ -128,15 +119,11 @@ class PairingTest {
         assertEquals(listOf("192.168.1.5", "10.0.0.2"), p.lanAddrs)
         assertEquals(null, p.key)
         assertEquals(null, p.effectiveLanToken())
-        assertFalse(p.backupConfigured)
         assertEquals("lan-token", p.copy(pairToken = null, lanToken = "lan-token").effectiveLanToken())
 
-        val backup = Pairing.parse(code("""{$lan,"p":48415,"k":"$goodKey","u":"https://x","b":"token"}"""))!!
-        assertEquals(48415, backup.lanPort)
-        assertTrue(backup.backupConfigured)
-        assertEquals("https://x", backup.url)
-        assertEquals("token", backup.token)
-        assertEquals(null, Pairing.parse(code("""{$lan,"u":"https://x","b":"token"}""")))
+        val legacy = Pairing.parse(code("""{$lan,"p":48415,"k":"$goodKey","u":"https://x","b":"token"}"""))!!
+        assertEquals(48415, legacy.lanPort)
+        assertEquals(p, Pairing.parse(code("""{$lan,"u":"https://x","b":"token"}""")))
     }
 
     @Test

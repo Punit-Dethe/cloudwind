@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import dev.cloudwind.core.Pairing
+import dev.cloudwind.core.lanAuthToken
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -13,8 +14,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Keeps the library key and Worker token encrypted with a hardware-backed Android
- * Keystore key. The raw key never touches disk unencrypted and is never logged.
+ * Keeps LAN pairing credentials encrypted with an Android Keystore key.
  */
 class SecureStore(context: Context) {
     private val sp = context.applicationContext.getSharedPreferences("cloudwind_secure", Context.MODE_PRIVATE)
@@ -57,26 +57,34 @@ class SecureStore(context: Context) {
 
     fun savePairing(p: Pairing) {
         sp.edit().apply {
-            p.key?.let { putEncrypted("key", it) } ?: remove("key")
-            putOptional("url", p.url.takeIf { p.backupConfigured })
-            putOptional("token", p.token.takeIf { p.backupConfigured })
             putOptional("lan_fp", p.lanFingerprint)
             putOptional("lan_port", p.lanPort?.toString())
             putOptional("pair_token", p.pairToken)
             putOptional("device_id", p.deviceId)
-            putOptional("lan_token", p.lanToken)
+            putOptional("lan_token", p.lanToken ?: p.effectiveLanToken().takeIf { p.pairToken == null })
             putOptional("pc_name", p.pcName)
             putOptional("lan_addrs", p.lanAddrs.takeIf { it.isNotEmpty() }?.joinToString("\n"))
         }.apply()
     }
 
     /** Fast checks for stored credentials without decrypting them. */
-    fun hasPairing(): Boolean = sp.contains("key") ||
-        (sp.contains("lan_fp") && sp.contains("lan_port") && (sp.contains("pair_token") || sp.contains("lan_token")))
-
-    fun hasBackup(): Boolean = sp.contains("key") && sp.contains("url") && sp.contains("token")
+    fun hasPairing(): Boolean = sp.contains("lan_fp") && sp.contains("lan_port") && (sp.contains("pair_token") || sp.contains("lan_token"))
 
     fun loadPairing(): Pairing? = readStoredPairing(::get)
+
+    fun migrateLegacyLanToken() {
+        sp.edit().apply {
+            if (sp.contains("lan_fp") && sp.contains("lan_port") &&
+                !sp.contains("lan_token") && !sp.contains("pair_token")
+            ) {
+                val legacyKey = runCatching { get("key") }.getOrNull()
+                legacyKey?.takeIf { it.size == 32 }?.let { putOptional("lan_token", lanAuthToken(it)) }
+            }
+            remove("key")
+            remove("url")
+            remove("token")
+        }.apply()
+    }
 
     fun clear() = sp.edit().clear().apply()
 
@@ -87,17 +95,15 @@ class SecureStore(context: Context) {
 internal fun readStoredPairing(get: (String) -> ByteArray?): Pairing? {
     fun read(name: String) = get(name)?.toString(Charsets.UTF_8)
 
-    val key = get("key")?.takeIf { it.size == 32 }
     val fingerprint = read("lan_fp")
     val port = read("lan_port")?.toIntOrNull()
     val pairToken = read("pair_token")
     val lanToken = read("lan_token")
     val hasLanCredentials = !fingerprint.isNullOrEmpty() && port != null && port in 1..65535 &&
         (!pairToken.isNullOrEmpty() || !lanToken.isNullOrEmpty())
-    if (key == null && !hasLanCredentials) return null
+    if (!hasLanCredentials) return null
 
     return Pairing(
-        key, read("url"), read("token"),
         lanFingerprint = fingerprint,
         lanPort = port,
         pairToken = pairToken,

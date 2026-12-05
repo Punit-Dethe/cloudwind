@@ -1,36 +1,28 @@
 package dev.cloudwind.app
 
-import android.app.Activity
 import android.content.Context
+import android.provider.Settings as AndroidSettings
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.provider.Settings as AndroidSettings
 import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.IntentSenderRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.FileProvider
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,14 +36,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -66,10 +54,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -82,9 +68,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
-import dev.cloudwind.app.ui.ActiveSheet
-import dev.cloudwind.app.ui.AppTab
-import dev.cloudwind.app.ui.BackArrowIcon
 import dev.cloudwind.app.ui.BrandGlyphIcon
 import dev.cloudwind.app.ui.CategoryEditorSheet
 import dev.cloudwind.app.ui.CategoryPickerSheet
@@ -93,25 +76,16 @@ import dev.cloudwind.app.ui.ClipDetailSheet
 import dev.cloudwind.app.ui.ClipsFilter
 import dev.cloudwind.app.ui.ClipsGridScreen
 import dev.cloudwind.app.ui.CloudwindDesignTheme
-import dev.cloudwind.app.ui.CloudwindSheetHost
-import dev.cloudwind.app.ui.CwMotion
+import dev.cloudwind.app.ui.HomePcSheet
 import dev.cloudwind.app.ui.CwTheme
-import dev.cloudwind.app.ui.FilterCircleIcon
-import dev.cloudwind.app.ui.FloatingPillTabBar
-import dev.cloudwind.app.ui.FoldersTab
-import dev.cloudwind.app.ui.HistoryFilter
-import dev.cloudwind.app.ui.HistoryTab
 import dev.cloudwind.app.ui.InsetCard
 import dev.cloudwind.app.ui.PillPrimaryButton
 import dev.cloudwind.app.ui.PillSecondaryButton
-import dev.cloudwind.app.ui.RulesTab
 import dev.cloudwind.app.ui.SettingsScreen
 import dev.cloudwind.app.ui.ShelfHomeScreen
-import dev.cloudwind.app.ui.SyncTab
 import dev.cloudwind.app.ui.ThemeToggleIcon
 import dev.cloudwind.app.ui.springClickable
 import dev.cloudwind.core.ShelfCategory
-import dev.cloudwind.core.ShelfItem
 import dev.cloudwind.core.ShelfSync
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -217,13 +191,6 @@ fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}, onReceiveNotificatio
                     vm.refreshFromPcNow()
                 }
             }
-            // A backup pass notifies per file; the full status refresh is heavier, so at most every 4 s.
-            launch {
-                DataChangeBus.backupVersion.drop(1).collect {
-                    vm.refresh()
-                    delay(4000)
-                }
-            }
             launch {
                 while (true) {
                     delay(60_000)
@@ -238,7 +205,7 @@ fun Root(vm: MainViewModel, onToggleTheme: () -> Unit = {}, onReceiveNotificatio
     }
     when {
         !ui.loaded -> Box(Modifier.fillMaxSize().background(CwTheme.colors.bgApp))
-        ui.paired -> ClipboardFirstHost(vm, ui, onToggleTheme, onReceiveNotifications)
+        ui.paired -> ClipboardFirstHost(vm, ui, onReceiveNotifications)
         else -> Pairing(vm, ui, onToggleTheme)
     }
 }
@@ -405,30 +372,6 @@ fun PairingScreen(
 
 /** Everything the home screen can ask the app to do. Defaults are no-ops so screenshots/tests stay short. */
 data class HomeActions(
-    val allowAccess: () -> Unit = {},
-    val openAppSettings: () -> Unit = {},
-    val freeUp: () -> Unit = {},
-    val removeLocalItem: (HistoryItem) -> Unit = {},
-    val backUpNow: () -> Unit = {},
-    val backUpOlder: () -> Unit = {},
-    val directEnabled: (Boolean) -> Unit = {},
-    val wifiOnly: (Boolean) -> Unit = {},
-    val batteryGate: (Boolean) -> Unit = {},
-    val batteryMin: (Int) -> Unit = {},
-    val bigMb: (Int) -> Unit = {},
-    val newPhotoDelaySecs: (Int) -> Unit = {},
-    val folderHomeOnly: (String, Boolean) -> Unit = { _, _ -> },
-    val folderPcDest: (String, String?) -> Unit = { _, _ -> },
-    val addFolder: (String) -> Unit = {},
-    val removeFolder: (String) -> Unit = {},
-    val pickFolder: () -> Unit = {},
-    val addFileFolder: (String) -> Unit = {},
-    val removeFileFolder: (String) -> Unit = {},
-    val pickFileFolder: () -> Unit = {},
-    val allowAllFiles: () -> Unit = {},
-    val allFolders: (Boolean) -> Unit = {},
-    val batterySettings: () -> Unit = {},
-    val phoneSteps: () -> Unit = {},
     val copyFromPc: (ReceivedEntry) -> Unit = {},
     val openFromPc: (ReceivedEntry) -> Unit = {},
     val downloadFromPc: (PendingOutboxDownload) -> Unit = {},
@@ -440,7 +383,6 @@ private sealed interface MainRoute {
     data object Home : MainRoute
     data class Clips(val filter: ClipsFilter) : MainRoute
     data object Settings : MainRoute
-    data object Backup : MainRoute
 }
 
 private fun shareTextIntent(text: String): Intent = Intent.createChooser(
@@ -458,7 +400,6 @@ private fun fileUriFor(ctx: Context, file: java.io.File): Uri =
 fun ClipboardFirstHost(
     vm: MainViewModel,
     ui: UiState,
-    onToggleTheme: () -> Unit = {},
     onReceiveNotifications: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
@@ -481,7 +422,7 @@ fun ClipboardFirstHost(
         }
     }
 
-    val homeActions = rememberHomeActions(vm, onToggleTheme, onToast = ::showToast)
+    val homeActions = rememberHomeActions(vm, onToast = ::showToast)
 
     BackHandler(enabled = route != MainRoute.Home) {
         route = MainRoute.Home
@@ -495,7 +436,6 @@ fun ClipboardFirstHost(
                 onNewCollection = { showNewCategory = true },
                 onEditCollection = { cat -> editingCategory = cat },
                 onOpenSettings = { route = MainRoute.Settings },
-                onOpenBackup = { route = MainRoute.Backup },
                 onSyncNow = {
                     showToast("Syncing with ${ui.pcName.ifBlank { "PC" }}…")
                     vm.syncShelfNow { msg -> showToast(msg) }
@@ -535,15 +475,8 @@ fun ClipboardFirstHost(
                 onOpenNotifications = homeActions.notificationSettings,
                 onToggleDarkTheme = vm::setDarkTheme,
                 onReceiveNotifications = onReceiveNotifications,
-                onOpenBackup = { route = MainRoute.Backup },
             )
 
-            MainRoute.Backup -> HomeScreen(
-                ui = ui,
-                a = homeActions,
-                onToggleTheme = onToggleTheme,
-                onBack = { route = MainRoute.Home },
-            )
         }
 
         // ---- Clip Detail Bottom Sheet ----
@@ -713,12 +646,10 @@ fun ClipboardFirstHost(
 
         // ---- Home PC Pairing Sheet (when opened from Settings) ----
         if (homePcSheetOpen) {
-            CloudwindSheetHost(
-                sheet = ActiveSheet.HomePc,
+            HomePcSheet(
                 ui = ui,
                 a = homeActions,
                 onDismiss = { homePcSheetOpen = false },
-                onToast = ::showToast,
             )
         }
 
@@ -787,52 +718,10 @@ private suspend fun copyFileToDownloads(ctx: Context, src: java.io.File, rawName
 @Composable
 private fun rememberHomeActions(
     vm: MainViewModel,
-    @Suppress("UNUSED_PARAMETER") onToggleTheme: () -> Unit,
     onToast: (String) -> Unit = {},
 ): HomeActions {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        vm.refresh()
-        vm.backUpNow()
-    }
-    lateinit var deleteLauncher: androidx.activity.result.ActivityResultLauncher<IntentSenderRequest>
-    deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
-        vm.deleteResult(r.resultCode == Activity.RESULT_OK)?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) }
-    }
-    val folderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) vm.addSafTreeUri(uri)
-    }
-    val fileFolderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) vm.addSafFileTreeUri(uri)
-    }
-
     return HomeActions(
-        allowAccess = { permLauncher.launch(MediaAccess.requestList(Build.VERSION.SDK_INT)) },
-        openAppSettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))) },
-        freeUp = { scope.launch { vm.startDelete()?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) } } },
-        removeLocalItem = { item -> scope.launch { vm.startDeleteSingle(item)?.let { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) } } },
-        backUpNow = vm::backUpNow,
-        backUpOlder = vm::backUpOlder,
-        directEnabled = vm::setDirectEnabled,
-        wifiOnly = vm::setWifiOnly,
-        batteryGate = vm::setBatteryGate,
-        batteryMin = vm::setBatteryMin,
-        bigMb = vm::setBigMb,
-        newPhotoDelaySecs = vm::setNewPhotoDelaySecs,
-        folderHomeOnly = vm::setFolderHomeOnly,
-        folderPcDest = vm::setFolderPcDest,
-        addFolder = vm::addFolder,
-        removeFolder = vm::removeFolder,
-        pickFolder = { folderPickerLauncher.launch(null) },
-        addFileFolder = vm::addFileFolder,
-        removeFileFolder = vm::removeFileFolder,
-        pickFileFolder = { fileFolderPickerLauncher.launch(null) },
-        allowAllFiles = { FileAccess.openSettings(ctx) },
-        allFolders = vm::setAllFolders,
-        batterySettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
-        phoneSteps = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com"))) },
         unpair = vm::unpair,
         copyFromPc = vm::copyFromPc,
         openFromPc = { e ->
@@ -850,360 +739,4 @@ private fun rememberHomeActions(
             ctx.startActivity(Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, ctx.packageName))
         },
     )
-}
-
-@Composable
-fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
-    HomeScreen(ui = ui, a = rememberHomeActions(vm, onToggleTheme), onToggleTheme = onToggleTheme)
-}
-
-@Composable
-fun HomeScreen(
-    ui: UiState,
-    a: HomeActions,
-    onToggleTheme: () -> Unit = {},
-    initialTab: AppTab = AppTab.SYNC,
-    onBack: (() -> Unit)? = null,
-) {
-    val col = CwTheme.colors
-    val backupSetupMessage = ui.backupSetupMessage
-    if (backupSetupMessage != null) {
-        Column(
-            Modifier.fillMaxSize().background(col.bgApp).statusBarsPadding().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text("Phone Backup", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
-            InsetCard {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(backupSetupMessage, fontWeight = FontWeight.SemiBold, color = col.ink1)
-                    Text("After enabling backup, pair again with a new QR code from your PC.", color = col.ink2)
-                }
-            }
-            if (onBack != null) PillPrimaryButton(text = "Back", onClick = onBack)
-        }
-        return
-    }
-    var activeTab by remember { mutableStateOf(initialTab) }
-    var activeSheet by remember { mutableStateOf<ActiveSheet?>(null) }
-    var historyFilter by remember { mutableStateOf(HistoryFilter.ALL) }
-    var filterMenuOpen by remember { mutableStateOf(false) }
-    var toastText by remember { mutableStateOf<String?>(null) }
-    val scrollState = rememberScrollState()
-    val historyListState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-
-    fun showToast(msg: String) {
-        toastText = msg
-        scope.launch {
-            delay(2300)
-            if (toastText == msg) toastText = null
-        }
-    }
-
-    val isSyncTab = activeTab == AppTab.SYNC
-    val isHistoryTab = activeTab == AppTab.HISTORY
-    val scrolled = if (isHistoryTab) {
-        historyListState.firstVisibleItemIndex > 0 || historyListState.firstVisibleItemScrollOffset > 16
-    } else {
-        scrollState.value > 16
-    }
-    val showCenterTitle = !isSyncTab && if (isHistoryTab) {
-        historyListState.firstVisibleItemIndex > 0 || historyListState.firstVisibleItemScrollOffset > 48
-    } else {
-        scrollState.value > 48
-    }
-    val centerAlpha by animateFloatAsState(
-        targetValue = if (showCenterTitle) 1f else 0f,
-        animationSpec = CwMotion.SpringFloat,
-        label = "hdrTitle",
-    )
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(col.bgApp),
-    ) {
-        Column(Modifier.fillMaxSize()) {
-            // ---- Contextual Sticky Top Bar ----
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(if (scrolled) col.bgAppFrosted else col.bgApp)
-                    .statusBarsPadding(),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .padding(horizontal = 16.dp),
-                ) {
-                    if (isSyncTab) {
-                        Row(
-                            modifier = Modifier.align(Alignment.CenterStart),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (onBack != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .background(col.pillBg)
-                                        .springClickable(onClick = onBack),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    BackArrowIcon(col.ink1, Modifier.size(15.dp))
-                                }
-                                Text(
-                                    text = "Phone Backup",
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = (-0.5).sp,
-                                    color = col.ink1,
-                                )
-                            } else {
-                                BrandGlyphIcon(col.blue)
-                                Text(
-                                    text = "Cloudwind",
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = (-0.5).sp,
-                                    color = col.ink1,
-                                )
-                            }
-                        }
-                    } else if (onBack != null && !showCenterTitle) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(col.pillBg)
-                                .springClickable(onClick = onBack),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            BackArrowIcon(col.ink1, Modifier.size(15.dp))
-                        }
-                    }
-
-                    Text(
-                        text = activeTab.label,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.4).sp,
-                        color = col.ink1,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .alpha(centerAlpha),
-                    )
-
-                    Row(
-                        modifier = Modifier.align(Alignment.CenterEnd),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        if (isHistoryTab) {
-                            Box {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .springClickable { filterMenuOpen = true },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    FilterCircleIcon(col.blue)
-                                }
-                                DropdownMenu(
-                                    expanded = filterMenuOpen,
-                                    onDismissRequest = { filterMenuOpen = false },
-                                    containerColor = col.menuBg,
-                                    shape = RoundedCornerShape(14.dp),
-                                ) {
-                                    HistoryFilter.entries.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                ) {
-                                                    Box(Modifier.width(16.dp), contentAlignment = Alignment.Center) {
-                                                        if (option == historyFilter) {
-                                                            CheckSmallIcon(col.ink1, Modifier.size(14.dp))
-                                                        }
-                                                    }
-                                                    Text(option.label, fontSize = 16.sp, color = col.ink1)
-                                                }
-                                            },
-                                            onClick = {
-                                                historyFilter = option
-                                                filterMenuOpen = false
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(col.fillSecondary)
-                                .springClickable(onClick = onToggleTheme),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            ThemeToggleIcon(col.isDark, col.ink1)
-                        }
-                    }
-                }
-                if (scrolled) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(0.5.dp)
-                            .background(col.hairline),
-                    )
-                }
-            }
-
-            // ---- Smooth Fluid Tab Content ----
-            AnimatedContent(
-                targetState = activeTab,
-                transitionSpec = {
-                    fadeIn(tween(220)) togetherWith fadeOut(tween(150))
-                },
-                label = "tabSwitch",
-                modifier = Modifier.weight(1f),
-            ) { tab ->
-                if (tab == AppTab.HISTORY) {
-                    HistoryTab(
-                        ui = ui,
-                        filter = historyFilter,
-                        listState = historyListState,
-                        onSelectItem = { item -> activeSheet = ActiveSheet.HistoryItemDetail(item.id) },
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(scrollState)
-                            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 120.dp)
-                            .navigationBarsPadding(),
-                    ) {
-                        when (tab) {
-                            AppTab.SYNC -> SyncTab(
-                                ui = ui,
-                                a = a,
-                                onOpenFreeUp = { activeSheet = ActiveSheet.FreeUp },
-                                onOpenOlder = { activeSheet = ActiveSheet.OlderPhotos },
-                                onOpenHeldBack = { activeSheet = ActiveSheet.HeldBack },
-                                onOpenBattery = { activeSheet = ActiveSheet.Battery },
-                                onOpenPhotoAccess = { activeSheet = ActiveSheet.PhotoAccess },
-                            )
-                            AppTab.FOLDERS -> FoldersTab(
-                                ui = ui,
-                                a = a,
-                                onSelectFolder = { folder ->
-                                    activeSheet = ActiveSheet.FolderDetail(folder.path, isFiles = folder.isFiles)
-                                },
-                            )
-                            AppTab.SETTINGS -> RulesTab(
-                                ui = ui,
-                                a = a,
-                                onOpenPhotoAccess = { activeSheet = ActiveSheet.PhotoAccess },
-                                onOpenBattery = { activeSheet = ActiveSheet.Battery },
-                                onOpenHomePc = { activeSheet = ActiveSheet.HomePc },
-                                onToast = ::showToast,
-                            )
-                            AppTab.HISTORY -> Unit
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---- Subtle Bottom Gradient Scrim ----
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(112.dp)
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color.Transparent,
-                        0.68f to col.bgApp,
-                        1.0f to col.bgApp,
-                    ),
-                ),
-        )
-
-        // ---- Floating Frosted-Glass 4-Tab Pill Bar ----
-        FloatingPillTabBar(
-            active = activeTab,
-            onSelect = { next ->
-                if (next == activeTab) {
-                    scope.launch {
-                        if (next == AppTab.HISTORY) historyListState.animateScrollToItem(0)
-                        else scrollState.animateScrollTo(0)
-                    }
-                } else {
-                    activeTab = next
-                    filterMenuOpen = false
-                    scope.launch { scrollState.scrollTo(0) }
-                }
-            },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-        )
-
-        // ---- Quiet Floating Top Toast (Spring Pop) ----
-        AnimatedVisibility(
-            visible = toastText != null,
-            enter = fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 0.72f, stiffness = 460f)) { -it },
-            exit = fadeOut(tween(160)) + slideOutVertically(spring(stiffness = 500f)) { -it },
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 54.dp, start = 20.dp, end = 20.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .shadow(12.dp, CircleShape)
-                    .clip(CircleShape)
-                    .background(col.toastBg)
-                    .padding(horizontal = 15.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .background(col.greenSolid),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CheckSmallIcon(Color.White, Modifier.size(11.dp))
-                }
-                Text(
-                    text = toastText.orEmpty(),
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = col.toastInk,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // ---- Bottom Sheets Host ----
-        CloudwindSheetHost(
-            sheet = activeSheet,
-            ui = ui,
-            a = a,
-            onDismiss = { activeSheet = null },
-            onToast = ::showToast,
-        )
-    }
 }

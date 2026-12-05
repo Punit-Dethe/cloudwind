@@ -52,7 +52,6 @@ import dev.cloudwind.app.UiState
  *  - Home PC pairing info & sync trigger
  *  - Notifications
  *  - Appearance (Dark / Light)
- *  - Backup (add-on) entry
  *  - About
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,7 +64,6 @@ fun SettingsScreen(
     onOpenHomePc: () -> Unit,
     onOpenNotifications: () -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
-    onOpenBackup: () -> Unit,
     onReceiveNotifications: () -> Unit = {},
 ) {
     val col = CwTheme.colors
@@ -146,7 +144,6 @@ fun SettingsScreen(
             SectionLabel(ui.pcName.ifBlank { "Home PC" })
             InsetCard {
                 val pcState = when {
-                    !ui.directAvailable -> "Cloud Only"
                     ui.pcOnNetwork -> "Connected"
                     else -> "Offline"
                 }
@@ -201,7 +198,7 @@ fun SettingsScreen(
             }
         }
 
-        if (ui.directAvailable) InstantReceiveSetting(onReceiveNotifications)
+        InstantReceiveSetting(onReceiveNotifications)
 
         // ---- Notifications & Theme ----
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -238,35 +235,6 @@ fun SettingsScreen(
                 ) {
                     Text("Dark OLED Theme", fontSize = 16.sp, color = col.ink1)
                     AppleSwitch(checked = ui.darkTheme, onCheckedChange = onToggleDarkTheme)
-                }
-            }
-        }
-
-        // ---- Backup (Add-on) ----
-        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            SectionLabel("Add-on")
-            InsetCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .clickable(onClick = onOpenBackup)
-                        .padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        IosIconTile(col.blue) { SyncTabIcon(Color.White, Modifier.size(17.dp)) }
-                        Column {
-                            Text("Backup (add-on)", fontSize = 16.sp, color = col.ink1)
-                            Text(
-                                text = ui.backupSetupMessage ?: "Photos, folders, rules & history",
-                                fontSize = 12.5.sp,
-                                color = col.ink2,
-                            )
-                        }
-                    }
-                    ChevronIcon(col.ink3, Modifier.size(12.dp))
                 }
             }
         }

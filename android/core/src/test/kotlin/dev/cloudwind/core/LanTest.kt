@@ -34,10 +34,10 @@ class LanBasicsTest {
         val p = Pairing.parse(code(""","fp":"$fp","port":47615"""))!!
         assertEquals(fp, p.lanFingerprint)
         assertEquals(47615, p.lanPort)
-        // Older codes and junk values simply mean "no direct sync".
-        assertNull(Pairing.parse(code(""))!!.lanFingerprint)
-        assertNull(Pairing.parse(code(""","fp":"not-hex","port":99999"""))!!.lanFingerprint)
-        assertNull(Pairing.parse(code(""","fp":"$fp","port":99999"""))!!.lanPort)
+        // Codes need a valid port and certificate fingerprint to pair.
+        assertNull(Pairing.parse(code("")))
+        assertNull(Pairing.parse(code(""","fp":"not-hex","port":99999""")))
+        assertNull(Pairing.parse(code(""","fp":"$fp","port":99999""")))
 
         // New per-phone fields: pair_token, pc_name, addrs, and effectiveLanToken().
         val p2 = Pairing.parse(
@@ -52,7 +52,7 @@ class LanBasicsTest {
     }
 
     @Test
-    fun pairing_accepts_lan_only_offers_and_legacy_cloud_codes() {
+    fun pairing_ignores_obsolete_cloud_fields_in_lan_codes() {
         val k = Base64.getUrlEncoder().withoutPadding().encodeToString(key)
         fun code(fields: String) = "cloudwind://pair/" + Base64.getUrlEncoder().withoutPadding().encodeToString(
             """{"v":1,"key":"$k"$fields}""".toByteArray(),
@@ -66,29 +66,12 @@ class LanBasicsTest {
         assertEquals(48415, local.lanPort)
         assertEquals("Studio PC", local.pcName)
         assertEquals(listOf("192.168.1.5"), local.lanAddrs)
-        assertNull(local.url)
-        assertNull(local.token)
-        assertFalse(local.backupConfigured)
 
-        val legacy = assertNotNull(Pairing.parse(code(""","url":"https://x.example/","token":"t"""")))
-        assertEquals("https://x.example", legacy.url)
-        assertEquals("t", legacy.token)
-        assertTrue(legacy.backupConfigured)
-        assertNull(Pairing.parse(code(""","fp":"$fp","port":48415""")))
-        assertNull(Pairing.parse(code(lan + ""","url":"https://x.example"""")))
-    }
+        assertNull(Pairing.parse(code(""","url":"https://x.example/","token":"t"""")))
+        val legacy = assertNotNull(Pairing.parse(code(""","fp":"$fp","port":48415,"url":"https://x.example","token":"t"""")))
+        assertEquals(lanAuthToken(key), legacy.effectiveLanToken())
+        assertNotNull(Pairing.parse(code(lan + ""","url":"https://x.example"""")))
 
-    @Test
-    fun hint_roundtrips_and_garbage_is_ignored() {
-        val json = """{"addrs":["192.168.1.20","10.0.0.7"],"port":47615,"at":1700000000}"""
-        val ct = ByteArrayOutputStream()
-        Crypto.encrypt(key, "lan", null, { ByteArrayInputStream(json.toByteArray()) }, ct)
-        val payload = Base64.getUrlEncoder().withoutPadding().encodeToString(ct.toByteArray())
-        val h = LanHint.decode(payload, key)!!
-        assertEquals(listOf("192.168.1.20", "10.0.0.7"), h.addrs)
-        assertEquals(47615, h.port)
-        assertNull(LanHint.decode(payload, ByteArray(32) { 9 }), "wrong key")
-        assertNull(LanHint.decode("%%%", key))
     }
 
     @Test
@@ -209,13 +192,13 @@ class LanQuickSendIdempotencyTest {
             assertEquals(listOf(LanWant("job1", 0)), p1.want)
             assertTrue(seenPlanBodies.single().contains("\"client_id\":\"$cid\""))
 
-            val r1 = lan.send(sha, data.size.toLong(), 0, "note.txt", 1700, null, { ByteArrayInputStream(data) }, delivery = "quick", clientId = cid)
+            val r1 = lan.send(sha, data.size.toLong(), 0, "note.txt", 1700, { ByteArrayInputStream(data) }, delivery = "quick", clientId = cid)
             assertEquals(LanSend.Stored(duplicate = false), r1)
             assertTrue(seenPutQueries.single().contains("client_id=$cid"))
             assertTrue(seenPutQueries.single().contains("delivery=quick"))
 
             // Direct PUT replay with same client_id returns stored:true, duplicate:true -> LanSend.Stored(duplicate = true).
-            val r2 = lan.send(sha, data.size.toLong(), 0, "note.txt", 1700, null, { ByteArrayInputStream(data) }, delivery = "quick", clientId = cid)
+            val r2 = lan.send(sha, data.size.toLong(), 0, "note.txt", 1700, { ByteArrayInputStream(data) }, delivery = "quick", clientId = cid)
             assertEquals(LanSend.Stored(duplicate = true), r2)
             assertEquals(1, receipts.size)
 
@@ -242,23 +225,25 @@ class LanEndToEndTest {
 
     private fun sh(vararg cmd: String) = ProcessBuilder(*cmd).redirectErrorStream(true).start().also { it.waitFor() }
 
-    private class Pc(val port: Int, val fp: String, val key: ByteArray, val library: File)
+    private class Pc(val port: Int, val fp: String, val key: ByteArray, val received: File)
 
     private fun startPc(): Pc {
         dir = File.createTempFile("cwlan", "").also { it.delete(); it.mkdirs() }
         val cfg = File(dir, "c.json")
-        sh(bin, "--config", cfg.path, "init", "--library", File(dir, "photos").path, "--inbox", File(dir, "inbox").also { it.mkdirs() }.path)
+        sh(bin, "--config", cfg.path, "init").also { check(it.exitValue() == 0) }
+        val json = kotlinx.serialization.json.Json.parseToJsonElement(cfg.readText()) as kotlinx.serialization.json.JsonObject
+        cfg.writeText(kotlinx.serialization.json.JsonObject(json + ("receive_dir" to kotlinx.serialization.json.JsonPrimitive(File(dir, "received").path))).toString())
         val keyB64 = Regex("\"key\":\\s*\"([^\"]+)\"").find(cfg.readText())!!.groupValues[1]
         val key = Base64.getUrlDecoder().decode(keyB64)
-        proc = ProcessBuilder(bin, "--config", cfg.path, "run", "--bind", "127.0.0.1", "--port", "0", "--interval", "3600")
+        proc = ProcessBuilder(bin, "--config", cfg.path, "run", "--bind", "127.0.0.1", "--port", "0", "--no-ui", "--no-tray")
             .redirectErrorStream(true).start()
         val line = proc!!.inputStream.bufferedReader().readLine() ?: error("agent printed nothing")
         val m = Regex("listening on 127\\.0\\.0\\.1:(\\d+) \\(certificate ([0-9a-f]{64})\\)").find(line) ?: error("unexpected: $line")
-        return Pc(m.groupValues[1].toInt(), m.groupValues[2], key, File(dir, "photos"))
+        return Pc(m.groupValues[1].toInt(), m.groupValues[2], key, File(dir, "received"))
     }
 
-    private fun item(id: String, data: ByteArray, obj: String? = null) =
-        LanPlanItem(id, Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(data)), data.size.toLong(), obj)
+    private fun item(id: String, data: ByteArray) =
+        LanPlanItem(id, Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(data)), data.size.toLong(), delivery = "save", client_id = id)
 
     @Test
     fun pinned_handshake_auth_plan_resume_and_dedup() {
@@ -279,34 +264,34 @@ class LanEndToEndTest {
         var plan = lan.plan(listOf(item("p1", photo), item("v1", video)))
         assertEquals(listOf("p1", "v1"), plan.want.map { it.id })
         assertEquals(0L, plan.want[0].offset)
-        val r = lan.send(item("p1", photo).sha256, photo.size.toLong(), 0, "IMG 1 & 2+3.jpg", 1_700_000_000, null, { ByteArrayInputStream(photo) })
+        val r = lan.send(item("p1", photo).sha256, photo.size.toLong(), 0, "IMG 1 & 2+3.jpg", 1_700_000_000, { ByteArrayInputStream(photo) }, delivery = "save", clientId = "p1")
         assertEquals(LanSend.Stored(duplicate = false), r)
-        assertContentEquals(photo, File(pc.library, "IMG 1 & 2+3.jpg").readBytes())
+        assertContentEquals(photo, File(pc.received, "IMG 1 & 2+3.jpg").readBytes())
 
         // --- a big video is interrupted partway; the PC keeps the partial and the plan tells us where to resume
         var chunks = 0
         assertFailsWith<UploadInterrupted> {
-            lan.send(item("v1", video).sha256, video.size.toLong(), 0, "VID.mp4", null, null, { ByteArrayInputStream(video) }, shouldStop = { ++chunks > 4 })
+            lan.send(item("v1", video).sha256, video.size.toLong(), 0, "VID.mp4", null, { ByteArrayInputStream(video) }, delivery = "save", clientId = "v1", shouldStop = { ++chunks > 4 })
         }
         plan = lan.plan(listOf(item("v1", video)))
         val offset = plan.want.single().offset
         assertTrue(offset in 1 until video.size, "PC reports a partial offset, got $offset")
-        assertEquals(LanSend.Conflict(offset), lan.send(item("v1", video).sha256, video.size.toLong(), 12345, "VID.mp4", null, null, { ByteArrayInputStream(video) }))
-        val done = lan.send(item("v1", video).sha256, video.size.toLong(), offset, "VID.mp4", null, null, { ByteArrayInputStream(video) })
+        assertEquals(LanSend.Conflict(offset), lan.send(item("v1", video).sha256, video.size.toLong(), 12345, "VID.mp4", null, { ByteArrayInputStream(video) }, delivery = "save", clientId = "v1"))
+        val done = lan.send(item("v1", video).sha256, video.size.toLong(), offset, "VID.mp4", null, { ByteArrayInputStream(video) }, delivery = "save", clientId = "v1")
         assertEquals(LanSend.Stored(duplicate = false), done)
-        assertContentEquals(video, File(pc.library, "VID.mp4").readBytes())
+        assertContentEquals(video, File(pc.received, "VID.mp4").readBytes())
 
         // --- duplicates: the PC already has these bytes, so nothing is stored twice and the phone is told "have"
         plan = lan.plan(listOf(item("again", photo), item("p1", photo)))
-        assertEquals(listOf("again", "p1"), plan.have)
-        assertEquals(LanSend.Stored(duplicate = true), lan.send(item("p1", photo).sha256, photo.size.toLong(), 0, "copy.jpg", null, null, { ByteArrayInputStream(photo) }))
-        assertEquals(2, pc.library.listFiles { f -> !f.name.startsWith(".") }!!.size)
+        assertEquals(listOf("p1"), plan.have)
+        assertEquals(LanSend.Stored(duplicate = true), lan.send(item("p1", photo).sha256, photo.size.toLong(), 0, "copy.jpg", null, { ByteArrayInputStream(photo) }, delivery = "save", clientId = "p1"))
+        assertEquals(2, pc.received.listFiles { f -> !f.name.startsWith(".") }!!.size)
 
         // --- corrupt bytes are rejected, not stored
         val good = ByteArray(10_000) { 5 }
         val bad = good.copyOf().also { it[100] = 6 }
-        assertEquals(LanSend.BadHash, lan.send(item("x", good).sha256, good.size.toLong(), 0, "bad.jpg", null, null, { ByteArrayInputStream(bad) }))
-        assertFalse(File(pc.library, "bad.jpg").exists())
+        assertEquals(LanSend.BadHash, lan.send(item("x", good).sha256, good.size.toLong(), 0, "bad.jpg", null, { ByteArrayInputStream(bad) }, delivery = "save", clientId = "x"))
+        assertFalse(File(pc.received, "bad.jpg").exists())
     }
 
     @Test
@@ -315,8 +300,6 @@ class LanEndToEndTest {
         dir = File.createTempFile("cwproto", "").also { it.delete(); it.mkdirs() }
         val cfg = File(dir, "config.json")
         val recvDir = File(dir, "received").apply { mkdirs() }
-        val libDir = File(dir, "photos").apply { mkdirs() }
-        val inboxDir = File(dir, "inbox").apply { mkdirs() }
 
         fun runAgent(vararg args: String): ProcessBuilder = ProcessBuilder(bin, *args).apply {
             environment()["USERPROFILE"] = dir.absolutePath
@@ -324,7 +307,7 @@ class LanEndToEndTest {
             redirectErrorStream(true)
         }
 
-        check(runAgent("--config", cfg.path, "init", "--library", libDir.path, "--inbox", inboxDir.path).start().waitFor() == 0)
+        check(runAgent("--config", cfg.path, "init").start().waitFor() == 0)
         // Point receive_dir into the isolated temp folder so Quick Send drops never touch real Downloads.
         val rawCfg = cfg.readText().trimEnd()
         val escapedRecv = recvDir.absolutePath.replace("\\", "\\\\")
@@ -338,7 +321,6 @@ class LanEndToEndTest {
             "--port", lanPort.toString(),
             "--ui-port", uiPort.toString(),
             "--no-tray",
-            "--interval", "3600",
         ).start()
 
         val reader = proc!!.inputStream.bufferedReader()
@@ -406,11 +388,11 @@ class LanEndToEndTest {
             assertEquals(listOf(LanWant("j1", 0)), plan1.want)
             assertEquals(
                 LanSend.Stored(duplicate = false),
-                lan.send(qsSha, qsBytes.size.toLong(), 0, "smoke.txt", 1_700_000_000, null, { ByteArrayInputStream(qsBytes) }, delivery = "quick", clientId = cid),
+                lan.send(qsSha, qsBytes.size.toLong(), 0, "smoke.txt", 1_700_000_000, { ByteArrayInputStream(qsBytes) }, delivery = "quick", clientId = cid),
             )
             assertEquals(
                 LanSend.Stored(duplicate = true),
-                lan.send(qsSha, qsBytes.size.toLong(), 0, "smoke.txt", 1_700_000_000, null, { ByteArrayInputStream(qsBytes) }, delivery = "quick", clientId = cid),
+                lan.send(qsSha, qsBytes.size.toLong(), 0, "smoke.txt", 1_700_000_000, { ByteArrayInputStream(qsBytes) }, delivery = "quick", clientId = cid),
             )
             val plan2 = lan.plan(listOf(LanPlanItem("j1", qsSha, qsBytes.size.toLong(), delivery = "quick", client_id = cid)))
             assertEquals(listOf("j1"), plan2.have)
@@ -482,8 +464,6 @@ class LanEndToEndTest {
         dir = File.createTempFile("cwrec", "").also { it.delete(); it.mkdirs() }
         val cfg = File(dir, "config.json")
         val recvDir = File(dir, "received").apply { mkdirs() }
-        val libDir = File(dir, "photos").apply { mkdirs() }
-        val inboxDir = File(dir, "inbox").apply { mkdirs() }
 
         fun runAgent(vararg args: String): ProcessBuilder = ProcessBuilder(bin, *args).apply {
             environment()["USERPROFILE"] = dir.absolutePath
@@ -491,7 +471,7 @@ class LanEndToEndTest {
             redirectErrorStream(true)
         }
 
-        check(runAgent("--config", cfg.path, "init", "--library", libDir.path, "--inbox", inboxDir.path).start().waitFor() == 0)
+        check(runAgent("--config", cfg.path, "init").start().waitFor() == 0)
         val rawCfg = cfg.readText().trimEnd()
         val escapedRecv = recvDir.absolutePath.replace("\\", "\\\\")
         cfg.writeText(rawCfg.removeSuffix("}") + """, "receive_dir": "$escapedRecv"}""")
@@ -504,7 +484,6 @@ class LanEndToEndTest {
             "--port", lanPort.toString(),
             "--ui-port", uiPort.toString(),
             "--no-tray",
-            "--interval", "3600",
         ).start()
 
         val reader = proc!!.inputStream.bufferedReader()
@@ -583,72 +562,5 @@ class LanEndToEndTest {
             openSocket = routedSocket,
         )
         assertNull(wrongPin)
-    }
-}
-
-/**
- * The part that frees cloud quota: a file that is already in the cloud inbox arrives directly instead, and the PC
- * tells the Worker, so the cloud copy is released. Runs the real agent against the live Worker; skipped without
- * CLOUDWIND_BIN, CLOUDWIND_E2E_URL, CLOUDWIND_E2E_PHONE_TOKEN and CLOUDWIND_E2E_AGENT_TOKEN.
- */
-class LanWithCloudTest {
-    private val bin = System.getenv("CLOUDWIND_BIN")
-    private val url = System.getenv("CLOUDWIND_E2E_URL")
-    private val phoneToken = System.getenv("CLOUDWIND_E2E_PHONE_TOKEN")
-    private val agentToken = System.getenv("CLOUDWIND_E2E_AGENT_TOKEN")
-    private var proc: Process? = null
-
-    @AfterTest fun stop() { proc?.destroy(); proc?.waitFor(5, TimeUnit.SECONDS) }
-
-    @Test
-    fun direct_arrival_releases_the_cloud_copy_and_cloud_items_are_left_to_the_pc() {
-        if (listOf(bin, url, phoneToken, agentToken).any { it.isNullOrEmpty() }) return
-        val dir = File.createTempFile("cwlive", "").also { it.delete(); it.mkdirs() }
-        val cfg = File(dir, "c.json")
-        ProcessBuilder(bin, "--config", cfg.path, "init", "--library", File(dir, "photos").path, "--worker-url", url!!)
-            .also { it.environment()["CLOUDWIND_AGENT_TOKEN"] = agentToken!! }.redirectErrorStream(true).start().waitFor()
-        val key = Base64.getUrlDecoder().decode(Regex("\"key\":\\s*\"([^\"]+)\"").find(cfg.readText())!!.groupValues[1])
-
-        // Start the PC first so its initial cloud pull finds nothing; then put two files in the cloud.
-        proc = ProcessBuilder(bin, "--config", cfg.path, "run", "--bind", "127.0.0.1", "--port", "0", "--interval", "3600").redirectErrorStream(true).start()
-        val line = proc!!.inputStream.bufferedReader().readLine()!!
-        val m = Regex("127\\.0\\.0\\.1:(\\d+) \\(certificate ([0-9a-f]{64})\\)").find(line)!!
-        val lan = LanClient("127.0.0.1", m.groupValues[1].toInt(), m.groupValues[2], lanAuthToken(key))
-        val cloud = WorkerClient(url, phoneToken!!)
-
-        fun uploadToCloud(name: String, data: ByteArray): String {
-            val enc = File.createTempFile("cwnd", ".enc")
-            try {
-                enc.outputStream().use { Crypto.encrypt(key, name, null, { ByteArrayInputStream(data) }, it) }
-                return WorkerClient.newObjectId().also { cloud.upload(it, enc) }
-            } finally { enc.delete() }
-        }
-        val a = ByteArray(40_000) { (it % 251).toByte() }
-        val b = ByteArray(55_000) { (it % 241).toByte() }
-        val objA = uploadToCloud("A.jpg", a)
-        val objB = uploadToCloud("B.jpg", b)
-        fun sha(d: ByteArray) = Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(d))
-
-        // The PC sees both in the cloud: "leave A to me" (it will pull), but we choose to force-send B directly.
-        val plan = lan.plan(listOf(LanPlanItem("a", sha(a), a.size.toLong(), objA), LanPlanItem("b", sha(b), b.size.toLong(), objB)))
-        assertEquals(listOf("a", "b"), plan.cloud, "both are in the cloud, so the PC offers to pull them itself")
-
-        // Send B directly anyway (as the phone does when the PC can't reach the cloud): the cloud copy is released.
-        assertEquals(LanSend.Stored(false), lan.send(sha(b), b.size.toLong(), 0, "B.jpg", null, objB, { ByteArrayInputStream(b) }))
-        val states = cloud.status().objects.associateBy { it.id }
-        assertEquals("synced", states[objB]?.state, "direct arrival marked the cloud object synced")
-        assertEquals("uploaded", states[objA]?.state, "A is still waiting for the PC's own cloud pull")
-        assertContentEquals(b, File(dir, "photos/B.jpg").readBytes())
-
-        // Tidy: let the PC pull A so the shared inbox isn't left with it.
-        val agent = AgentCleaner(url, agentToken!!)
-        agent.markSynced(objA)
-    }
-
-    private class AgentCleaner(private val base: String, private val token: String) {
-        fun markSynced(id: String) {
-            val c = java.net.URL("$base/v1/objects/$id/synced").openConnection() as java.net.HttpURLConnection
-            c.requestMethod = "POST"; c.setRequestProperty("authorization", "Bearer $token"); c.responseCode
-        }
     }
 }

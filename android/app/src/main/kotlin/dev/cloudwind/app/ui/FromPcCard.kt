@@ -14,7 +14,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.cloudwind.app.BackupHealth
 import dev.cloudwind.app.FromPcAction
 import dev.cloudwind.app.HomeActions
 import dev.cloudwind.app.PendingOutboxDownload
@@ -99,7 +98,7 @@ private fun FromPcRow(e: ReceivedEntry, now: Long, a: HomeActions) {
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = "$what · ${BackupHealth.ago((now - e.at).coerceAtLeast(0))}",
+                text = "$what · ${relativeTime((now - e.at).coerceAtLeast(0))}",
                 fontSize = 13.sp,
                 color = col.ink2,
                 maxLines = 1,
@@ -121,7 +120,7 @@ private fun PendingDownloadRow(p: PendingOutboxDownload, now: Long, a: HomeActio
     val meta = buildString {
         if (p.size > 0) append(formatBytes(p.size)).append(" · ")
         append(status)
-        if (p.created > 0) append(" · ").append(BackupHealth.ago((now - p.created).coerceAtLeast(0)))
+        if (p.created > 0) append(" · ").append(relativeTime((now - p.created).coerceAtLeast(0)))
     }
     Row(
         modifier = Modifier
@@ -154,3 +153,10 @@ private fun PendingDownloadRow(p: PendingOutboxDownload, now: Long, a: HomeActio
         )
     }
 }
+
+private fun relativeTime(secs: Long): String = when {
+        secs < 60 -> "just now"
+        secs < 3600 -> "${secs / 60} min ago"
+        secs < 86400 -> "${secs / 3600} h ago"
+        else -> "${secs / 86400} day${if (secs / 86400 == 1L) "" else "s"} ago"
+    }

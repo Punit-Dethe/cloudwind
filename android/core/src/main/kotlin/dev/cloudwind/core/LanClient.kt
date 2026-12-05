@@ -19,6 +19,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /** `Authorization` token for the LAN link. Derived from the library key, so only paired phones can compute it. */
+class UploadInterrupted : java.io.IOException("transfer paused")
+
 fun lanAuthToken(key: ByteArray): String {
     val mac = Mac.getInstance("HmacSHA256")
     mac.init(SecretKeySpec(key, "HmacSHA256"))
@@ -29,12 +31,11 @@ fun lanAuthToken(key: ByteArray): String {
     val id: String,
     val sha256: String,
     val size: Long,
-    val object_id: String? = null,
-    val delivery: String? = null,
+    val delivery: String,
     val client_id: String? = null,
 )
 @Serializable data class LanWant(val id: String, val offset: Long = 0)
-@Serializable data class LanPlan(val have: List<String> = emptyList(), val cloud: List<String> = emptyList(), val want: List<LanWant> = emptyList())
+@Serializable data class LanPlan(val have: List<String> = emptyList(), val want: List<LanWant> = emptyList())
 @Serializable data class LanHelloInfo(
     val v: Int = 1,
     val pc_name: String? = null,
@@ -247,20 +248,16 @@ class LanClient(
      * (we skip to `offset`). `shouldStop` is checked every chunk; stopping leaves the PC with a resumable partial.
      */
     fun send(
-        sha256: String, size: Long, offset: Long, name: String, modified: Long?, objectId: String?,
-        open: () -> InputStream, shouldStop: () -> Boolean = { false }, folder: String? = null,
-        delivery: String? = null, clientId: String? = null,
+        sha256: String, size: Long, offset: Long, name: String, modified: Long?,
+        open: () -> InputStream, shouldStop: () -> Boolean = { false },
+        delivery: String, clientId: String? = null,
     ): LanSend {
-        val cleanFolder = folder?.trim()?.ifEmpty { null }
-        val cleanDelivery = delivery?.trim()?.ifEmpty { null }
         val cleanClientId = clientId?.trim()?.ifEmpty { null }
         val q = buildString {
             append("?size=$size&offset=$offset&name=${ShelfSync.urlEncode(name)}")
-            if (cleanFolder != null) append("&folder=${ShelfSync.urlEncode(cleanFolder)}")
-            if (cleanDelivery != null) append("&delivery=${ShelfSync.urlEncode(cleanDelivery)}")
+            append("&delivery=${ShelfSync.urlEncode(delivery)}")
             if (cleanClientId != null) append("&client_id=${ShelfSync.urlEncode(cleanClientId)}")
             if (modified != null) append("&modified=$modified")
-            if (objectId != null) append("&object=${ShelfSync.urlEncode(objectId)}")
         }
         val r = http.exchange("PUT", "/lan/v1/file/${sha256.lowercase()}$q", auth, size - offset) { out ->
             open().use { input ->
@@ -517,23 +514,6 @@ class LanClient(
     }
 }
 
-/** The PC's address announcement, encrypted with the library key so the cloud learns nothing from it. */
-@Serializable
-data class LanHint(val addrs: List<String> = emptyList(), val port: Int = 0, val at: Long = 0) {
-    companion object {
-        private val json = Json { ignoreUnknownKeys = true }
-
-        fun decode(payload: String, key: ByteArray): LanHint? = try {
-            val out = java.io.ByteArrayOutputStream()
-            Crypto.decrypt(key, Base64.getUrlDecoder().decode(payload).inputStream(), out)
-            json.decodeFromString(serializer(), out.toString(Charsets.UTF_8))
-        } catch (e: Exception) {
-            null
-        }
-    }
-}
-
-/** Find the PC: try the last address that worked, then the announced ones. First pinned handshake wins. */
 class LanFinder(
     private val pin: String,
     private val token: String,
