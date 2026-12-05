@@ -143,6 +143,7 @@ struct ItemSummary {
     mime: Option<String>,
     source_app: Option<String>,
     has_icon: bool,
+    icon_key: Option<u64>,
     /// `pc` or the sending device's name.
     source_device: String,
 }
@@ -181,6 +182,9 @@ fn summary(item: &Item) -> ItemSummary {
         Payload::File { name, mime, .. } => (name.clone(), Some(mime.clone())),
     };
     let link = item.link_meta.as_ref();
+    let source_icon = item.origin.app.as_ref()
+        .filter(|_| item.origin.device == cloudwind_shelf_core::Origin::THIS_PC)
+        .and_then(|app| app.icon_png.as_deref());
     ItemSummary {
         id: item.id.0.clone(),
         kind: kind_name(item),
@@ -197,7 +201,13 @@ fn summary(item: &Item) -> ItemSummary {
             || item.kind == Kind::Image,
         mime,
         source_app: item.origin.app.as_ref().map(|a| a.name.clone()),
-        has_icon: item.origin.app.as_ref().is_some_and(|a| a.icon_png.is_some()),
+        has_icon: source_icon.is_some(),
+        icon_key: source_icon.map(|png| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            png.hash(&mut hash);
+            hash.finish()
+        }),
         source_device: item.origin.device.clone(),
     }
 }

@@ -137,6 +137,8 @@ pub struct Summary {
     pub has_thumb: bool,
     pub mime: Option<String>,
     pub source_app: Option<String>,
+    #[serde(default)]
+    pub icon_key: Option<u64>,
     pub has_icon: bool,
     pub source_device: String,
 }

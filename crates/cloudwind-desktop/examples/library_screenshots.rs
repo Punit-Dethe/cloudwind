@@ -52,6 +52,7 @@ impl Platform for Headless {
 struct Fake {
     items: Vec<Value>,
     images: HashMap<String, Vec<u8>>,
+    icons: HashMap<String, Vec<u8>>,
 }
 
 fn art(w: u32, h: u32, a: [u8; 3], b: [u8; 3], seed: u32) -> Vec<u8> {
@@ -92,6 +93,8 @@ impl Fake {
             .as_secs();
         let mut items = Vec::new();
         let mut images = HashMap::new();
+        let mut icons = HashMap::new();
+        let icon_dir = std::env::var_os("CLOUDWIND_SHOT_ICONS_DIR").map(PathBuf::from);
         let mut add = |kind: &str, text: &str, ago: u64, app: Option<&str>, extra: Value| {
             let id = format!("it-{:03}", items.len() + 1);
             let mut v = json!({
@@ -102,6 +105,10 @@ impl Fake {
             });
             for (k, val) in extra.as_object().unwrap() {
                 v[k] = val.clone();
+            }
+            if let Some(bytes) = app.and_then(|app| std::fs::read(icon_dir.as_ref()?.join(format!("{app}.png"))).ok()) {
+                icons.insert(id.clone(), bytes);
+                v["has_icon"] = json!(true);
             }
             items.push(v);
             id
@@ -128,7 +135,7 @@ impl Fake {
         images.insert(p1, art(900, 600, [255, 140, 70], [200, 60, 120], 1));
         images.insert(p2, art(1200, 760, [30, 80, 200], [120, 60, 220], 3));
         images.insert(p3, art(700, 900, [16, 160, 130], [14, 120, 220], 0));
-        Self { items, images }
+        Self { items, images, icons }
     }
 
     fn query<'a>(q: &'a str, key: &str) -> Option<&'a str> {
@@ -182,6 +189,7 @@ impl library::Backend for Fake {
                         d["file_exists"] = json!(file);
                         d
                     }
+                    "icon" => return self.icons.get(id).cloned().ok_or_else(|| anyhow!("404")),
                     "thumb" | "preview" => return self.images.get(id).cloned().ok_or_else(|| anyhow!("404")),
                     _ => return Err(anyhow!("404")),
                 }
@@ -256,7 +264,8 @@ fn click(x: f32, y: f32, button: PointerEventButton) {
 
 fn main() -> Result<()> {
     slint::platform::set_platform(Box::new(Headless)).map_err(|e| anyhow!("{e}"))?;
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/screenshots/desktop");
+    let out = std::env::var_os("CLOUDWIND_SHOTS_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/screenshots/desktop"));
     std::fs::create_dir_all(&out)?;
 
     let window = MainWindow::new()?;

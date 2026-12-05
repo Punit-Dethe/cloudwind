@@ -176,6 +176,7 @@ struct State {
 
     thumbs: HashMap<String, (Option<Image>, u64)>,
     icons: HashMap<String, Option<Image>>,
+    icon_order: std::collections::VecDeque<String>,
     thumb_inflight: HashSet<String>,
     icon_inflight: HashSet<String>,
     tick: u64,
@@ -609,9 +610,9 @@ impl Library {
                                 }
                             }
                         }
-                        if let Some(app) = s.source_app.as_ref().filter(|_| s.has_icon) {
-                            if !st.icons.contains_key(app) && !st.icon_inflight.contains(app) {
-                                icons_needed.push((app.clone(), s.id.clone()));
+                        if let Some(app) = s.icon_cache_key() {
+                            if !st.icons.contains_key(&app) && st.icon_inflight.insert(app.clone()) {
+                                icons_needed.push((app, s.id.clone()));
                             }
                         }
                         let selected = st.selected.as_deref() == Some(s.id.as_str());
@@ -637,9 +638,6 @@ impl Library {
             }
             *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) = wanted;
             st.thumb_inflight.extend(thumbs_needed.iter().cloned());
-            for (app, _) in &icons_needed {
-                st.icon_inflight.insert(app.clone());
-            }
             (thumb_px, st.stale)
         };
         for id in thumbs_needed {
@@ -703,6 +701,14 @@ impl Library {
                 {
                     let mut st = l.st.borrow_mut();
                     st.icon_inflight.remove(&app);
+                    // Keep a bounded set of recently loaded icons, including failed decodes.
+                    const MAX_ICONS: usize = 128;
+                    if st.icons.len() == MAX_ICONS {
+                        if let Some(oldest) = st.icon_order.pop_front() {
+                            st.icons.remove(&oldest);
+                        }
+                    }
+                    st.icon_order.push_back(app.clone());
                     st.icons.insert(app, res.ok().map(Image::from_rgba8));
                 }
                 l.render();
@@ -1021,8 +1027,8 @@ impl Library {
             .detail
             .as_ref()
             .and_then(|id| st.items.iter().flatten().find(|s| &s.id == id))
-            .and_then(|s| s.source_app.as_ref())
-            .and_then(|app| st.icons.get(app).cloned().flatten());
+            .and_then(Summary::icon_cache_key)
+            .and_then(|app| st.icons.get(&app).cloned().flatten());
         if let Some(icon) = icon {
             detail.has_icon = true;
             detail.icon = icon;
@@ -1434,18 +1440,27 @@ fn tab(id: &str, label: &str, count: u32, active: &str, is_category: bool) -> Li
     }
 }
 
+impl Summary {
+    fn icon_cache_key(&self) -> Option<String> {
+        if !self.has_icon || self.source_device != "pc" {
+            return None;
+        }
+        self.icon_key.map(|id| format!("icon:{id}")).or_else(|| self.source_app.clone())
+    }
+}
+
 fn source_name(s: &Summary) -> String {
-    match (&s.source_app, s.source_device.as_str()) {
-        (Some(app), _) => app.clone(),
-        (None, "pc") => "This PC".into(),
-        (None, dev) => dev.to_owned(),
+    if s.source_device == "pc" {
+        s.source_app.clone().unwrap_or_else(|| "Clipboard".into())
+    } else {
+        s.source_device.clone()
     }
 }
 
 fn card_for(s: &Summary, idx: usize, st: &State, now: u64, selected: bool) -> LibCard {
     let source = source_name(s);
     let (mono, badge_rgb) = format::badge(&source);
-    let icon = s.source_app.as_ref().and_then(|a| st.icons.get(a).cloned().flatten());
+    let icon = s.icon_cache_key().and_then(|a| st.icons.get(&a).cloned().flatten());
     let thumb = st.thumbs.get(&s.id).and_then(|(img, _)| img.clone());
     let mut card = LibCard {
         index: idx as i32,
@@ -1507,7 +1522,7 @@ fn detail_from(s: &Summary, d: Option<&Detail>, st: &State) -> LibDetail {
     let now = now_secs();
     let source = source_name(s);
     let (mono, badge_rgb) = format::badge(&source);
-    let icon = s.source_app.as_ref().and_then(|a| st.icons.get(a).cloned().flatten());
+    let icon = s.icon_cache_key().and_then(|a| st.icons.get(&a).cloned().flatten());
     let category_name = s
         .category
         .as_ref()
@@ -1520,12 +1535,10 @@ fn detail_from(s: &Summary, d: Option<&Detail>, st: &State) -> LibDetail {
         kind: s.kind.clone().into(),
         loading: d.is_none() && matches!(s.kind.as_str(), "text" | "code"),
         created: format::local_datetime(s.created_at).into(),
-        source: if s.source_app.is_some() && s.source_device != "pc" {
-            format!("{source} on {}", s.source_device).into()
-        } else if s.source_app.is_none() && s.source_device != "pc" {
-            format!("Sent from {source}").into()
-        } else {
+        source: if s.source_device == "pc" {
             source.clone().into()
+        } else {
+            format!("Sent from {source}").into()
         },
         source_mono: mono.into(),
         source_color: rgb(badge_rgb),
