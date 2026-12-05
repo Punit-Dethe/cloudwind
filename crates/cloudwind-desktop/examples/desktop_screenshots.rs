@@ -1,8 +1,8 @@
-//! Headless screenshot generator for `cloudwind-desktop` (Send, Devices, Settings)
-//! using Slint's software renderer.
+//! Headless screenshot generator for `cloudwind-desktop` (Send, Settings + Devices,
+//! custom title bar normal/maximized, and sidebar) using Slint's software renderer.
 //!
-//! Renders realistic fake data into `docs/screenshots/desktop/*.png` without needing an OS
-//! display server.
+//! Renders realistic fake data into `docs/screenshots/desktop/*.png` (or `$CLOUDWIND_SHOTS_DIR`)
+//! without needing an OS display server.
 //!
 //! Usage:
 //!   cargo run -p cloudwind-desktop --example desktop_screenshots
@@ -119,6 +119,9 @@ fn render_window_to_png(window: &MainWindow, width: f32, height: f32, path: &Pat
 }
 
 fn screenshots_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CLOUDWIND_SHOTS_DIR") {
+        return PathBuf::from(dir);
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest
         .parent()
@@ -132,31 +135,63 @@ fn screenshots_dir() -> PathBuf {
 fn populate_send_fake(w: &MainWindow) {
     let s = w.global::<SendState>();
     s.set_phone_paired(true);
-    s.set_targets(ModelRc::new(VecModel::from(vec![SendTarget {
-        id: "cloudwind-phone".into(),
-        name: "Your phone".into(),
-        subtitle: "Cloudwind · Online".into(),
-        online: true,
-        can_send: true,
-    }])));
-    s.set_selected_target_id("cloudwind-phone".into());
-    s.set_selected_target_name("Your phone".into());
+    s.set_targets(ModelRc::new(VecModel::from(vec![
+        SendTarget {
+            id: "dev-pixel-9".into(),
+            name: "Pixel 9 Pro".into(),
+            subtitle: "Online".into(),
+            online: true,
+            can_send: true,
+        },
+        SendTarget {
+            id: "dev-galaxy".into(),
+            name: "Work Phone".into(),
+            subtitle: "Queues offline".into(),
+            online: false,
+            can_send: true,
+        },
+        SendTarget {
+            id: "all-phones".into(),
+            name: "All paired phones".into(),
+            subtitle: "2 phones".into(),
+            online: true,
+            can_send: true,
+        },
+    ])));
+    s.set_selected_target_id("dev-pixel-9".into());
+    s.set_selected_target_name("Pixel 9 Pro".into());
     s.set_selected_target_hint("Online on Wi-Fi".into());
     s.set_has_selected_target(true);
+    s.set_drag_active(false);
+    s.set_drag_label("".into());
+    s.set_feedback("".into());
+    s.set_feedback_error(false);
 
-    s.set_outgoing(ModelRc::new(VecModel::from(vec![OutgoingItemView {
-        id: "out-1".into(),
-        kind_label: "FILE".into(),
-        title: "Q4-architecture-deck.pdf".into(),
-        target_name: "Your phone".into(),
-        size_text: "14.2 MB".into(),
-        status_text: "Downloading to phone · 64%".into(),
-        sending: true,
-        progress: 0.64,
-    }])));
+    s.set_outgoing(ModelRc::new(VecModel::from(vec![
+        OutgoingItemView {
+            id: "out-1".into(),
+            kind_label: "FILE".into(),
+            title: "Q4-architecture-deck.pdf".into(),
+            target_name: "Pixel 9 Pro".into(),
+            size_text: "14.2 MB".into(),
+            status_text: "Downloading to phone · 64%".into(),
+            sending: true,
+            progress: 0.64,
+        },
+        OutgoingItemView {
+            id: "out-2".into(),
+            kind_label: "LINK".into(),
+            title: "https://slint.dev/releases/1.19".into(),
+            target_name: "Work Phone".into(),
+            size_text: "32 B".into(),
+            status_text: "Queued · waiting for phone".into(),
+            sending: false,
+            progress: 0.08,
+        },
+    ])));
 
     s.set_quick_count(2);
-    s.set_saved_count(2);
+    s.set_saved_count(1);
     s.set_received_filter("all".into());
     s.set_received(ModelRc::new(VecModel::from(vec![
         ReceivedItemView {
@@ -189,10 +224,30 @@ fn populate_send_fake(w: &MainWindow) {
     ])));
 }
 
+fn populate_send_empty(w: &MainWindow) {
+    let s = w.global::<SendState>();
+    s.set_phone_paired(false);
+    s.set_targets(ModelRc::new(VecModel::<SendTarget>::default()));
+    s.set_selected_target_id("".into());
+    s.set_selected_target_name("".into());
+    s.set_selected_target_hint("".into());
+    s.set_has_selected_target(false);
+    s.set_drag_active(false);
+    s.set_drag_label("".into());
+    s.set_compose_text("".into());
+    s.set_outgoing(ModelRc::new(VecModel::<OutgoingItemView>::default()));
+    s.set_quick_count(0);
+    s.set_saved_count(0);
+    s.set_received_filter("all".into());
+    s.set_received(ModelRc::new(VecModel::<ReceivedItemView>::default()));
+    s.set_feedback("".into());
+    s.set_feedback_error(false);
+}
+
 fn populate_devices_fake(w: &MainWindow) {
     let d = w.global::<DevicesState>();
     d.set_pc_name("Punit-Workstation".into());
-    d.set_pc_default_name("DESKTOP-CLOUDWIND".into());
+    d.set_pc_default_name("DESKTOP-SLIPSTREAM".into());
     d.set_pc_lan_info("192.168.1.42 : 47615".into());
     d.set_pc_fingerprint_short("a9f4c12e…83b70d41".into());
 
@@ -276,7 +331,7 @@ fn populate_settings_fake(w: &MainWindow) {
             "Received / invoice-december-final-version-with-a-very-long-file-name-that-must-wrap.pdf",
             "2 min ago",
         ),
-        ev("error", "Cloud sync: worker returned HTTP 503 (Service Unavailable)", "31 min ago"),
+        ev("error", "LAN transfer: timed out waiting for phone acknowledgement", "31 min ago"),
         ev("info", "Paired a new phone", "1 h ago"),
     ])));
 }
@@ -294,7 +349,8 @@ fn main() -> anyhow::Result<()> {
     populate_settings_fake(&window);
     window.show()?;
 
-    // 1. Send page (full tall capture showing prompts, chips, drop zone, outgoing queue, and received)
+    // 1. Send page (full tall capture: targets, drop zone, compose bar, outgoing transfers, received)
+    window.global::<TitleBarState>().set_maximized(false);
     window.set_page("send".into());
     render_window_to_png(&window, 1100.0, 1080.0, &out.join("01_send.png"))?;
 
@@ -305,25 +361,31 @@ fn main() -> anyhow::Result<()> {
     render_window_to_png(&window, 1100.0, 760.0, &out.join("02_send_drag_hover.png"))?;
     send.set_drag_active(false);
 
-    // 3. Devices page
-    window.set_page("devices".into());
-    render_window_to_png(&window, 1100.0, 1160.0, &out.join("03_devices.png"))?;
+    // 3. Send page empty state (no paired phone, no transfers, no received items)
+    populate_send_empty(&window);
+    render_window_to_png(&window, 1100.0, 760.0, &out.join("03_send_empty.png"))?;
+    populate_send_fake(&window);
 
-    // 4. Settings page — full capture (Shelf & Clipboard, Folders, Startup, Phone backup add-on)
+    // 4. Settings page — full capture (Devices with QR + Shelf & Clipboard + Folders + Startup + Activity)
     window.set_page("settings".into());
-    render_window_to_png(&window, 1100.0, 2300.0, &out.join("04_settings_full.png"))?;
+    render_window_to_png(&window, 1100.0, 2900.0, &out.join("04_settings_full.png"))?;
 
-    // 5. Settings page at standard desktop viewport size (1100x760)
-    render_window_to_png(&window, 1100.0, 760.0, &out.join("05_settings_viewport.png"))?;
+    // 5. Settings page at standard desktop viewport size (1100x760) showing Devices section & normal title bar
+    render_window_to_png(&window, 1100.0, 820.0, &out.join("05_settings_viewport.png"))?;
 
-    // 6. Settings page at the minimum window width (820 px): nothing may clip on the right.
+    // 6. Settings page at minimum window width (820 px): nothing may clip on the right
     let settings = window.global::<SettingsState>();
     let long_root = r"C:\Users\someone\AppData\Local\Temp\a-rather-deep\scratch\folder\home";
     settings.set_receive_dir(format!(r"{long_root}\Downloads\Cloudwind received files with a long folder name").into());
     settings.set_config_path(format!(r"{long_root}\.config\cloudwind\config.json").into());
     settings.set_exe_path(r"C:\Users\someone\source\worktrees\cloudwind\a-long-worktree-name\target\release\cloudwind.exe".into());
     settings.set_cert_fingerprint("f03b369bf92fb5bf9f9bfbd4415c2c9c077a2a5f975316ba50334b91408bcfff".into());
-    render_window_to_png(&window, 820.0, 2600.0, &out.join("06_settings_min_width.png"))?;
+    render_window_to_png(&window, 820.0, 3000.0, &out.join("06_settings_min_width.png"))?;
+
+    // 7. Maximized title bar state (Restore icon + sidebar wordmark + Send page)
+    window.set_page("send".into());
+    window.global::<TitleBarState>().set_maximized(true);
+    render_window_to_png(&window, 1280.0, 760.0, &out.join("07_titlebar_maximized.png"))?;
 
     Ok(())
 }
