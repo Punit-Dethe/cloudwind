@@ -3,12 +3,17 @@
 //! This crate talks to the rest of the app only through [`ShelfApi`] and to the OS only through
 //! `cloudwind-platform`.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use cloudwind_platform::{start_drag, ShelfWindowHandle};
 use cloudwind_shelf_core::{
-    CardSize, Category, CategoryId, Counts, DeviceId, Item, ItemId, Kind, Lane, Result, SendHandle,
-    SendProgress, ShelfApi, ShelfEdge, StorageHealth, StorageHealthKind,
+    CardSize, Category, CategoryId, Counts, DeviceId, Item, ItemId, ItemStore, Kind, Lane, Result,
+    SendHandle, SendProgress, ShelfApi, ShelfEdge, StorageHealth, StorageHealthKind, TypeFilter,
 };
 pub use slint;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
@@ -25,10 +30,9 @@ pub mod windows;
 pub use notch_motion::NotchMotion;
 
 use adapter::{
-    build_category_options, build_device_chips, build_send_status, build_tab_chips,
-    send_status_lifetime, SendStatusLifetime, SEND_SUCCESS_LINGER,
-    empty_send_status, empty_state_copy, item_to_card_data, virtualized_window, ActiveTab,
-    SelectionState,
+    build_category_options, build_device_chips, build_filter_chips, build_send_status,
+    build_tab_chips, empty_send_status, empty_state_copy, item_to_card_data, send_status_lifetime,
+    virtualized_window, ActiveTab, SelectionState, SendStatusLifetime, SEND_SUCCESS_LINGER,
 };
 use format::{drag_payload_for_items, make_category_id};
 use placeholder::ThumbnailCache;
@@ -111,11 +115,152 @@ struct ActiveTransfer {
     target_alias: String,
 }
 
+/// Duration of each half of the pill-row staggered swap (fade-out phase, then fade-in phase).
+/// Matches `pill-stagger-opacity` in `ui/app.slint` (160 ms total per phase, 20 ms stagger).
+pub const PILL_SWAP_PHASE_MS: f32 = 160.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PillPhase {
+    Idle,
+    FadeOut,
+    FadeIn,
+}
+
+struct PillSwap {
+    showing_filters: bool,
+    target_filters: bool,
+    phase: PillPhase,
+    elapsed_ms: f32,
+    last_tick: Option<Instant>,
+}
+
+impl Default for PillSwap {
+    fn default() -> Self {
+        Self {
+            showing_filters: false,
+            target_filters: false,
+            phase: PillPhase::Idle,
+            elapsed_ms: PILL_SWAP_PHASE_MS,
+            last_tick: None,
+        }
+    }
+}
+
+impl PillSwap {
+    /// Request a transition to `target_filters`. Returns `true` if a timer should drive frames.
+    fn request(&mut self, target_filters: bool, reduced_motion: bool) -> bool {
+        if reduced_motion {
+            self.snap_to(target_filters);
+            return false;
+        }
+        if self.target_filters == target_filters
+            && (self.phase == PillPhase::Idle || self.phase == PillPhase::FadeIn)
+        {
+            return self.phase != PillPhase::Idle;
+        }
+        self.target_filters = target_filters;
+        match self.phase {
+            PillPhase::Idle => {
+                if self.showing_filters == target_filters {
+                    return false;
+                }
+                self.phase = PillPhase::FadeOut;
+                self.elapsed_ms = 0.0;
+            }
+            PillPhase::FadeOut => {
+                if self.showing_filters == target_filters {
+                    // User reversed mid fade-out: fade the current set smoothly back in.
+                    self.phase = PillPhase::FadeIn;
+                    self.elapsed_ms = (PILL_SWAP_PHASE_MS - self.elapsed_ms).clamp(0.0, PILL_SWAP_PHASE_MS);
+                }
+            }
+            PillPhase::FadeIn => {
+                if self.showing_filters != target_filters {
+                    // User reversed mid fade-in: fade the current set smoothly back out.
+                    self.phase = PillPhase::FadeOut;
+                    self.elapsed_ms = (PILL_SWAP_PHASE_MS - self.elapsed_ms).clamp(0.0, PILL_SWAP_PHASE_MS);
+                }
+            }
+        }
+        self.last_tick = Some(Instant::now());
+        true
+    }
+
+    fn snap_to(&mut self, showing_filters: bool) {
+        self.showing_filters = showing_filters;
+        self.target_filters = showing_filters;
+        self.phase = PillPhase::Idle;
+        self.elapsed_ms = PILL_SWAP_PHASE_MS;
+        self.last_tick = None;
+    }
+
+    /// Advance by `dt_ms`. Returns `(swapped_visible_set, still_running)`.
+    fn advance(&mut self, dt_ms: f32) -> (bool, bool) {
+        if self.phase == PillPhase::Idle {
+            return (false, false);
+        }
+        self.elapsed_ms += dt_ms.max(0.0);
+        match self.phase {
+            PillPhase::FadeOut => {
+                if self.elapsed_ms >= PILL_SWAP_PHASE_MS {
+                    let overflow = (self.elapsed_ms - PILL_SWAP_PHASE_MS).min(PILL_SWAP_PHASE_MS);
+                    self.showing_filters = self.target_filters;
+                    self.phase = PillPhase::FadeIn;
+                    self.elapsed_ms = overflow;
+                    if self.elapsed_ms >= PILL_SWAP_PHASE_MS {
+                        self.phase = PillPhase::Idle;
+                        self.last_tick = None;
+                        return (true, false);
+                    }
+                    (true, true)
+                } else {
+                    (false, true)
+                }
+            }
+            PillPhase::FadeIn => {
+                if self.elapsed_ms >= PILL_SWAP_PHASE_MS {
+                    self.elapsed_ms = PILL_SWAP_PHASE_MS;
+                    self.phase = PillPhase::Idle;
+                    self.last_tick = None;
+                    (false, false)
+                } else {
+                    (false, true)
+                }
+            }
+            PillPhase::Idle => (false, false),
+        }
+    }
+
+    fn apply(&self, window: &ShelfWindow, tab_count: usize, filter_count: usize) {
+        window.set_pill_showing_filters(self.showing_filters);
+        window.set_pill_fading_out(self.phase == PillPhase::FadeOut);
+        let progress = if self.phase == PillPhase::Idle {
+            1.0
+        } else {
+            (self.elapsed_ms / PILL_SWAP_PHASE_MS).clamp(0.0, 1.0)
+        };
+        window.set_pill_phase_progress(progress);
+        let anim_count = if self.showing_filters {
+            filter_count + 1
+        } else {
+            tab_count + 2
+        };
+        window.set_pill_anim_count(anim_count.max(1) as i32);
+    }
+}
+
 struct ControllerState {
     api: Arc<dyn ShelfApi>,
     clock: Box<dyn Fn() -> u64>,
     active_tab: ActiveTab,
     search_query: String,
+    filter_mode: bool,
+    type_filter: Option<TypeFilter>,
+    // Cached present `TypeFilter`s for `active_tab`. Invalidated on tab change and store mutations.
+    present_types_cache: Option<(ActiveTab, Vec<TypeFilter>)>,
+    reduced_motion: bool,
+    pill_swap: PillSwap,
+    pill_timer: Timer,
     items: Vec<Item>,
     categories: Vec<Category>,
     first_visible: usize,
@@ -154,7 +299,182 @@ impl ControllerState {
         (26, 26, 28)
     }
 
+    fn invalidate_present_types(&mut self) {
+        self.present_types_cache = None;
+    }
+
+    fn compute_present_types(
+        &self,
+        store: &dyn ItemStore,
+        tab: &ActiveTab,
+    ) -> Result<Vec<TypeFilter>> {
+        let lib_tab = tab.to_library_tab();
+        if self.pending_delete.is_empty() {
+            return store.try_present_types(&lib_tab);
+        }
+        // Soft-deleted items waiting out the 5s Undo window are still in the store, so discount them.
+        let mut items = store.try_list_filtered(
+            &cloudwind_shelf_core::LibraryFilter {
+                tab: lib_tab,
+                kind: None,
+                search: String::new(),
+            },
+            usize::MAX,
+            0,
+        )?;
+        items.retain(|it| !self.pending_delete.iter().any(|p| p.id == it.id));
+        Ok(TypeFilter::ALL
+            .into_iter()
+            .filter(|tf| items.iter().any(|it| tf.matches(it)))
+            .collect())
+    }
+
+    fn ensure_present_types(&mut self, store: &dyn ItemStore) -> Result<Vec<TypeFilter>> {
+        if let Some((cached_tab, types)) = &self.present_types_cache {
+            if *cached_tab == self.active_tab {
+                return Ok(types.clone());
+            }
+        }
+        let types = self.compute_present_types(store, &self.active_tab)?;
+        self.present_types_cache = Some((self.active_tab.clone(), types.clone()));
+        Ok(types)
+    }
+
+    fn sync_filter_pills(&self, window: &ShelfWindow) {
+        let present = self
+            .present_types_cache
+            .as_ref()
+            .filter(|(tab, _)| *tab == self.active_tab)
+            .map(|(_, types)| types.as_slice())
+            .unwrap_or(&[]);
+        let chips = build_filter_chips(present, self.type_filter);
+        let filter_count = chips.len();
+        window.set_filter_mode(self.filter_mode);
+        window.set_active_type_filter(
+            self.type_filter
+                .map(TypeFilter::as_str)
+                .unwrap_or("")
+                .into(),
+        );
+        window.set_filter_pills(ModelRc::new(VecModel::from(chips)));
+        self.pill_swap
+            .apply(window, 1 + self.categories.len(), filter_count);
+    }
+
+    fn start_pill_transition(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow, target_filters: bool) {
+        let needs_timer = {
+            let mut st = state_rc.borrow_mut();
+            let was_showing = st.pill_swap.showing_filters;
+            let reduced = st.reduced_motion;
+            let running = st.pill_swap.request(target_filters, reduced);
+            let filter_count = st
+                .present_types_cache
+                .as_ref()
+                .filter(|(t, _)| *t == st.active_tab)
+                .map(|(_, types)| types.len())
+                .unwrap_or(0);
+            st.pill_swap
+                .apply(window, 1 + st.categories.len(), filter_count);
+            if st.pill_swap.showing_filters != was_showing {
+                window.invoke_reset_tab_scroll();
+            }
+            if !running {
+                st.pill_timer.stop();
+            }
+            running
+        };
+        if !needs_timer {
+            return;
+        }
+        let weak_state = Rc::downgrade(state_rc);
+        let weak_win = window.as_weak();
+        state_rc.borrow().pill_timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(16),
+            move || {
+                let (Some(state_rc), Some(w)) = (weak_state.upgrade(), weak_win.upgrade()) else {
+                    return;
+                };
+                let (swapped, keep_running) = {
+                    let mut st = state_rc.borrow_mut();
+                    let now = Instant::now();
+                    let dt_ms = st
+                        .pill_swap
+                        .last_tick
+                        .replace(now)
+                        .map(|last| now.saturating_duration_since(last).as_secs_f32() * 1000.0)
+                        .unwrap_or(16.0);
+                    let (swapped, keep_running) = st.pill_swap.advance(dt_ms);
+                    let filter_count = st
+                        .present_types_cache
+                        .as_ref()
+                        .filter(|(t, _)| *t == st.active_tab)
+                        .map(|(_, types)| types.len())
+                        .unwrap_or(0);
+                    st.pill_swap
+                        .apply(&w, 1 + st.categories.len(), filter_count);
+                    if !keep_running {
+                        st.pill_timer.stop();
+                    }
+                    (swapped, keep_running)
+                };
+                if swapped {
+                    w.invoke_reset_tab_scroll();
+                }
+                let _ = keep_running;
+            },
+        );
+    }
+
+    fn open_filter_mode(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow) {
+        if window.get_mode() == UiShelfMode::Drag || state_rc.borrow().dragging {
+            return;
+        }
+        {
+            let mut st = state_rc.borrow_mut();
+            if st.filter_mode {
+                return;
+            }
+            st.filter_mode = true;
+            let store = st.api.store();
+            let _ = st.ensure_present_types(store.as_ref());
+            st.sync_filter_pills(window);
+        }
+        Self::start_pill_transition(state_rc, window, true);
+    }
+
+    fn close_filter_mode(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow) {
+        let cleared_filter = {
+            let mut st = state_rc.borrow_mut();
+            if !st.filter_mode && st.type_filter.is_none() && !st.pill_swap.showing_filters {
+                return;
+            }
+            st.filter_mode = false;
+            let had_filter = st.type_filter.take().is_some();
+            if had_filter {
+                st.first_visible = 0;
+                st.reload_items_only(window);
+            } else {
+                st.sync_filter_pills(window);
+            }
+            had_filter
+        };
+        if cleared_filter {
+            window.invoke_reset_scroll();
+        }
+        Self::start_pill_transition(state_rc, window, false);
+    }
+
     fn reload_all(&mut self, window: &ShelfWindow) {
+        self.invalidate_present_types();
+        self.reload_inner(window);
+    }
+
+    fn reload_items_only(&mut self, window: &ShelfWindow) {
+        self.reload_inner(window);
+    }
+
+    fn reload_inner(&mut self, window: &ShelfWindow) {
         if self.suspended {
             return;
         }
@@ -168,41 +488,76 @@ impl ControllerState {
                 }
                 other => other.clone(),
             };
-            let query = effective_tab.to_query(&self.search_query);
-            let mut items = store.try_list(&query, usize::MAX, 0)?;
+            let tab_changed = effective_tab != self.active_tab;
+            if tab_changed {
+                self.invalidate_present_types();
+                self.type_filter = None;
+            }
+            let present_types = if self.filter_mode {
+                let types = if let Some((cached_tab, types)) = &self.present_types_cache {
+                    if *cached_tab == effective_tab {
+                        types.clone()
+                    } else {
+                        self.compute_present_types(store.as_ref(), &effective_tab)?
+                    }
+                } else {
+                    self.compute_present_types(store.as_ref(), &effective_tab)?
+                };
+                Some(types)
+            } else {
+                None
+            };
+            let effective_type_filter = match (self.type_filter, &present_types) {
+                (Some(tf), Some(present)) if !present.contains(&tf) => None,
+                (tf, _) => tf,
+            };
+            let mut items = match effective_tab.to_filter(effective_type_filter, &self.search_query)
+            {
+                Some(filter) => store.try_list_filtered(&filter, usize::MAX, 0)?,
+                None => Vec::new(),
+            };
             let mut counts = counts;
             if !self.pending_delete.is_empty() {
                 items.retain(|it| !self.pending_delete.iter().any(|p| p.id == it.id));
                 discount_pending(&mut counts, &self.pending_delete);
             }
-            Ok((counts, categories, effective_tab, items))
+            Ok((
+                counts,
+                categories,
+                effective_tab,
+                effective_type_filter,
+                present_types,
+                items,
+            ))
         })();
         let health = store.health();
 
         match read_result {
-            Ok((counts, categories, effective_tab, items)) => {
+            Ok((counts, categories, effective_tab, effective_type_filter, present_types, items)) => {
                 self.categories = categories;
                 self.active_tab = effective_tab;
+                self.type_filter = effective_type_filter;
+                if let Some(types) = present_types {
+                    self.present_types_cache = Some((self.active_tab.clone(), types));
+                }
                 self.items = items;
                 self.selection.sync_with_items(&self.items);
 
-                let searching = !self.search_query.trim().is_empty();
-                let tab_chips =
-                    build_tab_chips(&counts, &self.categories, &self.active_tab, searching);
+                let tab_chips = build_tab_chips(&counts, &self.categories, &self.active_tab);
                 let cat_options = build_category_options(&counts, &self.categories);
                 let (empty_title, empty_subtitle) = if !health.is_ok() {
                     storage_error_copy(&health, None)
                 } else {
-                    empty_state_copy(&self.active_tab, &self.search_query, &self.categories)
+                    empty_state_copy(
+                        &self.active_tab,
+                        self.type_filter,
+                        &self.search_query,
+                        &self.categories,
+                    )
                 };
 
-                window.set_active_tab_id(if searching {
-                    "".into()
-                } else {
-                    self.active_tab.tab_id().into()
-                });
+                window.set_active_tab_id(self.active_tab.tab_id().into());
                 window.set_favorites_count(counts.favorites.min(i32::MAX as u32) as i32);
-                window.set_all_count(counts.all.min(i32::MAX as u32) as i32);
                 window.set_quick_send_count(counts.quick_send.min(i32::MAX as u32) as i32);
                 window.set_history_count(counts.clipboard.min(i32::MAX as u32) as i32);
                 window.set_tabs(ModelRc::new(VecModel::from(tab_chips)));
@@ -213,6 +568,7 @@ impl ControllerState {
                 window.set_storage_notice(health.banner_text().unwrap_or_default().into());
                 window.set_storage_error(!health.is_ok());
 
+                self.sync_filter_pills(window);
                 self.sync_devices(window);
                 self.sync_visible_cards(window);
             }
@@ -567,6 +923,12 @@ impl ShelfController {
             clock,
             active_tab: ActiveTab::History,
             search_query: String::new(),
+            filter_mode: false,
+            type_filter: None,
+            present_types_cache: None,
+            reduced_motion: false,
+            pill_swap: PillSwap::default(),
+            pill_timer: Timer::default(),
             items: Vec::new(),
             categories: Vec::new(),
             first_visible: 0,
@@ -659,6 +1021,16 @@ impl ShelfController {
         // A hidden shelf can't offer Undo any more.
         state.commit_pending_delete(&self.window);
         state.hide_toast(&self.window);
+        state.pill_timer.stop();
+        state.filter_mode = false;
+        state.type_filter = None;
+        state.present_types_cache = None;
+        state.pill_swap.snap_to(false);
+        state.pill_swap.apply(&self.window, 1 + state.categories.len(), 0);
+        self.window.set_filter_mode(false);
+        self.window.set_active_type_filter("".into());
+        self.window.set_filter_pills(ModelRc::default());
+        self.window.set_card_dragging(false);
         state.suspended = true;
         state.refresh_timer = Timer::default();
         state.items = Vec::new();
@@ -762,9 +1134,18 @@ impl ShelfController {
     /// Test hook: mark `id` as the card being dragged (or clear it) without starting an OLE drag.
     #[doc(hidden)]
     pub fn set_dragged_card_for_test(&self, id: Option<&ItemId>) {
-        let mut state = self.state.borrow_mut();
-        state.drag_item = id.and_then(|id| state.items.iter().find(|it| &it.id == id).cloned());
-        state.dragging = state.drag_item.is_some();
+        let dragging = {
+            let mut state = self.state.borrow_mut();
+            state.drag_item = id.and_then(|id| state.items.iter().find(|it| &it.id == id).cloned());
+            state.dragging = state.drag_item.is_some();
+            if state.dragging {
+                state.pill_timer.stop();
+                let target = state.filter_mode;
+                state.pill_swap.snap_to(target);
+            }
+            state.dragging
+        };
+        self.window.set_card_dragging(dragging);
     }
 
     /// The card being dragged right now, if any.
@@ -856,7 +1237,7 @@ impl ShelfController {
     }
 
     fn wire_callbacks(window: &ShelfWindow, state: &Rc<RefCell<ControllerState>>) {
-        // Search
+        // Search (combines with current tab and active type filter; never invalidates presence cache)
         {
             let st = Rc::clone(state);
             let weak = window.as_weak();
@@ -866,7 +1247,7 @@ impl ShelfController {
                         let mut s = st.borrow_mut();
                         s.search_query = query.to_string();
                         s.first_visible = 0;
-                        s.reload_all(&w);
+                        s.reload_items_only(&w);
                     }
                     w.invoke_reset_scroll();
                 }
@@ -881,13 +1262,69 @@ impl ShelfController {
                 if let Some(w) = weak.upgrade() {
                     {
                         let mut s = st.borrow_mut();
-                        s.active_tab = ActiveTab::from_tab_id(tab_id.as_str());
+                        let next = ActiveTab::from_tab_id(tab_id.as_str());
+                        if next != s.active_tab {
+                            s.active_tab = next;
+                            s.type_filter = None;
+                            s.invalidate_present_types();
+                        }
                         s.search_query.clear();
                         s.first_visible = 0;
                         w.set_search_query("".into());
-                        s.reload_all(&w);
+                        s.reload_items_only(&w);
                     }
                     w.invoke_reset_scroll();
+                }
+            });
+        }
+
+        // Grid (Type-Filter) toggle
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_filter_toggle_clicked(move || {
+                if let Some(w) = weak.upgrade() {
+                    let is_open = st.borrow().filter_mode;
+                    if is_open {
+                        ControllerState::close_filter_mode(&st, &w);
+                    } else {
+                        ControllerState::open_filter_mode(&st, &w);
+                    }
+                }
+            });
+        }
+
+        // Type-filter pill click (select, or click again to clear)
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_type_filter_clicked(move |type_id| {
+                if let Some(w) = weak.upgrade() {
+                    let Some(tf) = TypeFilter::parse(type_id.as_str()) else {
+                        return;
+                    };
+                    {
+                        let mut s = st.borrow_mut();
+                        s.type_filter = if s.type_filter == Some(tf) {
+                            None
+                        } else {
+                            Some(tf)
+                        };
+                        s.first_visible = 0;
+                        s.reload_items_only(&w);
+                    }
+                    w.invoke_reset_scroll();
+                }
+            });
+        }
+
+        // Close / clear filter mode (via "×" pill or Esc)
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_filter_mode_closed(move || {
+                if let Some(w) = weak.upgrade() {
+                    ControllerState::close_filter_mode(&st, &w);
                 }
             });
         }
@@ -1067,7 +1504,7 @@ impl ShelfController {
                                 .find(|c| &c.id == cid)
                                 .map(|c| c.name.clone())
                         })
-                        .unwrap_or_else(|| "History".to_owned());
+                        .unwrap_or_else(|| "All".to_owned());
                     match s.api.set_category(&ItemId(item_id.to_string()), target) {
                         Ok(()) => {
                             s.reload_all(&w);
@@ -1156,7 +1593,11 @@ impl ShelfController {
                         let mut s = st.borrow_mut();
                         s.dragging = true;
                         s.drag_item = s.items.iter().find(|it| it.id == item_id).cloned();
+                        s.pill_timer.stop();
+                        let target = s.filter_mode;
+                        s.pill_swap.snap_to(target);
                     }
+                    w.set_card_dragging(true);
                     let weak = w.as_weak();
                     let state = Rc::clone(&st);
                     // OLE pumps a modal loop. Let Slint complete pointer dispatch first.
@@ -1181,6 +1622,7 @@ impl ShelfController {
                                 },
                             );
                             w.set_card_drop_tab("".into());
+                            w.set_card_dragging(false);
                         }
                         let mut s = state.borrow_mut();
                         s.dragging = false;
@@ -1362,7 +1804,7 @@ impl ShelfController {
                 if let Some(w) = weak.upgrade() {
                     let s = st.borrow();
                     w.set_mode(UiShelfMode::Normal);
-                    s.toast(&w, ToastKind::Success, "Saved to History");
+                    s.toast(&w, ToastKind::Success, "Saved to All");
                 }
             });
         }
@@ -1447,10 +1889,22 @@ impl ShelfController {
 
     /// Switch between Normal browse mode and Drag drop-target mode.
     pub fn set_mode(&self, mode: ShelfMode) {
-        self.window.set_mode(mode.into());
         if mode == ShelfMode::Drag {
-            self.state.borrow_mut().sync_devices(&self.window);
+            let mut st = self.state.borrow_mut();
+            st.pill_timer.stop();
+            let target = st.filter_mode;
+            st.pill_swap.snap_to(target);
+            let filter_count = st
+                .present_types_cache
+                .as_ref()
+                .filter(|(t, _)| *t == st.active_tab)
+                .map(|(_, types)| types.len())
+                .unwrap_or(0);
+            st.pill_swap
+                .apply(&self.window, 1 + st.categories.len(), filter_count);
+            st.sync_devices(&self.window);
         }
+        self.window.set_mode(mode.into());
     }
 
     /// Mount the shelf on `edge`, sized for a work area of `work_along` x `work_depth` logical
@@ -1511,30 +1965,103 @@ impl ShelfController {
 
     /// Enable or disable reduced motion (zeroes transition durations).
     pub fn set_reduced_motion(&self, reduced: bool) {
+        self.state.borrow_mut().reduced_motion = reduced;
         self.window.global::<Theme>().set_reduced_motion(reduced);
     }
 
-    /// Select a tab programmatically (e.g. `"history"`, `"quick-send"`, `"favorites"`, `"all"`, or a category ID).
-    pub fn select_tab(&self, tab_id: &str) {
+    /// Open or close type-filter mode (same path as clicking the Grid pill / clear "×" / Esc).
+    pub fn set_filter_mode(&self, open: bool) {
+        if open {
+            ControllerState::open_filter_mode(&self.state, &self.window);
+        } else {
+            ControllerState::close_filter_mode(&self.state, &self.window);
+        }
+    }
+
+    /// Toggle type-filter mode.
+    pub fn toggle_filter_mode(&self) {
+        let open = !self.state.borrow().filter_mode;
+        self.set_filter_mode(open);
+    }
+
+    /// Whether type-filter mode is currently open.
+    pub fn filter_mode(&self) -> bool {
+        self.state.borrow().filter_mode
+    }
+
+    /// Select (or clear with `None`) a type filter programmatically.
+    pub fn select_type_filter(&self, filter: Option<TypeFilter>) {
         {
             let mut s = self.state.borrow_mut();
-            s.active_tab = ActiveTab::from_tab_id(tab_id);
-            s.search_query.clear();
+            s.type_filter = filter;
             s.first_visible = 0;
-            self.window.set_search_query("".into());
-            s.reload_all(&self.window);
+            s.reload_items_only(&self.window);
         }
         self.window.invoke_reset_scroll();
     }
 
-    /// Apply a search query programmatically.
+    /// Currently active type filter, if any.
+    pub fn active_type_filter(&self) -> Option<TypeFilter> {
+        self.state.borrow().type_filter
+    }
+
+    /// The `TypeFilter` kinds currently shown for the active tab (computes and caches if needed).
+    pub fn present_type_filters(&self) -> Vec<TypeFilter> {
+        let mut s = self.state.borrow_mut();
+        let store = s.api.store();
+        s.ensure_present_types(store.as_ref()).unwrap_or_default()
+    }
+
+    /// Advance the pill-row staggered swap animation deterministically by `dt` (for tests and
+    /// mid-animation screenshots). Stops the wall-clock timer so manual stepping never races with
+    /// real time. Returns whether the animation is still running.
+    pub fn step_pill_transition(&self, dt: Duration) -> bool {
+        let (swapped, keep_running) = {
+            let mut st = self.state.borrow_mut();
+            st.pill_timer.stop();
+            let (swapped, keep_running) = st.pill_swap.advance(dt.as_secs_f32() * 1000.0);
+            let filter_count = st
+                .present_types_cache
+                .as_ref()
+                .filter(|(t, _)| *t == st.active_tab)
+                .map(|(_, types)| types.len())
+                .unwrap_or(0);
+            st.pill_swap
+                .apply(&self.window, 1 + st.categories.len(), filter_count);
+            (swapped, keep_running)
+        };
+        if swapped {
+            self.window.invoke_reset_tab_scroll();
+        }
+        keep_running
+    }
+
+    /// Select a tab programmatically (e.g. `"history"`, `"quick-send"`, `"favorites"`, or a category ID).
+    pub fn select_tab(&self, tab_id: &str) {
+        {
+            let mut s = self.state.borrow_mut();
+            let next = ActiveTab::from_tab_id(tab_id);
+            if next != s.active_tab {
+                s.active_tab = next;
+                s.type_filter = None;
+                s.invalidate_present_types();
+            }
+            s.search_query.clear();
+            s.first_visible = 0;
+            self.window.set_search_query("".into());
+            s.reload_items_only(&self.window);
+        }
+        self.window.invoke_reset_scroll();
+    }
+
+    /// Apply a search query programmatically (combines with the current tab and active type filter).
     pub fn set_search(&self, query: &str) {
         {
             let mut s = self.state.borrow_mut();
             s.search_query = query.to_owned();
             s.first_visible = 0;
             self.window.set_search_query(query.into());
-            s.reload_all(&self.window);
+            s.reload_items_only(&self.window);
         }
         self.window.invoke_reset_scroll();
     }

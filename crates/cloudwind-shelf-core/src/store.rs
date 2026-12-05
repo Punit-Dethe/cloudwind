@@ -210,6 +210,35 @@ pub trait ItemStore: Send + Sync {
     fn recent_source_apps(&self, _limit: usize) -> Vec<SourceApp> {
         Vec::new()
     }
+
+    /// List items matching a combined tab + type filter + search query, newest first.
+    fn try_list_filtered(
+        &self,
+        filter: &crate::LibraryFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Item>> {
+        let mut items = self.try_list(&Query::All, usize::MAX, 0)?;
+        items.retain(|it| filter.matches(it));
+        Ok(items.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// Which [`crate::TypeFilter`] kinds have at least one item in `tab`, in canonical order
+    /// ([`crate::TypeFilter::ALL`]).
+    fn try_present_types(&self, tab: &crate::LibraryTab) -> Result<Vec<crate::TypeFilter>> {
+        let q = match tab {
+            crate::LibraryTab::History => Query::Lane(Lane::Clipboard),
+            crate::LibraryTab::QuickSend => Query::Lane(Lane::QuickSend),
+            crate::LibraryTab::Favorites => Query::Favorites,
+            crate::LibraryTab::All => Query::All,
+            crate::LibraryTab::Category(c) => Query::Category(c.clone()),
+        };
+        let items = self.try_list(&q, usize::MAX, 0)?;
+        Ok(crate::TypeFilter::ALL
+            .into_iter()
+            .filter(|tf| items.iter().any(|it| tf.matches(it)))
+            .collect())
+    }
 }
 
 #[cfg(test)]

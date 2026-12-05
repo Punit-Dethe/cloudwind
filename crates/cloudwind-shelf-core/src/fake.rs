@@ -282,6 +282,61 @@ impl ItemStore for FakeStore {
         }
         out
     }
+
+    fn try_list_filtered(
+        &self,
+        filter: &crate::LibraryFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Item>> {
+        let st = self.lock();
+        let mut v: Vec<Item> = st
+            .items
+            .iter()
+            .rev()
+            .filter(|it| filter.matches(it))
+            .cloned()
+            .collect();
+        v.sort_by_key(|item| std::cmp::Reverse(item.created_at));
+        Ok(v.into_iter().skip(offset).take(limit).collect())
+    }
+
+    fn try_present_types(&self, tab: &crate::LibraryTab) -> Result<Vec<crate::TypeFilter>> {
+        let st = self.lock();
+        let (mut text, mut link, mut image, mut file, mut color, mut code) =
+            (false, false, false, false, false, false);
+        for it in st.items.iter().filter(|it| tab.matches(it)) {
+            match it.kind {
+                Kind::Text => {
+                    text = true;
+                    if !code && crate::TypeFilter::Code.matches(it) {
+                        code = true;
+                    }
+                }
+                Kind::Link => link = true,
+                Kind::Image | Kind::Video => image = true,
+                Kind::File => file = true,
+                Kind::Color => color = true,
+            }
+            if text && link && image && file && color && code {
+                break;
+            }
+        }
+        let mut out = Vec::with_capacity(6);
+        for (present, tf) in [
+            (text, crate::TypeFilter::Text),
+            (link, crate::TypeFilter::Link),
+            (image, crate::TypeFilter::Image),
+            (file, crate::TypeFilter::File),
+            (color, crate::TypeFilter::Color),
+            (code, crate::TypeFilter::Code),
+        ] {
+            if present {
+                out.push(tf);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// A call recorded by [`FakeShelfApi`] for the side-effect methods.
