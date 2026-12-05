@@ -30,15 +30,32 @@ pub(crate) fn set_clipboard_text(text: &str) -> Result<()> {
 }
 
 pub(crate) fn set_clipboard_files(paths: &[PathBuf]) -> Result<()> {
-    let files = file_list(paths)?;
-    let effect = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
-    if effect == 0 {
-        return Err(last_error("RegisterClipboardFormatW"));
+    if paths.is_empty() {
+        return Err(PlatformError::InvalidArgument(
+            "clipboard file list is empty".into(),
+        ));
     }
-    write_formats([
-        (CF_HDROP.0.into(), files),
-        (effect, DROPEFFECT_COPY.0.to_le_bytes().to_vec()),
-    ])
+    set_clipboard_mixed(None, paths)
+}
+
+/// Text (`CF_UNICODETEXT`), a file list (`CF_HDROP`), or both in a single clipboard write.
+pub(crate) fn set_clipboard_mixed(text: Option<&str>, paths: &[PathBuf]) -> Result<()> {
+    let mut formats = Vec::with_capacity(3);
+    if !paths.is_empty() {
+        let effect = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+        if effect == 0 {
+            return Err(last_error("RegisterClipboardFormatW"));
+        }
+        formats.push((CF_HDROP.0.into(), file_list(paths)?));
+        formats.push((effect, DROPEFFECT_COPY.0.to_le_bytes().to_vec()));
+    }
+    if let Some(text) = text {
+        formats.push((CF_UNICODETEXT.0.into(), text_bytes(text)?));
+    }
+    if formats.is_empty() {
+        return Err(PlatformError::InvalidArgument("nothing to copy".into()));
+    }
+    write_formats(formats)
 }
 
 fn text_bytes(text: &str) -> Result<Vec<u8>> {
@@ -132,7 +149,7 @@ impl Drop for OpenClipboardGuard {
     }
 }
 
-fn write_formats<const N: usize>(formats: [(u32, Vec<u8>); N]) -> Result<()> {
+fn write_formats(formats: impl IntoIterator<Item = (u32, Vec<u8>)>) -> Result<()> {
     let marker = unsafe { RegisterClipboardFormatW(SELF_WRITE_MARKER) };
     if marker == 0 {
         return Err(last_error("RegisterClipboardFormatW"));

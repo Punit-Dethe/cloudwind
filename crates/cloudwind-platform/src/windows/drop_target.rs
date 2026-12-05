@@ -445,6 +445,20 @@ mod tests {
         let offer = Offer::new(&data);
         assert!(offer.metadata.text.is_none());
         assert_eq!(offer.read(&data).text.as_deref(), Some(text));
+
+        // Several shelf items with files and text carry both formats in one data object.
+        let path = std::env::temp_dir().join("Cloudwind mixed.txt");
+        let data = data_object(DragPayload::Mixed {
+            files: vec![path.clone()],
+            text: text.into(),
+        })
+        .unwrap();
+        let mut formats = format_names(&data);
+        formats.sort_unstable();
+        assert_eq!(formats, ["CF_HDROP", "CF_TEXT", "CF_UNICODETEXT"]);
+        let read = Offer::new(&data).read(&data);
+        assert_eq!(read.files, [path]);
+        assert_eq!(read.text.as_deref(), Some(text));
     }
 
     #[test]

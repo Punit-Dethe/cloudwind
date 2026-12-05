@@ -69,20 +69,26 @@ pub(super) fn data_object(payload: DragPayload) -> Result<IDataObject> {
         .map_err(os_error("SHCreateDataObject"))?;
     match payload {
         DragPayload::Files(paths) => store_bytes(&data, CF_HDROP.0, &file_list(paths)?)?,
-        DragPayload::Text(text) => {
-            if text.contains('\0') {
-                return Err(PlatformError::InvalidArgument(
-                    "drag text contains a NUL".into(),
-                ));
-            }
-            let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-            let ansi = ansi_text(&wide)?;
-            let unicode: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
-            store_bytes(&data, CF_UNICODETEXT.0, &unicode)?;
-            store_bytes(&data, CF_TEXT.0, &ansi)?;
+        DragPayload::Text(text) => store_text(&data, &text)?,
+        DragPayload::Mixed { files, text } => {
+            store_bytes(&data, CF_HDROP.0, &file_list(files)?)?;
+            store_text(&data, &text)?;
         }
     }
     Ok(data)
+}
+
+fn store_text(data: &IDataObject, text: &str) -> Result<()> {
+    if text.contains('\0') {
+        return Err(PlatformError::InvalidArgument(
+            "drag text contains a NUL".into(),
+        ));
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let ansi = ansi_text(&wide)?;
+    let unicode: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
+    store_bytes(data, CF_UNICODETEXT.0, &unicode)?;
+    store_bytes(data, CF_TEXT.0, &ansi)
 }
 
 fn file_list(paths: Vec<PathBuf>) -> Result<Vec<u8>> {

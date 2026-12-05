@@ -153,8 +153,8 @@ impl SqliteStore {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })
                 .db()?;
-            let (mut text, mut link, mut image, mut file, mut color, mut code) =
-                (false, false, false, false, false, false);
+            let (mut text, mut link, mut image, mut video, mut file, mut color, mut code) =
+                (false, false, false, false, false, false, false);
             for row in rows {
                 let (kind, has_code) = row.db()?;
                 match kind.as_str() {
@@ -165,17 +165,19 @@ impl SqliteStore {
                         }
                     }
                     "link" => link = true,
-                    "image" | "video" => image = true,
+                    "image" => image = true,
+                    "video" => video = true,
                     "file" => file = true,
                     "color" => color = true,
                     _ => {}
                 }
             }
-            let mut out = Vec::with_capacity(6);
+            let mut out = Vec::with_capacity(7);
             for (present, tf) in [
                 (text, TypeFilter::Text),
                 (link, TypeFilter::Link),
                 (image, TypeFilter::Image),
+                (video, TypeFilter::Video),
                 (file, TypeFilter::File),
                 (color, TypeFilter::Color),
                 (code, TypeFilter::Code),
@@ -419,7 +421,7 @@ mod tests {
                 })
                 .unwrap();
 
-            // History (Clipboard): plain text, link, color, video (-> Image)
+            // History (Clipboard): plain text, link, color, video
             let t = store
                 .insert(NewItem::from_text(
                     Lane::Clipboard,
@@ -503,7 +505,7 @@ mod tests {
                 vec![
                     TypeFilter::Text,
                     TypeFilter::Link,
-                    TypeFilter::Image,
+                    TypeFilter::Video,
                     TypeFilter::Color,
                     TypeFilter::Code,
                 ],
@@ -522,7 +524,7 @@ mod tests {
             ),
             (
                 LibraryTab::Category("c-media".into()),
-                vec![TypeFilter::Image],
+                vec![TypeFilter::Video],
             ),
             (LibraryTab::Category("c-empty".into()), vec![]),
         ];

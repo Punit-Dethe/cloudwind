@@ -287,6 +287,8 @@ struct ControllerState {
     dragging: bool,
     // The card being dragged (set while `dragging`), for drops onto a tab pill.
     drag_item: Option<Item>,
+    // Everything the drag carries: the multi-selection (on-screen order) or just `drag_item`.
+    drag_ids: Vec<ItemId>,
     pulse_timer: Timer,
     theme: ThemeMode,
     // The preview panel (src/preview_view.rs). It never borrows this state.
@@ -615,12 +617,13 @@ impl ControllerState {
         let (start, end) =
             virtualized_window(self.items.len(), self.first_visible, self.visible_count);
 
+        let orders = self.selection.select_orders(&self.items, start, end);
         let mut cards = Vec::with_capacity(end.saturating_sub(start));
-        for (idx, item) in self.items[start..end].iter().enumerate() {
+        for ((idx, item), order) in self.items[start..end].iter().enumerate().zip(orders) {
             let model_index = start + idx;
             let selected = self.selection.selected.contains(&item.id);
             let focused = model_index == self.selection.focused_index && !self.items.is_empty();
-            cards.push(item_to_card_data(
+            let mut card = item_to_card_data(
                 item,
                 model_index,
                 now,
@@ -628,7 +631,9 @@ impl ControllerState {
                 focused,
                 bg_rgb,
                 &mut self.thumbs,
-            ));
+            );
+            card.select_order = order;
+            cards.push(card);
         }
 
         window.set_visible_cards(ModelRc::new(VecModel::from(cards)));
@@ -727,8 +732,16 @@ impl ControllerState {
         true
     }
 
-    /// Copy the focused (or selected) card and hand focus back, as Enter does.
+    /// Copy the focused (or selected) card and hand focus back, as Enter does. A multi-selection
+    /// goes on the clipboard as one entry, in on-screen order.
     fn pick_focused(&self, window: &ShelfWindow) {
+        if let Some(ids) = self.selection.multi_ids(&self.items) {
+            match self.api.copy_items_to_clipboard(&ids) {
+                Ok(()) => window.invoke_item_picked(),
+                Err(err) => self.show_error(window, err.to_string()),
+            }
+            return;
+        }
         let ids = self.selection.ordered_selected_ids(&self.items);
         let focused = self.items.get(self.selection.focused_index).map(|item| &item.id);
         if let Some(first) = ids.first().or(focused) {
@@ -737,6 +750,52 @@ impl ControllerState {
                 Err(err) => self.show_error(window, err.to_string()),
             }
         }
+    }
+
+    /// What dragging `id` carries: the whole multi-selection (on-screen order) when `id` is part
+    /// of it, otherwise just `id`.
+    fn drag_ids_for(&self, id: &ItemId) -> Vec<ItemId> {
+        match self.selection.multi_ids(&self.items) {
+            Some(ids) if ids.contains(id) => ids,
+            _ => vec![id.clone()],
+        }
+    }
+
+    /// Mark `id` (carrying `ids`) as dragged and place the in-shelf send box on the side of the
+    /// card row farther from the dragged card ([`tab_drop::send_zone_at_start`]).
+    fn begin_card_drag(
+        state_rc: &Rc<RefCell<Self>>,
+        window: &ShelfWindow,
+        id: &ItemId,
+        ids: Vec<ItemId>,
+    ) {
+        // Read layout geometry before borrowing state (bindings may call back into Rust).
+        let stride = window.get_card_stride();
+        let scroll = window.get_card_scroll_x();
+        let pad = window.get_list_pad();
+        let extent = window.get_card_viewport_extent();
+        let card_len = if window.get_vertical() {
+            window.get_card_height()
+        } else {
+            window.get_card_width()
+        };
+        let index = {
+            let mut s = state_rc.borrow_mut();
+            let index = s.items.iter().position(|it| &it.id == id);
+            s.dragging = true;
+            s.drag_item = index.map(|i| s.items[i].clone());
+            s.drag_ids = ids;
+            s.pill_timer.stop();
+            let target = s.filter_mode;
+            s.pill_swap.snap_to(target);
+            index
+        };
+        if let Some(i) = index {
+            let start = pad + i as f32 * stride - scroll;
+            window.set_card_send_at_start(tab_drop::send_zone_at_start(start, card_len, extent));
+        }
+        window.set_card_drop_tab("".into());
+        window.set_card_dragging(true);
     }
 
     fn start_send(state_rc: &Rc<RefCell<Self>>, window: &ShelfWindow, item_ids: Vec<ItemId>) {
@@ -959,6 +1018,7 @@ impl ShelfController {
             suspended: false,
             dragging: false,
             drag_item: None,
+            drag_ids: Vec::new(),
             pulse_timer: Timer::default(),
             theme: ThemeMode::Dark,
             // Tests and screenshots load previews inline; the agent decodes on a worker.
@@ -1042,6 +1102,10 @@ impl ShelfController {
         state.commit_pending_delete(&self.window);
         state.hide_toast(&self.window);
         state.pill_timer.stop();
+        // A multi-selection is for one copy or drag; it doesn't outlive the open shelf.
+        if state.selection.is_multi() {
+            state.selection.clear();
+        }
         // Type-filter mode and the selected filter are sticky for the session: they survive a
         // hide/show and only the grid pill leaves filter mode. Only the presence cache and
         // the pill model are dropped here; `resume` recomputes them from the store.
@@ -1064,8 +1128,9 @@ impl ShelfController {
         self.state.borrow().dragging
     }
 
-    /// While one of our own cards is being dragged, the droppable tab pill (Favorites or a
-    /// category) under the window point (logical pixels), if any.
+    /// While one of our own cards is being dragged, the drop target under the window point
+    /// (logical pixels): a droppable tab pill (Favorites or a category), or
+    /// [`tab_drop::CARD_SEND_TARGET`] for the in-shelf Quick Send box when a phone can take it.
     pub fn card_drop_tab_at(&self, x: f32, y: f32) -> Option<String> {
         if self.dragged_item().is_none()
             || self.window.get_mode() != UiShelfMode::Normal
@@ -1074,10 +1139,18 @@ impl ShelfController {
             return None;
         }
         let (row, pills) = self.tab_row_geometry();
+        let over_send_box = self.window.invoke_card_send_target_at(x, y);
         let state = self.state.borrow();
         let categories: Vec<CategoryId> = state.categories.iter().map(|c| c.id.clone()).collect();
         let item = state.drag_item.as_ref()?;
-        tab_drop::drop_target_at(&row, &pills, &categories, item, x, y).map(str::to_owned)
+        if let Some(tab) = tab_drop::drop_target_at(&row, &pills, &categories, item, x, y) {
+            return Some(tab.to_owned());
+        }
+        let status = self.window.get_send_status();
+        (over_send_box
+            && self.window.get_has_sendable_device()
+            && (!status.active || status.finished))
+            .then(|| tab_drop::CARD_SEND_TARGET.to_owned())
     }
 
     /// Drag mode (something dragged in from another app): the drop target under the window
@@ -1156,18 +1229,56 @@ impl ShelfController {
     /// Test hook: mark `id` as the card being dragged (or clear it) without starting an OLE drag.
     #[doc(hidden)]
     pub fn set_dragged_card_for_test(&self, id: Option<&ItemId>) {
-        let dragging = {
-            let mut state = self.state.borrow_mut();
-            state.drag_item = id.and_then(|id| state.items.iter().find(|it| &it.id == id).cloned());
-            state.dragging = state.drag_item.is_some();
-            if state.dragging {
-                state.pill_timer.stop();
-                let target = state.filter_mode;
-                state.pill_swap.snap_to(target);
+        let ids = id.and_then(|id| {
+            let state = self.state.borrow();
+            state
+                .items
+                .iter()
+                .any(|it| &it.id == id)
+                .then(|| state.drag_ids_for(id))
+        });
+        match (id, ids) {
+            (Some(id), Some(ids)) => {
+                ControllerState::begin_card_drag(&self.state, &self.window, id, ids)
             }
-            state.dragging
-        };
-        self.window.set_card_dragging(dragging);
+            _ => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.dragging = false;
+                    state.drag_item = None;
+                    state.drag_ids.clear();
+                }
+                self.window.set_card_drop_tab("".into());
+                self.window.set_card_dragging(false);
+            }
+        }
+    }
+
+    /// Everything the current card drag carries (the multi-selection, or the one card), in
+    /// on-screen order. Empty when no card is being dragged.
+    pub fn dragged_items(&self) -> Vec<ItemId> {
+        let state = self.state.borrow();
+        if state.dragging {
+            state.drag_ids.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Apply a drop of `ids` (from [`Self::dragged_items`]) on `target`, a value from
+    /// [`Self::card_drop_tab_at`]: `"quick-send"` sends them to the selected phone, the same as
+    /// right-click → Send; a tab pill files each of them there.
+    pub fn drop_cards_on_target(&self, ids: &[ItemId], target: &str) {
+        if ids.is_empty() {
+            return;
+        }
+        if target == tab_drop::CARD_SEND_TARGET {
+            ControllerState::start_send(&self.state, &self.window, ids.to_vec());
+            return;
+        }
+        for id in ids {
+            self.drop_card_on_tab(id, target);
+        }
     }
 
     /// The card being dragged right now, if any.
@@ -1595,18 +1706,12 @@ impl ShelfController {
             window.on_card_drag_started(move |id| {
                 if let Some(w) = weak.upgrade() {
                     let item_id = ItemId(id.to_string());
-                    let payload = {
+                    let (payload, ids) = {
                         let s = st.borrow();
-                        let dragged_items: Vec<&Item> = if s.selection.selected.contains(&item_id)
-                            && s.selection.selected.len() > 1
-                        {
-                            s.items
-                                .iter()
-                                .filter(|it| s.selection.selected.contains(&it.id))
-                                .collect()
-                        } else {
-                            s.items.iter().filter(|it| it.id == item_id).collect()
-                        };
+                        let ids = s.drag_ids_for(&item_id);
+                        // On-screen order (the order `ids` is already in).
+                        let dragged_items: Vec<&Item> =
+                            s.items.iter().filter(|it| ids.contains(&it.id)).collect();
                         let store = s.api.store();
                         let full_items: Option<Vec<_>> = dragged_items
                             .into_iter()
@@ -1618,10 +1723,11 @@ impl ShelfController {
                                 }
                             })
                             .collect();
-                        full_items.and_then(|items| {
+                        let payload = full_items.and_then(|items| {
                             let items: Vec<_> = items.iter().map(AsRef::as_ref).collect();
                             drag_payload_for_items(&items)
-                        })
+                        });
+                        (payload, ids)
                     };
 
                     let Some(payload) = payload else {
@@ -1631,15 +1737,7 @@ impl ShelfController {
                     if st.borrow().dragging {
                         return;
                     }
-                    {
-                        let mut s = st.borrow_mut();
-                        s.dragging = true;
-                        s.drag_item = s.items.iter().find(|it| it.id == item_id).cloned();
-                        s.pill_timer.stop();
-                        let target = s.filter_mode;
-                        s.pill_swap.snap_to(target);
-                    }
-                    w.set_card_dragging(true);
+                    ControllerState::begin_card_drag(&st, &w, &item_id, ids);
                     let weak = w.as_weak();
                     let state = Rc::clone(&st);
                     // OLE pumps a modal loop. Let Slint complete pointer dispatch first.
@@ -1669,6 +1767,7 @@ impl ShelfController {
                         let mut s = state.borrow_mut();
                         s.dragging = false;
                         s.drag_item = None;
+                        s.drag_ids.clear();
                     });
                 }
             });
@@ -2553,6 +2652,14 @@ mod tests {
         assert_eq!(
             drag_payload_for_items(&[&text, &color]),
             Some(DragPayload::Text("hello world\n#0080FF".into()))
+        );
+        // Mixed: both formats, each in the given order.
+        assert_eq!(
+            drag_payload_for_items(&[&text, &file, &link, &img]),
+            Some(DragPayload::Mixed {
+                files: vec!["/tmp/pass.pdf".into(), "/tmp/photo.jpg".into()],
+                text: "hello world\nhttps://slint.dev/docs".into(),
+            })
         );
         assert_eq!(drag_payload_for_items(&[]), None);
     }

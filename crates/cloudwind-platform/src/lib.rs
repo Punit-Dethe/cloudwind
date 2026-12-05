@@ -247,6 +247,9 @@ impl fmt::Debug for Image {
 pub enum DragPayload {
     Files(Vec<PathBuf>),
     Text(String),
+    /// Several items with both files and text: a file list plus the joined text, so the drop
+    /// target takes whichever it understands.
+    Mixed { files: Vec<PathBuf>, text: String },
 }
 
 /// Result of a drag-out.
@@ -511,6 +514,12 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
 /// Replace the clipboard with a file list that the Windows Shell pastes as copies.
 pub fn set_clipboard_files(paths: &[PathBuf]) -> Result<()> {
     imp::set_clipboard_files(paths)
+}
+
+/// Replace the clipboard with text, a file list, or both in one write (several shelf items
+/// copied at once). The target app picks the format it understands. Windows only.
+pub fn set_clipboard_mixed(text: Option<&str>, paths: &[PathBuf]) -> Result<()> {
+    imp::set_clipboard_mixed(text, paths)
 }
 
 #[cfg(test)]

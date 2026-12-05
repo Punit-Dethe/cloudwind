@@ -98,11 +98,12 @@ impl ActiveTab {
 }
 
 /// Display order of type filter pills (matches the desktop Library filter strip).
-pub const TYPE_FILTER_ORDER: [TypeFilter; 6] = [
+pub const TYPE_FILTER_ORDER: [TypeFilter; 7] = [
     TypeFilter::Text,
     TypeFilter::Code,
     TypeFilter::Link,
     TypeFilter::Image,
+    TypeFilter::Video,
     TypeFilter::File,
     TypeFilter::Color,
 ];
@@ -574,6 +575,7 @@ pub fn item_to_card_data(
             .into(),
         selected,
         focused,
+        select_order: 0,
     }
 }
 
@@ -666,6 +668,43 @@ impl SelectionState {
         Some(next)
     }
 
+    /// Two or more cards are selected (Ctrl/Shift+click): copy and drag act on all of them.
+    pub fn is_multi(&self) -> bool {
+        self.selected.len() > 1
+    }
+
+    /// The multi-selection in on-screen order, or `None` for fewer than two selected cards.
+    pub fn multi_ids(&self, items: &[Item]) -> Option<Vec<ItemId>> {
+        self.is_multi()
+            .then(|| self.ordered_selected_ids(items))
+            .filter(|ids| ids.len() > 1)
+    }
+
+    /// Order badges (1, 2, 3…) for `items[start..end]`, numbered in on-screen order across the
+    /// whole list; 0 for unselected cards or when fewer than two cards are selected.
+    pub fn select_orders(&self, items: &[Item], start: usize, end: usize) -> Vec<i32> {
+        let end = end.min(items.len());
+        let start = start.min(end);
+        if !self.is_multi() {
+            return vec![0; end - start];
+        }
+        let mut order = items[..start]
+            .iter()
+            .filter(|it| self.selected.contains(&it.id))
+            .count() as i32;
+        items[start..end]
+            .iter()
+            .map(|it| {
+                if self.selected.contains(&it.id) {
+                    order += 1;
+                    order
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
     /// Selected item IDs in list order, falling back to the focused item if none explicitly selected.
     pub fn ordered_selected_ids(&self, items: &[Item]) -> Vec<ItemId> {
         let mut out: Vec<ItemId> = items
@@ -740,6 +779,57 @@ mod link_card_tests {
                 assert_eq!(pixels.as_bytes(), &[40, 80, 255, 255, 0, 0, 0, 0]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_select_tests {
+    use super::*;
+    use cloudwind_shelf_core::{NewItem, Origin};
+
+    fn items(n: usize) -> Vec<Item> {
+        (0..n)
+            .map(|i| {
+                Item::from_new(
+                    ItemId(format!("i{i}")),
+                    NewItem::from_text(Lane::Clipboard, format!("t{i}"), Origin::pc(None), 1),
+                )
+            })
+            .collect()
+    }
+
+    fn ids(v: &[&str]) -> Vec<ItemId> {
+        v.iter().map(|s| ItemId((*s).into())).collect()
+    }
+
+    #[test]
+    fn order_is_on_screen_order_not_click_order() {
+        let items = items(6);
+        let mut sel = SelectionState::default();
+        sel.click(&items, 4, false, false);
+        assert!(!sel.is_multi());
+        assert_eq!(sel.multi_ids(&items), None, "one card is a normal pick");
+        assert_eq!(sel.select_orders(&items, 0, 6), [0; 6]);
+
+        sel.click(&items, 1, true, false);
+        sel.click(&items, 3, true, false);
+        assert_eq!(sel.multi_ids(&items), Some(ids(&["i1", "i3", "i4"])));
+        assert_eq!(sel.select_orders(&items, 0, 6), [0, 1, 0, 2, 3, 0]);
+        // Badges keep their numbers in a virtualized slice.
+        assert_eq!(sel.select_orders(&items, 3, 5), [2, 3]);
+        assert_eq!(sel.select_orders(&items, 5, 9), [0]);
+
+        // Ctrl+click toggles one out; Shift+click adds a range.
+        sel.click(&items, 3, true, false);
+        assert_eq!(sel.multi_ids(&items), Some(ids(&["i1", "i4"])));
+        sel.click(&items, 0, false, false);
+        sel.click(&items, 2, false, true);
+        assert_eq!(sel.multi_ids(&items), Some(ids(&["i0", "i1", "i2"])));
+
+        // A plain click clears the selection back to one card.
+        sel.click(&items, 5, false, false);
+        assert_eq!(sel.multi_ids(&items), None);
+        assert_eq!(sel.select_orders(&items, 0, 6), [0; 6]);
     }
 }
 

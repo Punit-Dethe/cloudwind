@@ -23,6 +23,7 @@ mod health;
 mod kind;
 mod library;
 mod model;
+mod multi_copy;
 mod retention;
 mod store;
 
@@ -59,6 +60,9 @@ pub use retention::{
     clipboard_survivors, is_exempt, items_to_expire, quick_send_expires_at, RetentionPolicy,
     DEFAULT_CLIPBOARD_MAX_AGE_SECS, DEFAULT_CLIPBOARD_MAX_ITEMS, DEFAULT_QUICK_SEND_TTL_SECS,
     MIN_CLIPBOARD_MAX_AGE_SECS, MIN_CLIPBOARD_MAX_ITEMS,
+};
+pub use multi_copy::{
+    combine_for_clipboard, CombinedClip, MAX_MULTI_COPY_TEXT_BYTES, MULTI_COPY_SEPARATOR,
 };
 pub use store::{Counts, ItemStore, Query, ShelfEvent};
 

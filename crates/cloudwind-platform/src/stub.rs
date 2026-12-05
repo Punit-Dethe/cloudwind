@@ -104,3 +104,7 @@ pub(crate) fn set_clipboard_text(_text: &str) -> Result<()> {
 pub(crate) fn set_clipboard_files(_paths: &[PathBuf]) -> Result<()> {
     unsupported("set_clipboard_files")
 }
+
+pub(crate) fn set_clipboard_mixed(_text: Option<&str>, _paths: &[PathBuf]) -> Result<()> {
+    unsupported("set_clipboard_mixed")
+}

@@ -459,17 +459,34 @@ impl ShelfApi for AgentShelfApi {
                 cloudwind_platform::set_clipboard_text(&text)
             }
         };
-        result.map_err(|err| {
-            let message = match err {
-                cloudwind_platform::PlatformError::Os {
-                    op: "OpenClipboard",
-                    ..
-                } => "Clipboard is busy",
-                _ => "Could not copy to clipboard",
-            };
-            ShelfError::Other(anyhow::anyhow!(message))
-        })
+        result.map_err(clipboard_error)
     }
+
+    fn copy_items_to_clipboard(&self, ids: &[ItemId]) -> Result<()> {
+        if let [id] = ids {
+            return self.copy_to_clipboard(id);
+        }
+        let store = self.store();
+        let items: Vec<_> = ids.iter().filter_map(|id| store.get(id)).collect();
+        let clip = cloudwind_shelf_core::combine_for_clipboard(
+            &items,
+            cloudwind_shelf_core::now_secs(),
+            |id, path| self.file_path(id, path.to_path_buf()),
+        )?;
+        cloudwind_platform::set_clipboard_mixed(clip.text.as_deref(), &clip.files)
+            .map_err(clipboard_error)
+    }
+}
+
+fn clipboard_error(err: cloudwind_platform::PlatformError) -> ShelfError {
+    let message = match err {
+        cloudwind_platform::PlatformError::Os {
+            op: "OpenClipboard",
+            ..
+        } => "Clipboard is busy",
+        _ => "Could not copy to clipboard",
+    };
+    ShelfError::Other(anyhow::anyhow!(message))
 }
 
 #[cfg(test)]

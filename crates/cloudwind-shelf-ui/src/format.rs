@@ -275,8 +275,8 @@ fn hash_tint(key: &str) -> (u8, u8, u8) {
 ///
 /// - `Kind::Image`, `Kind::Video`, `Kind::File` -> [`DragPayload::Files`] (real file paths)
 /// - `Kind::Text`, `Kind::Link`, `Kind::Color` -> [`DragPayload::Text`] (plain text, never a file)
-/// - Multi-selection: if all items are text-like, joins their text with `\n`; if any items are
-///   file-backed, drags the file list.
+/// - Multi-selection (in the given order): text-like items are joined with `\n`, file-backed
+///   items become one file list, and a mixed selection carries both ([`DragPayload::Mixed`]).
 pub fn drag_payload_for_items(items: &[&Item]) -> Option<DragPayload> {
     if items.is_empty() {
         return None;
@@ -288,10 +288,6 @@ pub fn drag_payload_for_items(items: &[&Item]) -> Option<DragPayload> {
             _ => None,
         })
         .collect();
-    if !files.is_empty() {
-        return Some(DragPayload::Files(files));
-    }
-
     let texts: Vec<&str> = items
         .iter()
         .filter_map(|it| match it.kind {
@@ -299,10 +295,15 @@ pub fn drag_payload_for_items(items: &[&Item]) -> Option<DragPayload> {
             _ => None,
         })
         .collect();
-    if texts.is_empty() {
-        None
-    } else {
-        Some(DragPayload::Text(texts.join("\n")))
+    match (files.is_empty(), texts.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(DragPayload::Files(files)),
+        (true, false) => Some(DragPayload::Text(texts.join("\n"))),
+        // A mixed multi-selection: both formats, so the drop target takes what it understands.
+        (false, false) => Some(DragPayload::Mixed {
+            files,
+            text: texts.join("\n"),
+        }),
     }
 }
 
