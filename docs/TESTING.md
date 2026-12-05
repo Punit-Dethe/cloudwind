@@ -73,9 +73,10 @@ show / toggle / enter drag mode** entries in the desktop app's **Settings → Re
   retention, restart with the same config → all settings persisted.
 
 ### Window, hotkey and tray (from SPIKE_RESULTS.md)
-- [ ] Caret in Notepad, press **Ctrl+Shift+V**, keep typing, hover and click a card → the Shelf slides in at the top
-  center of the monitor under the pointer, reacts to the pointer, and typing continues in Notepad with the caret unmoved.
-- [ ] **Esc**, then open and close ten times → it slides both ways; Notepad still receives Esc.
+- [ ] With the caret in Notepad, press **Ctrl+Shift+V** and type → the Shelf opens and searches immediately.
+  Pick a card → the Shelf closes and restores the Notepad caret for paste-back.
+- [ ] Type in Notepad while passing over the hot zone → typing stays in Notepad. Press **Ctrl+F** while the Shelf
+  is open → the search field takes focus. Press **Esc** → the Shelf closes and returns focus to Notepad.
 - [ ] While open, check the taskbar and Alt+Tab → no Shelf button or Alt+Tab entry; it stays above normal windows.
 - [ ] Tray → **Open shelf** twice → opens, then closes.
 - [ ] Display scaling 125%, 150%, 200% and a second monitor → hotkey Shelf stays top center of the primary work area;

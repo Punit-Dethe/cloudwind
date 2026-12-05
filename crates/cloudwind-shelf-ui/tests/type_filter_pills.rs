@@ -254,6 +254,27 @@ fn pill_row_filters_quick_send_isolation_search_and_drag() {
     assert_eq!(ctrl.active_type_filter(), None);
     assert_eq!(w.get_total_card_count(), all_history_count);
 
+    // Typing from card focus appends to search and transfers subsequent text input.
+    let swatch = api.store().insert(NewItem::from_text(
+        Lane::Clipboard, "#D3D3D3", Origin::pc(None), NOW,
+    )).unwrap();
+    ctrl.set_search("");
+    w.window().set_size(slint::LogicalSize::new(
+        w.get_shelf_canvas_width(), w.get_shelf_canvas_height(),
+    ));
+    w.show().unwrap();
+    w.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    w.invoke_focus_cards();
+    for ch in "type:color light grey".chars() {
+        let text = ch.to_string();
+        w.window().dispatch_event(WindowEvent::KeyPressed { text: text.as_str().into() });
+        w.window().dispatch_event(WindowEvent::KeyReleased { text: text.as_str().into() });
+    }
+    assert_eq!(w.get_search_query().as_str(), "type:color light grey");
+    assert_eq!(visible_ids(w), vec![swatch.id.0]);
+    ctrl.set_search("");
+    w.invoke_focus_cards();
+
     // 8. Staggered fade-out -> swap -> fade-in animation (non-reduced motion) and mid-animation reversal.
     ctrl.set_reduced_motion(false);
     ctrl.toggle_filter_mode();

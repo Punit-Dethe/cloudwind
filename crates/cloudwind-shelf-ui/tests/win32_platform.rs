@@ -131,8 +131,9 @@ fn native_win32_platform_renders_and_handles_input() {
     );
     assert!(!close_requested.get(), "first Esc must not close the shelf");
 
-    // 3. Click/focus search & type ASCII + non-ASCII + UTF-16 surrogate pair emoji via WM_CHAR.
-    ctrl.window().invoke_focus_search();
+    // 3. Type from card focus via WM_CHAR. The first key focuses search, then the
+    //    field handles non-ASCII and UTF-16 surrogate pairs.
+    ctrl.window().invoke_focus_cards();
     for unit in "Café🚀".encode_utf16() {
         unsafe {
             SendMessageW(hwnd, WM_CHAR, unit as WPARAM, 0);
