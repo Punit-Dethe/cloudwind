@@ -346,6 +346,13 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
                 (history[1], history[3]),
                 "{edge:?} {size:?}: Quick Send should match the history drop zone vertically"
             );
+            let quick_width = quick_send[2] - quick_send[0];
+            let quick_height = quick_send[3] - quick_send[1];
+            // The hit test samples every 4 px horizontally and 3 px vertically.
+            assert!(
+                (quick_width - quick_height).abs() <= 7.0,
+                "{edge:?} {size:?}: Quick Send should be square, sampled {quick_width} × {quick_height}"
+            );
             ctrl.set_mode(ShelfMode::Normal);
         }
     }
