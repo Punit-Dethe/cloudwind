@@ -1,9 +1,18 @@
 package dev.cloudwind.app.ui
 
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Size as AndroidSize
 import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import dev.cloudwind.app.CLIP_VIDEO
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -104,23 +113,30 @@ fun ShelfThumbImage(
     path: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
+    mediaUri: String? = null,
     placeholder: @Composable () -> Unit = {},
 ) {
-    var bmp by remember(path) { mutableStateOf(path?.let { ShelfDecodedThumbCache.get(it) }) }
+    val context = LocalContext.current
+    val key = path ?: mediaUri
+    var bmp by remember(key) { mutableStateOf(key?.let { ShelfDecodedThumbCache.get(it) }) }
 
-    LaunchedEffect(path) {
-        if (path == null || bmp != null) return@LaunchedEffect
+    LaunchedEffect(key) {
+        if (key == null || bmp != null) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
             try {
-                val f = File(path)
-                if (!f.exists() || f.length() <= 0L) null
-                else BitmapFactory.decodeFile(path)?.asImageBitmap()
+                if (path != null) {
+                    val f = File(path)
+                    if (f.length() > 0L) BitmapFactory.decodeFile(path)?.asImageBitmap() else null
+                } else {
+                    context.contentResolver.loadThumbnail(Uri.parse(mediaUri), AndroidSize(320, 320), null)
+                        .asImageBitmap()
+                }
             } catch (_: Exception) {
                 null
             }
         }
         if (loaded != null) {
-            ShelfDecodedThumbCache.put(path, loaded)
+            ShelfDecodedThumbCache.put(key, loaded)
             bmp = loaded
         }
     }
@@ -366,12 +382,38 @@ fun ColorSwatchTypeIcon(tint: Color, modifier: Modifier = Modifier.size(18.dp)) 
 }
 
 @Composable
+private fun VideoTypeIcon(tint: Color, modifier: Modifier = Modifier.size(18.dp)) {
+    Canvas(modifier) {
+        val s = size.minDimension / 24f
+        val triangle = Path().apply {
+            moveTo(8f * s, 5f * s)
+            lineTo(19f * s, 12f * s)
+            lineTo(8f * s, 19f * s)
+            close()
+        }
+        drawPath(color = tint, path = triangle)
+    }
+}
+
+@Composable
+internal fun VideoPlayBadge(modifier: Modifier = Modifier) {
+    val col = CwTheme.colors
+    Box(
+        modifier.size(42.dp).clip(CircleShape).background(col.bgElevated.copy(alpha = 0.88f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        VideoTypeIcon(Color.White, Modifier.size(23.dp))
+    }
+}
+
+@Composable
 fun KindIcon(kind: String, tint: Color, modifier: Modifier = Modifier.size(18.dp)) {
     when (kind) {
         "text" -> TextTypeIcon(tint, modifier)
         "code" -> CodeTypeIcon(tint, modifier)
         "link" -> LinkTypeIcon(tint, modifier)
         "image" -> PhotoTileIcon(tint, modifier)
+        CLIP_VIDEO -> VideoTypeIcon(tint, modifier)
         "color" -> ColorSwatchTypeIcon(tint, modifier)
         else -> FileDocTileIcon(tint, modifier)
     }
@@ -381,6 +423,7 @@ fun kindLabel(kind: String): String = when (kind) {
     "text" -> "Text"
     "link" -> "Link"
     "image" -> "Image"
+    CLIP_VIDEO -> "Video"
     "file" -> "File"
     "color" -> "Color"
     "code" -> "Code"

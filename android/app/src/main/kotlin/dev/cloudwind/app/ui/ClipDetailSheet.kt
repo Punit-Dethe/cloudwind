@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,12 +42,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cloudwind.app.CLIP_VIDEO
 import dev.cloudwind.app.PendingShelfOp
+import dev.cloudwind.app.clipType
+import dev.cloudwind.app.isFileClip
 import dev.cloudwind.app.formatBytes
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfItem
@@ -58,13 +68,16 @@ fun ClipDetailSheet(
     categories: List<ShelfCategory>,
     thumbPath: String?,
     onDismiss: () -> Unit,
-    onMoveCategory: (String) -> Unit,
-    onToggleFavorite: () -> Unit,
-    onDelete: () -> Unit,
-    onCopy: (resolvedText: String?) -> Unit,
-    onOpen: () -> Unit,
-    onShare: (resolvedText: String?) -> Unit,
+    onMoveCategory: ((String) -> Unit)? = null,
+    onToggleFavorite: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    onCopy: ((resolvedText: String?) -> Unit)? = null,
+    onOpen: (() -> Unit)? = null,
+    onShare: ((resolvedText: String?) -> Unit)? = null,
     onLoadFullText: suspend (ShelfItem) -> String? = { it.text },
+    primaryLabel: String? = null,
+    mediaUri: String? = null,
+    removeLabel: String = "Delete clip",
 ) {
     val col = CwTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -96,24 +109,31 @@ fun ClipDetailSheet(
             onOpen = onOpen,
             onShare = onShare,
             onLoadFullText = onLoadFullText,
+            primaryLabel = primaryLabel,
+            mediaUri = mediaUri,
+            removeLabel = removeLabel,
         )
     }
 }
 
 /** Standalone composable body so it can be rendered both in [ClipDetailSheet] and Paparazzi screenshots. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ClipDetailContent(
     item: ShelfItem,
     categories: List<ShelfCategory>,
     thumbPath: String?,
     onDismiss: () -> Unit,
-    onMoveCategory: (String) -> Unit,
-    onToggleFavorite: () -> Unit,
-    onDelete: () -> Unit,
-    onCopy: (resolvedText: String?) -> Unit,
-    onOpen: () -> Unit,
-    onShare: (resolvedText: String?) -> Unit,
+    onMoveCategory: ((String) -> Unit)? = null,
+    onToggleFavorite: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    onCopy: ((resolvedText: String?) -> Unit)? = null,
+    onOpen: (() -> Unit)? = null,
+    onShare: ((resolvedText: String?) -> Unit)? = null,
     onLoadFullText: suspend (ShelfItem) -> String? = { it.text },
+    primaryLabel: String? = null,
+    mediaUri: String? = null,
+    removeLabel: String = "Delete clip",
 ) {
     val col = CwTheme.colors
     var catMenuOpen by remember { mutableStateOf(false) }
@@ -134,18 +154,18 @@ fun ClipDetailContent(
     }
 
     val currentCategory = categories.firstOrNull { it.id == item.category }
-    val catName = currentCategory?.name ?: "Collection"
+    val kind = item.clipType
+    val catName = currentCategory?.name ?: if (onMoveCategory == null) kindLabel(kind) else "Collection"
     val catColor = parseHexColor(currentCategory?.color, col.blue)
     val isPending = PendingShelfOp.isPendingId(item.id)
-    val canOpen = item.kind == ShelfSync.KIND_LINK ||
-        item.kind == ShelfSync.KIND_IMAGE ||
-        item.kind == ShelfSync.KIND_FILE
+    val openAction = onOpen.takeIf { kind == ShelfSync.KIND_LINK || item.isFileClip }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(col.sheetBg)
             .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -162,12 +182,12 @@ fun ClipDetailContent(
                         .clip(CircleShape)
                         .background(col.pillBg)
                         .border(0.5.dp, col.cardBorder, CircleShape)
-                        .clickable { if (categories.isNotEmpty()) catMenuOpen = true }
+                        .then(if (onMoveCategory != null && categories.isNotEmpty()) Modifier.clickable { catMenuOpen = true } else Modifier)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    KindIcon(item.kind, catColor, Modifier.size(15.dp))
+                    KindIcon(kind, catColor, Modifier.size(15.dp))
                     Text(
                         text = catName,
                         fontSize = 14.sp,
@@ -176,7 +196,7 @@ fun ClipDetailContent(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    ChevronIcon(col.ink3, Modifier.size(11.dp).rotate(90f))
+                    if (onMoveCategory != null) ChevronIcon(col.ink3, Modifier.size(11.dp).rotate(90f))
                 }
                 DropdownMenu(
                     expanded = catMenuOpen,
@@ -201,7 +221,7 @@ fun ClipDetailContent(
                             },
                             onClick = {
                                 catMenuOpen = false
-                                onMoveCategory(cat.id)
+                                onMoveCategory?.invoke(cat.id)
                             },
                         )
                     }
@@ -209,7 +229,8 @@ fun ClipDetailContent(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DetailIconButton(
+                if (onToggleFavorite != null) DetailIconButton(
+                    label = if (item.favorite) "Unfavorite" else "Favorite",
                     bg = if (item.favorite) col.amberTint else col.pillBg,
                     onClick = onToggleFavorite,
                 ) {
@@ -219,17 +240,17 @@ fun ClipDetailContent(
                         modifier = Modifier.size(17.dp),
                     )
                 }
-                DetailIconButton(bg = col.redTint, onClick = onDelete) {
+                if (onDelete != null) DetailIconButton(label = removeLabel, bg = col.redTint, onClick = onDelete) {
                     TrashIcon(col.red, Modifier.size(16.dp))
                 }
-                DetailIconButton(bg = col.pillBg, onClick = onDismiss) {
+                DetailIconButton(label = "Close details", bg = col.pillBg, onClick = onDismiss) {
                     CloseIcon(col.ink2, Modifier.size(13.dp))
                 }
             }
         }
 
         // ---- Preview Area ----
-        when (item.kind) {
+        when (kind) {
             ShelfSync.KIND_COLOR -> {
                 val hex = (item.color ?: item.text ?: "#0A84FF").trim().uppercase()
                 val swatch = parseHexColor(hex, col.blue)
@@ -254,7 +275,7 @@ fun ClipDetailContent(
                 }
             }
 
-            ShelfSync.KIND_IMAGE -> {
+            ShelfSync.KIND_IMAGE, CLIP_VIDEO -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -266,16 +287,21 @@ fun ClipDetailContent(
                 ) {
                     ShelfThumbImage(
                         path = thumbPath,
+                        mediaUri = mediaUri,
                         modifier = Modifier.fillMaxWidth().height(220.dp),
                         contentScale = ContentScale.Crop,
                         placeholder = {
-                            ArtworkThumbnail(
+                            if (kind == ShelfSync.KIND_IMAGE) ArtworkThumbnail(
                                 art = thumbArtForItem(item.name.orEmpty(), "", false, item.id.hashCode().toLong()),
                                 modifier = Modifier.fillMaxWidth().height(220.dp),
                                 cornerRadius = 0.dp,
                             )
                         },
                     )
+                    if (kind == CLIP_VIDEO) VideoPlayBadge()
+                }
+                item.name?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
                 }
             }
 
@@ -308,7 +334,7 @@ fun ClipDetailContent(
                         .clip(RoundedCornerShape(14.dp))
                         .background(col.bgCard)
                         .border(0.5.dp, col.cardBorder, RoundedCornerShape(14.dp))
-                        .clickable(onClick = onOpen)
+                        .then(if (openAction != null) Modifier.clickable(onClick = openAction) else Modifier)
                         .padding(horizontal = 14.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -321,7 +347,7 @@ fun ClipDetailContent(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    Box(
+                    if (openAction != null) Box(
                         modifier = Modifier
                             .size(28.dp)
                             .clip(CircleShape)
@@ -408,26 +434,28 @@ fun ClipDetailContent(
             }
         }
 
-        // ---- Metadata Grid (CREATED, SOURCE, SIZE) ----
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             val createdMs = item.created.takeIf { it > 0L } ?: item.updated
-            DetailMetaRow(label = "CREATED", value = formatClipDate(createdMs))
+            if (createdMs > 0L) DetailMetaChip(label = "Created", value = formatClipDate(createdMs))
             val itemSource = item.source
             if (!itemSource.isNullOrBlank()) {
-                DetailMetaRow(label = "SOURCE", value = itemSource)
+                DetailMetaChip(label = "Source", value = itemSource)
             }
             if (item.size > 0L) {
-                DetailMetaRow(label = "SIZE", value = formatBytes(item.size))
+                DetailMetaChip(label = "Size", value = formatBytes(item.size))
             }
             if (isPending) {
-                DetailMetaRow(label = "SYNC", value = "Queued — will sync when PC is reachable", valueColor = col.amber)
+                DetailMetaChip(label = "Sync", value = "Queued — will sync when PC is reachable", valueColor = col.amber)
             }
         }
 
         // ---- Primary Copy Button + Open / Share Secondary Row ----
         val copyBg = if (col.isDark) Color.White else col.blue
         val copyFg = if (col.isDark) Color(0xFF0A0A0C) else Color.White
-        Row(
+        if (onCopy != null) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
@@ -437,21 +465,23 @@ fun ClipDetailContent(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CopyIcon(copyFg, Modifier.size(17.dp))
-            Spacer(Modifier.width(8.dp))
+            if (primaryLabel == null) {
+                CopyIcon(copyFg, Modifier.size(17.dp))
+                Spacer(Modifier.width(8.dp))
+            }
             Text(
-                text = if (item.kind == ShelfSync.KIND_FILE || item.kind == ShelfSync.KIND_IMAGE) "Copy / Save to Phone" else "Copy to clipboard",
+                text = primaryLabel ?: if (item.isFileClip) "Copy / Save to Phone" else "Copy to clipboard",
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = copyFg,
             )
         }
 
-        Row(
+        if (openAction != null || onShare != null) Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (canOpen) {
+            if (openAction != null) {
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -459,7 +489,7 @@ fun ClipDetailContent(
                         .clip(RoundedCornerShape(13.dp))
                         .background(col.pillBg)
                         .border(0.5.dp, col.cardBorder, RoundedCornerShape(13.dp))
-                        .springClickable(onClick = onOpen),
+                        .springClickable(onClick = openAction),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -468,7 +498,7 @@ fun ClipDetailContent(
                     Text("Open", fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = col.ink1)
                 }
             }
-            Row(
+            if (onShare != null) Row(
                 modifier = Modifier
                     .weight(1f)
                     .height(44.dp)
@@ -489,6 +519,7 @@ fun ClipDetailContent(
 
 @Composable
 private fun DetailIconButton(
+    label: String,
     bg: Color,
     onClick: () -> Unit,
     icon: @Composable () -> Unit,
@@ -498,6 +529,7 @@ private fun DetailIconButton(
             .size(36.dp)
             .clip(CircleShape)
             .background(bg)
+            .semantics { contentDescription = label }
             .springClickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -506,29 +538,26 @@ private fun DetailIconButton(
 }
 
 @Composable
-private fun DetailMetaRow(
+private fun DetailMetaChip(
     label: String,
     value: String,
     valueColor: Color = CwTheme.colors.ink1,
 ) {
     val col = CwTheme.colors
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = label,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.6.sp,
-            color = col.ink3,
-        )
-        Text(
-            text = value,
-            fontSize = 14.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = valueColor,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
+    Text(
+        text = buildAnnotatedString {
+            withStyle(SpanStyle(color = col.ink2)) { append(label) }
+            append("  ")
+            append(value)
+        },
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(col.pillBg)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        color = valueColor,
+    )
 }
 
 /** Modal bottom sheet for creating or editing a shared collection. */

@@ -376,6 +376,8 @@ fun PairingScreen(
 data class HomeActions(
     val copyFromPc: (ReceivedEntry) -> Unit = {},
     val openFromPc: (ReceivedEntry) -> Unit = {},
+    val shareFromPc: (ReceivedEntry) -> Unit = {},
+    val dismissFromPc: (ReceivedEntry) -> Unit = {},
     val downloadFromPc: (PendingOutboxDownload) -> Unit = {},
     val notificationSettings: () -> Unit = {},
     val unpair: () -> Unit = {},
@@ -734,6 +736,19 @@ private fun rememberHomeActions(
             }
             if (intent != null) try { ctx.startActivity(intent) } catch (_: android.content.ActivityNotFoundException) { vm.message("No app on this phone can open that.") }
         },
+        shareFromPc = { e ->
+            val intent = if (e.uri != null) {
+                Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    type = e.mime ?: "*/*"
+                    putExtra(Intent.EXTRA_STREAM, Uri.parse(e.uri))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }, "Share received file")
+            } else {
+                e.text?.let(::shareTextIntent)
+            }
+            if (intent != null) ctx.startActivity(intent)
+        },
+        dismissFromPc = vm::dismissFromPc,
         downloadFromPc = { item ->
             vm.downloadPendingFromPc(item) { msg -> onToast(msg) }
         },

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -26,7 +24,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,17 +38,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.cloudwind.app.CLIP_VIDEO
 import dev.cloudwind.app.HomeActions
 import dev.cloudwind.app.PendingShelfOp
 import dev.cloudwind.app.ShelfMirrorEngine
 import dev.cloudwind.app.UiState
-import dev.cloudwind.app.formatBytes
+import dev.cloudwind.app.clipType
 import dev.cloudwind.core.ShelfItem
 import dev.cloudwind.core.ShelfSync
 
@@ -75,7 +75,6 @@ fun ClipsGridScreen(
         return
     }
 
-    val nowMs = if (ui.nowSecs > 0L) ui.nowSecs * 1000L else System.currentTimeMillis()
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var searchMatchIds by remember { mutableStateOf<Set<String>?>(null) }
@@ -103,10 +102,10 @@ fun ClipsGridScreen(
                 ClipsFilter.Favorites -> item.favorite
                 ClipsFilter.FromPc -> false
                 is ClipsFilter.Collection -> item.category == filter.categoryId
-                is ClipsFilter.Type -> item.kind == filter.kind
+                is ClipsFilter.Type -> item.clipType == filter.kind
             }
             if (!baseMatch) return@filter false
-            if (chipKind != null && item.kind != chipKind) return@filter false
+            if (chipKind != null && item.clipType != chipKind) return@filter false
             if (chipCategory != null && item.category != chipCategory) return@filter false
             if (q.isNotEmpty()) {
                 val ids = searchMatchIds
@@ -249,6 +248,7 @@ fun ClipsGridScreen(
                     ShelfSync.KIND_CODE to "Code",
                     ShelfSync.KIND_LINK to "Link",
                     ShelfSync.KIND_IMAGE to "Image",
+                    CLIP_VIDEO to "Video",
                     ShelfSync.KIND_FILE to "File",
                     ShelfSync.KIND_COLOR to "Color",
                 )
@@ -309,7 +309,6 @@ fun ClipsGridScreen(
                     ClipGridCard(
                         item = item,
                         thumbPath = ui.shelfThumbPaths[item.id],
-                        nowMs = nowMs,
                         onClick = { onSelectClip(item) },
                     )
                 }
@@ -356,13 +355,12 @@ private fun FilterPill(
 fun ClipGridCard(
     item: ShelfItem,
     thumbPath: String?,
-    nowMs: Long,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    mediaUri: String? = null,
 ) {
     val col = CwTheme.colors
     val shape = RoundedCornerShape(16.dp)
-    val timeLabel = relativeTimeAgo(item.created.takeIf { it > 0L } ?: item.updated, nowMs)
     val isPending = PendingShelfOp.isPendingId(item.id)
 
     Box(
@@ -374,7 +372,7 @@ fun ClipGridCard(
             .border(0.5.dp, col.cardBorder, shape)
             .springClickable(pressedScale = 0.97f, onClick = onClick),
     ) {
-        when (item.kind) {
+        when (val kind = item.clipType) {
             ShelfSync.KIND_COLOR -> {
                 val hex = (item.color ?: item.text ?: "#0A84FF").trim()
                 val swatch = parseHexColor(hex, col.blue)
@@ -394,33 +392,29 @@ fun ClipGridCard(
                             ),
                         ),
                 )
-                Column(
+                Text(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = hex.uppercase(),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    CardMetaFooter(item = item, timeLabel = timeLabel, isPending = isPending, onDarkImage = true)
-                }
+                    text = hex.uppercase(),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
-            ShelfSync.KIND_IMAGE -> {
+            ShelfSync.KIND_IMAGE, CLIP_VIDEO -> {
                 ShelfThumbImage(
                     path = thumbPath,
+                    mediaUri = mediaUri,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                     placeholder = {
-                        ArtworkThumbnail(
+                        if (kind == ShelfSync.KIND_IMAGE) ArtworkThumbnail(
                             art = thumbArtForItem(item.name.orEmpty(), "", false, item.id.hashCode().toLong()),
                             modifier = Modifier.fillMaxSize(),
                             cornerRadius = 0.dp,
@@ -438,29 +432,21 @@ fun ClipGridCard(
                             ),
                         ),
                 )
-                Column(
+                if (kind == CLIP_VIDEO) {
+                    VideoPlayBadge(Modifier.align(Alignment.Center))
+                }
+                Text(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Text(
-                        text = item.name?.takeIf { it.isNotBlank() } ?: "Image",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    CardMetaFooter(
-                        item = item,
-                        timeLabel = timeLabel,
-                        isPending = isPending,
-                        onDarkImage = true,
-                        trailingText = if (item.size > 0L) formatBytes(item.size) else null,
-                    )
-                }
+                    text = item.name?.takeIf { it.isNotBlank() } ?: kindLabel(kind),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             ShelfSync.KIND_LINK -> {
@@ -484,67 +470,43 @@ fun ClipGridCard(
                                 ),
                             ),
                     )
-                    Column(
+                    Text(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
                             .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = title ?: host,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (title != null) {
-                            Text(
-                                text = host,
-                                fontSize = 11.5.sp,
-                                color = Color(0xCCFFFFFF),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        CardMetaFooter(item = item, timeLabel = timeLabel, isPending = isPending, onDarkImage = true)
-                    }
+                        text = title ?: host,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 } else {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(13.dp),
-                        verticalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(col.blueTint),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                LinkTypeIcon(col.blue, Modifier.size(15.dp))
-                            }
-                            Text(
-                                text = title ?: host,
-                                fontSize = 14.sp,
-                                lineHeight = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = col.ink1,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = host,
-                                fontSize = 12.sp,
-                                color = col.blue,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(col.blueTint),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LinkTypeIcon(col.blue, Modifier.size(15.dp))
                         }
-                        CardMetaFooter(item = item, timeLabel = timeLabel, isPending = isPending, onDarkImage = false)
+                        Text(
+                            text = title ?: host,
+                            fontSize = 14.sp,
+                            lineHeight = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = col.ink1,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -554,34 +516,25 @@ fun ClipGridCard(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(13.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(col.bgElevated),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            FileDocTileIcon(col.ink1, Modifier.size(18.dp))
-                        }
-                        Text(
-                            text = item.name?.takeIf { it.isNotBlank() } ?: "File",
-                            fontSize = 14.sp,
-                            lineHeight = 18.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = col.ink1,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(col.bgElevated),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        FileDocTileIcon(col.ink1, Modifier.size(18.dp))
                     }
-                    CardMetaFooter(
-                        item = item,
-                        timeLabel = timeLabel,
-                        isPending = isPending,
-                        onDarkImage = false,
-                        trailingText = if (item.size > 0L) formatBytes(item.size) else null,
+                    Text(
+                        text = item.name?.takeIf { it.isNotBlank() } ?: "File",
+                        fontSize = 14.sp,
+                        lineHeight = 18.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = col.ink1,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -589,24 +542,30 @@ fun ClipGridCard(
             else -> {
                 val isCode = item.kind == ShelfSync.KIND_CODE
                 val body = (item.text ?: item.title ?: item.name ?: "").trim()
-                Column(
+                Text(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(13.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = body.ifEmpty { "(empty)" },
-                        fontSize = if (isCode) 12.5.sp else 13.5.sp,
-                        lineHeight = if (isCode) 17.5.sp else 18.5.sp,
-                        fontFamily = if (isCode) FontFamily.Monospace else FontFamily.Default,
-                        color = col.ink1,
-                        maxLines = 5,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    CardMetaFooter(item = item, timeLabel = timeLabel, isPending = isPending, onDarkImage = false)
-                }
+                    text = body.ifEmpty { "(empty)" },
+                    fontSize = if (isCode) 12.5.sp else 13.5.sp,
+                    lineHeight = if (isCode) 17.5.sp else 18.5.sp,
+                    fontFamily = if (isCode) FontFamily.Monospace else FontFamily.Default,
+                    color = col.ink1,
+                    maxLines = 5,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
+        }
+
+        if (isPending) {
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(col.amberSolid)
+                    .semantics { contentDescription = "Queued" },
+            )
         }
 
         // Top-right favorite star badge
@@ -627,56 +586,6 @@ fun ClipGridCard(
 }
 
 @Composable
-private fun CardMetaFooter(
-    item: ShelfItem,
-    timeLabel: String,
-    isPending: Boolean,
-    onDarkImage: Boolean,
-    trailingText: String? = null,
-) {
-    val col = CwTheme.colors
-    val subColor = if (onDarkImage) Color(0xCCFFFFFF) else col.ink2
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            modifier = Modifier.weight(1f, fill = false),
-        ) {
-            if (isPending) {
-                Box(
-                    Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(col.amberSolid),
-                )
-            } else {
-                KindIcon(item.kind, subColor, Modifier.size(12.dp))
-            }
-            Text(
-                text = if (isPending) "Queued" else timeLabel.ifEmpty { kindLabel(item.kind) },
-                fontSize = 11.5.sp,
-                color = subColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (!trailingText.isNullOrBlank()) {
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = trailingText,
-                fontSize = 11.sp,
-                color = subColor,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
 private fun FromPcFullScreen(
     ui: UiState,
     a: HomeActions,
@@ -688,7 +597,6 @@ private fun FromPcFullScreen(
             .fillMaxSize()
             .background(col.bgApp)
             .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -718,7 +626,6 @@ private fun FromPcFullScreen(
             letterSpacing = (-0.9).sp,
             color = col.ink1,
         )
-        FromPcCard(ui = ui, a = a, maxRows = 50)
-        Spacer(Modifier.height(16.dp))
+        FromPcCard(ui = ui, a = a)
     }
 }
