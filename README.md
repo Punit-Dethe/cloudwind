@@ -82,16 +82,16 @@ Drag files, photos, text, or links to the screen edge and drop them onto the **Q
 Open Slipstream from the system tray whenever you want a full window for **Library**, **Send**, and **Settings** (including QR pairing, paired-phone management, Shelf preferences, and clipboard retention). When you close the window, it exits completely to **0 MB** RAM while the lightweight background tray agent stays ready.
 
 <p>
-  <img src="docs/screenshots/desktop/01_send.png" width="796" alt="Slipstream Desktop Send page showing paired phones, drag-and-drop send box, outgoing transfer progress, and received files">
+  <img src="docs/screenshots/desktop/library-grid.png" width="796" alt="Slipstream Desktop Library page with search, type filter pills, categories, and card grid">
 </p>
 
 <details>
-  <summary>More Desktop views — Settings &amp; Pairing QR, and Library</summary>
+  <summary>More Desktop views — Send, and Settings &amp; Pairing QR</summary>
   <p>
-    <img src="docs/screenshots/desktop/05_settings_viewport.png" width="796" alt="Slipstream Desktop Settings page with paired phones, LAN pairing QR code, and Shelf configuration">
+    <img src="docs/screenshots/desktop/01_send.png" width="796" alt="Slipstream Desktop Send page showing paired phones, drag-and-drop send box, outgoing transfer progress, and received files">
   </p>
   <p>
-    <img src="docs/screenshots/desktop/library-grid.png" width="796" alt="Slipstream Desktop Library page with search, type filter pills, categories, and card grid">
+    <img src="docs/screenshots/desktop/05_settings_viewport.png" width="796" alt="Slipstream Desktop Settings page with paired phones, LAN pairing QR code, and Shelf configuration">
   </p>
 </details>
 
