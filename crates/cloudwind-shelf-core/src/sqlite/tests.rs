@@ -507,6 +507,39 @@ fn quick_send_ttl() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn color_search_backfills_v8_and_combines_with_library_filters() {
+    use crate::{LibraryFilter, TypeFilter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open(dir.path().join(DB_FILE_NAME)).unwrap();
+    schema::migrate_to(&mut conn, 8).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE samples(n) AS (
+             SELECT 1 UNION ALL SELECT n+1 FROM samples WHERE n < 129
+         )
+         INSERT INTO items (seq, id, kind, lane, ptype, text, origin_device, created_at, search_body)
+         SELECT n, 'legacy-' || n, 'color', 'clipboard', 'hex', '#D3D3D3', 'pc', 1000,
+                '#d3d3d3' || char(31) || 'figma' FROM samples",
+    ).unwrap();
+    drop(conn);
+
+    let s = on_disk(dir.path());
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), 9);
+    for text in ["#808080", "rgb(211, 211, 211)", "The light grey door"] {
+        s.insert(clip(text, 1001)).unwrap();
+    }
+    for search in ["light grey", "LIGHT GRAY"] {
+        let filter = LibraryFilter {
+            kind: Some(TypeFilter::Color),
+            search: search.into(),
+            ..Default::default()
+        };
+        assert_eq!(s.library_page(&filter, 10, 0).unwrap().total, 130);
+    }
+    assert_eq!(s.list(&Query::Search("figma".into()), 200, 0).len(), 129);
+}
+
+#[test]
 fn migrates_v6_icons_and_deduplicates_new_writes() {
     let d = tempfile::tempdir().unwrap();
     let db = d.path().join(DB_FILE_NAME);

@@ -73,7 +73,8 @@ pub(crate) fn search_matches(item: &Item, needle: &str) -> bool {
     }
     let hit = |s: &str| s.to_lowercase().contains(&needle);
     let payload_hit = match &item.payload {
-        Payload::Text(s) | Payload::Url(s) | Payload::Hex(s) => hit(s),
+        Payload::Text(s) | Payload::Url(s) => hit(s),
+        Payload::Hex(s) => hit(s) || crate::kind::color_search_terms(s).is_some_and(|t| t.contains(&needle)),
         Payload::File { name, .. } => hit(name),
     };
     payload_hit

@@ -4,7 +4,7 @@ use std::{fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::kind::{detect_kind, kind_for_file, normalize_hex};
+use crate::kind::{detect_kind, kind_for_file, normalize_color};
 
 /// What an item is. The card design and the drag-out format follow from this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -294,7 +294,7 @@ impl NewItem {
         let kind = detect_kind(&text);
         let payload = match kind {
             Kind::Link => Payload::Url(text.trim().to_owned()),
-            Kind::Color => Payload::Hex(normalize_hex(&text).expect("detect_kind said Color")),
+            Kind::Color => Payload::Hex(normalize_color(&text).expect("detect_kind said Color")),
             _ => Payload::Text(text),
         };
         Self {

@@ -82,7 +82,7 @@ const GC_BATCH: usize = 64;
 const RETENTION_BATCH: usize = 64;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SEARCH_SEP: char = '\u{1f}';
+use crate::kind::{color_search_terms, SEARCH_SEP};
 const FTS_MIN_CHARS: usize = 3;
 
 macro_rules! item_columns {
@@ -344,7 +344,14 @@ fn search_body(it: &Item) -> String {
         parts.push(&a.name);
     }
     parts.push(&it.origin.device);
-    parts.join(&SEARCH_SEP.to_string()).to_lowercase()
+    let mut body = parts.join(&SEARCH_SEP.to_string()).to_lowercase();
+    if let Payload::Hex(hex) = &it.payload {
+        if let Some(terms) = color_search_terms(hex) {
+            body.push(SEARCH_SEP);
+            body.push_str(&terms);
+        }
+    }
+    body
 }
 
 /// An FTS5 phrase query matching `needle` literally.
