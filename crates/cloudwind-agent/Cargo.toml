@@ -1,6 +1,6 @@
 [package]
 name = "cloudwind-agent"
-description = "Cloudwind PC agent: pulls encrypted photos from the inbox into your photo folder"
+description = "Cloudwind PC agent for clipboard history and paired LAN transfers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

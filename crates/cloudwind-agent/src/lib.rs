@@ -1,14 +1,13 @@
 mod autostart;
 mod desktop_launch;
 mod drops;
-mod inbox;
+mod files;
 mod install;
 mod lan;
 mod lan_http;
 #[cfg(feature = "shelf")]
 mod outbox;
 mod paired_devices;
-mod remote;
 mod runtime;
 #[cfg(feature = "shelf")]
 mod shelf_api;
@@ -23,7 +22,6 @@ mod shelf_sync;
 #[cfg(all(windows, feature = "shelf"))]
 mod shelf_ui;
 mod state;
-mod sync;
 mod tray;
 #[cfg(feature = "shelf")]
 mod wake;
@@ -38,13 +36,11 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cloudwind_core::{encrypt, LibraryKey};
+use cloudwind_core::LibraryKey;
 use serde::{Deserialize, Serialize};
 
-use inbox::{DirInbox, Inbox};
-use remote::RemoteInbox;
 
 #[derive(Parser)]
 #[command(name = "cloudwind", version, about = "Cloudwind PC agent")]
@@ -58,28 +54,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a library key and config for LAN pairing and optional backup.
-    Init {
-        /// Folder where decrypted photos are written (your photo app watches this).
-        #[arg(long)]
-        library: PathBuf,
-        /// Use a local folder as the inbox (for testing).
-        #[arg(long, conflicts_with = "worker_url")]
-        inbox: Option<PathBuf>,
-        /// Optional cloud backup Worker URL, e.g. https://cloudwind.you.workers.dev.
-        #[arg(long, requires = "agent_token")]
-        worker_url: Option<String>,
-        /// Token this agent uses with the Worker.
-        #[arg(long, env = "CLOUDWIND_AGENT_TOKEN", hide_env_values = true)]
-        agent_token: Option<String>,
-        /// Phone token for cloud backup (included in the QR when set with a Worker URL).
-        #[arg(long, env = "CLOUDWIND_PHONE_TOKEN", hide_env_values = true)]
-        phone_token: Option<String>,
-    },
-    /// Pull new photos from the inbox into the library.
-    Sync,
-    /// Run continuously: receive directly from the phone on the home network, pull from the cloud,
-    /// serve the local API for the desktop app, and show a system tray icon.
+    /// Create a configuration for LAN pairing.
+    Init,
+    /// Run the LAN listener, serve the local API for the desktop app, and show a system tray icon.
     Run {
         /// Address to listen on for the phone.
         #[arg(long, default_value = "0.0.0.0")]
@@ -87,9 +64,6 @@ enum Cmd {
         /// Port for the direct receiver (default: the one in the pairing code).
         #[arg(long)]
         port: Option<u16>,
-        /// Seconds between cloud checks and address announcements (default: from config or 60).
-        #[arg(long)]
-        interval: Option<u64>,
         /// Port for the local API the desktop app talks to (127.0.0.1).
         #[arg(long)]
         ui_port: Option<u16>,
@@ -109,10 +83,8 @@ enum Cmd {
         #[arg(long)]
         autostart: bool,
     },
-    /// Remove Cloudwind from Windows Apps, Start Menu, and Startup (keeps your photos and config).
+    /// Remove Cloudwind from Windows Apps, Start Menu, and Startup (keeps your received files and config).
     Uninstall,
-    /// Show what is waiting in the inbox and whether the phone is still backing up.
-    Status,
     /// Show a single-use LAN pairing QR code for the phone.
     Pair {
         /// LAN port to advertise if the agent runs with a port override.
@@ -125,34 +97,17 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         svg: Option<PathBuf>,
     },
-    /// Encrypt a file into the inbox, as the phone will (for testing).
-    Upload { file: PathBuf },
 }
 
 #[derive(Serialize, Deserialize)]
 struct Config {
     key: String,
-    library: PathBuf,
-    /// Local-folder inbox (testing).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    inbox: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    worker: Option<WorkerCfg>,
     /// Port for the direct (LAN) receiver; also what the pairing QR advertises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lan_port: Option<u16>,
-    /// Seconds between cloud checks (defaults to 60).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sync_interval_secs: Option<u64>,
     /// Local API port on 127.0.0.1 for the desktop app (defaults to 47616).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_port: Option<u16>,
-    /// Place incoming photos into 1-level subfolders (Camera, WhatsApp, etc.). Defaults to true.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    organize_by_folder: Option<bool>,
-    /// Folder where non-media Files Backup lands (documents, audio, etc.). Defaults to `<Documents>/Cloudwind`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    files_dir: Option<PathBuf>,
     /// Folder where "Save to PC" files land (and its `Temp` subfolder holds Quick Send files).
     /// Defaults to `<Downloads>/Cloudwind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,37 +126,12 @@ struct Config {
     shelf: Option<serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct WorkerCfg {
-    url: String,
-    agent_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    phone_token: Option<String>,
-}
-
-fn open_inbox(cfg: &Config) -> Result<Box<dyn Inbox>> {
-    match (&cfg.worker, &cfg.inbox) {
-        (Some(w), _) => Ok(Box::new(RemoteInbox::new(&w.url, &w.agent_token))),
-        (None, Some(d)) => Ok(Box::new(DirInbox { root: d.clone() })),
-        _ => bail!("config has no inbox"),
-    }
-}
-
 impl Config {
-    /// The defaults `cloudwind init` writes: a fresh library key, LAN only unless a backup inbox
-    /// is given, shelf on, and the other folders at their defaults (`Downloads\Cloudwind` for
-    /// received files, `Documents\Cloudwind` for other files), created when first used.
-    fn new(library: PathBuf, inbox: Option<PathBuf>, worker: Option<WorkerCfg>) -> Self {
+    fn new() -> Self {
         Config {
             key: LibraryKey::generate().to_base64(),
-            library,
-            inbox,
-            worker,
             lan_port: None,
-            sync_interval_secs: None,
             ui_port: None,
-            organize_by_folder: Some(true),
-            files_dir: None,
             receive_dir: None,
             quick_send_ttl_secs: None,
             device_name: None,
@@ -219,14 +149,6 @@ fn create_config(path: &Path, cfg: &Config) -> Result<()> {
         .with_context(|| format!("could not create {path:?}"))
 }
 
-/// Where backed-up phone photos land when the config was made without `init --library`.
-fn default_library_dir() -> PathBuf {
-    match std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        Some(home) => PathBuf::from(home).join("Pictures").join("Cloudwind"),
-        None => PathBuf::from("Cloudwind-Photos"),
-    }
-}
-
 /// First run of the portable app: create the default config when there is none, returning `true`
 /// if it did. An existing config is never touched, even one that fails to parse (`load` reports
 /// that instead of replacing the key).
@@ -234,7 +156,7 @@ fn ensure_default_config(path: &Path) -> Result<bool> {
     if path.try_exists().with_context(|| format!("could not check {path:?}"))? {
         return Ok(false);
     }
-    let created = create_config(path, &Config::new(default_library_dir(), None, None));
+    let created = create_config(path, &Config::new());
     match created {
         Ok(()) => Ok(true),
         // Another instance created it first; use that one.
@@ -283,12 +205,21 @@ fn load(path: &Path) -> Result<(Config, LibraryKey)> {
 
 #[cfg(test)]
 #[test]
-fn old_config_drops_retired_interop_keys_on_save() {
+fn old_config_drops_retired_interop_and_backup_keys_on_save() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.json");
+    let photos = temp.path().join("photos");
+    fs::create_dir(&photos).unwrap();
+    let photo = photos.join("already-received.jpg");
+    fs::write(&photo, b"existing photo bytes").unwrap();
     let old = serde_json::json!({
         "key": LibraryKey::generate().to_base64(),
-        "library": temp.path().join("photos"),
+        "library": photos,
+        "files_dir": temp.path().join("old-files"),
+        "worker": {"obsolete": true},
+        "inbox": temp.path().join("inbox"),
+        "sync_interval_secs": 120,
+        "organize_by_folder": true,
         "shelf": {
             "localsend_enabled": true,
             "localsend_pin": "1234",
@@ -300,9 +231,13 @@ fn old_config_drops_retired_interop_keys_on_save() {
 
     let (cfg, _) = load(&path).unwrap();
     persist_config(&path, &cfg).unwrap();
+    assert_eq!(fs::read(photo).unwrap(), b"existing photo bytes");
 
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    for retired in ["library", "files_dir", "worker", "inbox", "sync_interval_secs", "organize_by_folder"] {
+        assert!(saved.get(retired).is_none());
+    }
     let shelf = saved["shelf"].as_object().unwrap();
     assert_eq!(shelf["hotkey"], "Alt+Space");
     for retired in ["localsend_enabled", "localsend_pin", "trusted_devices"] {
@@ -311,40 +246,23 @@ fn old_config_drops_retired_interop_keys_on_save() {
 }
 
 /// Atomically persist mutable settings back into `config.json`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_config_file(
     path: &Path,
-    library: Option<&Path>,
-    files_dir: Option<&Path>,
     receive_dir: Option<&Path>,
     quick_send_ttl_secs: Option<u64>,
-    sync_interval_secs: Option<u64>,
     ui_port: Option<u16>,
-    organize_by_folder: Option<bool>,
     device_name: Option<Option<&str>>,
     #[cfg(feature = "shelf")] shelf: Option<&cloudwind_shelf_core::ShelfSettings>,
 ) -> Result<()> {
     let (mut cfg, _) = load(path)?;
-    if let Some(lib) = library {
-        cfg.library = lib.to_path_buf();
-    }
-    if let Some(files) = files_dir {
-        cfg.files_dir = Some(files.to_path_buf());
-    }
     if let Some(recv) = receive_dir {
         cfg.receive_dir = Some(recv.to_path_buf());
     }
     if let Some(ttl) = quick_send_ttl_secs {
         cfg.quick_send_ttl_secs = Some(ttl);
     }
-    if let Some(secs) = sync_interval_secs {
-        cfg.sync_interval_secs = Some(secs);
-    }
     if let Some(port) = ui_port {
         cfg.ui_port = Some(port);
-    }
-    if let Some(org) = organize_by_folder {
-        cfg.organize_by_folder = Some(org);
     }
     if let Some(name) = device_name {
         cfg.device_name = name.map(str::to_string);
@@ -533,24 +451,9 @@ pub(crate) fn local_addrs() -> Vec<String> {
     select_lan_addrs(&candidates, default_route_ipv4())
 }
 
-/// Encrypted with the library key, so the cloud only ever sees an opaque blob.
-fn lan_hint(key: &LibraryKey, port: u16) -> Result<String> {
-    use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let json = serde_json::json!({ "addrs": local_addrs(), "port": port, "at": now }).to_string();
-    let mut ct = Vec::new();
-    encrypt(key, "lan", None, || Ok(json.as_bytes()), &mut ct)?;
-    Ok(URL_SAFE_NO_PAD.encode(ct))
-}
-
 impl Config {
     fn pairing_source(&self, identity: &lan::Identity, port: u16) -> runtime::PairingSource {
         runtime::PairingSource {
-            key_b64: self.key.clone(),
-            backup: self.worker.as_ref().and_then(|worker| {
-                let token = worker.phone_token.as_ref().filter(|token| !token.trim().is_empty())?;
-                Some((worker.url.clone(), token.clone()))
-            }),
             lan_port: port,
             fingerprint: identity.fingerprint_bytes,
         }
@@ -650,7 +553,6 @@ struct RunOpts<'a> {
     config_path: PathBuf,
     bind: &'a str,
     port: Option<u16>,
-    interval: Option<u64>,
     ui_port: Option<u16>,
     no_ui: bool,
     no_tray: bool,
@@ -662,7 +564,6 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     use std::io::Write;
 
     let ui_port = opts.ui_port.or(cfg.ui_port).unwrap_or(web::DEFAULT_UI_PORT);
-    let interval = opts.interval.or(cfg.sync_interval_secs).unwrap_or(60).clamp(10, 3600);
 
     let _single_guard = if opts.enforce_single_instance {
         match try_acquire_single_instance() {
@@ -680,12 +581,9 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
 
     let state = Arc::new(state::State::load(&state_dir)?);
     let drop_store = Arc::new(drops::DropStore::load(&state_dir)?);
-    let files_dir = cfg.files_dir.clone().unwrap_or_else(sync::default_files_dir);
     let receive_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
     let quick_ttl = cfg.quick_send_ttl_secs.unwrap_or(drops::DEFAULT_QUICK_TTL_SECS);
     let identity = lan::load_or_create_identity(&state_dir)?;
-    let remote: Option<Arc<RemoteInbox>> = cfg.worker.as_ref().map(|w| Arc::new(RemoteInbox::new(&w.url, &w.agent_token)));
-    let link: Option<Arc<dyn lan::CloudLink>> = remote.clone().map(|r| r as Arc<dyn lan::CloudLink>);
 
     let port = opts.port.or(cfg.lan_port).unwrap_or(lan::DEFAULT_PORT);
     let (lan_server, addr) = lan::start(&identity, opts.bind, port).with_context(|| {
@@ -712,16 +610,11 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
 
     let rt = Arc::new(runtime::Runtime::new(
         Some(opts.config_path),
-        cfg.library.clone(),
-        files_dir.clone(),
         receive_dir.clone(),
         quick_ttl,
         addr.port(),
         ui_port,
-        interval,
-        cfg.organize_by_folder.unwrap_or(true),
         identity.fingerprint.clone(),
-        cfg.worker.as_ref().map(|w| w.url.clone()),
         None,
         ui_url.clone(),
     ));
@@ -785,10 +678,9 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
         }
     }
 
-    let receiver = lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
+    let receiver = lan::Lan::new(state.clone(), &key)
         .with_runtime(rt.clone())
         .with_paired_devices(paired_devices)
-        .with_files_dir(files_dir.clone())
         .with_drops(drop_store.clone(), receive_dir.clone());
     #[cfg(feature = "shelf")]
     let receiver = receiver
@@ -803,81 +695,54 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
 
     if let Some(srv) = &ui_server {
         let rt_web = rt.clone();
-        let st_web = state.clone();
         let dr_web = drop_store.clone();
         let srv_web = srv.clone();
         std::thread::Builder::new()
             .name("web-ui".into())
             .stack_size(256 * 1024)
-            .spawn(move || web::serve(rt_web, st_web, dr_web, srv_web))?;
+            .spawn(move || web::serve(rt_web, dr_web, srv_web))?;
     }
 
     if opts.open && !ui_url.is_empty() {
         desktop_launch::open_desktop(&ui_url, None);
     }
 
-    // Reuse the single RemoteInbox/ureq::Agent instead of building a second TLS root store + pool.
-    let inbox: Option<Box<dyn Inbox>> = match (&remote, &cfg.inbox) {
-        (Some(r), _) => Some(Box::new(r.clone())),
-        (None, Some(d)) => Some(Box::new(DirInbox { root: d.clone() })),
-        _ => None,
-    };
-    let rt_sync = rt.clone();
-    let st_sync = state.clone();
-    let dr_sync = drop_store.clone();
-    let lan_port = addr.port();
-    let sync_handle = std::thread::Builder::new()
-        .name("sync-loop".into())
+    let rt_maintenance = rt.clone();
+    let drops_maintenance = drop_store.clone();
+    let maintenance_handle = std::thread::Builder::new()
+        .name("maintenance".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             loop {
                 let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 #[cfg(feature = "shelf")]
-                if let Some(outbox) = rt_sync.outbox.get() {
+                if let Some(outbox) = rt_maintenance.outbox.get() {
                     let _ = outbox.sweep(now_s);
                 }
                 let swept = {
                     #[cfg(feature = "shelf")]
-                    let _settings = rt_sync.lock_settings();
-                    dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s)
+                    let _settings = rt_maintenance.lock_settings();
+                    drops_maintenance.sweep_expired(rt_maintenance.quick_send_ttl_secs(), now_s)
                 };
                 if swept > 0 {
-                    rt_sync.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));
-                }
-                if let Some(inbox) = &inbox {
-                    rt_sync.set_syncing(true);
-                    sync_inbox_once(inbox.as_ref(), &key, &st_sync, &rt_sync);
-                    rt_sync.set_syncing(false);
-                }
-                if let Some(r) = &remote {
-                    if let Ok(h) = r.health() {
-                        rt_sync.set_health(h);
-                    }
-                    match lan_hint(&key, lan_port).and_then(|h| r.put_lan_hint(&h)) {
-                        Ok(()) => rt_sync.set_hint_error(None),
-                        Err(e) => {
-                            let msg = format!("{e:#}");
-                            eprintln!("could not announce address: {msg}");
-                            rt_sync.set_hint_error(Some(msg));
-                        }
-                    }
+                    rt_maintenance.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));
                 }
                 runtime::trim_memory();
-                let wait = Duration::from_secs(rt_sync.interval_secs());
-                if !rt_sync.wait_or_shutdown(wait) {
+                let wait = Duration::from_secs(60);
+                if !rt_maintenance.wait_or_shutdown(wait) {
                     break;
                 }
             }
         })?;
 
-    let mut sync_handle = Some(sync_handle);
+    let mut maintenance_handle = Some(maintenance_handle);
     if opts.no_tray {
-        if let Some(h) = sync_handle.take() {
+        if let Some(h) = maintenance_handle.take() {
             let _ = h.join();
         }
     } else if let Err(e) = tray::run(rt.clone(), ui_server.is_some()) {
         eprintln!("warning: system tray unavailable ({e:#}); continuing without tray");
-        if let Some(h) = sync_handle.take() {
+        if let Some(h) = maintenance_handle.take() {
             let _ = h.join();
         }
     }
@@ -897,67 +762,10 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     if let Some(srv) = &ui_server {
         srv.unblock();
     }
-    if let Some(h) = sync_handle.take() {
+    if let Some(h) = maintenance_handle.take() {
         let _ = h.join();
     }
     Ok(())
-}
-
-fn sync_inbox_once(
-    inbox: &dyn Inbox,
-    key: &LibraryKey,
-    state: &state::State,
-    rt: &runtime::Runtime,
-) {
-    let library = rt.library_path();
-    let files_root = rt.files_dir();
-    match sync::run_with_routes(
-        inbox,
-        key,
-        &library,
-        Some(&files_root),
-        state,
-        rt.organize_by_folder(),
-    ) {
-        Ok(r) => {
-            rt.set_sync_error(None);
-            for p in &r.synced {
-                println!("synced {}", p.display());
-                let label = p
-                    .strip_prefix(&library)
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| p.display().to_string())
-                    });
-                rt.record_cloud(&label);
-            }
-            for p in &r.synced_files {
-                println!("synced file {}", p.display());
-                let label = p
-                    .strip_prefix(&files_root)
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| p.display().to_string())
-                    });
-                rt.record_cloud(&label);
-            }
-            for (id, e) in &r.failed {
-                eprintln!("FAILED {id}: {e}");
-                rt.record_error(format!("{id}: {e}"));
-            }
-        }
-        Err(e) => {
-            let msg = format!("{e:#}");
-            eprintln!("cloud check failed: {msg}");
-            rt.set_sync_error(Some(msg));
-        }
-    }
 }
 
 /// Entry point for the windowless desktop launcher (`cloudwind-app.exe`).
@@ -989,7 +797,6 @@ pub fn run_desktop_app() -> Result<()> {
             config_path: path,
             bind: "0.0.0.0",
             port: None,
-            interval: None,
             ui_port: None,
             no_ui: false,
             no_tray: false,
@@ -1006,28 +813,15 @@ pub fn run_cli() -> Result<()> {
     let cmd = cli.cmd.unwrap_or(Cmd::Run {
         bind: "0.0.0.0".to_string(),
         port: None,
-        interval: None,
         ui_port: None,
         no_ui: false,
         no_tray: false,
         open: false,
     });
     match cmd {
-        Cmd::Init { library, inbox, worker_url, agent_token, phone_token } => {
-            if path.exists() {
-                bail!("{path:?} already exists; refusing to overwrite the key");
-            }
-            let worker = match (worker_url, agent_token) {
-                (Some(url), Some(t)) => Some(WorkerCfg {
-                    url: url.trim_end_matches('/').to_string(),
-                    agent_token: t,
-                    phone_token,
-                }),
-                _ => None,
-            };
-            let cfg = Config::new(library, inbox, worker);
-            create_config(&path, &cfg)?;
-            println!("Created {path:?}\nLibrary key (keep a copy somewhere safe): {}", cfg.key);
+        Cmd::Init => {
+            create_config(&path, &Config::new())?;
+            println!("Created {path:?}");
         }
         Cmd::Install { autostart } => {
             let port = load(&path)
@@ -1066,44 +860,7 @@ pub fn run_cli() -> Result<()> {
             }
             println!("{qr}\nScan this with the Cloudwind app (if it won't scan, try `cloudwind pair --light`). Keep this pairing code private.\n\nOr paste this code into the app:\n{code}");
         }
-        Cmd::Sync => {
-            let (cfg, key) = load(&path)?;
-            let st_dir = state_dir(&path)?;
-            let st = state::State::load(&st_dir)?;
-            let files_dir = cfg.files_dir.clone().unwrap_or_else(sync::default_files_dir);
-            let r = sync::run_with_routes(
-                open_inbox(&cfg)?.as_ref(),
-                &key,
-                &cfg.library,
-                Some(&files_dir),
-                &st,
-                cfg.organize_by_folder.unwrap_or(true),
-            )?;
-            for p in &r.synced {
-                println!("synced {}", p.display());
-            }
-            for p in &r.synced_files {
-                println!("synced file {}", p.display());
-            }
-            for (id, e) in &r.failed {
-                eprintln!("FAILED {id}: {e}");
-            }
-            println!(
-                "{} synced, {} files, {} duplicate(s) skipped, {} waiting to retry, {} failed",
-                r.synced.len(), r.synced_files.len(), r.duplicates, r.backed_off, r.failed.len()
-            );
-            if let Some(w) = &cfg.worker {
-                if let Ok(h) = RemoteInbox::new(&w.url, &w.agent_token).health() {
-                    if phone_stalled(&h) {
-                        eprintln!("warning: {}", describe_phone(&h).0);
-                    }
-                }
-            }
-            if !r.failed.is_empty() {
-                std::process::exit(1);
-            }
-        }
-        Cmd::Run { bind, port, interval, ui_port, no_ui, no_tray, open } => {
+        Cmd::Run { bind, port, ui_port, no_ui, no_tray, open } => {
             let (cfg, key) = load(&path)?;
             let custom_ports = port.is_some() || ui_port.is_some();
             daemon(
@@ -1114,7 +871,6 @@ pub fn run_cli() -> Result<()> {
                     config_path: path,
                     bind: &bind,
                     port,
-                    interval,
                     ui_port,
                     no_ui,
                     no_tray,
@@ -1122,37 +878,6 @@ pub fn run_cli() -> Result<()> {
                     enforce_single_instance: !custom_ports,
                 },
             )?;
-        }
-        Cmd::Status => {
-            let (cfg, _) = load(&path)?;
-            let w = cfg.worker.context("status needs a Worker inbox (run init with --worker-url)")?;
-            let h = RemoteInbox::new(&w.url, &w.agent_token).health()?;
-            for line in report_lines(&h) {
-                println!("{line}");
-            }
-        }
-        Cmd::Upload { file } => {
-            let (cfg, key) = load(&path)?;
-            let modified = fs::metadata(&file)?
-                .modified()?
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_secs());
-            let name = file.file_name().context("no file name")?.to_string_lossy();
-            let tmp = std::env::temp_dir().join(format!(".cloudwind-up-{}", inbox::random_id()));
-            let enc = encrypt(&key, &name, modified, || fs::File::open(&file), std::io::BufWriter::new(fs::File::create(&tmp)?));
-            let id = inbox::random_id();
-            let res = enc.map_err(anyhow::Error::from).and_then(|_| match (&cfg.worker, &cfg.inbox) {
-                (Some(w), _) => {
-                    let t = w.phone_token.as_deref().context("no phone_token in config (needed to simulate the phone)")?;
-                    RemoteInbox::new(&w.url, t).upload(&id, &tmp)
-                }
-                (None, Some(d)) => DirInbox { root: d.clone() }.put(&fs::read(&tmp)?).map(|_| ()),
-                _ => bail!("config has no inbox"),
-            });
-            let _ = fs::remove_file(&tmp);
-            res?;
-            println!("uploaded {name} as {id}");
         }
     }
     Ok(())
@@ -1171,64 +896,9 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(data)
 }
 
-const PHONE_QUIET_WARN_SECS: u64 = 48 * 3600;
-
-fn ago(secs: u64) -> String {
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} day{} ago", secs / 86400, if secs / 86400 == 1 { "" } else { "s" }),
-    }
-}
-
-/// True when the phone has not contacted the inbox for two days. Quiet is only worrying if the
-/// phone has been seen before; a fresh install has simply never connected.
-fn phone_stalled(h: &remote::Health) -> bool {
-    h.phone_last_seen.map_or(false, |t| h.now.saturating_sub(t) > PHONE_QUIET_WARN_SECS)
-}
-
-pub(crate) fn describe_phone(h: &remote::Health) -> (String, bool) {
-    match h.phone_last_seen {
-        None => ("Phone has not contacted the inbox yet.".into(), false),
-        Some(t) if phone_stalled(h) => (
-            format!(
-                "Phone last contacted the inbox {}. Backups may have stopped: open Cloudwind on the phone, and check its battery settings.",
-                ago(h.now.saturating_sub(t))
-            ),
-            true,
-        ),
-        Some(t) => (format!("Phone last contacted the inbox {}.", ago(h.now.saturating_sub(t))), false),
-    }
-}
-
-fn mb(b: u64) -> String {
-    format!("{:.1} MB", b as f64 / 1_048_576.0)
-}
-
-fn report_lines(h: &remote::Health) -> Vec<String> {
-    vec![
-        format!("Waiting for this PC: {} item(s), {}", h.pending_count, mb(h.pending_bytes)),
-        format!("Inbox: {} of {} used", mb(h.inbox_bytes), mb(h.cap_bytes)),
-        describe_phone(h).0,
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn health(last_seen: Option<u64>, now: u64) -> remote::Health {
-        remote::Health { phone_last_seen: last_seen, pending_count: 3, pending_bytes: 5_242_880, inbox_bytes: 0, cap_bytes: 8 << 30, now }
-    }
-
-    #[test]
-    fn phone_quiet_for_two_days_is_flagged() {
-        let day = 86_400;
-        assert!(!phone_stalled(&health(Some(1000), 1000 + day)));
-        assert!(phone_stalled(&health(Some(1000), 1000 + 2 * day + 1)));
-        assert!(!phone_stalled(&health(None, 9_999_999)), "never seen is not 'stalled'");
-    }
 
     #[test]
     fn first_run_creates_default_config_when_missing() {
@@ -1236,11 +906,7 @@ mod tests {
         let path = dir.path().join(".config/cloudwind/config.json");
         assert!(ensure_default_config(&path).unwrap());
         let (cfg, _key) = load(&path).unwrap();
-        assert!(cfg.worker.is_none() && cfg.inbox.is_none(), "cloud backup stays off");
-        assert_eq!(cfg.library, default_library_dir());
-        assert_eq!(cfg.files_dir, None, "defaults to Documents\\Cloudwind");
         assert_eq!(cfg.receive_dir, None, "defaults to Downloads\\Cloudwind");
-        assert_eq!(cfg.organize_by_folder, Some(true));
         #[cfg(feature = "shelf")]
         assert!(cfg.shelf.enabled);
         // A second start keeps the key it made the first time.
@@ -1259,18 +925,8 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), existing);
         }
         assert!(load(&path).is_err(), "a broken config is reported, not replaced");
-        let err = create_config(&path, &Config::new(dir.path().into(), None, None)).unwrap_err();
+        let err = create_config(&path, &Config::new()).unwrap_err();
         assert!(is_already_exists(&err), "{err:#}");
-    }
-
-    #[test]
-    fn report_reads_naturally() {
-        let l = report_lines(&health(Some(1000), 1000 + 3 * 3600));
-        assert_eq!(l[0], "Waiting for this PC: 3 item(s), 5.0 MB");
-        assert!(l[2].contains("3 h ago"));
-        assert!(describe_phone(&health(None, 5)).0.contains("not contacted"));
-        let stalled = describe_phone(&health(Some(0), 3 * 86_400));
-        assert!(stalled.1 && stalled.0.contains("3 days ago") && stalled.0.contains("battery"));
     }
 
     #[test]
@@ -1311,13 +967,11 @@ mod tests {
 mod pairing_tests {
     use super::*;
     use cloudwind_core::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use serde_json::{json, Value};
+    use serde_json::Value;
 
     #[test]
     fn lan_only_qr_fits_under_200_characters_with_two_addresses() {
         let source = runtime::PairingSource {
-            key_b64: LibraryKey::generate().to_base64(),
-            backup: None,
             lan_port: lan::DEFAULT_PORT,
             fingerprint: [0xab; 32],
         };
@@ -1331,42 +985,4 @@ mod pairing_tests {
         assert_eq!(payload["a"], URL_SAFE_NO_PAD.encode([192, 168, 1, 5, 10, 0, 0, 2]));
     }
 
-    #[test]
-    fn cli_pairing_code_includes_backup_credentials_only_when_configured() {
-        let dir = tempfile::tempdir().unwrap();
-        let identity = lan::load_or_create_identity(dir.path()).unwrap();
-        let key = LibraryKey::generate().to_base64();
-        let mut config: Config = serde_json::from_value(json!({
-            "key": key, "library": dir.path().join("photos"), "device_name": "Studio PC"
-        })).unwrap();
-        let paired = paired_devices::PairedDevices::load(dir.path(), None).unwrap();
-        let offer = paired.create_offer(paired_devices::now_secs()).unwrap();
-        for backup in [false, true] {
-            if backup {
-                config.worker = Some(WorkerCfg {
-                    url: "https://cloudwind.example".into(),
-                    agent_token: "agent-only".into(),
-                    phone_token: Some("phone-token".into()),
-                });
-            }
-            let code = pairing_code_for_cli(&config, &identity, Some(48415), &offer);
-            let encoded = code.strip_prefix("cloudwind://pair/").unwrap();
-            let payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
-            assert_eq!(payload["v"], 2);
-            assert_eq!(payload["f"], URL_SAFE_NO_PAD.encode(identity.fingerprint_bytes));
-            assert_eq!(payload["p"], 48415);
-            assert_eq!(payload["t"], offer);
-            assert_eq!(payload["n"], "Studio PC");
-            assert!(payload["a"].is_string());
-            if backup {
-                assert_eq!(payload["k"], key);
-                assert_eq!(payload["u"], "https://cloudwind.example");
-                assert_eq!(payload["b"], "phone-token");
-            } else {
-                assert!(payload.get("k").is_none());
-                assert!(payload.get("u").is_none());
-                assert!(payload.get("b").is_none());
-            }
-        }
-    }
 }

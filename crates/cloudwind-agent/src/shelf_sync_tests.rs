@@ -91,7 +91,7 @@ fn env() -> Env {
         json!({ "key": key.to_base64(), "library": dir.path().join("photos") }).to_string(),
     )
     .unwrap();
-    let (cfg, key) = crate::load(&config).unwrap();
+    let (_cfg, key) = crate::load(&config).unwrap();
     let state_dir = crate::state_dir(&config).unwrap();
     let state = Arc::new(State::load(&state_dir).unwrap());
     let drops = Arc::new(DropStore::load(&state_dir).unwrap());
@@ -99,16 +99,11 @@ fn env() -> Env {
     let (server, addr) = lan::start(&identity, "127.0.0.1", 0).unwrap();
     let runtime = Arc::new(Runtime::new(
         Some(config),
-        cfg.library.clone(),
-        dir.path().join("files"),
         dir.path().join("received"),
         3600,
         addr.port(),
         0,
-        60,
-        true,
         identity.fingerprint.clone(),
-        None,
         None,
         String::new(),
     ));
@@ -120,7 +115,7 @@ fn env() -> Env {
     )
     .unwrap();
     let lan = Arc::new(
-        Lan::new(cfg.library, state, &key, None)
+        Lan::new(state, &key)
             .with_shelf_sync(Some(shelf.sync()))
             .with_drops(drops, dir.path().join("received")),
     );

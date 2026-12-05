@@ -484,16 +484,11 @@ mod tests {
         let recv = dir.path().join("received");
         let runtime = Arc::new(Runtime::new(
             None,
-            dir.path().join("photos"),
-            dir.path().join("files"),
             recv.clone(),
             3600,
             0,
             0,
-            60,
-            true,
             String::new(),
-            None,
             None,
             String::new(),
         ));
@@ -540,7 +535,6 @@ mod tests {
                 "direct",
                 None,
                 "",
-                None,
                 10,
             )
             .unwrap();
@@ -581,7 +575,6 @@ mod tests {
                 "direct",
                 None,
                 "",
-                None,
                 10,
             )
             .unwrap();

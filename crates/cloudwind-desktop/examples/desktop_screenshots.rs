@@ -254,7 +254,6 @@ fn populate_settings_fake(w: &MainWindow) {
     s.set_clipboard_max_days("15".into());
 
     s.set_receive_dir("C:\\Users\\punit\\Downloads\\Cloudwind".into());
-    s.set_files_dir("C:\\Users\\punit\\Documents\\Cloudwind".into());
     s.set_quick_send_ttl_secs(86400);
 
     s.set_start_on_login(true);
@@ -266,50 +265,17 @@ fn populate_settings_fake(w: &MainWindow) {
     s.set_config_path("C:\\Users\\punit\\.config\\cloudwind\\config.json".into());
     s.set_exe_path("C:\\Users\\punit\\AppData\\Local\\Programs\\Cloudwind\\cloudwind-app.exe".into());
 
-    // Phone backup (optional add-on)
-    s.set_library_dir("D:\\Photos\\Cloudwind".into());
-    s.set_organize_by_folder(true);
-    s.set_sync_interval_secs(60);
-    s.set_backup_syncing(false);
-    s.set_backup_pc_stored("14,820".into());
-    s.set_backup_left_to_sync("3".into());
-    s.set_backup_left_bytes("28.4 MB".into());
-    s.set_backup_session_direct("42".into());
-    s.set_backup_session_cloud("5".into());
-    s.set_backup_retrying("0".into());
-    s.set_backup_inbox_usage("412.5 MB / 8.00 GB".into());
-    s.set_backup_inbox_ratio(0.052);
-    s.set_backup_phone_note("Phone last contacted the inbox 4 min ago.".into());
-    s.set_backup_phone_stalled(false);
-    s.set_backup_throughput_summary("Last 1h · 19 transfers".into());
-    let counts = [0, 1, 0, 3, 2, 0, 5, 4, 1, 0, 2, 1];
-    let bars: Vec<ThroughputBarView> = counts
-        .iter()
-        .map(|&c| ThroughputBarView {
-            fraction: if c == 0 { 0.0 } else { c as f32 / 5.0 },
-            total: c,
-        })
-        .collect();
-    s.set_backup_throughput_bars(ModelRc::new(VecModel::from(bars)));
-    s.set_cert_fingerprint(
-        "9F:2C:41:7A:D0:63:B8:11:4E:5A:C9:07:3D:E2:88:6B:10:F4:AB:52:9C:3E:71:D6:05:BB:48:2F:E9:60:1A:C7".into(),
-    );
-    s.set_backup_worker_host("cloudwind-inbox.example.workers.dev".into());
-    s.set_backup_last_check("Just now".into());
-    s.set_backup_problem("".into());
     let ev = |kind: &str, message: &str, ago: &str| ActivityView {
         kind: kind.into(),
         message: message.into(),
         ago: ago.into(),
     };
     s.set_activity(ModelRc::new(VecModel::from(vec![
-        ev("direct", "Camera / IMG_20261205_101500.jpg", "Just now"),
         ev(
             "quick",
             "Received / invoice-december-final-version-with-a-very-long-file-name-that-must-wrap.pdf",
             "2 min ago",
         ),
-        ev("cloud", "WhatsApp / VID-20261204-WA0007.mp4", "14 min ago"),
         ev("error", "Cloud sync: worker returned HTTP 503 (Service Unavailable)", "31 min ago"),
         ev("info", "Paired a new phone", "1 h ago"),
     ])));
@@ -352,17 +318,8 @@ fn main() -> anyhow::Result<()> {
 
     // 6. Settings page at the minimum window width (820 px): nothing may clip on the right.
     let settings = window.global::<SettingsState>();
-    settings.set_backup_problem(
-        "Cloud sync: listing inbox: https://cloudwind-inbox.example.workers.dev/v1/pending: Connection Failed: \
-         Connect error: No connection could be made because the target machine actively refused it. (os error 10061)"
-            .into(),
-    );
-    settings.set_library_dir(
-        r"D:\Photos\A very long photo library folder name that should elide in the middle\Cloudwind Phone Backup".into(),
-    );
     let long_root = r"C:\Users\someone\AppData\Local\Temp\a-rather-deep\scratch\folder\home";
     settings.set_receive_dir(format!(r"{long_root}\Downloads\Cloudwind received files with a long folder name").into());
-    settings.set_files_dir(format!(r"{long_root}\Documents\Cloudwind").into());
     settings.set_config_path(format!(r"{long_root}\.config\cloudwind\config.json").into());
     settings.set_exe_path(r"C:\Users\someone\source\worktrees\cloudwind\a-long-worktree-name\target\release\cloudwind.exe".into());
     settings.set_cert_fingerprint("f03b369bf92fb5bf9f9bfbd4415c2c9c077a2a5f975316ba50334b91408bcfff".into());

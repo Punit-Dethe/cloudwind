@@ -144,16 +144,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rt = crate::runtime::Runtime::new(
             None,
-            dir.path().join("photos"),
-            dir.path().join("files"),
             dir.path().join("received"),
             3600,
             0,
             0,
-            60,
-            true,
             String::new(),
-            None,
             None,
             String::new(),
         );

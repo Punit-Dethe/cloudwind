@@ -1,4 +1,4 @@
-//! Settings page controller: Shelf, Clipboard, Folders, Startup, Phone backup (add-on), and the
+//! Settings page controller: Shelf, Clipboard, Folders, Startup, and the
 //! session activity log. The desktop app is the only Cloudwind UI (the web dashboard is retired).
 
 use std::thread;
@@ -8,8 +8,8 @@ use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 
 use crate::{
     api::Api,
-    send::{fmt_ago, fmt_bytes},
-    ActivityView, MainWindow, SettingsState, ThroughputBarView,
+    send::fmt_ago,
+    ActivityView, MainWindow, SettingsState,
 };
 
 /// Rows shown in the Recent activity list.
@@ -20,14 +20,6 @@ struct SettingsPayload {
     firewall_warning: Option<String>,
     #[serde(default)]
     start_on_login: bool,
-    #[serde(default)]
-    sync_interval_secs: u64,
-    #[serde(default = "default_true")]
-    organize_by_folder: bool,
-    #[serde(default)]
-    library: String,
-    #[serde(default)]
-    files_dir: String,
     #[serde(default)]
     receive_dir: String,
     #[serde(default)]
@@ -48,10 +40,6 @@ struct SettingsPayload {
     version: String,
     #[serde(default)]
     shelf: Option<ShelfPayload>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Deserialize, Default)]
@@ -89,29 +77,13 @@ struct RetentionPayload {
 #[derive(Deserialize, Default)]
 struct StatusPayload {
     #[serde(default)]
+    cert_fingerprint: String,
+    #[serde(default)]
     now: u64,
-    #[serde(default)]
-    syncing: bool,
-    #[serde(default)]
-    last_check_at: Option<u64>,
-    #[serde(default)]
-    last_sync_error: Option<String>,
-    #[serde(default)]
-    last_hint_error: Option<String>,
     #[serde(default)]
     recent: Vec<ActivityPayload>,
     #[serde(default)]
-    cert_fingerprint: String,
-    #[serde(default)]
-    worker_url: Option<String>,
-    #[serde(default)]
-    health: Option<HealthPayload>,
-    #[serde(default)]
     shelf_health: Option<ShelfHealthPayload>,
-    #[serde(default)]
-    pipeline: Option<PipelinePayload>,
-    #[serde(default)]
-    throughput: Option<ThroughputPayload>,
 }
 
 #[derive(Deserialize, Default)]
@@ -122,14 +94,6 @@ struct ActivityPayload {
     kind: String,
     #[serde(default)]
     message: String,
-}
-
-#[derive(Deserialize, Default)]
-struct HealthPayload {
-    #[serde(default)]
-    phone_stalled: bool,
-    #[serde(default)]
-    phone_description: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -170,44 +134,6 @@ impl ShelfHealthPayload {
         }
         None
     }
-}
-
-#[derive(Deserialize, Default)]
-struct PipelinePayload {
-    #[serde(default)]
-    phone_direct: u64,
-    #[serde(default)]
-    phone_cloud: u64,
-    #[serde(default)]
-    cloud_inbox_bytes: Option<u64>,
-    #[serde(default)]
-    cloud_cap_bytes: Option<u64>,
-    #[serde(default)]
-    pc_stored: usize,
-    #[serde(default)]
-    retrying: usize,
-    #[serde(default)]
-    left_to_sync: u64,
-    #[serde(default)]
-    left_to_sync_bytes: u64,
-}
-
-#[derive(Deserialize, Default)]
-struct ThroughputPayload {
-    #[serde(default)]
-    window_secs: u64,
-    #[serde(default)]
-    total_transfers: u32,
-    #[serde(default)]
-    peak_bucket: u32,
-    #[serde(default)]
-    buckets: Vec<ThroughputBucketPayload>,
-}
-
-#[derive(Deserialize, Default)]
-struct ThroughputBucketPayload {
-    #[serde(default)]
-    total: u32,
 }
 
 pub fn attach(window: &MainWindow, api: Api) {
@@ -337,18 +263,6 @@ pub fn attach(window: &MainWindow, api: Api) {
             patch(weak.clone(), api.clone(), serde_json::json!({ "quick_send_ttl_secs": secs as u64 }), "Quick Send expiry updated");
         });
     }
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_save_files_dir(move |dir| {
-            patch(weak.clone(), api.clone(), serde_json::json!({ "files_dir": dir.to_string() }), "Files folder updated");
-        });
-    }
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_open_files_dir(move || {
-            post_open(weak.clone(), api.clone(), "/api/open-files", None);
-        });
-    }
 
     // Startup & system
     {
@@ -399,50 +313,6 @@ pub fn attach(window: &MainWindow, api: Api) {
         });
     }
 
-    // Phone backup (optional add-on)
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_trigger_sync(move || {
-            let api2 = api.clone();
-            let weak2 = weak.clone();
-            thread::spawn(move || {
-                let res = api2.post_empty("/api/sync");
-                let _ = slint::invoke_from_event_loop(move || match res {
-                    Ok(()) => {
-                        set_feedback(&weak2, "Checking cloud inbox…", false);
-                        fetch_all(weak2.clone(), api2.clone());
-                    }
-                    Err(err) => set_feedback(&weak2, &format!("Sync failed: {err}"), true),
-                });
-            });
-        });
-    }
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_save_library_dir(move |dir| {
-            patch(weak.clone(), api.clone(), serde_json::json!({ "library": dir.to_string() }), "Photo library updated");
-        });
-    }
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_open_library_dir(move || {
-            post_open(weak.clone(), api.clone(), "/api/open-library", None);
-        });
-    }
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_set_organize_by_folder(move |v| {
-            patch(weak.clone(), api.clone(), serde_json::json!({ "organize_by_folder": v }), "Folder organization updated");
-        });
-    }
-    {
-        let (weak, api) = (weak.clone(), api.clone());
-        s.on_set_sync_interval(move |secs| {
-            patch(weak.clone(), api.clone(), serde_json::json!({ "sync_interval_secs": secs as u64 }), "Cloud check interval updated");
-        });
-    }
-
-    fetch_all(weak, api);
 }
 
 pub fn refresh(window: &MainWindow) {
@@ -503,12 +373,6 @@ fn post_open(weak: Weak<MainWindow>, api: Api, endpoint: &'static str, body: Opt
 }
 
 /// `https://user@host:port/path` -> `host:port` (just the host for display).
-fn url_host(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.rsplit_once('@').map_or(authority, |(_, h)| h).to_string()
-}
-
 fn middle_elide_path(path: &str, max_chars: usize) -> String {
     let chars: Vec<_> = path.chars().collect();
     if chars.len() <= max_chars {
@@ -529,14 +393,7 @@ fn middle_elide_path(path: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod path_tests {
-    use super::{middle_elide_path, url_host};
-
-    #[test]
-    fn worker_url_shows_only_the_host() {
-        assert_eq!(url_host("https://cloudwind.example.workers.dev/v1"), "cloudwind.example.workers.dev");
-        assert_eq!(url_host("https://token@host.example:8443/x?y"), "host.example:8443");
-        assert_eq!(url_host("host-only"), "host-only");
-    }
+    use super::middle_elide_path;
 
     #[test]
     fn paths_keep_the_root_and_more_of_the_tail() {
@@ -556,10 +413,6 @@ mod path_tests {
 fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
     let s = w.global::<SettingsState>();
     s.set_start_on_login(snap.start_on_login);
-    s.set_sync_interval_secs(snap.sync_interval_secs as i32);
-    s.set_organize_by_folder(snap.organize_by_folder);
-    s.set_library_dir(snap.library.into());
-    s.set_files_dir(snap.files_dir.into());
     s.set_receive_dir(snap.receive_dir.into());
     s.set_quick_send_ttl_secs(snap.quick_send_ttl_secs as i32);
     s.set_lan_port(snap.lan_port.to_string().into());
@@ -607,24 +460,6 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
 
 fn apply_status(w: &MainWindow, st: StatusPayload) {
     let s = w.global::<SettingsState>();
-    s.set_backup_syncing(st.syncing);
-    s.set_cert_fingerprint(st.cert_fingerprint.into());
-    s.set_backup_worker_host(st.worker_url.as_deref().map(url_host).unwrap_or_default().into());
-    s.set_backup_last_check(
-        match st.last_check_at {
-            Some(at) => fmt_ago(Some(at), st.now),
-            None => "Not yet".to_string(),
-        }
-        .into(),
-    );
-    let problems: Vec<String> = [
-        st.last_sync_error.map(|e| format!("Cloud sync: {e}")),
-        st.last_hint_error.map(|e| format!("LAN address announcement: {e}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    s.set_backup_problem(problems.join(" · ").into());
     if let Some(health) = st.shelf_health {
         let banner = health.banner_text().unwrap_or_default();
         s.set_shelf_health_banner(banner.into());
@@ -644,65 +479,7 @@ fn apply_status(w: &MainWindow, st: StatusPayload) {
         })
         .collect();
     s.set_activity(ModelRc::new(VecModel::from(activity)));
-
-    if let Some(p) = st.pipeline {
-        s.set_backup_pc_stored(p.pc_stored.to_string().into());
-        s.set_backup_left_to_sync(p.left_to_sync.to_string().into());
-        s.set_backup_left_bytes(fmt_bytes(p.left_to_sync_bytes).into());
-        s.set_backup_session_direct(p.phone_direct.to_string().into());
-        s.set_backup_session_cloud(p.phone_cloud.to_string().into());
-        s.set_backup_retrying(p.retrying.to_string().into());
-        match (p.cloud_inbox_bytes, p.cloud_cap_bytes) {
-            (Some(used), Some(cap)) if cap > 0 => {
-                s.set_backup_inbox_usage(format!("{} / {}", fmt_bytes(used), fmt_bytes(cap)).into());
-                s.set_backup_inbox_ratio((used as f32 / cap as f32).clamp(0.0, 1.0));
-            }
-            _ => {
-                let label = if st.worker_url.is_some() {
-                    "Checking cloud inbox…".into()
-                } else {
-                    "Local inbox (no cloud worker)".into()
-                };
-                s.set_backup_inbox_usage(label);
-                s.set_backup_inbox_ratio(0.0);
-            }
-        }
-    }
-
-    if let Some(h) = st.health {
-        s.set_backup_phone_note(h.phone_description.into());
-        s.set_backup_phone_stalled(h.phone_stalled);
-    } else if st.worker_url.is_some() {
-        s.set_backup_phone_note("Waiting for the cloud worker to report phone backup status.".into());
-        s.set_backup_phone_stalled(false);
-    } else {
-        s.set_backup_phone_note("Connect your cloud worker to monitor background phone backup.".into());
-        s.set_backup_phone_stalled(false);
-    }
-
-    if let Some(tp) = st.throughput {
-        let win = if tp.window_secs <= 3600 {
-            "Last 1h".to_string()
-        } else {
-            format!("Last {}h", tp.window_secs / 3600)
-        };
-        let summary = format!(
-            "{win} · {} transfer{}",
-            tp.total_transfers,
-            if tp.total_transfers == 1 { "" } else { "s" }
-        );
-        s.set_backup_throughput_summary(summary.into());
-        let peak = tp.peak_bucket.max(1) as f32;
-        let bars: Vec<ThroughputBarView> = tp
-            .buckets
-            .into_iter()
-            .map(|b| ThroughputBarView {
-                fraction: if b.total == 0 { 0.0 } else { (b.total as f32 / peak).clamp(0.15, 1.0) },
-                total: b.total as i32,
-            })
-            .collect();
-        s.set_backup_throughput_bars(ModelRc::new(VecModel::from(bars)));
-    }
+    s.set_cert_fingerprint(st.cert_fingerprint.into());
 }
 
 fn set_feedback(weak: &Weak<MainWindow>, msg: &str, is_error: bool) {

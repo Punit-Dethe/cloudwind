@@ -52,7 +52,7 @@ try {
     $env:USERPROFILE = $root
     $env:HOME = $root
     $env:RUST_BACKTRACE = '1'
-    & $Exe init --library (Join-Path $root 'Photos') | Out-Null
+    & $Exe init | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "init failed" }
     $db = Join-Path $root '.config/cloudwind/state'
 

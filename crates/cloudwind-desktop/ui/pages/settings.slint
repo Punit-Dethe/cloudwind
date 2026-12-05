@@ -1,4 +1,4 @@
-// Settings page: Shelf, Clipboard, Folders, Startup, Phone backup (add-on), and Recent activity.
+// Settings page: Shelf, Clipboard, Folders, Startup, and Recent activity.
 // The desktop app is the only Cloudwind UI (the web dashboard is retired); it is dark only.
 import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
 import {
@@ -14,13 +14,8 @@ import {
     PathDisplay,
 } from "../settings/controls.slint";
 
-export struct ThroughputBarView {
-    fraction: float,
-    total: int,
-}
-
 export struct ActivityView {
-    // "direct" | "cloud" | "quick" | "saved" | "error" | "info"
+    // "quick" | "saved" | "error" | "info"
     kind: string,
     message: string,
     ago: string,
@@ -46,7 +41,6 @@ export global SettingsState {
 
     // Folders & Quick Send
     in-out property <string> receive-dir: "";
-    in-out property <string> files-dir: "";
     in-out property <int> quick-send-ttl-secs: 86400;
 
     // Startup & Windows / System
@@ -59,29 +53,6 @@ export global SettingsState {
     in-out property <string> config-path: "";
     in-out property <string> exe-path: "";
     in-out property <string> cert-fingerprint: "";
-
-    // Phone backup (optional add-on)
-    in-out property <string> library-dir: "";
-    in-out property <bool> organize-by-folder: true;
-    in-out property <int> sync-interval-secs: 60;
-    in-out property <bool> backup-syncing: false;
-    in-out property <string> backup-pc-stored: "0";
-    in-out property <string> backup-left-to-sync: "0";
-    in-out property <string> backup-left-bytes: "0 B";
-    in-out property <string> backup-session-direct: "0";
-    in-out property <string> backup-session-cloud: "0";
-    in-out property <string> backup-retrying: "0";
-    in-out property <string> backup-inbox-usage: "Not configured";
-    in-out property <float> backup-inbox-ratio: 0.0;
-    in-out property <string> backup-phone-note: "";
-    in-out property <bool> backup-phone-stalled: false;
-    in-out property <string> backup-throughput-summary: "No transfers in the last hour";
-    in-out property <[ThroughputBarView]> backup-throughput-bars: [];
-    // Cloud worker host, or "" when backup runs over the home network only.
-    in-out property <string> backup-worker-host: "";
-    in-out property <string> backup-last-check: "";
-    // Last cloud sync / LAN-address announcement error, "" when healthy.
-    in-out property <string> backup-problem: "";
 
     // Recent activity this session (newest first, at most 8).
     in-out property <[ActivityView]> activity: [];
@@ -105,19 +76,11 @@ export global SettingsState {
     callback save-receive-dir(string);
     callback open-receive-dir();
     callback set-quick-send-ttl(int);
-    callback save-files-dir(string);
-    callback open-files-dir();
 
     callback set-start-on-login(bool);
     callback install-app();
     callback save-ui-port(string);
 
-    // Phone backup add-on callbacks
-    callback trigger-sync();
-    callback save-library-dir(string);
-    callback open-library-dir();
-    callback set-organize-by-folder(bool);
-    callback set-sync-interval(int);
 }
 
 component SettingRow inherits HorizontalLayout {
@@ -178,17 +141,6 @@ component PathValue inherits Rectangle {
     }
 }
 
-component ValueText inherits Text {
-    horizontal-alignment: right;
-    vertical-alignment: center;
-    overflow: elide;
-    min-width: 0px;
-    max-width: 260px;
-    color: Theme.ink-2;
-    font-family: Theme.font-mono;
-    font-size: 11.5px;
-}
-
 // Multi-line error/warning note: errors carry paths and OS messages, so they wrap instead of eliding.
 component ProblemBar inherits Rectangle {
     in property <string> message;
@@ -224,39 +176,6 @@ component ProblemBar inherits Rectangle {
     }
 }
 
-component StatTile inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <color> value-color: Theme.ink;
-    height: 60px;
-    border-radius: 10px;
-    background: Theme.card-surface-subtle;
-    border-width: 1px;
-    border-color: #ffffff0c;
-    horizontal-stretch: 1;
-
-    VerticalLayout {
-        padding: 10px;
-        spacing: 3px;
-        alignment: center;
-        Text {
-            text: root.label;
-            overflow: elide;
-            color: Theme.ink-3;
-            font-family: Theme.font-sans;
-            font-size: 11px;
-        }
-        Text {
-            text: root.value;
-            color: root.value-color;
-            font-family: Theme.font-sans;
-            font-size: 16px;
-            font-weight: 600;
-            overflow: elide;
-        }
-    }
-}
-
 export component SettingsPage inherits Rectangle {
     clip: true;
     background: transparent;
@@ -286,7 +205,7 @@ export component SettingsPage inherits Rectangle {
                         font-weight: 600;
                     }
                     Text {
-                        text: "Shelf, clipboard history, folders, startup, and optional phone backup";
+                        text: "Shelf, clipboard history, folders and startup";
                         wrap: word-wrap;
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
@@ -641,245 +560,7 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // 4. PHONE BACKUP (OPTIONAL ADD-ON)
-            VerticalLayout {
-                spacing: 10px;
-                SectionHeader {
-                    title: "PHONE BACKUP";
-                    badge: "OPTIONAL ADD-ON";
-                    badge-fg: Theme.ink-2;
-                    badge-bg: Theme.chip-bg;
-                }
-
-                SurfaceCard {
-                    VerticalLayout {
-                        // Pipeline & cloud inbox status header
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 12px;
-
-                            HorizontalLayout {
-                                alignment: space-between;
-                                VerticalLayout {
-                                    spacing: 2px;
-                                    Text {
-                                        text: "Background photo & file backup";
-                                        color: Theme.ink;
-                                        font-family: Theme.font-sans;
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                    }
-                                    Text {
-                                        text: "Optional add-on that backs up your phone's photos to a PC folder with encrypted cloud fallback.";
-                                        color: Theme.ink-2;
-                                        font-family: Theme.font-sans;
-                                        font-size: 12px;
-                                    }
-                                }
-                                PillButton {
-                                    label: SettingsState.backup-syncing ? "Syncing…" : "Sync now";
-                                    enabled: !SettingsState.backup-syncing;
-                                    clicked => { SettingsState.trigger-sync(); }
-                                }
-                            }
-
-                            // Pipeline metrics row
-                            HorizontalLayout {
-                                spacing: 10px;
-                                StatTile { label: "Stored on PC"; value: SettingsState.backup-pc-stored; value-color: Theme.green; }
-                                StatTile {
-                                    label: "Left to sync";
-                                    value: SettingsState.backup-left-to-sync + " (" + SettingsState.backup-left-bytes + ")";
-                                    value-color: SettingsState.backup-left-to-sync == "0" ? Theme.ink : Theme.accent;
-                                }
-                                StatTile {
-                                    label: "Session direct / cloud";
-                                    value: SettingsState.backup-session-direct + " / " + SettingsState.backup-session-cloud;
-                                }
-                                StatTile {
-                                    label: "Retrying";
-                                    value: SettingsState.backup-retrying;
-                                    value-color: SettingsState.backup-retrying == "0" ? Theme.ink-2 : Theme.orange;
-                                }
-                            }
-
-                            // Cloud inbox bar + throughput sparkline
-                            HorizontalLayout {
-                                spacing: 12px;
-
-                                // Cloud inbox box
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 10px;
-                                    background: Theme.card-surface-subtle;
-                                    border-width: 1px;
-                                    border-color: #ffffff0c;
-
-                                    VerticalLayout {
-                                        padding: 12px;
-                                        spacing: 8px;
-                                        HorizontalLayout {
-                                            alignment: space-between;
-                                            Text { text: "Cloud inbox"; color: Theme.ink-2; font-size: 12px; font-weight: 500; }
-                                            Text { text: SettingsState.backup-inbox-usage; overflow: elide; color: Theme.ink-2; font-family: Theme.font-mono; font-size: 11.5px; }
-                                        }
-                                        Rectangle {
-                                            height: 5px;
-                                            border-radius: 2.5px;
-                                            background: #ffffff12;
-                                            Rectangle {
-                                                x: 0px;
-                                                width: parent.width * max(0.0, min(1.0, SettingsState.backup-inbox-ratio));
-                                                height: 5px;
-                                                border-radius: 2.5px;
-                                                background: SettingsState.backup-inbox-ratio > 0.85 ? Theme.orange : Theme.accent;
-                                            }
-                                        }
-                                        if SettingsState.backup-phone-note != "": Text {
-                                            text: SettingsState.backup-phone-note;
-                                            color: SettingsState.backup-phone-stalled ? Theme.orange : Theme.ink-3;
-                                            font-size: 11.5px;
-                                            wrap: word-wrap;
-                                        }
-                                    }
-                                }
-
-                                // Throughput bars box
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 10px;
-                                    background: Theme.card-surface-subtle;
-                                    border-width: 1px;
-                                    border-color: #ffffff0c;
-
-                                    VerticalLayout {
-                                        padding: 12px;
-                                        spacing: 8px;
-                                        HorizontalLayout {
-                                            alignment: space-between;
-                                            Text { text: "Throughput"; color: Theme.ink-2; font-size: 12px; font-weight: 500; }
-                                            Text { text: SettingsState.backup-throughput-summary; overflow: elide; color: Theme.ink-3; font-size: 11.5px; }
-                                        }
-                                        HorizontalLayout {
-                                            height: 36px;
-                                            spacing: 4px;
-                                            alignment: stretch;
-                                            for bar in SettingsState.backup-throughput-bars: Rectangle {
-                                                horizontal-stretch: 1;
-                                                background: transparent;
-                                                Rectangle {
-                                                    x: 0px;
-                                                    width: parent.width;
-                                                    height: max(3px, parent.height * max(0.0, min(1.0, bar.fraction)));
-                                                    y: parent.height - self.height;
-                                                    border-radius: 2px;
-                                                    background: bar.total > 0 ? Theme.accent : #ffffff14;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if SettingsState.backup-problem != "": VerticalLayout {
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            padding-bottom: 12px;
-                            ProblemBar { message: SettingsState.backup-problem; }
-                        }
-
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Cloud inbox";
-                            subtitle: SettingsState.backup-worker-host != ""
-                                ? "Encrypted fallback for photos and files when the phone is away from home."
-                                : "No cloud worker set up: backup runs over the home network only.";
-                            ValueText { text: SettingsState.backup-worker-host != "" ? SettingsState.backup-worker-host : "Not set up"; }
-                        }
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Last cloud check";
-                            ValueText { text: SettingsState.backup-last-check; }
-                        }
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Photo Library folder";
-                            subtitle: "Root folder where backed-up photos and videos are saved.";
-                            HorizontalLayout {
-                                spacing: 8px;
-                                DarkInput {
-                                    width: root.width < 740px ? 210px : 260px;
-                                    path: true;
-                                    mono: true;
-                                    text <=> SettingsState.library-dir;
-                                    placeholder: "D:\\Photos";
-                                    accepted(p) => { SettingsState.save-library-dir(p); }
-                                }
-                                PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-library-dir(SettingsState.library-dir); } }
-                                PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-library-dir(); } }
-                            }
-                        }
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Files folder";
-                            subtitle: "Where backed-up documents, audio, and other non-media phone files land.";
-                            HorizontalLayout {
-                                spacing: 8px;
-                                DarkInput {
-                                    width: root.width < 740px ? 210px : 260px;
-                                    path: true;
-                                    mono: true;
-                                    text <=> SettingsState.files-dir;
-                                    placeholder: "C:\\Users\\You\\Documents\\Cloudwind";
-                                    accepted(p) => { SettingsState.save-files-dir(p); }
-                                }
-                                PillButton { label: "Save"; btn-height: 32px; clicked => { SettingsState.save-files-dir(SettingsState.files-dir); } }
-                                PillButton { label: "Open"; btn-height: 32px; clicked => { SettingsState.open-files-dir(); } }
-                            }
-                        }
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Organize into subfolders";
-                            subtitle: "Saves each phone album into a 1-level subfolder (Camera, WhatsApp, etc.).";
-                            ToggleSwitch {
-                                checked: SettingsState.organize-by-folder;
-                                y: (parent.height - self.height) / 2;
-                                toggled(v) => { SettingsState.set-organize-by-folder(v); }
-                            }
-                        }
-                        Hairline { }
-
-                        SettingRow {
-                            title: "Cloud check interval";
-                            subtitle: "How often this PC polls the cloud inbox and refreshes its LAN address hint.";
-                            Rectangle {
-                                height: 30px;
-                                border-radius: 9px;
-                                background: Theme.card-surface-subtle;
-                                border-width: 1px;
-                                border-color: #ffffff10;
-                                HorizontalLayout {
-                                    padding: 2px;
-                                    spacing: 2px;
-                                    SegChoice { label: "30s"; active: SettingsState.sync-interval-secs == 30; clicked => { SettingsState.set-sync-interval(30); } }
-                                    SegChoice { label: "1m"; active: SettingsState.sync-interval-secs == 60; clicked => { SettingsState.set-sync-interval(60); } }
-                                    SegChoice { label: "2m"; active: SettingsState.sync-interval-secs == 120; clicked => { SettingsState.set-sync-interval(120); } }
-                                    SegChoice { label: "5m"; active: SettingsState.sync-interval-secs == 300; clicked => { SettingsState.set-sync-interval(300); } }
-                                    SegChoice { label: "10m"; active: SettingsState.sync-interval-secs == 600; clicked => { SettingsState.set-sync-interval(600); } }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. RECENT ACTIVITY (this agent session)
+            // 4. RECENT ACTIVITY (this agent session)
             VerticalLayout {
                 spacing: 10px;
                 SectionHeader { title: "RECENT ACTIVITY"; }
@@ -889,7 +570,7 @@ export component SettingsPage inherits Rectangle {
                         if SettingsState.activity.length == 0: HorizontalLayout {
                             padding: 16px;
                             Text {
-                                text: "Nothing yet this session. Backups, received files, and errors show up here.";
+                                text: "Nothing yet this session. Received files and errors show up here.";
                                 wrap: word-wrap;
                                 color: Theme.ink-3;
                                 font-family: Theme.font-sans;
@@ -910,8 +591,6 @@ export component SettingsPage inherits Rectangle {
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 3.5px;
                                     background: ev.kind == "error" ? Theme.orange
-                                        : ev.kind == "direct" ? Theme.green
-                                        : ev.kind == "cloud" ? Theme.accent
                                         : ev.kind == "quick" || ev.kind == "saved" ? #a78bfa
                                         : Theme.ink-3;
                                 }

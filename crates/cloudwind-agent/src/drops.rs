@@ -1,6 +1,6 @@
 //! Send-to-PC ("Save to PC" + "Quick Send") storage, promotion, and auto-expiry.
 //!
-//! Files sent via Send to PC stay completely separate from the Photo Library:
+//! Files received from a paired phone use the configured Received folder.
 //!   - **Save to PC** (`DropMode::Save`) lands permanently in `<receive_dir>` (default `Downloads/Cloudwind`).
 //!   - **Quick Send** (`DropMode::Quick`) lands in `<receive_dir>/Temp` so users can see and drag/drop
 //!     files directly in File Explorer, and auto-deletes after the configured TTL unless promoted via **Save**.
@@ -17,8 +17,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    inbox::random_id,
-    sync::{move_file, safe_name, unique_path},
+    files::{move_file, random_id, safe_name, unique_path},
 };
 
 pub const DEFAULT_QUICK_TTL_SECS: u64 = 24 * 3600;
@@ -59,7 +58,7 @@ pub struct DropItem {
     pub size: u64,
     pub sha256: String,
     pub mode: DropMode,
-    /// `"direct"` or `"cloud"`.
+    /// Transfer source, including historical sources in existing manifests.
     pub source: String,
     pub received_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,9 +67,6 @@ pub struct DropItem {
     kept: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     favorite_keep: bool,
-    /// Cloud inbox object ID when pulled from the cloud (prevents duplicates if receipt write retries).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cloud_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,7 +284,6 @@ impl DropStore {
     }
 
     /// Place a verified temporary file into `<receive_dir>` (Save) or `<receive_dir>/Temp` (Quick).
-    /// Unlike photo-library backup, Send to PC never skips a file based on `seen.txt`.
     pub fn place(
         &self,
         receive_dir: &Path,
@@ -307,7 +302,6 @@ impl DropStore {
             source,
             modified,
             sha256,
-            None,
             now_secs(),
         )
     }
@@ -321,7 +315,6 @@ impl DropStore {
         source: &str,
         modified: Option<u64>,
         sha256: &str,
-        cloud_id: Option<&str>,
         at: u64,
     ) -> Result<DropItem> {
         let _mutation = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
@@ -334,7 +327,6 @@ impl DropStore {
             source,
             modified,
             sha256,
-            cloud_id,
             at,
             &mut events,
         );
@@ -352,18 +344,11 @@ impl DropStore {
         source: &str,
         modified: Option<u64>,
         sha256: &str,
-        cloud_id: Option<&str>,
         at: u64,
         events: &mut Vec<DropEvent>,
     ) -> Result<DropItem> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         self.require_no_pending()?;
-        if let Some(cid) = cloud_id {
-            if let Some(existing) = items.iter().find(|it| it.cloud_id.as_deref() == Some(cid)) {
-                let _ = fs::remove_file(tmp);
-                return Ok(existing.clone());
-            }
-        }
         let target_dir = match mode {
             DropMode::Save => receive_dir.to_path_buf(),
             DropMode::Quick => temp_dir_for(receive_dir),
@@ -392,7 +377,6 @@ impl DropStore {
             } else {
                 None
             },
-            cloud_id: cloud_id.map(str::to_string),
             kept: Some(false),
             favorite_keep: false,
         };
@@ -791,7 +775,7 @@ mod tests {
         let store = DropStore::load(&state).unwrap();
         let tmp = write_tmp(dir.path(), "part", b"payload");
         let item = store.place_at(&recv, &tmp, "keep.bin", DropMode::Quick, "direct",
-            None, "", None, 10).unwrap();
+            None, "", 10).unwrap();
         let manifest = state.join("drops.json");
         let backup = state.join("backup.json");
         fs::rename(&manifest, &backup).unwrap();
@@ -831,7 +815,6 @@ mod tests {
                     "direct",
                     None,
                     "",
-                    None,
                     10,
                 )
                 .unwrap()
@@ -867,25 +850,17 @@ mod tests {
 
         let t1 = write_tmp(d.path(), "t1", b"permanent doc");
         let saved = store
-            .place_at(&recv, &t1, "report.pdf", DropMode::Save, "direct", Some(1_700_000_000), "aa", None, 1000)
+            .place_at(&recv, &t1, "report.pdf", DropMode::Save, "direct", Some(1_700_000_000), "aa", 1000)
             .unwrap();
         assert_eq!(saved.path, recv.join("report.pdf"));
         assert_eq!(fs::read(&saved.path).unwrap(), b"permanent doc");
 
         let t2 = write_tmp(d.path(), "t2", b"quick pic");
         let quick = store
-            .place_at(&recv, &t2, "receipt.jpg", DropMode::Quick, "cloud", None, "bb", Some("cloud-1"), 1010)
+            .place_at(&recv, &t2, "receipt.jpg", DropMode::Quick, "cloud", None, "bb", 1010)
             .unwrap();
         assert_eq!(quick.path, recv.join("Temp").join("receipt.jpg"));
         assert_eq!(fs::read(&quick.path).unwrap(), b"quick pic");
-
-        // Re-placing the exact same cloud_id is idempotent (no duplicate file created).
-        let t2_dup = write_tmp(d.path(), "t2dup", b"quick pic");
-        let same = store
-            .place_at(&recv, &t2_dup, "receipt.jpg", DropMode::Quick, "cloud", None, "bb", Some("cloud-1"), 1020)
-            .unwrap();
-        assert_eq!(same.id, quick.id);
-        assert!(!recv.join("Temp").join("receipt (1).jpg").exists());
 
         // Reloading persists both.
         let reloaded = DropStore::load(&d.path().join("state")).unwrap();
@@ -908,12 +883,12 @@ mod tests {
 
         let tmp = write_tmp(d.path(), "t", b"new notes");
         let quick = store
-            .place_at(&recv, &tmp, "notes.txt", DropMode::Quick, "direct", None, "cc", None, 2000)
+            .place_at(&recv, &tmp, "notes.txt", DropMode::Quick, "direct", None, "cc", 2000)
             .unwrap();
         // A newer saved file arrives after the quick send.
         let tmp_newer = write_tmp(d.path(), "tnew", b"newer saved");
         store
-            .place_at(&recv, &tmp_newer, "other.pdf", DropMode::Save, "direct", None, "c2", None, 2200)
+            .place_at(&recv, &tmp_newer, "other.pdf", DropMode::Save, "direct", None, "c2", 2200)
             .unwrap();
         assert!(recv.join("Temp").join("notes.txt").exists());
 
@@ -940,12 +915,12 @@ mod tests {
 
         let t1 = write_tmp(d.path(), "t1", b"expires soon");
         let q1 = store
-            .place_at(&recv, &t1, "a.png", DropMode::Quick, "direct", None, "d1", None, 1000)
+            .place_at(&recv, &t1, "a.png", DropMode::Quick, "direct", None, "d1", 1000)
             .unwrap();
 
         let t2 = write_tmp(d.path(), "t2", b"newer");
         let q2 = store
-            .place_at(&recv, &t2, "b.png", DropMode::Quick, "direct", None, "d2", None, 5000)
+            .place_at(&recv, &t2, "b.png", DropMode::Quick, "direct", None, "d2", 5000)
             .unwrap();
 
         // Manual file placed by the user directly in Temp must NEVER be auto-deleted.
@@ -971,11 +946,11 @@ mod tests {
 
         let tq = write_tmp(d.path(), "tq", b"temp");
         let q = store
-            .place_at(&recv, &tq, "tmp.pdf", DropMode::Quick, "direct", None, "e1", None, 1000)
+            .place_at(&recv, &tq, "tmp.pdf", DropMode::Quick, "direct", None, "e1", 1000)
             .unwrap();
         let ts = write_tmp(d.path(), "ts", b"perm");
         let s = store
-            .place_at(&recv, &ts, "perm.pdf", DropMode::Save, "direct", None, "e2", None, 1000)
+            .place_at(&recv, &ts, "perm.pdf", DropMode::Save, "direct", None, "e2", 1000)
             .unwrap();
 
         assert!(store.delete_quick(&q.id).unwrap());
@@ -1014,11 +989,7 @@ mod tests {
         store.set_observer(rec.clone());
 
         let q = store
-            .place_at(&recv, &write_tmp(d.path(), "a", b"a"), "a.png", DropMode::Quick, "direct", None, "s1", Some("c1"), 1000)
-            .unwrap();
-        // Idempotent cloud re-place: no event.
-        store
-            .place_at(&recv, &write_tmp(d.path(), "a2", b"a"), "a.png", DropMode::Quick, "cloud", None, "s1", Some("c1"), 1001)
+            .place_at(&recv, &write_tmp(d.path(), "a", b"a"), "a.png", DropMode::Quick, "direct", None, "s1", 1000)
             .unwrap();
         assert_eq!(rec.take(), ["placed a.png quick"]);
 
@@ -1028,10 +999,10 @@ mod tests {
         assert!(rec.take().is_empty());
 
         let q2 = store
-            .place_at(&recv, &write_tmp(d.path(), "b", b"b"), "b.png", DropMode::Quick, "direct", None, "s2", None, 1000)
+            .place_at(&recv, &write_tmp(d.path(), "b", b"b"), "b.png", DropMode::Quick, "direct", None, "s2", 1000)
             .unwrap();
         let q3 = store
-            .place_at(&recv, &write_tmp(d.path(), "c", b"c"), "c.png", DropMode::Quick, "direct", None, "s3", None, 5000)
+            .place_at(&recv, &write_tmp(d.path(), "c", b"c"), "c.png", DropMode::Quick, "direct", None, "s3", 5000)
             .unwrap();
         rec.take();
         assert!(store.delete_quick(&q2.id).unwrap());
@@ -1051,12 +1022,12 @@ mod tests {
 
         // Missing file found by existing_path / promote.
         let q4 = store
-            .place_at(&recv, &write_tmp(d.path(), "d", b"d"), "d.png", DropMode::Quick, "direct", None, "s4", None, 9000)
+            .place_at(&recv, &write_tmp(d.path(), "d", b"d"), "d.png", DropMode::Quick, "direct", None, "s4", 9000)
             .unwrap();
         fs::remove_file(&q4.path).unwrap();
         assert!(store.promote_at(&q4.id, &recv, 9001).is_err());
         let q5 = store
-            .place_at(&recv, &write_tmp(d.path(), "e", b"e"), "e.png", DropMode::Save, "direct", None, "s5", None, 9000)
+            .place_at(&recv, &write_tmp(d.path(), "e", b"e"), "e.png", DropMode::Save, "direct", None, "s5", 9000)
             .unwrap();
         fs::remove_file(&q5.path).unwrap();
         assert!(store.existing_path(&q5.id).is_err());
@@ -1072,24 +1043,24 @@ mod tests {
 
         // Saved-history pruning notifies for the entry that falls off (its file stays).
         let first = store
-            .place_at(&recv, &write_tmp(d.path(), "s0", b"0"), "s0.txt", DropMode::Save, "direct", None, "h0", None, 10_000)
+            .place_at(&recv, &write_tmp(d.path(), "s0", b"0"), "s0.txt", DropMode::Save, "direct", None, "h0", 10_000)
             .unwrap();
         for i in 1..MAX_SAVED_HISTORY {
             let t = write_tmp(d.path(), &format!("s{i}"), b"x");
             store
-                .place_at(&recv, &t, &format!("s{i}.txt"), DropMode::Save, "direct", None, "h", None, 10_000 + i as u64)
+                .place_at(&recv, &t, &format!("s{i}.txt"), DropMode::Save, "direct", None, "h", 10_000 + i as u64)
                 .unwrap();
         }
         rec.take();
         store
-            .place_at(&recv, &write_tmp(d.path(), "last", b"x"), "last.txt", DropMode::Save, "direct", None, "h", None, 20_000)
+            .place_at(&recv, &write_tmp(d.path(), "last", b"x"), "last.txt", DropMode::Save, "direct", None, "h", 20_000)
             .unwrap();
         assert_eq!(rec.take(), ["placed last.txt save".to_string(), format!("removed {}", first.id)]);
         assert!(first.path.exists());
 
         store.clear_observer();
         store
-            .place_at(&recv, &write_tmp(d.path(), "z", b"z"), "z.png", DropMode::Quick, "direct", None, "z", None, 1)
+            .place_at(&recv, &write_tmp(d.path(), "z", b"z"), "z.png", DropMode::Quick, "direct", None, "z", 1)
             .unwrap();
         assert!(rec.take().is_empty());
         assert!(store.items().iter().any(|it| it.name == "z.png"));
