@@ -489,7 +489,7 @@ export component SettingsPage inherits Rectangle {
                     VerticalLayout {
                         SettingRow {
                             title: "Start with Windows";
-                            subtitle: "Runs the Cloudwind background agent quietly in the system tray at login.";
+                            subtitle: "Runs the Slipstream background agent quietly in the system tray at login.";
                             ToggleSwitch {
                                 checked: SettingsState.start-on-login;
                                 y: (parent.height - self.height) / 2;
@@ -502,7 +502,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Windows Start Menu app";
                             subtitle: SettingsState.install-note != ""
                                 ? SettingsState.install-note
-                                : "Install Cloudwind into Start Menu and Installed Apps (no admin required).";
+                                : "Install Slipstream into Start Menu and Installed Apps (no admin required).";
                             PillButton {
                                 label: SettingsState.installed ? "Update App" : "Install App";
                                 btn-height: 30px;

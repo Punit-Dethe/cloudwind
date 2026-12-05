@@ -309,7 +309,7 @@ fn apply_devices(w: &MainWindow, data: DevicesPayload) {
     } else if data.phone.can_send {
         "Items queue for pickup"
     } else if data.phone.paired {
-        "Open Cloudwind on Wi-Fi once"
+        "Open Slipstream on Wi-Fi once"
     } else {
         "Pair to connect"
     };
@@ -415,7 +415,7 @@ fn fetch_pair_qr(weak: Weak<MainWindow>, api: Api) {
                 Err(_) => {
                     s.set_pair_available(false);
                     s.set_pair_error(
-                        "Could not generate a pairing code. Make sure the Cloudwind agent is running, then try again."
+                        "Could not generate a pairing code. Make sure the Slipstream agent is running, then try again."
                             .into(),
                     );
                 }

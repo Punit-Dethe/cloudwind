@@ -94,7 +94,7 @@ export component DevicesPage inherits Rectangle {
                     }
                     Text {
                         wrap: word-wrap;
-                        text: "Manage this PC’s name and paired Cloudwind phones";
+                        text: "Manage this PC’s name and paired Slipstream phones";
                         color: Theme.ink-2;
                         font-family: Theme.font-sans;
                         font-size: 12.5px;
@@ -209,7 +209,7 @@ export component DevicesPage inherits Rectangle {
             VerticalLayout {
                 spacing: 10px;
                 SectionHeader {
-                    title: "PAIRED CLOUDWIND PHONES";
+                    title: "PAIRED SLIPSTREAM PHONES";
                     badge: DevicesState.paired-phones.length > 0 ? ("" + DevicesState.paired-phones.length) : "";
                     badge-fg: DevicesState.phone-online ? Theme.green : Theme.ink-2;
                     badge-bg: DevicesState.phone-online ? Theme.green-tint : Theme.chip-bg;
@@ -241,7 +241,7 @@ export component DevicesPage inherits Rectangle {
                                 Text {
                                     text: DevicesState.paired-phones.length > 0
                                         ? "Each phone gets its own LAN credential and can be renamed or unpaired individually."
-                                        : "Scan the pairing QR code from the Cloudwind Android app to connect over Wi-Fi.";
+                                        : "Scan the pairing QR code from the Slipstream Android app to connect over Wi-Fi.";
                                     color: Theme.ink-2;
                                     font-family: Theme.font-sans;
                                     font-size: 12px;
@@ -472,7 +472,7 @@ export component DevicesPage inherits Rectangle {
                                     alignment: center;
 
                                     Text {
-                                        text: "Scan with the Cloudwind Android app";
+                                        text: "Scan with the Slipstream Android app";
                                         color: Theme.ink;
                                         font-family: Theme.font-sans;
                                         font-size: 14px;

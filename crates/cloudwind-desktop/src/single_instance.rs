@@ -99,7 +99,7 @@ mod win {
 
     use super::{code_to_page, mutex_name_for_api, page_to_code, SingleInstanceGuard};
 
-    const WINDOW_TITLE: &str = "Cloudwind";
+    const WINDOW_TITLE: &str = "Slipstream";
     const SUBCLASS_ID: usize = 0x4357_4432; // "CWD2"
 
     static ACTIVATE_MSG: OnceLock<u32> = OnceLock::new();

@@ -566,9 +566,9 @@ fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<Ca
     if !snap.devices.paired_phones.is_empty() {
         for p in &snap.devices.paired_phones {
             let subtitle = if p.online {
-                "Cloudwind · Online".to_string()
+                "Slipstream · Online".to_string()
             } else {
-                "Cloudwind · Queues offline".to_string()
+                "Slipstream · Queues offline".to_string()
             };
             targets.push(SendTarget {
                 id: p.id.clone().into(),
@@ -590,9 +590,9 @@ fn apply_snapshot(w: &MainWindow, snap: SendSnapshot, drops_cache: &Arc<Mutex<Ca
         }
     } else if phone.can_send {
         let subtitle = if phone.online {
-            "Cloudwind · Online".to_string()
+            "Slipstream · Online".to_string()
         } else {
-            "Cloudwind · Queues offline".to_string()
+            "Slipstream · Queues offline".to_string()
         };
         targets.push(SendTarget {
             id: phone.id.clone().into(),

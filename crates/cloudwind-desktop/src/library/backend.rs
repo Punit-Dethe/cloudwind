@@ -91,7 +91,7 @@ pub struct Offline(pub String);
 
 impl std::fmt::Display for Offline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Cloudwind is not running ({})", self.0)
+        write!(f, "Slipstream is not running ({})", self.0)
     }
 }
 
@@ -102,7 +102,7 @@ pub fn is_offline(e: &anyhow::Error) -> bool {
 /// Text for a toast: the agent's message, or a short offline note.
 pub fn error_text(e: &anyhow::Error) -> String {
     if is_offline(e) {
-        "Cloudwind is not running".into()
+        "Slipstream is not running".into()
     } else if let Some(api) = e.downcast_ref::<ApiError>() {
         api.message.clone()
     } else {
@@ -199,7 +199,7 @@ impl StorageHealthDto {
                         "read_only_or_locked" => "Shelf storage is locked or read-only. Close other apps using shelf.db or check folder permissions; existing items were not deleted.".to_owned(),
                         "disk_full" => "Disk is full — Shelf cannot save new items or run cleanup. Free up space to resume.".to_owned(),
                         "corrupt" => "Shelf database is damaged and unreadable. Your files on disk were left untouched.".to_owned(),
-                        "newer_schema" => "Shelf database was created by a newer version of Cloudwind. Update Cloudwind to read it.".to_owned(),
+                        "newer_schema" => "Shelf database was created by a newer version of Slipstream. Update Slipstream to read it.".to_owned(),
                         _ => "Shelf storage is unavailable.".to_owned(),
                     }),
             );
