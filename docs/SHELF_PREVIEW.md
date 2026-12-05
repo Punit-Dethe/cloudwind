@@ -121,7 +121,7 @@ decode is in flight.
 `cargo run --release -p cloudwind-shelf-ui --example preview_memory -- <scale> <video>`: Private
 Bytes of a process rendering the Shelf with Slint's software renderer into a canvas-sized frame
 buffer (as the layered window does), after a warm-up open/close of each kind. 1920×1080 display,
-medium cards, synthetic 1080p H.264 clip for the video.
+default cards, synthetic 1080p H.264 clip for the video.
 
 | Preview | 1.0× open | 1.5× open | 2.0× open | Raster held (1.5×) | After close |
 | --- | --- | --- | --- | --- | --- |

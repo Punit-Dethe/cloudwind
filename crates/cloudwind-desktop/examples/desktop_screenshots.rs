@@ -306,7 +306,7 @@ fn populate_settings_fake(w: &MainWindow) {
     s.set_hover_open_delay_ms("220".into());
     s.set_auto_reveal(true);
     s.set_link_previews(false);
-    s.set_card_size("medium".into());
+    s.set_card_size("default".into());
     s.set_clipboard_capture(true);
     s.set_clipboard_max_items("500".into());
     s.set_clipboard_max_days("15".into());

@@ -66,7 +66,8 @@ fn showcase(store: Arc<FakeStore>, size: CardSize) -> anyhow::Result<ShelfContro
     ui.global::<CardMetrics>().set_size(match size {
         CardSize::Small => 0,
         CardSize::Medium => 1,
-        CardSize::Large => 2,
+        CardSize::Default => 2,
+        CardSize::Large => 3,
     });
     ui.window().set_size(LogicalSize::new(
         ui.get_shelf_canvas_width(),
@@ -447,7 +448,14 @@ fn main() -> anyhow::Result<()> {
     api.set_devices(saved_devices);
     ctrl.refresh();
 
-    // 17. Send states: in progress, sent, long device name, long error (drag box + header pill)
+    // 17. Send states: waiting (queued), in progress, sent, long device name, long error (drag box + header pill)
+    let waiting = SendProgress {
+        state: SendState::Queued,
+        bytes_sent: 0,
+        bytes_total: 3_670_016,
+        items_done: 0,
+        items_total: 1,
+    };
     let progress = |state: SendState| SendProgress {
         state,
         bytes_sent: 2_280_000,
@@ -463,6 +471,8 @@ fn main() -> anyhow::Result<()> {
             .into(),
     );
     ctrl.set_mode(ShelfMode::Drag);
+    ctrl.set_send_progress("Pixel 8", Some(&waiting));
+    render_window_to_png(&out_dir.join("17_send_waiting.png"), false)?;
     ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Sending)));
     render_window_to_png(&out_dir.join("17_send_in_progress.png"), false)?;
     ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Done)));
@@ -496,6 +506,12 @@ fn main() -> anyhow::Result<()> {
     }
     ctrl.set_mode(ShelfMode::Normal);
     ctrl.select_tab("history");
+    ctrl.set_send_progress("Pixel 8", Some(&waiting));
+    render_window_to_png(&out_dir.join("17f0_pill_waiting.png"), false)?;
+    ctrl.set_send_progress("", Some(&progress(SendState::Done)));
+    render_window_to_png(&out_dir.join("17f1_pill_sent_short.png"), false)?;
+    ctrl.set_send_progress("", Some(&progress(SendState::Sending)));
+    render_window_to_png(&out_dir.join("17f2_pill_sending_short.png"), false)?;
     ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Sending)));
     render_window_to_png(&out_dir.join("17f_pill_sending.png"), false)?;
     ctrl.set_send_progress(long_name, Some(&progress(SendState::Done)));
@@ -874,7 +890,8 @@ fn main() -> anyhow::Result<()> {
         for (size, name) in [
             (CardSize::Small, "28a_card_size_small.png"),
             (CardSize::Medium, "28b_card_size_medium.png"),
-            (CardSize::Large, "28c_card_size_large.png"),
+            (CardSize::Default, "28c_card_size_default.png"),
+            (CardSize::Large, "28d_card_size_large.png"),
         ] {
             let ctrl = showcase(mixed()?, size)?;
             render_window_to_png(&out_dir.join(name), false)?;
@@ -903,7 +920,7 @@ fn main() -> anyhow::Result<()> {
             for (i, (name, size)) in files.iter().enumerate() {
                 store.insert(NewItem::from_file(Lane::Clipboard, PathBuf::from(name), *size, "application/octet-stream", None, app("File Explorer"), FIXED_NOW - 6000 + i as u64 * 300))?;
             }
-            let ctrl = showcase(store, CardSize::Medium)?;
+            let ctrl = showcase(store, CardSize::Default)?;
             render_window_to_png(&out_dir.join("29a_file_families.png"), false)?;
             ctrl.window().invoke_ensure_card_visible(9);
             render_window_to_png(&out_dir.join("29b_file_families_more.png"), false)?;
@@ -919,7 +936,7 @@ fn main() -> anyhow::Result<()> {
             link_with(&store, "https://revone.app/pricing", None, Some(&dusk), 1200)?;
             link_with(&store, "https://linear.app/method", Some("The Linear Method: practices for building software that people love"), None, 600)?;
             link_with(&store, "https://www.dock.cool/", Some("A useful Dock for live widgets."), Some(&bright), 60)?;
-            let _ctrl = showcase(store, CardSize::Medium)?;
+            let _ctrl = showcase(store, CardSize::Default)?;
             render_window_to_png(&out_dir.join("30_links_previewed_and_plain.png"), false)?;
         }
 
@@ -932,7 +949,7 @@ fn main() -> anyhow::Result<()> {
                     store.set_favorite(&it.id, true)?;
                 }
             }
-            let ctrl = showcase(store, CardSize::Medium)?;
+            let ctrl = showcase(store, CardSize::Default)?;
             render_window_to_png(&out_dir.join("31_color_cards.png"), false)?;
             ctrl.set_search("light grey");
             render_window_to_png(&out_dir.join("31b_light_grey_search.png"), false)?;
@@ -955,7 +972,7 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             }))?;
             link_with(&store, "https://docs.rs/slint/latest/slint/struct.Timer.html", None, None, 240)?;
-            let ctrl = showcase(store, CardSize::Medium)?;
+            let ctrl = showcase(store, CardSize::Default)?;
             render_window_to_png(&out_dir.join("30b_youtube_video_playlist.png"), false)?;
             for (edge, edge_name) in [
                 (ShelfEdge::Top, "top"),
@@ -971,6 +988,7 @@ fn main() -> anyhow::Result<()> {
                 for (size, size_name) in [
                     (CardSize::Small, "small"),
                     (CardSize::Medium, "medium"),
+                    (CardSize::Default, "default"),
                     (CardSize::Large, "large"),
                 ] {
                     ctrl.set_card_size(size);
@@ -993,7 +1011,7 @@ fn main() -> anyhow::Result<()> {
             store.insert(NewItem::from_text(Lane::QuickSend, "#FF6B35", phone(), FIXED_NOW - 60_000).expiring_at(ttl(60_000)))?;
             store.insert(NewItem::from_file(Lane::QuickSend, dusk.clone(), 3_500_000, "image/png", None, phone(), FIXED_NOW - 7200).expiring_at(ttl(7200)))?;
             store.insert(NewItem::from_text(Lane::QuickSend, "Wi-Fi password for the guest network is on the fridge", phone(), FIXED_NOW - 600).expiring_at(ttl(600)))?;
-            let ctrl = showcase(store, CardSize::Medium)?;
+            let ctrl = showcase(store, CardSize::Default)?;
             ctrl.select_tab("quick-send");
             render_window_to_png(&out_dir.join("32_quick_send_timer.png"), false)?;
         }
@@ -1012,7 +1030,7 @@ fn main() -> anyhow::Result<()> {
             Ok(store)
         };
         {
-            let ctrl = showcase(fav_store()?, CardSize::Medium)?;
+            let ctrl = showcase(fav_store()?, CardSize::Default)?;
             render_window_to_png(&out_dir.join("33a_favorites_in_place.png"), false)?;
             ctrl.set_force_hover_index(Some(0));
             render_window_to_png(&out_dir.join("33b_hover_star_outline.png"), false)?;
@@ -1030,7 +1048,7 @@ fn main() -> anyhow::Result<()> {
             let store = fav_store()?;
             let prompts = CategoryId(CAT_PROMPTS.into());
             store.upsert_category(cloudwind_shelf_core::Category { id: prompts.clone(), name: "Prompts".into(), position: 0 })?;
-            let ctrl = showcase(store.clone(), CardSize::Medium)?;
+            let ctrl = showcase(store.clone(), CardSize::Default)?;
             let first = ctrl.window().get_visible_cards().row_data(0).expect("a card").id;
             ctrl.window().invoke_card_delete(first.clone());
             assert!(ctrl.undo_pending(), "delete waits out the Undo window");
@@ -1049,7 +1067,7 @@ fn main() -> anyhow::Result<()> {
 
         // 35. Keyboard: hints while the shelf has focus, and the focus ring.
         {
-            let ctrl = showcase(mixed()?, CardSize::Medium)?;
+            let ctrl = showcase(mixed()?, CardSize::Default)?;
             ctrl.window().set_keyboard_active(true);
             ctrl.window().set_keyboard_nav(true);
             ctrl.window().invoke_key_navigate(1);
@@ -1103,7 +1121,8 @@ fn main() -> anyhow::Result<()> {
         for (size, name) in [
             (CardSize::Small, "39a_text_cards_small.png"),
             (CardSize::Medium, "39b_text_cards_medium.png"),
-            (CardSize::Large, "39c_text_cards_large.png"),
+            (CardSize::Default, "39c_text_cards_default.png"),
+            (CardSize::Large, "39d_text_cards_large.png"),
         ] {
             let ctrl = showcase(text_showcase()?, size)?;
             render_window_to_png(&out_dir.join(name), false)?;
@@ -1139,7 +1158,8 @@ fn main() -> anyhow::Result<()> {
             for (size, suffix) in [
                 (CardSize::Small, "a_small"),
                 (CardSize::Medium, "b_medium"),
-                (CardSize::Large, "c_large"),
+                (CardSize::Default, "c_default"),
+                (CardSize::Large, "d_large"),
             ] {
                 side_ctrl.set_card_size(size);
                 mount(&side_ctrl, edge, along, depth);
@@ -1159,6 +1179,38 @@ fn main() -> anyhow::Result<()> {
                     edge,
                 )?;
                 side_ctrl.set_mode(ShelfMode::Normal);
+                side_ctrl.set_card_size(CardSize::Default);
+                mount(&side_ctrl, edge, along, depth);
+                let short_send = SendProgress {
+                    state: SendState::Sending,
+                    bytes_sent: 1_000,
+                    bytes_total: 4_000,
+                    items_done: 0,
+                    items_total: 1,
+                };
+                side_ctrl.set_send_progress("", Some(&short_send));
+                render_edge_to_png(
+                    &out_dir.join("40e_position_left_pill_short.png"),
+                    false,
+                    edge,
+                )?;
+                let long_err = SendProgress {
+                    state: SendState::Failed("connection refused".into()),
+                    bytes_sent: 0,
+                    bytes_total: 4_000,
+                    items_done: 0,
+                    items_total: 1,
+                };
+                side_ctrl.set_send_progress(
+                    "Living Room Samsung Galaxy S24 Ultra (Work Profile)",
+                    Some(&long_err),
+                );
+                render_edge_to_png(
+                    &out_dir.join("40f_position_left_pill_long.png"),
+                    false,
+                    edge,
+                )?;
+                side_ctrl.set_send_progress("", None);
             }
             if !edge.is_vertical() {
                 let progress = SendProgress {
@@ -1230,7 +1282,7 @@ fn main() -> anyhow::Result<()> {
                 neutral_clipboard(),
                 FIXED_NOW - 120,
             ))?;
-            let ctrl = showcase(store, CardSize::Medium)?;
+            let ctrl = showcase(store, CardSize::Default)?;
             let ui = ctrl.window();
             let card_w = ui.get_card_width();
             let card_h = ui.get_card_height();
@@ -1488,7 +1540,7 @@ fn preview_shots(out_dir: &Path, scale: f32) -> anyhow::Result<()> {
     }
 
     text("https://example.org/guide", FIXED_NOW - 540)?;
-    let ctrl = showcase(store, CardSize::Medium)?;
+    let ctrl = showcase(store, CardSize::Default)?;
     ctrl.window()
         .window()
         .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale });

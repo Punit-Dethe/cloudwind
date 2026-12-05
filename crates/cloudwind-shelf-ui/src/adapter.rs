@@ -313,16 +313,26 @@ pub fn build_send_status(target_alias: &str, progress: &SendProgress) -> SendSta
         state_label.clone()
     };
 
+    // Only active transfers carry a progress fraction; queued/waiting (and terminal non-success)
+    // states stay at 0.0 so the ring shows no filled progress arc until bytes actually move.
+    let shown_progress = match &progress.state {
+        SendState::Sending => {
+            if progress.bytes_total == 0 {
+                0.0
+            } else {
+                progress.fraction()
+            }
+        }
+        SendState::Done => 1.0,
+        SendState::Queued | SendState::Cancelled | SendState::Expired | SendState::Failed(_) => 0.0,
+    };
+
     SendStatusData {
         active: true,
         state_label: state_label.into(),
         verb: send_verb(&progress.state).into(),
         target_alias: alias.into(),
-        progress: if progress.state == SendState::Queued && progress.bytes_total == 0 {
-            0.0
-        } else {
-            progress.fraction()
-        },
+        progress: shown_progress,
         detail: elide_one_line(reason, SEND_REASON_MAX_CHARS).into(),
         full_text: full_text.into(),
         is_error,
@@ -764,6 +774,54 @@ mod send_status_tests {
         assert_eq!(s.state_label.as_str(), "Sending to Pixel 8…");
         assert_eq!(s.detail.as_str(), "");
         assert!((s.progress - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn waiting_and_non_sending_states_have_zero_progress() {
+        // Queued with 0 bytes sent, 0 total bytes, or even partial bytes from an earlier item in
+        // a batch must report 0.0 so the ring never draws a misleading progress arc while waiting.
+        for p in [
+            SendProgress {
+                state: SendState::Queued,
+                bytes_sent: 0,
+                bytes_total: 4_000,
+                items_done: 0,
+                items_total: 1,
+            },
+            SendProgress {
+                state: SendState::Queued,
+                bytes_sent: 0,
+                bytes_total: 0,
+                items_done: 0,
+                items_total: 1,
+            },
+            SendProgress {
+                state: SendState::Queued,
+                bytes_sent: 2_000,
+                bytes_total: 4_000,
+                items_done: 1,
+                items_total: 2,
+            },
+            SendProgress {
+                state: SendState::Sending,
+                bytes_sent: 0,
+                bytes_total: 4_000,
+                items_done: 0,
+                items_total: 1,
+            },
+            SendProgress {
+                state: SendState::Sending,
+                bytes_sent: 0,
+                bytes_total: 0,
+                items_done: 0,
+                items_total: 1,
+            },
+            progress(SendState::Cancelled),
+        ] {
+            let s = build_send_status("Pixel 8", &p);
+            assert_eq!(s.progress, 0.0, "expected zero progress for {p:?}");
+            assert_eq!(s.queued, p.state == SendState::Queued);
+        }
     }
 
     #[test]

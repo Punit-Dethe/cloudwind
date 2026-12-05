@@ -134,14 +134,22 @@ impl ShelfEdge {
     }
 }
 
-/// Shelf card size. Medium is the default; configs written before the setting existed load as
-/// Medium.
+/// Shelf card size. `Default` (188×132) is the default for new installs; configs written
+/// before the setting existed or storing the legacy `"medium"` value load as `Default`. The
+/// smaller in-between size (`Medium`, 172×122) serializes as `"compact"` so existing `"medium"`
+/// configs keep their current card size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
 pub enum CardSize {
+    #[serde(rename = "small")]
     Small,
-    #[default]
+    /// In-between size (172×122), labelled "Medium" in the UI.
+    #[serde(rename = "compact")]
     Medium,
+    /// Standard size (188×132), labelled "Default" in the UI (previously serialized as `"medium"`).
+    #[default]
+    #[serde(rename = "default", alias = "medium")]
+    Default,
+    #[serde(rename = "large")]
     Large,
 }
 
@@ -194,7 +202,7 @@ impl Default for ShelfSettings {
             clipboard_capture: false,
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
-            card_size: CardSize::Medium,
+            card_size: CardSize::Default,
             show_previews: true,
         }
     }
@@ -271,14 +279,30 @@ mod tests {
         assert_eq!(p.hover_open_delay_ms, DEFAULT_HOVER_OPEN_DELAY_MS);
         assert_eq!(p.hot_zone_edge, ShelfEdge::Top);
         assert_eq!(p.position, ShelfEdge::Top);
-        assert_eq!(p.card_size, CardSize::Medium, "old configs load as Medium");
+        assert_eq!(p.card_size, CardSize::Default, "old configs load as Default");
         assert!(p.show_previews, "old configs load with previews on");
         assert!(s.show_previews);
         let off: ShelfSettings = serde_json::from_str(r#"{"show_previews":false}"#).unwrap();
         assert!(!off.show_previews);
+        let legacy_medium: ShelfSettings =
+            serde_json::from_str(r#"{"card_size":"medium"}"#).unwrap();
+        assert_eq!(
+            legacy_medium.card_size,
+            CardSize::Default,
+            "legacy 'medium' configs keep today's Default size"
+        );
+        let compact: ShelfSettings = serde_json::from_str(r#"{"card_size":"compact"}"#).unwrap();
+        assert_eq!(compact.card_size, CardSize::Medium);
+        let default_explicit: ShelfSettings =
+            serde_json::from_str(r#"{"card_size":"default"}"#).unwrap();
+        assert_eq!(default_explicit.card_size, CardSize::Default);
         let large: ShelfSettings = serde_json::from_str(r#"{"card_size":"large"}"#).unwrap();
         assert_eq!(large.card_size, CardSize::Large);
         assert_eq!(serde_json::to_value(CardSize::Small).unwrap(), "small");
+        assert_eq!(serde_json::to_value(CardSize::Medium).unwrap(), "compact");
+        assert_eq!(serde_json::to_value(CardSize::Default).unwrap(), "default");
+        assert_eq!(serde_json::to_value(CardSize::Large).unwrap(), "large");
+        assert!(serde_json::from_str::<ShelfSettings>(r#"{"card_size":"huge"}"#).is_err());
     }
 
     #[test]

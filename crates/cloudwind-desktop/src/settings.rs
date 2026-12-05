@@ -515,12 +515,14 @@ fn default_true() -> bool {
     true
 }
 
-/// The agent sends "small" | "medium" | "large"; anything else (an older agent) shows Medium.
+/// The agent sends "small" | "compact" | "default" | "large" (older agents send "medium" for
+/// Default); anything else shows Default.
 fn normalize_card_size(raw: &str) -> &'static str {
     match raw {
         "small" => "small",
+        "compact" => "compact",
         "large" => "large",
-        _ => "medium",
+        _ => "default",
     }
 }
 
@@ -535,11 +537,14 @@ fn set_card_size_now(weak: &Weak<MainWindow>, size: &str) {
 #[cfg(test)]
 mod card_size_tests {
     #[test]
-    fn unknown_or_missing_card_size_shows_medium() {
+    fn card_sizes_and_legacy_medium_normalize_to_four_options() {
         assert_eq!(super::normalize_card_size("small"), "small");
+        assert_eq!(super::normalize_card_size("compact"), "compact");
+        assert_eq!(super::normalize_card_size("default"), "default");
+        assert_eq!(super::normalize_card_size("medium"), "default");
         assert_eq!(super::normalize_card_size("large"), "large");
-        assert_eq!(super::normalize_card_size(""), "medium");
-        assert_eq!(super::normalize_card_size("huge"), "medium");
+        assert_eq!(super::normalize_card_size(""), "default");
+        assert_eq!(super::normalize_card_size("huge"), "default");
     }
 
     #[test]

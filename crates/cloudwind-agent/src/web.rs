@@ -759,7 +759,7 @@ mod tests {
         let patch = || ureq::post(&settings_url);
 
         assert_eq!(get(&settings_url)["shelf"]["hover_open_enabled"], true);
-        assert_eq!(get(&settings_url)["shelf"]["card_size"], "medium");
+        assert_eq!(get(&settings_url)["shelf"]["card_size"], "default");
         assert_eq!(get(&settings_url)["shelf"]["show_previews"], true);
         assert_eq!(
             get(&settings_url)["shelf"]["hover_open_delay_ms"],
@@ -817,6 +817,30 @@ mod tests {
         assert!(patch()
             .send_json(json!({"shelf": {"position": "middle"}}))
             .is_err());
+        // Card size API accepts all four sizes plus legacy "medium" (mapped to Default),
+        // and rejects unknown values with 400.
+        let compact = patch()
+            .send_json(json!({"shelf": {"card_size": "compact"}}))
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        assert_eq!(compact["shelf"]["card_size"], "compact");
+        assert_eq!(
+            crate::load(&config).unwrap().0.shelf.card_size,
+            cloudwind_shelf_core::CardSize::Medium
+        );
+        let legacy_medium = patch()
+            .send_json(json!({"shelf": {"card_size": "medium"}}))
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        assert_eq!(legacy_medium["shelf"]["card_size"], "default");
+        assert_eq!(
+            crate::load(&config).unwrap().0.shelf.card_size,
+            cloudwind_shelf_core::CardSize::Default
+        );
+        let bad_size = patch().send_json(json!({"shelf": {"card_size": "huge"}}));
+        assert!(matches!(bad_size, Err(ureq::Error::Status(400, _))));
         assert_eq!(
             crate::load(&config).unwrap().0.shelf.position,
             cloudwind_shelf_core::ShelfEdge::Right
