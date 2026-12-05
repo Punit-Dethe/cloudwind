@@ -111,6 +111,13 @@ powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File crates/cloudwind-ag
   dropping moves the card there (pill count bumps, pill pulses once, "Moved to …" toast). Drop on the star pill →
   starred (a second drop does not unstar). The card's current category, History, All and Quick Send never highlight
   and show the no-drop cursor. Dragging the same card on past the shelf edge still drops into Explorer/Notepad.
+- [ ] Ctrl+click three cards (text, an image, a file) out of order → each gets a 1/2/3 badge in left-to-right
+  order and a "Copy 3" pill appears. Press Enter (or Ctrl+C, or click the pill) → the shelf closes; Ctrl+V in
+  Explorer pastes both files, Ctrl+V in Notepad pastes the text. Esc first clears the selection, then closes;
+  a plain click clears it; Ctrl+1..9 still copies one card.
+- [ ] Drag a card from the left half of the row → a Quick Send box appears on the right on a black backing
+  with a soft fade; from the right half → on the left. Drop on it → sent to the phone like right-click → Send
+  (a multi-selection sends all of it). Dragging on past the shelf still drops into other apps.
 - [ ] Drag an Explorer file slowly to the top center → drag mode opens with the categories and the Quick Send box.
   Repeat with a fast sweep, a browser text selection and a link. Drop on a category → item saved there; drop on
   **History** → saved to the clipboard lane; Esc → cancelled.

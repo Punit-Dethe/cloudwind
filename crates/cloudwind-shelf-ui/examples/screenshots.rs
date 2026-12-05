@@ -19,7 +19,7 @@ use cloudwind_shelf_core::{
     fake::{FakeShelfApi, FakeStore, CAT_ASSETS, CAT_COLORS, CAT_INSPIRATIONS, CAT_PROMPTS},
     Lane, LinkMeta, NewItem, Origin, SendProgress, SendState, ShelfApi, ShelfEdge, SourceApp,
 };
-use cloudwind_shelf_core::{CardSize, CategoryId, ItemStore};
+use cloudwind_shelf_core::{CardSize, CategoryId, ItemId, ItemStore};
 use cloudwind_shelf_ui::{
     configure_status_notch, CardMetrics, ShelfController, ShelfMode, ShelfWindow, StatusNotch,
     StatusNotice, ThemeMode,
@@ -315,6 +315,13 @@ fn main() -> anyhow::Result<()> {
     ctrl.step_pill_transition(std::time::Duration::from_millis(160));
     render_window_to_png(&out_dir.join("03f_filter_anim_fade_in.png"), false)?;
     ctrl.set_reduced_motion(true);
+
+    // 3g. The Videos filter (its own pill, separate from Images).
+    ctrl.select_tab("history");
+    ctrl.select_type_filter(Some(cloudwind_shelf_core::TypeFilter::Video));
+    render_window_to_png(&out_dir.join("03g_filter_videos.png"), false)?;
+    ctrl.select_type_filter(None);
+    ctrl.set_filter_mode(false);
     ctrl.set_filter_mode(false);
 
     // 4. Favorites tab (Star chip selected)
@@ -462,6 +469,43 @@ fn main() -> anyhow::Result<()> {
         ctrl.window().set_card_drop_tab("".into());
         ctrl.window().set_tabs(saved);
         ctrl.select_tab("history");
+    }
+
+    // 15g. Multi-select (Ctrl+click): selected cards with order badges in on-screen order and
+    // the "Copy N" pill in the search row.
+    {
+        ctrl.set_mode(ShelfMode::Normal);
+        ctrl.select_tab("history");
+        let w = ctrl.window();
+        let id_at = |index: i32| {
+            w.get_visible_cards()
+                .iter()
+                .find(|c| c.model_index == index)
+                .map(|c| c.id.clone())
+                .expect("card is materialized")
+        };
+        for (index, ctrl_key) in [(3, false), (1, true), (4, true)] {
+            w.invoke_card_clicked(id_at(index), index, ctrl_key, false);
+        }
+        render_window_to_png(&out_dir.join("15g_multi_select_copy_pill.png"), false)?;
+
+        // 15h/15i. Dragging a selected card: the Quick Send box over the far end of the row
+        // (card on the left -> box on the right), then hovered.
+        let dragged = ItemId(id_at(1).to_string());
+        ctrl.set_dragged_card_for_test(Some(&dragged));
+        render_window_to_png(&out_dir.join("15h_card_drag_send_right.png"), false)?;
+        w.set_card_drop_tab("quick-send".into());
+        render_window_to_png(&out_dir.join("15i_card_drag_send_hover.png"), false)?;
+        w.set_card_drop_tab("".into());
+        ctrl.set_dragged_card_for_test(None);
+        w.invoke_clear_selection_clicked();
+
+        // 15j. A card on the right half of the row -> box on the left.
+        let visible = (w.get_card_viewport_extent() / w.get_card_stride()).floor() as i32;
+        let right = ItemId(id_at(visible - 1).to_string());
+        ctrl.set_dragged_card_for_test(Some(&right));
+        render_window_to_png(&out_dir.join("15j_card_drag_send_left.png"), false)?;
+        ctrl.set_dragged_card_for_test(None);
     }
 
     // 16. Drag mode with NO devices online (disabled Quick Send box with reason)

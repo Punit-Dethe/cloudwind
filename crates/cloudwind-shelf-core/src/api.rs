@@ -259,6 +259,15 @@ pub trait ShelfApi: Send + Sync {
     fn reveal(&self, id: &ItemId);
     /// Text / URL / hex as text; files as a file list (CF_HDROP on Windows).
     fn copy_to_clipboard(&self, id: &ItemId) -> Result<()>;
+    /// Several items as one clipboard write, in the given order: text joined by line breaks,
+    /// files as one file list, both formats for a mixed selection
+    /// ([`crate::combine_for_clipboard`]). One id is the same as [`Self::copy_to_clipboard`].
+    fn copy_items_to_clipboard(&self, ids: &[ItemId]) -> Result<()> {
+        match ids {
+            [id] => self.copy_to_clipboard(id),
+            _ => Err(crate::ShelfError::Unsupported("copying several items".into())),
+        }
+    }
 }
 
 #[cfg(test)]

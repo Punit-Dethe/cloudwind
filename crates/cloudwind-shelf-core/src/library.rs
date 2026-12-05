@@ -51,8 +51,10 @@ pub enum TypeFilter {
     /// Every text item (code included).
     Text,
     Link,
-    /// Images and videos.
+    /// Still images.
     Image,
+    /// Videos (`Kind::Video`, same MIME/extension rules as the phone's `ShelfClipType.kt`).
+    Video,
     File,
     Color,
     /// Text items that [`looks_like_code`].
@@ -60,10 +62,11 @@ pub enum TypeFilter {
 }
 
 impl TypeFilter {
-    pub const ALL: [TypeFilter; 6] = [
+    pub const ALL: [TypeFilter; 7] = [
         TypeFilter::Text,
         TypeFilter::Link,
         TypeFilter::Image,
+        TypeFilter::Video,
         TypeFilter::File,
         TypeFilter::Color,
         TypeFilter::Code,
@@ -74,6 +77,7 @@ impl TypeFilter {
             TypeFilter::Text => "text",
             TypeFilter::Link => "link",
             TypeFilter::Image => "image",
+            TypeFilter::Video => "video",
             TypeFilter::File => "file",
             TypeFilter::Color => "color",
             TypeFilter::Code => "code",
@@ -86,6 +90,7 @@ impl TypeFilter {
             TypeFilter::Text => "Text",
             TypeFilter::Link => "Links",
             TypeFilter::Image => "Images",
+            TypeFilter::Video => "Videos",
             TypeFilter::File => "Files",
             TypeFilter::Color => "Colors",
             TypeFilter::Code => "Code",
@@ -97,6 +102,7 @@ impl TypeFilter {
             "text" => TypeFilter::Text,
             "link" => TypeFilter::Link,
             "image" => TypeFilter::Image,
+            "video" => TypeFilter::Video,
             "file" => TypeFilter::File,
             "color" => TypeFilter::Color,
             "code" => TypeFilter::Code,
@@ -109,7 +115,8 @@ impl TypeFilter {
         match self {
             TypeFilter::Text | TypeFilter::Code => &[Kind::Text],
             TypeFilter::Link => &[Kind::Link],
-            TypeFilter::Image => &[Kind::Image, Kind::Video],
+            TypeFilter::Image => &[Kind::Image],
+            TypeFilter::Video => &[Kind::Video],
             TypeFilter::File => &[Kind::File],
             TypeFilter::Color => &[Kind::Color],
         }
@@ -193,6 +200,40 @@ pub fn looks_like_code(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Video has its own filter, classified like the phone (`ShelfClipType.kt`): a `video/` MIME
+    /// type wins, then the extension; images and other files never land in it.
+    #[test]
+    fn video_filter_is_separate_from_images() {
+        use crate::{kind_for_file, ItemId, Lane, NewItem, Origin};
+        assert_eq!(TypeFilter::parse("video"), Some(TypeFilter::Video));
+        assert_eq!(TypeFilter::Video.as_str(), "video");
+        assert_eq!(TypeFilter::Video.label(), "Videos");
+        assert!(TypeFilter::ALL.contains(&TypeFilter::Video));
+        for (mime, name, video) in [
+            ("video/mp4", "clip.bin", true),
+            ("VIDEO/quicktime", "", true),
+            ("", "Holiday.MKV", true),
+            ("application/octet-stream", "a.webm", true),
+            ("", "x.3gp", true),
+            ("", "x.wmv", true),
+            ("image/png", "clip.mp4", false),
+            ("", "photo.heic", false),
+            ("", "song.mp3", false),
+            ("application/pdf", "doc.pdf", false),
+        ] {
+            let item = Item::from_new(
+                ItemId("v".into()),
+                NewItem::from_file(Lane::Clipboard, name, 1, mime, None, Origin::pc(None), 1),
+            );
+            assert_eq!(item.kind, kind_for_file(mime, name), "{mime} {name}");
+            assert_eq!(TypeFilter::Video.matches(&item), video, "{mime} {name}");
+            if video {
+                assert!(!TypeFilter::Image.matches(&item), "{mime} {name}");
+                assert!(!TypeFilter::File.matches(&item), "{mime} {name}");
+            }
+        }
+    }
+
     #[test]
     fn code_heuristic() {
         assert!(looks_like_code("fn main() {\n    println!(\"hi\");\n}"));
@@ -212,6 +253,6 @@ mod tests {
         assert_eq!(LibraryTab::parse("cat:abc"), Some(LibraryTab::Category("abc".into())));
         assert_eq!(LibraryTab::parse("nope"), None);
         assert_eq!(TypeFilter::parse("code"), Some(TypeFilter::Code));
-        assert_eq!(TypeFilter::parse("video"), None);
+        assert_eq!(TypeFilter::parse("audio"), None);
     }
 }

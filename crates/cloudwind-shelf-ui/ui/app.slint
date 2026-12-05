@@ -22,6 +22,7 @@ import {
     SendIcon,
     PlusIcon,
     CloseIcon,
+    CopyIcon,
     InfoIcon,
     CheckIcon,
     TrashIcon,
@@ -34,7 +35,7 @@ import {
     SlashIcon,
 } from "icons.slint";
 import { ShelfCard } from "card.slint";
-import { DragDropRow } from "drag_view.slint";
+import { DragDropRow, CardSendZone } from "drag_view.slint";
 import { SendStatusPill } from "send_status.slint";
 import { AboutOverlay } from "about.slint";
 import { ShelfToast } from "toast.slint";
@@ -541,6 +542,9 @@ export component ShelfWindow inherits Window {
     in property <float> pill-phase-progress: 1.0;
     in property <int> pill-anim-count: 1;
     in property <bool> card-dragging: false;
+    // Where the Quick Send box sits while a shelf card is dragged: the start of the card row
+    // (left / top) or its end. Set by the controller from the dragged card's position.
+    in property <bool> card-send-at-start: false;
     // While any drag is active (external drag mode or dragging a shelf card), the row always
     // shows the tab pills (drop targets) at full opacity, never the filter pills.
     out property <bool> show-filter-row:
@@ -602,7 +606,7 @@ export component ShelfWindow inherits Window {
     in property <int> total-card-count: 0;
     in property <[CardData]> visible-cards;
     in-out property <int> focused-card-index: 0;
-    // Kept for the controller; the shelf no longer shows any selection UI.
+    // Selected cards (Ctrl/Shift+click). Two or more show order badges and the "Copy N" pill.
     in property <int> selected-count: 0;
     in-out property <string> force-hover-card-id: "";
     // True after arrow-key navigation (shows the focus ring); cleared by pointer clicks.
@@ -657,9 +661,9 @@ export component ShelfWindow inherits Window {
     // Smooth wheel scrolling: wheel deltas accumulate into `card-scroll-target`; the rendered
     // offset (along the scroll axis) eases toward it, so consecutive notches glide.
     in-out property <length> card-scroll-target: 0px;
-    private property <length> card-scroll-x: root.card-scroll-target;
+    out property <length> card-scroll-x: root.card-scroll-target;
     animate card-scroll-x { duration: Theme.anim-scroll; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
-    private property <length> card-viewport-extent: root.vertical ? cards-viewport.height : cards-viewport.width;
+    out property <length> card-viewport-extent: root.vertical ? cards-viewport.height : cards-viewport.width;
     private property <length> card-content-width:
         max(0px, root.list-pad * 2 + root.total-card-count * root.card-stride - root.card-gap);
     private property <length> card-max-scroll: max(0px, root.card-content-width - root.card-viewport-extent);
@@ -711,7 +715,8 @@ export component ShelfWindow inherits Window {
     callback card-send(id: string);
     callback card-reveal(id: string);
     callback card-drag-started(id: string);
-    // Batch callbacks: no longer emitted by the UI (selection UI removed), kept for the controller.
+    // Batch callbacks. Send/delete are kept for the controller; clear-selection is the "Copy N"
+    // pill's × and the first Esc.
     callback send-selected-clicked();
     callback delete-selected-clicked();
     callback clear-selection-clicked();
@@ -768,6 +773,14 @@ export component ShelfWindow inherits Window {
             return "";
         }
         return drag-row.target-at(x, y);
+    }
+
+    // While a shelf card is dragged: whether (x, y) is over the in-shelf Quick Send box.
+    public function card-send-target-at(x: length, y: length) -> bool {
+        if !root.card-dragging || root.mode != UiShelfMode.normal || root.show-about {
+            return false;
+        }
+        return card-send-zone.target-at(x, y);
     }
 
     // While a drag hovers near either end of an overflowing tab row, scroll it so every
@@ -957,6 +970,11 @@ export component ShelfWindow inherits Window {
                     root.cancel-add-category();
                     return accept;
                 }
+                // A multi-selection clears first; the next Esc behaves as before.
+                if root.selected-count > 1 && root.mode == UiShelfMode.normal {
+                    root.clear-selection-clicked();
+                    return accept;
+                }
                 if root.preview.active {
                     root.preview-close();
                     return accept;
@@ -989,6 +1007,13 @@ export component ShelfWindow inherits Window {
 
             if search-input.has-focus {
                 return reject;
+            }
+
+            // Ctrl+C with several cards selected: copy them all, like Enter.
+            if (ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
+                && (ev.text == "c" || ev.text == "C") && root.selected-count > 1 {
+                root.key-enter();
+                return accept;
             }
 
             // Ctrl+Z: the toast's Undo (search field keeps its own text undo).
@@ -1147,6 +1172,78 @@ export component ShelfWindow inherits Window {
                             clicked => {
                                 root.request-text-focus();
                                 root.focus-search();
+                            }
+                        }
+                    }
+
+                    // Several cards selected: "Copy N" copies them all (as Enter / Ctrl+C do); the
+                    // × clears the selection (as Esc does).
+                    if root.selected-count > 1 && root.mode == UiShelfMode.normal : Rectangle {
+                        horizontal-stretch: 0;
+                        y: 2px;
+                        width: copy-n-row.preferred-width;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: copy-n-ta.has-hover ? #0a84ff47 : Theme.accent-tint;
+                        border-width: 1px;
+                        border-color: #0a84ff66;
+                        animate background { duration: Theme.anim-fast; }
+
+                        copy-n-row := HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 3px;
+                            spacing: 5px;
+
+                            Rectangle {
+                                width: copy-n-label.preferred-width + 14px;
+                                accessible-role: button;
+                                accessible-label: "Copy " + root.selected-count + " items";
+
+                                copy-n-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.key-enter(); }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    CopyIcon {
+                                        y: 5px;
+                                        width: 11px;
+                                        height: 11px;
+                                        icon-color: Theme.ink;
+                                    }
+                                    copy-n-label := Text {
+                                        text: "Copy " + root.selected-count;
+                                        color: Theme.ink;
+                                        font-family: Theme.font-sans;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                y: 2px;
+                                width: 16px;
+                                height: 16px;
+                                border-radius: 8px;
+                                background: clear-sel-ta.has-hover ? Theme.chip-hover : transparent;
+                                accessible-role: button;
+                                accessible-label: "Clear selection";
+
+                                clear-sel-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.clear-selection-clicked(); }
+                                }
+
+                                CloseIcon {
+                                    x: 4px;
+                                    y: 4px;
+                                    width: 8px;
+                                    height: 8px;
+                                    icon-color: Theme.ink-2;
+                                }
                             }
                         }
                     }
@@ -1830,6 +1927,23 @@ export component ShelfWindow inherits Window {
                                 Theme.fade-solid 86%,
                                 Theme.fade-solid 100%
                             );
+                        }
+
+                        // Dragging a shelf card: the Quick Send box over the far end of the row.
+                        card-send-zone := CardSendZone {
+                            visible: root.card-dragging && root.mode == UiShelfMode.normal;
+                            width: 100%;
+                            height: 100%;
+                            vertical: root.vertical;
+                            at-start: root.card-send-at-start;
+                            devices: root.devices;
+                            has-sendable-device: root.has-sendable-device;
+                            selected-device-alias: root.selected-device-alias;
+                            selected-device-awaits-checkin: root.selected-device-awaits-checkin;
+                            hovered-drop-target: root.card-drop-tab == "quick-send" ? "quick-send" : "";
+                            send-status: root.send-status;
+                            select-device(did) => { root.select-device(did); }
+                            dismiss-send-status => { root.dismiss-send-status(); }
                         }
                     }
                 }

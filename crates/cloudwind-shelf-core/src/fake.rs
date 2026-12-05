@@ -320,8 +320,8 @@ impl ItemStore for FakeStore {
 
     fn try_present_types(&self, tab: &crate::LibraryTab) -> Result<Vec<crate::TypeFilter>> {
         let st = self.lock();
-        let (mut text, mut link, mut image, mut file, mut color, mut code) =
-            (false, false, false, false, false, false);
+        let (mut text, mut link, mut image, mut video, mut file, mut color, mut code) =
+            (false, false, false, false, false, false, false);
         for it in st.items.iter().filter(|it| tab.matches(it)) {
             match it.kind {
                 Kind::Text => {
@@ -331,19 +331,21 @@ impl ItemStore for FakeStore {
                     }
                 }
                 Kind::Link => link = true,
-                Kind::Image | Kind::Video => image = true,
+                Kind::Image => image = true,
+                Kind::Video => video = true,
                 Kind::File => file = true,
                 Kind::Color => color = true,
             }
-            if text && link && image && file && color && code {
+            if text && link && image && video && file && color && code {
                 break;
             }
         }
-        let mut out = Vec::with_capacity(6);
+        let mut out = Vec::with_capacity(7);
         for (present, tf) in [
             (text, crate::TypeFilter::Text),
             (link, crate::TypeFilter::Link),
             (image, crate::TypeFilter::Image),
+            (video, crate::TypeFilter::Video),
             (file, crate::TypeFilter::File),
             (color, crate::TypeFilter::Color),
             (code, crate::TypeFilter::Code),
@@ -362,6 +364,8 @@ pub enum FakeCall {
     Open(ItemId),
     Reveal(ItemId),
     CopyToClipboard(ItemId),
+    /// Several items copied as one clipboard entry, in order.
+    CopyItemsToClipboard(Vec<ItemId>),
     Send(DeviceId, Vec<ItemId>),
 }
 
@@ -589,6 +593,16 @@ impl ShelfApi for FakeShelfApi {
     fn copy_to_clipboard(&self, id: &ItemId) -> Result<()> {
         self.record(FakeCall::CopyToClipboard(id.clone()));
         Ok(())
+    }
+
+    fn copy_items_to_clipboard(&self, ids: &[ItemId]) -> Result<()> {
+        match ids {
+            [id] => self.copy_to_clipboard(id),
+            _ => {
+                self.record(FakeCall::CopyItemsToClipboard(ids.to_vec()));
+                Ok(())
+            }
+        }
     }
 }
 

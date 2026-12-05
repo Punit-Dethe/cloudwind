@@ -1113,13 +1113,17 @@ impl DesktopWindow {
         }
     }
 
-    /// The dragged card and the tab pill under `point`, when one of our own cards is dropped
-    /// (or hovering) over a pill that accepts it.
-    fn own_card_drop(&self, point: Point) -> Option<(ItemId, String)> {
-        let item = self.controller.dragged_item()?;
+    /// The dragged cards (one card or the multi-selection) and the target under `point` (a tab
+    /// pill or the in-shelf Quick Send box), when one of our own cards is dropped
+    /// (or hovering) over a target that accepts it.
+    fn own_card_drop(&self, point: Point) -> Option<(Vec<ItemId>, String)> {
+        let items = self.controller.dragged_items();
+        if items.is_empty() {
+            return None;
+        }
         let pos = self.logical_point(point);
         let tab = self.controller.card_drop_tab_at(pos.x, pos.y)?;
-        Some((item, tab))
+        Some((items, tab))
     }
 
     fn clear_drop_hover(&self) {
@@ -1283,10 +1287,11 @@ impl DropSink for NativeDropTarget {
 
     fn on_drop(&self, incoming: IncomingDrag, point: Point) {
         // Finish OLE dispatch before starting work or changing the window layout.
-        if let Some((item, tab)) = with_window(|window| window.own_card_drop(point)).flatten() {
-            // One of our own cards, dropped on a tab pill. Runs after DoDragDrop returns.
+        if let Some((items, tab)) = with_window(|window| window.own_card_drop(point)).flatten() {
+            // Our own cards, dropped on a tab pill or the Quick Send box. Runs after DoDragDrop
+            // returns.
             queue(move |_| {
-                with_window(|window| window.controller.drop_card_on_tab(&item, &tab));
+                with_window(|window| window.controller.drop_cards_on_target(&items, &tab));
             });
         } else if with_window(|window| window.controller.is_dragging()) == Some(false) {
             queue(move |_| {

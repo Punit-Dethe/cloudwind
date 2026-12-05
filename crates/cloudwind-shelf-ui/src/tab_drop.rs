@@ -130,10 +130,40 @@ pub fn drop_target_at<'a>(
     tab_at(row, pills, categories, x, y).filter(|tab| resolve(tab, item, categories).is_some())
 }
 
+/// Drop target id of the Quick Send box that appears while a shelf card is dragged.
+pub const CARD_SEND_TARGET: &str = "quick-send";
+
+/// Where the in-shelf Quick Send box goes while a card is dragged: `true` for the start of the
+/// card row (left, or top in a column shelf), `false` for the end. It takes the side farther
+/// from the dragged card, so it never covers it; an exact tie goes to the end (right).
+///
+/// `card_start` is the card's offset from the start of the visible row, `card_len` its length
+/// along the row and `viewport_len` the visible row's length (all logical pixels).
+pub fn send_zone_at_start(card_start: f32, card_len: f32, viewport_len: f32) -> bool {
+    let center = card_start + card_len / 2.0;
+    // Farther from the start edge than from the end edge: the box goes at the start.
+    center > viewport_len - center
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cloudwind_shelf_core::{ItemId, Lane, NewItem, Origin};
+
+    #[test]
+    fn send_zone_takes_the_side_farther_from_the_card() {
+        // A card at the left edge: the box goes right.
+        assert!(!send_zone_at_start(0.0, 150.0, 900.0));
+        assert!(!send_zone_at_start(300.0, 150.0, 900.0));
+        // A card at the right edge: the box goes left.
+        assert!(send_zone_at_start(750.0, 150.0, 900.0));
+        assert!(send_zone_at_start(400.0, 150.0, 900.0));
+        // Exactly centred: right.
+        assert!(!send_zone_at_start(375.0, 150.0, 900.0));
+        // Partly scrolled out on either side.
+        assert!(!send_zone_at_start(-100.0, 150.0, 900.0));
+        assert!(send_zone_at_start(850.0, 150.0, 900.0));
+    }
 
     fn row() -> RowGeometry {
         RowGeometry {

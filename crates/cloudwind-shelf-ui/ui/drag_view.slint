@@ -420,3 +420,76 @@ export component DragDropRow inherits Rectangle {
         dismiss-send-status => { root.dismiss-send-status(); }
     }
 }
+
+// While a card that is already in the shelf is dragged (one card or a multi-selection), the
+// same Quick Send box appears over one end of the card row: on a black backing that fades to
+// transparent on its inner edge, on the side farther from the dragged card (`at-start`: left,
+// or top in a column shelf). Dropping on it sends the dragged items; the rest of the row stays
+// visible, and dragging past the shelf still drops into other apps.
+export component CardSendZone inherits Rectangle {
+    in property <bool> vertical: false;
+    in property <bool> at-start: false;
+    in property <[DeviceChipData]> devices;
+    in property <bool> has-sendable-device: false;
+    in property <string> selected-device-alias: "";
+    in property <bool> selected-device-awaits-checkin: false;
+    // "quick-send" while the dragged card is over the box.
+    in property <string> hovered-drop-target: "";
+    in property <SendStatusData> send-status;
+
+    callback select-device(device-id: string);
+    callback dismiss-send-status();
+
+    // Window-coordinate hit test for the box itself (logical px).
+    public function target-at(x: length, y: length) -> bool {
+        return x >= box.absolute-position.x && x < box.absolute-position.x + box.width
+            && y >= box.absolute-position.y && y < box.absolute-position.y + box.height;
+    }
+
+    private property <length> quick: root.vertical ? 116px : root.height;
+    private property <length> gap: root.vertical ? 10px : 14px;
+    private property <length> fade: 44px;
+    private property <length> solid: root.quick + root.gap;
+
+    // Solid black behind the box, out to the row's edge.
+    Rectangle {
+        x: root.vertical ? 0px : root.at-start ? 0px : root.width - root.solid;
+        y: !root.vertical ? 0px : root.at-start ? 0px : root.height - root.solid;
+        width: root.vertical ? root.width : root.solid;
+        height: root.vertical ? root.solid : root.height;
+        background: Theme.fade-solid;
+    }
+
+    // Black-to-transparent fade on the inner edge.
+    Rectangle {
+        x: root.vertical ? 0px : root.at-start ? root.solid : root.width - root.solid - root.fade;
+        y: !root.vertical ? 0px : root.at-start ? root.solid : root.height - root.solid - root.fade;
+        width: root.vertical ? root.width : root.fade;
+        height: root.vertical ? root.fade : root.height;
+        background: @linear-gradient(
+            root.vertical ? (root.at-start ? 180deg : 0deg) : (root.at-start ? 90deg : 270deg),
+            Theme.fade-solid 0%,
+            Theme.fade-mid 40%,
+            Theme.fade-soft 70%,
+            Theme.fade-clear 100%
+        );
+    }
+
+    box := QuickSendBox {
+        x: root.vertical ? 0px : root.at-start ? 0px : root.width - self.width;
+        y: !root.vertical ? 0px : root.at-start ? 0px : root.height - self.height;
+        width: root.vertical ? root.width : root.quick;
+        height: root.quick;
+        tooltip-above: root.vertical;
+        devices: root.devices;
+        has-sendable-device: root.has-sendable-device;
+        selected-device-alias: root.selected-device-alias;
+        selected-device-awaits-checkin: root.selected-device-awaits-checkin;
+        hovered-drop-target: root.hovered-drop-target;
+        send-status: root.send-status;
+        select-device(id) => { root.select-device(id); }
+        // A click is not a drop: sending happens only when the dragged cards land here.
+        drop-on-quick-send => { }
+        dismiss-send-status => { root.dismiss-send-status(); }
+    }
+}

@@ -118,19 +118,30 @@ fn pill_row_filters_quick_send_isolation_search_and_drag() {
     ctrl.select_tab(CAT_COLORS);
     assert_eq!(filter_labels(w), vec!["Colors"]);
 
-    // Quick Send has Text, Links, Images, Files, Colors (no Code in seed data).
+    // Quick Send has Text, Links, Images, Videos, Files, Colors (no Code in seed data).
     ctrl.select_tab("quick-send");
     assert_eq!(
         filter_labels(w),
-        vec!["Text", "Links", "Images", "Files", "Colors"]
+        vec!["Text", "Links", "Images", "Videos", "Files", "Colors"]
     );
 
-    // All (History) has all 6 types in seed data (Text, Code, Links, Images, Files, Colors).
+    // All (History) has all 7 types in seed data (Text, Code, Links, Images, Videos, Files, Colors).
     ctrl.select_tab("history");
     assert_eq!(
         filter_labels(w),
-        vec!["Text", "Code", "Links", "Images", "Files", "Colors"]
+        vec!["Text", "Code", "Links", "Images", "Videos", "Files", "Colors"]
     );
+    // Videos and Images are separate filters.
+    for (filter, kind) in [
+        (TypeFilter::Video, cloudwind_shelf_ui::CardKind::Video),
+        (TypeFilter::Image, cloudwind_shelf_ui::CardKind::Image),
+    ] {
+        ctrl.select_type_filter(Some(filter));
+        let cards = w.get_visible_cards();
+        assert!(cards.row_count() > 0, "{filter:?}");
+        assert!(cards.iter().all(|c| c.kind == kind), "{filter:?}");
+    }
+    ctrl.select_type_filter(None);
 
     // 4. Presence cache refreshes on store mutations (adding a new type to a sparse category).
     let sparse_cat = CategoryId("cat-sparse".into());
