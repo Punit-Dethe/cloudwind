@@ -64,6 +64,9 @@ struct ShelfPayload {
     link_preview_opt_in: bool,
     #[serde(default)]
     card_size: String,
+    // Configs and agents from before the setting existed mean "on".
+    #[serde(default = "default_true")]
+    show_previews: bool,
     #[serde(default)]
     retention: RetentionPayload,
     #[serde(default)]
@@ -207,6 +210,12 @@ pub fn attach(window: &MainWindow, api: Api) {
             let size = size.to_string();
             set_card_size_now(&weak, &size);
             patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "card_size": size } }), "Card size updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_show_previews(move |v| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "show_previews": v } }), "Card previews updated");
         });
     }
     {
@@ -457,6 +466,7 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
             s.set_auto_reveal(shelf.auto_reveal);
             s.set_link_previews(shelf.link_preview_opt_in);
             s.set_card_size(normalize_card_size(&shelf.card_size).into());
+            s.set_show_previews(shelf.show_previews);
             s.set_clipboard_capture(shelf.clipboard_capture);
             s.set_clipboard_max_items(shelf.retention.clipboard_max_items.to_string().into());
             let days = shelf.retention.clipboard_max_age_secs as f64 / 86_400.0;
@@ -506,6 +516,10 @@ fn set_feedback(weak: &Weak<MainWindow>, msg: &str, is_error: bool) {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// The agent sends "small" | "medium" | "large"; anything else (an older agent) shows Medium.
 fn normalize_card_size(raw: &str) -> &'static str {
     match raw {
@@ -531,5 +545,13 @@ mod card_size_tests {
         assert_eq!(super::normalize_card_size("large"), "large");
         assert_eq!(super::normalize_card_size(""), "medium");
         assert_eq!(super::normalize_card_size("huge"), "medium");
+    }
+
+    #[test]
+    fn missing_show_previews_means_on() {
+        let old: super::ShelfPayload = serde_json::from_str(r#"{"card_size":"large"}"#).unwrap();
+        assert!(old.show_previews);
+        let off: super::ShelfPayload = serde_json::from_str(r#"{"show_previews":false}"#).unwrap();
+        assert!(!off.show_previews);
     }
 }

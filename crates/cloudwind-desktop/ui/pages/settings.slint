@@ -40,6 +40,7 @@ export global SettingsState {
     in-out property <bool> link-previews: false;
     // "small" | "medium" | "large"
     in-out property <string> card-size: "medium";
+    in-out property <bool> show-previews: true;
     in-out property <bool> clipboard-capture: false;
     in-out property <string> clipboard-max-items: "500";
     in-out property <string> clipboard-max-days: "15";
@@ -76,6 +77,7 @@ export global SettingsState {
     callback set-auto-reveal(bool);
     callback set-link-previews(bool);
     callback set-card-size(string);
+    callback set-show-previews(bool);
     callback set-clipboard-capture(bool);
     callback save-clipboard-retention(string, string);
 
@@ -391,6 +393,17 @@ export component SettingsPage inherits Rectangle {
                                     SegChoice { label: "Medium"; active: SettingsState.card-size == "medium"; clicked => { SettingsState.set-card-size("medium"); } }
                                     SegChoice { label: "Large"; active: SettingsState.card-size == "large"; clicked => { SettingsState.set-card-size("large"); } }
                                 }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Show previews";
+                            subtitle: "Click a card to preview images, videos, SVGs, text and colours under the Shelf. Uses a few MB while a preview is open.";
+                            ToggleSwitch {
+                                checked: SettingsState.show-previews;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-show-previews(v); }
                             }
                         }
                         Hairline { }
