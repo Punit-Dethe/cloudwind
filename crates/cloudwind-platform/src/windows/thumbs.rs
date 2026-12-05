@@ -10,16 +10,16 @@ use std::{
 
 use cloudwind_shelf_core::thumbs::{decode_thumbnail, fit_thumbnail, Thumbnail};
 use windows::{
-    core::{Error, PCWSTR},
+    core::{Error, Interface, PCWSTR},
     Win32::{
         Foundation::{GetLastError, RPC_E_CHANGED_MODE, SIZE},
         Graphics::Gdi::{
             CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
             BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
         },
-        System::Com::{CoInitializeEx, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED},
+        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED},
         UI::Shell::{
-            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
+            IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SIIGBF, SIIGBF_BIGGERSIZEOK,
             SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
         },
     },
@@ -49,6 +49,19 @@ pub(super) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
     }
     // Providers are optional. Use Explorer's icon for file types with no thumbnail provider.
     shell?.image(max, SIIGBF_ICONONLY)
+}
+
+/// Resolve a small icon from an executable or a registered AppsFolder entry.
+pub(super) fn source_artwork(path: &Path, aumid: Option<&str>) -> (Option<String>, Option<Image>) {
+    const SIZE: u32 = 24;
+    let package = aumid.and_then(|id| {
+        let name = format!(r"shell:AppsFolder\{id}");
+        ShellItem::open_name(name.as_ref()).ok()
+    });
+    let name = package.as_ref().and_then(ShellItem::display_name);
+    let icon = package.and_then(|shell| shell.image(SIZE, SIIGBF_ICONONLY).ok())
+        .or_else(|| ShellItem::open(path).ok()?.image(SIZE, SIIGBF_ICONONLY).ok());
+    (name, icon)
 }
 
 struct ComApartment(bool);
@@ -87,7 +100,11 @@ struct ShellItem {
 impl ShellItem {
     fn open(path: &Path) -> Result<Self> {
         let path = shell_parsing_path(path)?;
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        Self::open_name(path.as_os_str())
+    }
+
+    fn open_name(name: &std::ffi::OsStr) -> Result<Self> {
+        let mut wide: Vec<u16> = name.encode_wide().collect();
         if wide.contains(&0) {
             return Err(PlatformError::InvalidArgument(
                 "file path contains a NUL".into(),
@@ -103,6 +120,14 @@ impl ShellItem {
             factory,
             _apartment: apartment,
         })
+    }
+
+    fn display_name(&self) -> Option<String> {
+        let item = self.factory.cast::<IShellItem>().ok()?;
+        let value = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?;
+        let name = unsafe { value.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(value.0.cast())) };
+        name.filter(|name| !name.trim().is_empty())
     }
 
     fn image(&self, max: u32, flags: SIIGBF) -> Result<Image> {
@@ -340,4 +365,15 @@ mod tests {
         });
         thread.join().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires the installed Windows Calculator package"]
+fn packaged_app_uses_apps_folder_artwork() {
+    let item = ShellItem::open_name(
+        std::ffi::OsStr::new(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+    ).expect("resolve the Calculator AppsFolder item");
+    assert!(item.display_name().is_some());
+    let icon = item.image(24, SIIGBF_ICONONLY).expect("resolve package artwork");
+    assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
 }

@@ -945,7 +945,7 @@ enum DropResult {
 
 fn process_drop(
     api: &AgentShelfApi,
-    incoming: IncomingDrag,
+    mut incoming: IncomingDrag,
     action: DropAction,
 ) -> Result<DropResult> {
     use cloudwind_shelf_core::capture::{
@@ -953,6 +953,7 @@ fn process_drop(
     };
 
     let input = CaptureInput {
+        source: if matches!(&action, DropAction::Save(_)) { incoming.take_source_app() } else { None },
         files: incoming
             .files
             .into_iter()

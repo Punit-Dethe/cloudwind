@@ -22,9 +22,31 @@ pub enum Query {
     All,
     /// Case-insensitive substring search (stores may use smarter matching, e.g. FTS5).
     Search(String),
+    TypedSearch {
+        kind: crate::TypeFilter,
+        search: String,
+    },
 }
 
 impl Query {
+    /// Shelf search supports an optional leading type qualifier, such as
+    /// "type:link Firefox". Unrecognized qualifiers are ordinary text.
+    pub fn shelf_search(search: &str) -> Self {
+        let search = search.trim();
+        let token = search.split_whitespace().next().unwrap_or_default();
+        if let Some(kind) = token
+            .to_ascii_lowercase()
+            .strip_prefix("type:")
+            .and_then(crate::TypeFilter::parse)
+        {
+            return Self::TypedSearch {
+                kind,
+                search: search[token.len()..].trim_start().to_owned(),
+            };
+        }
+        Self::Search(search.to_owned())
+    }
+
     /// Reference semantics of a query for a single item. The SQLite store may implement
     /// `Search` differently (FTS5), but every other variant must match this exactly.
     pub fn matches(&self, item: &Item) -> bool {
@@ -34,6 +56,7 @@ impl Query {
             Query::Favorites => item.favorite,
             Query::All => true,
             Query::Search(needle) => search_matches(item, needle),
+            Query::TypedSearch { kind, search } => kind.matches(item) && search_matches(item, search),
         }
     }
 }

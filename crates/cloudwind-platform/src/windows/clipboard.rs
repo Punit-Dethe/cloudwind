@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     io::{Cursor, Write},
     os::windows::ffi::OsStringExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex, OnceLock,
@@ -16,10 +16,10 @@ use std::{
 };
 
 use windows::{
-    core::{w, PCWSTR, PWSTR},
+    core::{w, PCWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_CLASS_ALREADY_EXISTS, HGLOBAL, HWND, LPARAM, LRESULT,
+            GetLastError, ERROR_CLASS_ALREADY_EXISTS, HGLOBAL, HWND, LPARAM, LRESULT,
             WPARAM,
         },
         Graphics::Gdi::{BI_BITFIELDS, BI_RGB},
@@ -32,16 +32,13 @@ use windows::{
             LibraryLoader::GetModuleHandleW,
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
-            Threading::{
-                GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-                PROCESS_QUERY_LIMITED_INFORMATION,
-            },
+            Threading::GetCurrentProcessId,
         },
         UI::{
             Shell::{DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+                GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
                 PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
                 TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
                 WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WNDCLASSEXW,
@@ -50,6 +47,7 @@ use windows::{
     },
 };
 
+use super::app_source::{foreground_hosts_pid, window_pid, SourceProcess};
 use super::ole::{ffi, os_error};
 use crate::{ClipboardSnapshot, Image, PlatformError, Result, SourceApp};
 
@@ -384,8 +382,7 @@ unsafe extern "system" fn wnd_proc(
 #[derive(Default)]
 struct RawSnapshot {
     sequence: u32,
-    owner_pid: Option<u32>,
-    foreground_pid: Option<u32>,
+    source: Option<(SourceProcess, bool)>,
     excluded: bool,
     files: Vec<PathBuf>,
     text: Vec<u8>,
@@ -421,11 +418,15 @@ impl RawSnapshot {
                 .then(|| parse_utf8_nul(&self.html))
                 .flatten(),
             image,
-            source: self.owner_pid.and_then(app_for_pid).or_else(|| {
-                self.foreground_pid
-                    .filter(|pid| Some(*pid) != self.owner_pid)
-                    .and_then(app_for_pid)
-            }),
+            source: self
+                .source
+                .and_then(|(process, hosted)| process.resolve_with_package_requirement(hosted))
+                .or_else(|| {
+                    (!self.excluded).then(|| SourceApp {
+                        name: "Clipboard".into(),
+                        icon_png: None,
+                    })
+                }),
             excluded: self.excluded,
         }
     }
@@ -436,6 +437,8 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
         return;
     }
     let notified_sequence = unsafe { GetClipboardSequenceNumber() };
+    let foreground = unsafe { GetForegroundWindow() };
+    let foreground_pid = window_pid(foreground);
     let Some(open_guard) = open_clipboard_with_retry(hwnd) else {
         state.queue.drop_capture("clipboard busy");
         return;
@@ -453,9 +456,19 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
     }
 
     let excluded = is_excluded_by_privacy(read_privacy_signals(&state.formats));
+    let coherent = notified_sequence != 0 && !superseded && !excluded;
+    let direct = attribution_pid(owner_pid, foreground_pid, !coherent);
+    let hosted = direct.is_none()
+        && coherent
+        && foreground == unsafe { GetForegroundWindow() }
+        && owner_pid.is_some_and(|pid| foreground_hosts_pid(foreground, pid));
+    let source = direct
+        .or_else(|| owner_pid.filter(|_| hosted))
+        .and_then(SourceProcess::open)
+        .map(|process| (process, hosted));
     let mut job = RawSnapshot {
         sequence,
-        owner_pid,
+        source,
         excluded,
         ..Default::default()
     };
@@ -504,7 +517,6 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
     if missed_files != 0 {
         state.queue.drop_capture("clipboard file list incomplete");
     }
-    job.foreground_pid = window_pid(unsafe { GetForegroundWindow() });
     state.queue.push(job);
 }
 
@@ -516,41 +528,17 @@ fn is_own_update(marker: bool, owner_pid: Option<u32>, current_pid: u32) -> bool
     marker || is_self_owned(owner_pid, current_pid)
 }
 
-fn window_pid(hwnd: HWND) -> Option<u32> {
-    if hwnd.0.is_null() {
-        return None;
-    }
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    (pid != 0).then_some(pid)
+fn attribution_pid(owner: Option<u32>, foreground: Option<u32>, uncertain: bool) -> Option<u32> {
+    owner.filter(|pid| !uncertain && Some(*pid) == foreground)
 }
 
-fn app_for_pid(pid: u32) -> Option<SourceApp> {
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 32_768];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        );
-        let _ = CloseHandle(process);
-        ok.ok()?;
-        let os = OsString::from_wide(&buf[..len as usize]);
-        let name = Path::new(&os).file_stem()?.to_string_lossy().into_owned();
-        if name.is_empty() {
-            return None;
-        }
-        Some(SourceApp {
-            name,
-            icon_png: None,
-        })
-    }
+#[test]
+fn attribution_requires_a_matching_owner_and_coherent_sample() {
+    assert_eq!(attribution_pid(Some(10), Some(10), false), Some(10));
+    assert_eq!(attribution_pid(Some(10), Some(20), false), None);
+    assert_eq!(attribution_pid(None, Some(20), false), None);
+    assert_eq!(attribution_pid(Some(10), None, false), None);
+    assert_eq!(attribution_pid(Some(10), Some(10), true), None);
 }
 
 struct ClipboardOpenGuard;

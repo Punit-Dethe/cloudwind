@@ -506,6 +506,59 @@ fn quick_send_ttl() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn migrates_v6_icons_and_deduplicates_new_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join(DB_FILE_NAME);
+    let mut conn = Connection::open(&db).unwrap();
+    schema::migrate_to(&mut conn, 6).unwrap();
+    conn.execute_batch(
+        "INSERT INTO items (seq, id, kind, lane, ptype, text, origin_device, app_name, app_icon,
+                            created_at, search_body)
+         VALUES (1, 'first', 'text', 'clipboard', 'text', 'alpha', 'pc', 'Notepad', X'010203',
+                 1000, 'alpha' || char(31) || 'notepad'),
+                (2, 'second', 'text', 'clipboard', 'text', 'beta', 'pc', 'Notepad', X'010203',
+                 1001, 'beta' || char(31) || 'notepad');",
+    ).unwrap();
+    drop(conn);
+
+    let s = on_disk(d.path());
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), 7);
+    let mut clip = clip("https://example.org", 1002);
+    let source = SourceApp { name: "Notepad".into(), icon_png: Some(vec![1, 2, 3]) };
+    clip.origin.app = Some(source.clone());
+    let new = s.insert(clip).unwrap();
+    let found = s.list(&Query::Search("NOTEPAD".into()), 10, 0);
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|item| item.origin.app.as_ref() == Some(&source)));
+    assert_eq!(
+        s.list(&Query::shelf_search("type:link notepad"), 10, 0),
+        vec![new.clone()],
+    );
+    assert_eq!(s.list(&Query::shelf_search("type:text notepad"), 10, 0).len(), 2);
+
+    let icon_count = || s.lock().query_row("SELECT count(*) FROM source_icons", [], |r| {
+        r.get::<_, i64>(0)
+    }).unwrap();
+    assert_eq!(icon_count(), 1);
+    assert_eq!(s.lock().query_row(
+        "SELECT count(*) FROM items WHERE app_icon IS NOT NULL", [], |r| r.get::<_, i64>(0),
+    ).unwrap(), 0);
+
+    let mut recopy = self::clip("https://example.org", 1003);
+    recopy.origin.app = Some(SourceApp { name: "Clipboard".into(), icon_png: None });
+    let (updated, inserted) = s.insert_with_status(recopy, true).unwrap();
+    assert!(!inserted);
+    assert_eq!(updated.id, new.id);
+    assert_eq!(s.list(&Query::shelf_search("type:link clipboard"), 10, 0), [updated]);
+    assert!(s.list(&Query::shelf_search("type:link notepad"), 10, 0).is_empty());
+
+    for item in found {
+        s.delete(&item.id).unwrap();
+    }
+    assert_eq!(icon_count(), 0);
+}
+
+#[test]
 fn fts_search() {
     let d = tempfile::tempdir().unwrap();
     let s = mem(d.path());

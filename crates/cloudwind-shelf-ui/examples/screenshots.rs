@@ -620,10 +620,11 @@ fn main() -> anyhow::Result<()> {
 
         use cloudwind_shelf_core::ItemStore;
         let store = Arc::new(FakeStore::new());
+        let source_icons = std::env::var_os("CLOUDWIND_SHOT_ICONS_DIR").map(PathBuf::from);
         let origin = |app: &str| {
             Origin::pc(Some(SourceApp {
                 name: app.into(),
-                icon_png: None,
+                icon_png: source_icons.as_ref().and_then(|dir| fs::read(dir.join(format!("{app}.png"))).ok()),
             }))
         };
         let file = |path: PathBuf, mime: &str, app: &str, age: u64| {
@@ -656,6 +657,13 @@ fn main() -> anyhow::Result<()> {
         render_window_to_png(&out_dir.join("25_card_footers.png"), false)?;
         footer_ctrl.set_force_hover_index(Some(0));
         render_window_to_png(&out_dir.join("25b_card_footers_hover_light_photo.png"), false)?;
+        if source_icons.is_some() {
+            footer_ctrl.set_force_hover_index(Some(4));
+            render_window_to_png(&out_dir.join("26_source_app.png"), false)?;
+            footer_ctrl.set_force_hover_index(None);
+            footer_ctrl.set_search("type:text Notepad");
+            render_window_to_png(&out_dir.join("27_source_app_search.png"), false)?;
+        }
     }
 
     Ok(())

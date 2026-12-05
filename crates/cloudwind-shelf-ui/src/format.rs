@@ -179,7 +179,7 @@ pub fn file_extension_badge(name: &str) -> String {
 
 /// Returns `(display_source_name, 1..2 char monogram, RGB badge tint)` for an item's origin.
 pub fn source_badge_info(origin: &Origin) -> (String, String, (u8, u8, u8)) {
-    if let Some(app) = &origin.app {
+    if let Some(app) = origin.app.as_ref().filter(|_| origin.device == Origin::THIS_PC) {
         let name = app.name.trim();
         let (mono, rgb) = match name {
             "Figma" => ("Fg".to_owned(), (162, 89, 255)),
@@ -200,7 +200,7 @@ pub fn source_badge_info(origin: &Origin) -> (String, String, (u8, u8, u8)) {
     }
 
     if origin.device == Origin::THIS_PC {
-        ("PC".to_owned(), "PC".to_owned(), (72, 72, 78))
+        ("Clipboard".to_owned(), "Cl".to_owned(), (72, 72, 78))
     } else {
         let dev = origin.device.trim();
         (dev.to_owned(), monogram_from_name(dev), (10, 132, 255))

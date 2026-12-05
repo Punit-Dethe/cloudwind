@@ -12,7 +12,7 @@ use crate::{
 
 /// The schema version this build writes. Databases with a higher version are refused (a newer
 /// Cloudwind created them), lower versions are migrated step by step.
-pub const SCHEMA_VERSION: i32 = 6;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// `meta` key: `"1"` when the FTS5 index exists, `"0"` when this SQLite lacks FTS5 (search then
 /// uses the `instr()` fallback).
@@ -135,6 +135,36 @@ CREATE INDEX items_dedupe ON items(
 CREATE INDEX items_thumb_sources ON items(seq) WHERE file_path IS NOT NULL;
 ";
 
+// Keep the old column for additive migration. Artwork lives in one row per distinct
+// name/image pair, so applications sharing a display name can still have separate icons.
+const V7: &str = "
+CREATE TABLE source_icons (
+    id INTEGER PRIMARY KEY,
+    app_name TEXT NOT NULL,
+    png BLOB NOT NULL
+);
+CREATE INDEX source_icons_name ON source_icons(app_name);
+ALTER TABLE items ADD COLUMN source_icon_id INTEGER REFERENCES source_icons(id);
+INSERT INTO source_icons(app_name, png)
+    SELECT DISTINCT app_name, app_icon FROM items
+    WHERE app_name IS NOT NULL AND app_icon IS NOT NULL;
+UPDATE items SET source_icon_id = (
+    SELECT id FROM source_icons WHERE source_icons.app_name = items.app_name AND png = app_icon
+), app_icon = NULL WHERE app_icon IS NOT NULL;
+CREATE INDEX items_source_icon ON items(source_icon_id) WHERE source_icon_id IS NOT NULL;
+CREATE TRIGGER source_icon_delete AFTER DELETE ON items WHEN old.source_icon_id IS NOT NULL
+BEGIN
+    DELETE FROM source_icons WHERE id = old.source_icon_id
+        AND NOT EXISTS (SELECT 1 FROM items WHERE source_icon_id = old.source_icon_id);
+END;
+CREATE TRIGGER source_icon_update AFTER UPDATE OF source_icon_id ON items
+WHEN old.source_icon_id IS NOT NULL AND old.source_icon_id IS NOT new.source_icon_id
+BEGIN
+    DELETE FROM source_icons WHERE id = old.source_icon_id
+        AND NOT EXISTS (SELECT 1 FROM items WHERE source_icon_id = old.source_icon_id);
+END;
+";
+
 pub(crate) fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
     conn.pragma_query_value(None, "user_version", |r| r.get(0))
 }
@@ -186,6 +216,7 @@ fn apply(step: i32, tx: &Transaction<'_>) -> Result<()> {
         5 => tx.execute_batch(V5).db()?,
         // v6: capture refresh ordering, lane/collection-scoped dedupe, thumbnail sources (WP-C2).
         6 => tx.execute_batch(V6).db()?,
+        7 => tx.execute_batch(V7).db()?,
         _ => {
             return Err(ShelfError::Other(anyhow::anyhow!(
                 "unknown shelf schema step {step}"

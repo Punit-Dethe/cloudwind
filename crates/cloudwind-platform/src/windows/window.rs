@@ -1,7 +1,7 @@
-use std::{ffi::c_void, mem, os::windows::ffi::OsStringExt, path::Path};
+use std::{ffi::c_void, mem};
 
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, SetLastError, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{GetLastError, SetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
         DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -9,13 +9,12 @@ use windows_sys::Win32::{
     },
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::{
         Controls::MARGINS,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW,
+            GetWindowLongPtrW, SetWindowLongPtrW,
             SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, STYLESTRUCT,
             SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_MOUSEACTIVATE,
             WM_NCDESTROY, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED,
@@ -235,29 +234,5 @@ fn set_legacy_accent(hwnd: HWND, state: i32) -> bool {
 }
 
 pub(crate) fn foreground_app() -> Option<SourceApp> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
-        }
-        let mut path = vec![0; 32_768];
-        let mut len = path.len() as u32;
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-        CloseHandle(process);
-        if ok == 0 {
-            return None;
-        }
-        let path = std::ffi::OsString::from_wide(&path[..len as usize]);
-        let name = Path::new(&path).file_stem()?.to_string_lossy().into_owned();
-        Some(SourceApp {
-            name,
-            icon_png: None,
-        })
-    }
+    super::app_source::foreground_source()?.resolve()
 }

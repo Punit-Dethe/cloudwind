@@ -53,7 +53,7 @@ impl ActiveTab {
     pub fn to_query(&self, search_query: &str) -> Query {
         let trimmed = search_query.trim();
         if !trimmed.is_empty() {
-            return Query::Search(trimmed.to_owned());
+            return Query::shelf_search(trimmed);
         }
         match self {
             Self::Favorites => Query::Favorites,
@@ -471,8 +471,9 @@ pub fn item_to_card_data(
         .origin
         .app
         .as_ref()
-        .and_then(|a| a.icon_png.as_deref().map(|b| (a.name.as_str(), b)))
-        .and_then(|(name, bytes)| thumbs.get_or_decode_icon(name, bytes));
+        .filter(|_| item.origin.device == cloudwind_shelf_core::Origin::THIS_PC)
+        .and_then(|a| a.icon_png.as_deref())
+        .and_then(|bytes| thumbs.get_or_decode_icon(bytes));
     let has_source_icon = source_icon.is_some();
 
     let ttl_text = if item.lane == Lane::QuickSend {

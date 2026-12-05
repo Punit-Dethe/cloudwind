@@ -1,6 +1,7 @@
 //! Thumbnail loading, PNG icon decoding, and procedural placeholders for items without files.
 
 use std::{
+    hash::{DefaultHasher, Hash, Hasher},
     collections::{HashMap, VecDeque},
     io::Cursor,
     path::Path,
@@ -65,9 +66,11 @@ impl ThumbnailCache {
         Some(img)
     }
 
-    /// Decode a `SourceApp.icon_png` payload (cached by source app name).
-    pub fn get_or_decode_icon(&mut self, cache_id: &str, png_bytes: &[u8]) -> Option<Image> {
-        let key = format!("icon:{cache_id}");
+    /// Decode a `SourceApp.icon_png` payload (cached by image content).
+    pub fn get_or_decode_icon(&mut self, png_bytes: &[u8]) -> Option<Image> {
+        let mut hash = DefaultHasher::new();
+        png_bytes.hash(&mut hash);
+        let key = format!("icon:{}", hash.finish());
         if let Some(img) = self.map.get(&key) {
             return Some(img.clone());
         }

@@ -1,4 +1,4 @@
-use std::{cell::Cell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, sync::Arc};
+use std::{cell::{Cell, RefCell}, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, sync::Arc};
 
 use windows::{
     core::{implement, w, Ref, HRESULT},
@@ -46,6 +46,7 @@ impl DropGuardInner {
         let target: IDropTarget = Target {
             hwnd,
             accepting: Cell::new(false),
+            source: RefCell::new(None),
             recipient: Some(recipient),
         }
         .into();
@@ -123,6 +124,7 @@ enum Recipient {
 struct Target {
     hwnd: HWND,
     accepting: Cell<bool>,
+    source: RefCell<Option<super::SourceProcess>>,
     recipient: Option<Recipient>,
 }
 
@@ -178,12 +180,16 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> windows::core::Result<()> {
         self.effect(effect, |allows_copy| {
             self.accepting.set(false);
+            self.source.take();
             match self.recipient.as_ref() {
                 Some(Recipient::Shelf(sink)) => {
                     let Some(data) = data.as_ref() else {
                         return false;
                     };
                     let offer = Offer::new(data);
+                    if offer.formats.supports_drop() {
+                        self.source.replace(super::app_source::external_drag_source());
+                    }
                     sink.on_enter(offer.metadata);
                     let position = self.position(point);
                     sink.on_over(position);
@@ -220,6 +226,7 @@ impl IDropTarget_Impl for Target_Impl {
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         self.accepting.set(false);
+        self.source.take();
         ffi(
             || Err(E_UNEXPECTED.into()),
             || {
@@ -239,6 +246,7 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         self.accepting.set(false);
+        let mut source = self.source.take();
         self.effect(effect, |allows_copy| {
             let Some(Recipient::Shelf(sink)) = self.recipient.as_ref() else {
                 return false;
@@ -248,7 +256,8 @@ impl IDropTarget_Impl for Target_Impl {
                 .as_ref()
                 .filter(|_| allows_copy && sink.accepts_drop_at(position))
             {
-                let payload = Offer::new(data).read(data);
+                let mut payload = Offer::new(data).read(data);
+                payload.source = source.take();
                 if !payload.is_empty() {
                     sink.on_drop(payload, position);
                     return true;
@@ -539,6 +548,7 @@ mod tests {
         let target: IDropTarget = Target {
             hwnd: HWND::default(),
             accepting: Cell::new(false),
+            source: RefCell::new(None),
             recipient: Some(Recipient::HotZone(Box::new(|_| panic!("test callback")))),
         }
         .into();
