@@ -10,16 +10,16 @@ use std::{
 
 use cloudwind_shelf_core::thumbs::{decode_thumbnail, fit_thumbnail, Thumbnail};
 use windows::{
-    core::{Error, Interface, PCWSTR},
+    core::{Error, Interface, GUID, PCWSTR},
     Win32::{
-        Foundation::{GetLastError, RPC_E_CHANGED_MODE, SIZE},
+        Foundation::{GetLastError, PROPERTYKEY, RPC_E_CHANGED_MODE, SIZE},
         Graphics::Gdi::{
             CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
             BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
         },
         System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED},
         UI::Shell::{
-            IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SIIGBF, SIIGBF_BIGGERSIZEOK,
+            IShellItem, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SIIGBF, SIIGBF_BIGGERSIZEOK,
             SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
         },
     },
@@ -49,6 +49,27 @@ pub(super) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
     }
     // Providers are optional. Use Explorer's icon for file types with no thumbnail provider.
     shell?.image(max, SIIGBF_ICONONLY)
+}
+
+/// Video frame size and duration from the Shell property store (no decode, no MF pipeline).
+pub(super) fn media_info(path: &Path) -> Option<crate::MediaInfo> {
+    // System.Video.FrameWidth / FrameHeight (FMTID_VideoSummaryInformation, pid 3 / 4) and
+    // System.Media.Duration (FMTID_MediaFileSummaryInformation, pid 3, in 100 ns units).
+    const VIDEO: GUID = GUID::from_u128(0x64440491_4c8b_11d1_8b70_080036b11a03);
+    const MEDIA: GUID = GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03);
+    let key = |fmtid: GUID, pid: u32| PROPERTYKEY { fmtid, pid };
+    let shell = ShellItem::open(path).ok()?;
+    let item = shell.factory.cast::<IShellItem2>().ok()?;
+    // SAFETY: COM is initialized by `shell` and the keys outlive the calls.
+    let width = unsafe { item.GetUInt32(&key(VIDEO, 3)) }.unwrap_or(0);
+    let height = unsafe { item.GetUInt32(&key(VIDEO, 4)) }.unwrap_or(0);
+    let duration = unsafe { item.GetUInt64(&key(MEDIA, 3)) }.unwrap_or(0);
+    let info = crate::MediaInfo {
+        width,
+        height,
+        duration_ms: duration / 10_000,
+    };
+    (info != crate::MediaInfo::default()).then_some(info)
 }
 
 /// Resolve a small icon from an executable or a registered AppsFolder entry.

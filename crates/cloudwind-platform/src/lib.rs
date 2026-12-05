@@ -478,6 +478,21 @@ pub fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
     imp::shell_thumbnail(path, max)
 }
 
+/// A video's frame size and duration, as Explorer's property system reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MediaInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+}
+
+/// Frame size and duration of a media file without decoding it (Windows property store:
+/// `System.Video.FrameWidth` / `FrameHeight` and `System.Media.Duration`). `None` when the OS
+/// knows neither, and always on other platforms. Call from a background thread.
+pub fn media_info(path: &Path) -> Option<MediaInfo> {
+    imp::media_info(path)
+}
+
 /// Call `cb` on every clipboard change until the guard is dropped.
 pub fn watch_clipboard(cb: Box<dyn Fn(ClipboardSnapshot) + Send>) -> Result<ClipGuard> {
     imp::watch_clipboard(cb).map(|i| ClipGuard { _inner: i })

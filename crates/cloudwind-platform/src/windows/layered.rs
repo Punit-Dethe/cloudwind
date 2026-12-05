@@ -148,6 +148,20 @@ impl LayeredSurface {
         size: Size,
         draw: impl FnOnce(&mut [u8], bool) -> Rect,
     ) -> Result<()> {
+        self.present_premultiplied_bgra_at(None, size, draw)
+    }
+
+    /// Like [`present_premultiplied_bgra_with`](Self::present_premultiplied_bgra_with), and when
+    /// `origin` (physical screen px) is given, move the window there in the same
+    /// `UpdateLayeredWindowIndirect` call. Moving, resizing and the new frame then reach the
+    /// compositor together, so a canvas that grows away from a bottom or right edge never shows
+    /// its old frame at the new position.
+    pub fn present_premultiplied_bgra_at(
+        &mut self,
+        origin: Option<crate::Point>,
+        size: Size,
+        draw: impl FnOnce(&mut [u8], bool) -> Rect,
+    ) -> Result<()> {
         let len = (size.width as usize)
             .checked_mul(size.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -166,7 +180,7 @@ impl LayeredSurface {
         let dib = self.dib.as_mut().expect("frame size allocated");
         let pixels = unsafe { slice::from_raw_parts_mut(dib.pixels, len) };
         let changed = draw(pixels, fresh);
-        let dirty = if fresh {
+        let dirty = if fresh || origin.is_some() {
             RECT { left: 0, top: 0, right: width, bottom: height }
         } else {
             RECT {
@@ -191,12 +205,14 @@ impl LayeredSurface {
         };
         // Passing no destination point keeps the HWND's origin. Windows uses the DIB's
         // alpha channel for native hit testing, including against other processes.
-        let origin = POINT::default();
+        let source = POINT::default();
+        let destination = origin.map(|p| POINT { x: p.x, y: p.y });
         let info = UPDATELAYEREDWINDOWINFO {
             cbSize: mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            pptDst: destination.as_ref().map_or(ptr::null(), |p| p as *const POINT),
             psize: &physical,
             hdcSrc: dib.dc,
-            pptSrc: &origin,
+            pptSrc: &source,
             pblend: &blend,
             dwFlags: ULW_ALPHA,
             prcDirty: &dirty,
