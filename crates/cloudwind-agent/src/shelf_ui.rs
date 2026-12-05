@@ -174,7 +174,11 @@ impl Drop for DesktopShelf {
 }
 
 enum Reveal {
+    /// Tray or programmatic open: shown on top, focus stays with the user's app.
     Browse,
+    /// The shelf hotkey: shown on top and focused for keyboard navigation. `WM_HOTKEY` grants
+    /// this process the foreground right; hiding restores the previously focused window.
+    Hotkey,
     Hover(Point),
     Drag,
     Arrival(ItemId),
@@ -220,7 +224,7 @@ impl Host {
                 HOVER_STATE.set_open(true, false);
                 window.focus_search();
             }
-            _ => self.reveal(Reveal::Browse),
+            _ => self.reveal(Reveal::Hotkey),
         }
     }
 
@@ -300,6 +304,9 @@ struct DesktopWindow {
     arrival_idle: Cell<Option<Instant>>,
     drag_position: Cell<Option<Point>>,
     drag_exit: Cell<Option<Instant>>,
+    /// Drag mode began over an already open shelf: when the drag leaves or ends without a
+    /// drop, go back to the normal cards instead of hiding.
+    drag_over_open: Cell<bool>,
     drop_worker: Cell<Option<JoinHandle<()>>>,
     drop_pending: Cell<bool>,
 }
@@ -339,6 +346,7 @@ impl DesktopWindow {
             arrival_idle: Cell::new(None),
             drag_position: Cell::new(None),
             drag_exit: Cell::new(None),
+            drag_over_open: Cell::new(false),
             drop_worker: Cell::new(None),
             drop_pending: Cell::new(false),
         });
@@ -385,6 +393,7 @@ impl DesktopWindow {
             return Ok(());
         }
         let drag = matches!(reason, Reveal::Drag);
+        let hotkey = matches!(reason, Reveal::Hotkey);
         // An arrival can update the model while the user is already working in the shelf.
         if matches!(reason, Reveal::Arrival(_))
             && was_shown
@@ -393,6 +402,9 @@ impl DesktopWindow {
             return Ok(());
         }
         self.drag_exit.set(None);
+        if !was_shown {
+            self.drag_over_open.set(false);
+        }
         self.set_mode(if drag {
             ShelfMode::Drag
         } else {
@@ -413,7 +425,7 @@ impl DesktopWindow {
                     was_shown && HOVER_STATE.read().opened_by_hover,
                 )
             }
-            Reveal::Browse | Reveal::Drag => {
+            Reveal::Browse | Reveal::Hotkey | Reveal::Drag => {
                 self.arrival_idle.set(None);
                 (MonitorChoice::UnderCursor, false)
             }
@@ -442,6 +454,10 @@ impl DesktopWindow {
                 self.finish_hide();
                 return Err(error.into());
             }
+        } else {
+            // Still mapped (open, or reopened mid-close): an always-on-top window may have been
+            // raised over it since.
+            self.surface.raise();
         }
         self.shown.set(true);
         self.publish_notch_size();
@@ -460,6 +476,9 @@ impl DesktopWindow {
                         window.poll_input();
                     }
                 });
+        }
+        if hotkey {
+            self.activate();
         }
         Ok(())
     }
@@ -490,6 +509,7 @@ impl DesktopWindow {
         self.search_hotkey.borrow_mut().take();
         self.arrival_idle.set(None);
         self.clear_drop_hover();
+        self.drag_over_open.set(false);
         let previous = self.previous.replace(ptr::null_mut());
         if foreground() == self.hwnd() && !previous.is_null() && unsafe { IsWindow(previous) } != 0
         {
@@ -525,6 +545,7 @@ impl DesktopWindow {
         if !self.shown.get() {
             return;
         }
+        self.surface.raise();
         let current = foreground();
         if current != self.hwnd() {
             if unsafe { SetForegroundWindow(self.hwnd()) } == 0 {
@@ -658,7 +679,15 @@ impl DesktopWindow {
                     DRAG_EXIT_GRACE
                 };
                 if left.elapsed() >= grace {
-                    self.hide();
+                    if self.drag_over_open.replace(false) {
+                        // The drag left (or ended outside) a shelf the user already had open:
+                        // put the cards back rather than closing it.
+                        self.drag_exit.set(None);
+                        self.clear_drop_hover();
+                        self.set_mode(ShelfMode::Normal);
+                    } else {
+                        self.hide();
+                    }
                 }
             } else {
                 self.drag_exit.set(Some(Instant::now()));
@@ -668,6 +697,7 @@ impl DesktopWindow {
 
     fn begin_native_drag(&self) {
         if self.ui().get_mode() == UiShelfMode::Normal {
+            self.drag_over_open.set(true);
             self.arrival_idle.set(None);
             self.ui().set_show_about(false);
             self.ui().set_category_menu_open(false);
@@ -690,10 +720,10 @@ impl DesktopWindow {
         }
         self.drag_position.set(Some(point));
         let pos = self.logical_point(point);
-        let target = self.ui().invoke_drop_target_at(pos.x, pos.y);
+        let target = self.controller.drop_target_at(pos.x, pos.y);
         let quick_send = target == "quick-send";
         let was_quick_send = self.ui().get_hovered_drop_target() == "quick-send";
-        self.ui().set_hovered_drop_target(target);
+        self.ui().set_hovered_drop_target(target.into());
         if quick_send {
             // OLE owns the native move stream. Let Slint hit-test the peer chips.
             self.ui()
@@ -898,7 +928,7 @@ impl DropSink for NativeDropTarget {
             let pos = window.logical_point(point);
             window.shown.get()
                 && !window.drop_pending.get()
-                && !window.ui().invoke_drop_target_at(pos.x, pos.y).is_empty()
+                && !window.controller.drop_target_at(pos.x, pos.y).is_empty()
         }) == Some(true)
     }
 }

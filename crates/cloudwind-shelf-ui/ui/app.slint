@@ -29,7 +29,7 @@ import {
     ChevronLeftIcon,
 } from "icons.slint";
 import { ShelfCard } from "card.slint";
-import { DragModeView } from "drag_view.slint";
+import { DragDropRow } from "drag_view.slint";
 import { SendStatusPill } from "send_status.slint";
 import { AboutOverlay } from "about.slint";
 
@@ -427,16 +427,35 @@ export component ShelfWindow inherits Window {
         key-scope.focus();
     }
 
+    // Drag mode hit-testing outside the tab pills (the controller tests those first):
+    // "quick-send", "history" for the dashed zone, or "".
     public function drop-target-at(x: length, y: length) -> string {
         if root.mode != UiShelfMode.drag {
             return "";
         }
-        return drag-view.target-at(x, y);
+        return drag-row.target-at(x, y);
     }
 
+    // While a drag hovers near either end of an overflowing tab row, scroll it so every
+    // collection pill stays reachable. Called about every 16 ms during a native drag.
     public function scroll-drop-targets(x: length, y: length) {
-        if root.mode == UiShelfMode.drag { drag-view.scroll-targets(x, y); }
+        if root.mode != UiShelfMode.drag || root.tab-max-scroll <= 0px {
+            return;
+        }
+        let left = tab-viewport.absolute-position.x;
+        let top = tab-viewport.absolute-position.y;
+        if y < top - 6px || y >= top + tab-viewport.height + 6px {
+            return;
+        }
+        if x >= left && x < left + 32px {
+            root.tab-scroll-target = max(0px, root.tab-scroll-target - 12px);
+        } else if x >= left + tab-viewport.width - 32px && x < left + tab-viewport.width {
+            root.tab-scroll-target = min(root.tab-max-scroll, root.tab-scroll-target + 12px);
+        }
     }
+
+    // Drag mode: the tab pill (History or a collection) a native drag is over, highlighted.
+    private property <string> drag-drop-tab: root.mode == UiShelfMode.drag ? root.hovered-drop-target : "";
 
     public function reset-scroll() {
         root.card-scroll-target = 0px;
@@ -571,9 +590,10 @@ export component ShelfWindow inherits Window {
             reveal: root.notch-reveal;
             surface-opacity: root.notch-opacity;
 
-            // Normal mode layout
+            // Shelf layout. Drag mode keeps the search and tab rows and only swaps the card row
+            // for the drop zone + Quick Send row.
             VerticalLayout {
-                visible: !root.show-about && root.mode == UiShelfMode.normal;
+                visible: !root.show-about;
                 padding: 12px;
                 spacing: 0px;
 
@@ -684,7 +704,7 @@ export component ShelfWindow inherits Window {
 
                     // Compact send status pill in normal mode (fixed width; successes clear
                     // themselves, errors keep a dismiss control).
-                    if root.send-status.active : SendStatusPill {
+                    if root.send-status.active && root.mode == UiShelfMode.normal : SendStatusPill {
                         horizontal-stretch: 0;
                         status: root.send-status;
                         dismiss => { root.dismiss-send-status(); }
@@ -802,9 +822,19 @@ export component ShelfWindow inherits Window {
                             // History + user category chips
                             for tab[i] in root.tabs : TextTabChip {
                                 tab: tab;
-                                drop-hover: root.card-drop-tab != "" && root.card-drop-tab == tab.id;
+                                drop-hover: (root.card-drop-tab != "" && root.card-drop-tab == tab.id)
+                                    || (root.drag-drop-tab != "" && root.drag-drop-tab == tab.id);
                                 pulse: root.pulse-tab != "" && root.pulse-tab == tab.id;
-                                clicked(id) => { root.tab-selected(id); }
+                                clicked(id) => {
+                                    // The preview gallery simulates a drop by clicking a pill.
+                                    if root.mode == UiShelfMode.drag {
+                                        if root.native-host { return; }
+                                        if id == "history" { root.drop-on-history(); }
+                                        else { root.drop-on-category(id); }
+                                        return;
+                                    }
+                                    root.tab-selected(id);
+                                }
                                 init => { root.tab-pill-geometry(i, self.x, self.width); }
                                 changed x => { root.tab-pill-geometry(i, self.x, self.width); }
                                 changed width => { root.tab-pill-geometry(i, self.x, self.width); }
@@ -1007,151 +1037,150 @@ export component ShelfWindow inherits Window {
                 // ROW 3: Virtualized horizontal card strip (clipped, edge fades). No Flickable:
                 // the wheel (vertical or horizontal) scrolls with easing and press-drag never pans,
                 // so dragging a card out in any direction always starts an OLE drag instead.
-                cards-viewport := Rectangle {
+                Rectangle {
                     vertical-stretch: 1;
                     min-height: 112px;
-                    clip: true;
 
-                    // Empty state
-                    if root.total-card-count == 0 : VerticalLayout {
+                    // Drag mode: the dashed drop zone and the Quick Send box replace the cards.
+                    drag-row := DragDropRow {
+                        visible: root.mode == UiShelfMode.drag;
                         width: 100%;
                         height: 100%;
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        alignment: center;
-                        spacing: 5px;
+                        devices: root.devices;
+                        has-sendable-device: root.has-sendable-device;
+                        selected-device-alias: root.selected-device-alias;
+                        selected-device-awaits-checkin: root.selected-device-awaits-checkin;
+                        hovered-drop-target: root.hovered-drop-target;
+                        send-status: root.send-status;
 
-                        Text {
-                            text: root.empty-title;
-                            color: root.storage-error ? Theme.red : Theme.ink;
-                            font-family: Theme.font-sans;
-                            font-size: 13px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
-
-                        Text {
-                            text: root.empty-subtitle;
-                            color: root.storage-error ? Theme.orange : Theme.ink-2;
-                            font-family: Theme.font-sans;
-                            font-size: 11px;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
+                        drop-on-history => { if !root.native-host { root.drop-on-history(); } }
+                        select-device(did) => { root.select-device(did); }
+                        drop-on-quick-send => { if !root.native-host { root.drop-on-quick-send(); } }
+                        dismiss-send-status => { root.dismiss-send-status(); }
                     }
 
-                    changed width => {
-                        root.emit-visible-range();
-                    }
-
-                    cards-wheel := TouchArea {
-                        visible: root.total-card-count > 0;
+                    cards-viewport := Rectangle {
+                        visible: root.mode == UiShelfMode.normal;
                         width: 100%;
                         height: 100%;
+                        clip: true;
 
-                        scroll-event(ev) => {
-                            // Vertical wheel maps to horizontal; horizontal wheel / touchpad too.
-                            let d = abs(ev.delta-x) > abs(ev.delta-y) ? ev.delta-x : ev.delta-y;
-                            if d == 0px {
-                                return reject;
+                        // Empty state
+                        if root.total-card-count == 0 : VerticalLayout {
+                            width: 100%;
+                            height: 100%;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            alignment: center;
+                            spacing: 5px;
+
+                            Text {
+                                text: root.empty-title;
+                                color: root.storage-error ? Theme.red : Theme.ink;
+                                font-family: Theme.font-sans;
+                                font-size: 13px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
                             }
-                            root.scroll-cards-by(-d * 1.1);
-                            accept
+
+                            Text {
+                                text: root.empty-subtitle;
+                                color: root.storage-error ? Theme.orange : Theme.ink-2;
+                                font-family: Theme.font-sans;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
                         }
 
-                        for card in root.visible-cards : ShelfCard {
-                            x: root.list-pad + card.model-index * root.card-stride - root.card-scroll-x;
-                            y: max(0px, (parent.height - self.height) / 2) + (root.arrival-pending && root.arriving-item == card.id ? 11px : 0px);
-                            opacity: root.arrival-pending && root.arriving-item == card.id ? 0 : 1;
-                            animate y, opacity { duration: Theme.anim-med; easing: ease-out; }
-                            data: card;
-                            force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
-                            menu-open: root.category-menu-open && root.category-menu-item-id == card.id;
-                            focus-visible: root.keyboard-nav && card.focused;
+                        changed width => {
+                            root.emit-visible-range();
+                        }
 
-                            card-clicked(id, idx, ctrl, shift) => {
-                                root.keyboard-nav = false;
-                                key-scope.focus();
-                                root.card-clicked(id, idx, ctrl, shift);
+                        cards-wheel := TouchArea {
+                            visible: root.total-card-count > 0;
+                            width: 100%;
+                            height: 100%;
+
+                            scroll-event(ev) => {
+                                // Vertical wheel maps to horizontal; horizontal wheel / touchpad too.
+                                let d = abs(ev.delta-x) > abs(ev.delta-y) ? ev.delta-x : ev.delta-y;
+                                if d == 0px {
+                                    return reject;
+                                }
+                                root.scroll-cards-by(-d * 1.1);
+                                accept
                             }
-                            card-double-clicked(id) => {
-                                root.card-double-clicked(id);
-                            }
-                            copy-clicked(id) => {
-                                root.card-copy(id);
-                            }
-                            delete-clicked(id) => {
-                                root.card-delete(id);
-                            }
-                            favorite-clicked(id) => {
-                                root.card-favorite(id);
-                            }
-                            menu-requested(id, x, y, align-right) => {
-                                root.open-card-menu(card, x, y, align-right);
-                            }
-                            drag-started(id) => {
-                                root.card-drag-started(id);
+
+                            for card in root.visible-cards : ShelfCard {
+                                x: root.list-pad + card.model-index * root.card-stride - root.card-scroll-x;
+                                y: max(0px, (parent.height - self.height) / 2) + (root.arrival-pending && root.arriving-item == card.id ? 11px : 0px);
+                                opacity: root.arrival-pending && root.arriving-item == card.id ? 0 : 1;
+                                animate y, opacity { duration: Theme.anim-med; easing: ease-out; }
+                                data: card;
+                                force-hover: root.force-hover-card-id != "" && root.force-hover-card-id == card.id;
+                                menu-open: root.category-menu-open && root.category-menu-item-id == card.id;
+                                focus-visible: root.keyboard-nav && card.focused;
+
+                                card-clicked(id, idx, ctrl, shift) => {
+                                    root.keyboard-nav = false;
+                                    key-scope.focus();
+                                    root.card-clicked(id, idx, ctrl, shift);
+                                }
+                                card-double-clicked(id) => {
+                                    root.card-double-clicked(id);
+                                }
+                                copy-clicked(id) => {
+                                    root.card-copy(id);
+                                }
+                                delete-clicked(id) => {
+                                    root.card-delete(id);
+                                }
+                                favorite-clicked(id) => {
+                                    root.card-favorite(id);
+                                }
+                                menu-requested(id, x, y, align-right) => {
+                                    root.open-card-menu(card, x, y, align-right);
+                                }
+                                drag-started(id) => {
+                                    root.card-drag-started(id);
+                                }
                             }
                         }
+
+                        // Subtle left-edge fade mask when more cards exist to the left
+                        if root.total-card-count > 0 && root.card-scroll-x > 2px : Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 44px;
+                            height: 100%;
+                            background: @linear-gradient(
+                                90deg,
+                                Theme.fade-solid 0%,
+                                Theme.fade-solid 14%,
+                                Theme.fade-mid 48%,
+                                Theme.fade-soft 76%,
+                                Theme.fade-clear 100%
+                            );
+                        }
+
+                        // Subtle right-edge fade mask when more cards exist to the right
+                        if root.total-card-count > 0 && root.card-scroll-x < root.card-max-scroll - 2px : Rectangle {
+                            x: parent.width - self.width;
+                            y: 0px;
+                            width: 48px;
+                            height: 100%;
+                            background: @linear-gradient(
+                                90deg,
+                                Theme.fade-clear 0%,
+                                Theme.fade-soft 24%,
+                                Theme.fade-mid 54%,
+                                Theme.fade-solid 86%,
+                                Theme.fade-solid 100%
+                            );
+                        }
                     }
-
-                    // Subtle left-edge fade mask when more cards exist to the left
-                    if root.total-card-count > 0 && root.card-scroll-x > 2px : Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: 44px;
-                        height: 100%;
-                        background: @linear-gradient(
-                            90deg,
-                            Theme.fade-solid 0%,
-                            Theme.fade-solid 14%,
-                            Theme.fade-mid 48%,
-                            Theme.fade-soft 76%,
-                            Theme.fade-clear 100%
-                        );
-                    }
-
-                    // Subtle right-edge fade mask when more cards exist to the right
-                    if root.total-card-count > 0 && root.card-scroll-x < root.card-max-scroll - 2px : Rectangle {
-                        x: parent.width - self.width;
-                        y: 0px;
-                        width: 48px;
-                        height: 100%;
-                        background: @linear-gradient(
-                            90deg,
-                            Theme.fade-clear 0%,
-                            Theme.fade-soft 24%,
-                            Theme.fade-mid 54%,
-                            Theme.fade-solid 86%,
-                            Theme.fade-solid 100%
-                        );
-                    }
-                }
-            }
-
-            // Drag mode layout
-            drag-view := DragModeView {
-                visible: !root.show-about && root.mode == UiShelfMode.drag;
-                width: 100%;
-                height: 100%;
-                history-count: root.history-count;
-                categories: root.categories;
-                devices: root.devices;
-                has-sendable-device: root.has-sendable-device;
-                selected-device-alias: root.selected-device-alias;
-                selected-device-awaits-checkin: root.selected-device-awaits-checkin;
-                hovered-drop-target: root.hovered-drop-target;
-                send-status: root.send-status;
-
-                drop-on-history => { if !root.native-host { root.drop-on-history(); } }
-                drop-on-category(cid) => { if !root.native-host { root.drop-on-category(cid); } }
-                select-device(did) => { root.select-device(did); }
-                drop-on-quick-send => { if !root.native-host { root.drop-on-quick-send(); } }
-                dismiss-send-status => { root.dismiss-send-status(); }
-                cancel-drag-mode => {
-                    if root.native-host { root.request-close(); }
-                    else { root.mode = UiShelfMode.normal; }
                 }
             }
 

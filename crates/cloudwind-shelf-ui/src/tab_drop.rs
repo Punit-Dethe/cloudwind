@@ -1,14 +1,19 @@
-//! Dropping a dragged shelf card onto a tab pill.
+//! Dropping onto a tab pill: a dragged shelf card, or something dragged in from another app.
 //!
 //! The card drag is a real OLE drag (so it can also leave the shelf). While it is over the
 //! shelf's own window, the shelf drop target asks [`tab_at`] which pill is under the pointer,
 //! using pill geometry the Slint tab row reports, and [`resolve`] turns that pill into the
 //! action the card menu would run.
+//!
+//! While something from another app is dragged over the shelf (drag mode), the same geometry
+//! answers [`import_target_at`] instead: History or a collection pill.
 
 use cloudwind_shelf_core::{CategoryId, Item};
 
 /// Pseudo-tab id of the Favorites (star) pill.
 pub const FAVORITES_TAB: &str = "favorites";
+/// Tab id of the History pill.
+pub const HISTORY_TAB: &str = "history";
 
 /// A pill in the tab row, in logical pixels relative to the tab row's origin.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +41,13 @@ pub fn is_droppable(tab_id: &str, categories: &[CategoryId]) -> bool {
     tab_id == FAVORITES_TAB || categories.iter().any(|c| c.as_str() == tab_id)
 }
 
+/// Which tabs accept something dragged in from another app: History (saved with no category)
+/// and every collection. Favorites, All and the Quick Send lane are not import targets; the
+/// Quick Send box beside the drop zone is.
+pub fn accepts_import(tab_id: &str, categories: &[CategoryId]) -> bool {
+    tab_id == HISTORY_TAB || categories.iter().any(|c| c.as_str() == tab_id)
+}
+
 /// The droppable pill under the window point `(x, y)`, if any.
 pub fn tab_at<'a>(
     row: &RowGeometry,
@@ -43,6 +55,27 @@ pub fn tab_at<'a>(
     categories: &[CategoryId],
     x: f32,
     y: f32,
+) -> Option<&'a str> {
+    pill_at(row, pills, x, y, |id| is_droppable(id, categories))
+}
+
+/// The pill under `(x, y)` that accepts a drop from another app, if any.
+pub fn import_target_at<'a>(
+    row: &RowGeometry,
+    pills: &'a [PillRect],
+    categories: &[CategoryId],
+    x: f32,
+    y: f32,
+) -> Option<&'a str> {
+    pill_at(row, pills, x, y, |id| accepts_import(id, categories))
+}
+
+fn pill_at<'a>(
+    row: &RowGeometry,
+    pills: &'a [PillRect],
+    x: f32,
+    y: f32,
+    accepts: impl Fn(&str) -> bool,
 ) -> Option<&'a str> {
     if x < row.clip_left
         || x >= row.clip_right
@@ -54,7 +87,7 @@ pub fn tab_at<'a>(
     let local = x - row.origin_x;
     pills
         .iter()
-        .filter(|p| p.width > 0.0 && is_droppable(&p.id, categories))
+        .filter(|p| p.width > 0.0 && accepts(&p.id))
         .find(|p| local >= p.x && local < p.x + p.width)
         .map(|p| p.id.as_str())
 }
@@ -192,6 +225,20 @@ mod tests {
         let mut pills = pills();
         pills[0].width = 0.0;
         assert_eq!(tab_at(&row(), &pills, &cats(), 110.0, 50.0), None);
+    }
+
+    #[test]
+    fn imports_target_history_and_collections_only() {
+        let (row, pills, cats) = (row(), pills(), cats());
+        assert_eq!(import_target_at(&row, &pills, &cats, 290.0, 50.0), Some("history"));
+        assert_eq!(import_target_at(&row, &pills, &cats, 357.0, 50.0), Some("cat-a"));
+        // Favorites, All and the Quick Send lane pill are views, not import targets.
+        for x in [110.0, 150.0, 200.0] {
+            assert_eq!(import_target_at(&row, &pills, &cats, x, 50.0), None, "x={x}");
+        }
+        // Clipped and off-row points miss.
+        assert_eq!(import_target_at(&row, &pills, &cats, 430.0, 50.0), None);
+        assert_eq!(import_target_at(&row, &pills, &cats, 290.0, 70.0), None);
     }
 
     #[test]

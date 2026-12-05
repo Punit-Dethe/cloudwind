@@ -538,6 +538,34 @@ impl ShelfController {
         {
             return None;
         }
+        let (row, pills) = self.tab_row_geometry();
+        let state = self.state.borrow();
+        let categories: Vec<CategoryId> = state.categories.iter().map(|c| c.id.clone()).collect();
+        let item = state.drag_item.as_ref()?;
+        tab_drop::drop_target_at(&row, &pills, &categories, item, x, y).map(str::to_owned)
+    }
+
+    /// Drag mode (something dragged in from another app): the drop target under the window
+    /// point (logical pixels). A History or collection pill in the tab row wins, then
+    /// `"quick-send"` for the Quick Send box or `"history"` for the dashed drop zone; `""`
+    /// when the point accepts nothing.
+    pub fn drop_target_at(&self, x: f32, y: f32) -> String {
+        if self.window.get_mode() != UiShelfMode::Drag || self.window.get_show_about() {
+            return String::new();
+        }
+        let (row, pills) = self.tab_row_geometry();
+        let pill = {
+            let state = self.state.borrow();
+            let categories: Vec<CategoryId> =
+                state.categories.iter().map(|c| c.id.clone()).collect();
+            tab_drop::import_target_at(&row, &pills, &categories, x, y).map(str::to_owned)
+        };
+        pill.unwrap_or_else(|| self.window.invoke_drop_target_at(x, y).to_string())
+    }
+
+    /// The tab row's window geometry and its droppable pills (Favorites, History and every
+    /// category), in logical pixels.
+    fn tab_row_geometry(&self) -> (tab_drop::RowGeometry, Vec<tab_drop::PillRect>) {
         // Read layout-dependent geometry before borrowing state or the pill list: evaluating
         // it may run the tab row's geometry callbacks.
         let w = &self.window;
@@ -555,7 +583,6 @@ impl ShelfController {
             width: w.get_fav_pill_width(),
         }];
         let geometry = self.pill_geometry.borrow().clone();
-        let state = self.state.borrow();
         pills.extend(
             tabs.iter()
                 .zip(geometry.iter())
@@ -568,9 +595,7 @@ impl ShelfController {
                     })
                 }),
         );
-        let categories: Vec<CategoryId> = state.categories.iter().map(|c| c.id.clone()).collect();
-        let item = state.drag_item.as_ref()?;
-        tab_drop::drop_target_at(&row, &pills, &categories, item, x, y).map(str::to_owned)
+        (row, pills)
     }
 
     /// Track a card drag over the shelf window. Returns true when the highlighted pill changed

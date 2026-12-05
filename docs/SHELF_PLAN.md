@@ -112,13 +112,18 @@ auto-revealed. It must **not steal keyboard focus** from the app the user is wor
 | color | the hex string as plain text |
 
 **Drag mode** (new): while the user is dragging something from any app (a file, image, selected text, a link), moving the
-cursor to the top-center hot zone opens the shelf in a different layout: instead of History it shows
-- the **categories** as a horizontally scrollable row of drop targets (first slot: **History**, which means "just save
-  to the clipboard lane with no category"), and
+cursor to the top-center hot zone (or over an open shelf) switches the shelf to drag mode. The search row and the tab
+pills stay exactly as they are; only the card row changes (redesigned 2026-12-05):
+- the cards give way to a large **dashed drop zone** ("Drop files here", "Or drop onto a collection above"). Dropping
+  there saves to **History** (the clipboard lane, no category);
+- the **History and collection pills** in the tab row become drop targets. Hovering one highlights it and the zone
+  reads "Drop to add to collection"; dropping saves into that collection. Pills reach every collection at once (square
+  drop cards only showed a few), and the row auto-scrolls while a drag holds near either end; and
 - on the right a **fixed Quick Send box**: dropping there sends the item to the connected device (the phone, or
   another paired phone). If several devices are connected, the box shows device chips to choose from.
-Dropping on a category saves the item into it. Dropping on Quick Send sends it. Dropping elsewhere or pressing Esc
-cancels.
+Dropping on a collection pill saves the item into it. Dropping on Quick Send sends it. Dropping elsewhere or pressing
+Esc cancels. When the drag leaves without a drop, a shelf the drag opened closes, and a shelf that was already open
+goes back to its cards.
 
 **Opening to the shelf from the phone:** the shelf appears and the new card animates in. On the phone side a notification
 with "Open file" and "Show folder" actions (Android has no Dynamic Island).

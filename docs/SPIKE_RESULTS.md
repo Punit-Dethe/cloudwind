@@ -222,14 +222,16 @@ The agent now runs the real Slint shelf when it is built with `--features shelf`
   (`SlintShelfUi::{show, hide, toggle, enter_drag_mode}`).
 - The shelf window is created on first use. Before its first show it gets `apply_shelf_window_style` (blur backdrop,
   no-activate tool window), its native OLE drop target, and its `ShelfController`. Every reveal places it at the top
-  center of the monitor under the cursor (SHELF_PLAN open question 4: cursor monitor). Later shows and hides use `SetWindowPos(SWP_NOACTIVATE)`.
+  center of the monitor under the cursor (SHELF_PLAN open question 4: cursor monitor). Every show and every reopen raises it to the top of the topmost band with `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` (no `SWP_NOZORDER`), so an always-on-top window shown after it cannot cover it; hides use `SWP_NOZORDER`. `cargo run -p cloudwind-shelf-ui --example zorder_probe` checks this with its own windows.
 - Hiding releases the card model and thumbnail cache (`ShelfController::suspend`) and calls `runtime::trim_memory()`.
 - Tray **Quit** calls `slint::quit_event_loop`; `daemon()` then drops the desktop shelf, requests shutdown and joins
   the workers as before. The no-shelf build keeps the old `GetMessageW` loop.
 
 ### Keyboard focus
 
-The shelf never activates on show. It activates (and remembers the previous foreground HWND) only after user input
+Hover, tray and arrival opens never activate the shelf. The shelf **hotkey** opens it on top *and* focused (the card
+row takes the keyboard: arrows, Enter, Ctrl+F), since `WM_HOTKEY` grants the foreground right; pressing it again while
+the shelf is focused hides it. Otherwise it activates (and remembers the previous foreground HWND) only after user input
 aimed at it: a click in the search field, add-category field or PIN field; **Ctrl+F** (a global hotkey registered
 only while the shelf is visible in normal mode, so `WM_HOTKEY` grants foreground rights); or the shelf hotkey pressed
 again while the shelf is open. Esc, any hide, clicking outside, or picking an item (Enter/Copy) hides the shelf and
