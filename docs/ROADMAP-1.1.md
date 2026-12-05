@@ -60,6 +60,6 @@ Status key: `todo` · `research` · `decided` · `parked`
 - Claude: R1 + R2 research docs: merged (docs/research/ANDROID_WAKE.md, MULTI_PASTE.md)
 - GPT: S5 (menu past the shelf edge) added to the shelf session: merged
 - Gemini: P1, P2, P4: merged
-- Claude: S11 + S12 + S10 (multi-select copy, drag-to-send zone, desktop video filter)
+- Claude: S11 + S12 + S10 (multi-select copy, drag-to-send zone, desktop video filter): merged
 - R1 decided 2026-12-05: keep the always-on notification for now
 - Waiting on the owner: P3 (theme)
