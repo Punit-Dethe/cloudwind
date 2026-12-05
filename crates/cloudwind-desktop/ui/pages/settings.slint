@@ -29,8 +29,9 @@ export global SettingsState {
     in-out property <bool> shelf-enabled: true;
     in-out property <string> hotkey: "Ctrl+Shift+V";
     in-out property <bool> hot-zone-enabled: true;
-    // "top" | "bottom" | "left" | "right"
-    in-out property <string> hot-zone-edge: "top";
+    // Where the Shelf mounts: "top" | "bottom" | "left" | "right". The drag hot zone and the
+    // hover trigger follow it.
+    in-out property <string> shelf-position: "top";
     in-out property <bool> hover-open-enabled: true;
     in-out property <string> hover-open-delay-ms: "220";
     in-out property <bool> auto-reveal: true;
@@ -65,7 +66,7 @@ export global SettingsState {
     callback set-shelf-enabled(bool);
     callback save-hotkey(string);
     callback set-hot-zone-enabled(bool);
-    callback set-hot-zone-edge(string);
+    callback set-shelf-position(string);
     callback set-hover-open-enabled(bool);
     callback save-hover-delay(string);
     callback set-auto-reveal(bool);
@@ -260,11 +261,32 @@ export component SettingsPage inherits Rectangle {
                     VerticalLayout {
                         SettingRow {
                             title: "Enable Shelf";
-                            subtitle: "Top-edge panel for clipboard history, categories, and Quick Send.";
+                            subtitle: "Screen-edge panel for clipboard history, categories, and Quick Send.";
                             ToggleSwitch {
                                 checked: SettingsState.shelf-enabled;
                                 y: (parent.height - self.height) / 2;
                                 toggled(v) => { SettingsState.set-shelf-enabled(v); }
+                            }
+                        }
+                        Hairline { }
+
+                        SettingRow {
+                            title: "Position";
+                            subtitle: "Screen edge the Shelf opens from. Left and right show a vertical column.";
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: Theme.card-surface-subtle;
+                                border-width: 1px;
+                                border-color: #ffffff10;
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegChoice { label: "Top"; active: SettingsState.shelf-position == "top"; clicked => { SettingsState.set-shelf-position("top"); } }
+                                    SegChoice { label: "Bottom"; active: SettingsState.shelf-position == "bottom"; clicked => { SettingsState.set-shelf-position("bottom"); } }
+                                    SegChoice { label: "Left"; active: SettingsState.shelf-position == "left"; clicked => { SettingsState.set-shelf-position("left"); } }
+                                    SegChoice { label: "Right"; active: SettingsState.shelf-position == "right"; clicked => { SettingsState.set-shelf-position("right"); } }
+                                }
                             }
                         }
                         Hairline { }
@@ -292,36 +314,18 @@ export component SettingsPage inherits Rectangle {
 
                         SettingRow {
                             title: "Drag hot zone";
-                            subtitle: "Drag a file, text, or link to a screen edge to drop into Shelf.";
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Rectangle {
-                                    height: 30px;
-                                    border-radius: 9px;
-                                    background: Theme.card-surface-subtle;
-                                    border-width: 1px;
-                                    border-color: #ffffff10;
-                                    HorizontalLayout {
-                                        padding: 2px;
-                                        spacing: 2px;
-                                        SegChoice { label: "Top"; active: SettingsState.hot-zone-edge == "top"; clicked => { SettingsState.set-hot-zone-edge("top"); } }
-                                        SegChoice { label: "Bottom"; active: SettingsState.hot-zone-edge == "bottom"; clicked => { SettingsState.set-hot-zone-edge("bottom"); } }
-                                        SegChoice { label: "Left"; active: SettingsState.hot-zone-edge == "left"; clicked => { SettingsState.set-hot-zone-edge("left"); } }
-                                        SegChoice { label: "Right"; active: SettingsState.hot-zone-edge == "right"; clicked => { SettingsState.set-hot-zone-edge("right"); } }
-                                    }
-                                }
-                                ToggleSwitch {
-                                    checked: SettingsState.hot-zone-enabled;
-                                    y: (parent.height - self.height) / 2;
-                                    toggled(v) => { SettingsState.set-hot-zone-enabled(v); }
-                                }
+                            subtitle: "Drag a file, text, or link to the Shelf's screen edge to drop into Shelf.";
+                            ToggleSwitch {
+                                checked: SettingsState.hot-zone-enabled;
+                                y: (parent.height - self.height) / 2;
+                                toggled(v) => { SettingsState.set-hot-zone-enabled(v); }
                             }
                         }
                         Hairline { }
 
                         SettingRow {
-                            title: "Hover-open at top center";
-                            subtitle: "Rest the pointer at the top center (80–1000 ms) to drop the Shelf down.";
+                            title: "Hover-open at the edge";
+                            subtitle: "Rest the pointer at the center of the Shelf's edge (80–1000 ms) to open it.";
                             HorizontalLayout {
                                 spacing: 8px;
                                 DarkInput {

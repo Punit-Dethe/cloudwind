@@ -51,7 +51,7 @@ struct ShelfPayload {
     #[serde(default)]
     hot_zone_enabled: bool,
     #[serde(default)]
-    hot_zone_edge: String,
+    position: String,
     #[serde(default)]
     hover_open_enabled: bool,
     #[serde(default)]
@@ -171,8 +171,8 @@ pub fn attach(window: &MainWindow, api: Api) {
     }
     {
         let (weak, api) = (weak.clone(), api.clone());
-        s.on_set_hot_zone_edge(move |edge| {
-            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "hot_zone_edge": edge.to_string() } }), "Hot zone edge updated");
+        s.on_set_shelf_position(move |edge| {
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "position": edge.to_string() } }), "Shelf position updated");
         });
     }
     {
@@ -437,7 +437,7 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
             s.set_shelf_enabled(shelf.enabled);
             s.set_hotkey(shelf.hotkey.into());
             s.set_hot_zone_enabled(shelf.hot_zone_enabled);
-            s.set_hot_zone_edge(shelf.hot_zone_edge.into());
+            s.set_shelf_position(if shelf.position.is_empty() { "top".into() } else { shelf.position.into() });
             s.set_hover_open_enabled(shelf.hover_open_enabled);
             s.set_hover_open_delay_ms(shelf.hover_open_delay_ms.to_string().into());
             s.set_auto_reveal(shelf.auto_reveal);
