@@ -2,11 +2,39 @@ package dev.cloudwind.app
 
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.Surface
-import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sign
+import kotlin.math.sin
 import org.junit.Rule
 import org.junit.Test
 
@@ -73,7 +101,7 @@ class ScreenshotTest {
             ),
             dev.cloudwind.core.ShelfItem(
                 id = "i5", category = "c1", kind = "link",
-                title = "Cloudwind Local Transfer Guide", url = "https://cloudwind.dev/lan-sync", text = "https://cloudwind.dev/lan-sync",
+                title = "Slipstream Local Transfer Guide", url = "https://slipstream.dev/lan-sync", text = "https://slipstream.dev/lan-sync",
                 size = 30, favorite = false, source = "Firefox", created = nowMs - 1_800_000L, updated = nowMs - 1_800_000L,
             ),
             dev.cloudwind.core.ShelfItem(
@@ -237,6 +265,142 @@ class ScreenshotTest {
                     onToggleDarkTheme = {},
                 )
             }
+        }
+    }
+
+    @Test
+    fun brand_adaptive_icons() = paparazzi.snapshot {
+        val squircle = GenericShape { size, _ ->
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val rx = cx
+            val ry = cy
+            val exp = 2.0 / 4.5
+            val steps = 128
+            for (i in 0 until steps) {
+                val t = 2.0 * PI * i / steps
+                val ct = cos(t)
+                val st = sin(t)
+                val px = (cx + rx * sign(ct) * abs(ct).pow(exp)).toFloat()
+                val py = (cy + ry * sign(st) * abs(st).pow(exp)).toFloat()
+                if (i == 0) moveTo(px, py) else lineTo(px, py)
+            }
+            close()
+        }
+
+        @Composable
+        fun AdaptiveTile(label: String, shape: Shape, monochrome: Boolean = false) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Adaptive icons crop the inner 72dp of a 108dp viewport (1.5x zoom inside the mask).
+                Box(
+                    modifier = Modifier
+                        .size(96.dp)
+                        .clip(shape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (monochrome) {
+                        Box(Modifier.fillMaxSize().background(Color(0xFF1F2433)))
+                        Image(
+                            painter = painterResource(R.drawable.ic_launcher_monochrome),
+                            contentDescription = label,
+                            colorFilter = ColorFilter.tint(Color(0xFFBDC6FF)),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(scaleX = 1.5f, scaleY = 1.5f),
+                        )
+                    } else {
+                        Image(
+                            painter = painterResource(R.drawable.ic_launcher_background),
+                            contentDescription = null,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(scaleX = 1.5f, scaleY = 1.5f),
+                        )
+                        Image(
+                            painter = painterResource(R.drawable.ic_launcher_foreground),
+                            contentDescription = label,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(scaleX = 1.5f, scaleY = 1.5f),
+                        )
+                    }
+                }
+                Text(label, fontSize = 12.sp, color = Color(0xFFB8B8C4))
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF000000))
+                .padding(horizontal = 24.dp, vertical = 48.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(28.dp),
+        ) {
+            Text(
+                text = "Slipstream Adaptive Icons",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                AdaptiveTile("Circle", CircleShape)
+                AdaptiveTile("Squircle", squircle)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                AdaptiveTile("Rounded", RoundedCornerShape(22.dp))
+                AdaptiveTile("Square", RoundedCornerShape(6.dp))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                AdaptiveTile("Themed (Mono)", CircleShape, monochrome = true)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(96.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF161618)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_stat),
+                            contentDescription = "Status icon",
+                            modifier = Modifier.size(36.dp),
+                        )
+                    }
+                    Text("Notification", fontSize = 12.sp, color = Color(0xFFB8B8C4))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun brand_splash_screen() = paparazzi.snapshot {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF000000)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painter = painterResource(R.drawable.ic_splash_mark),
+                contentDescription = "Slipstream splash icon",
+                modifier = Modifier.size(288.dp),
+            )
         }
     }
 }

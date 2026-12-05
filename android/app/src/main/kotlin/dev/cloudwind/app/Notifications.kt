@@ -32,7 +32,7 @@ object Notifications {
         ensureChannel(context)
         return NotificationCompat.Builder(context, TRANSFER_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Cloudwind")
+            .setContentTitle("Slipstream")
             .setContentText(if (total > 0) "$text (${done + 1}/$total)" else text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

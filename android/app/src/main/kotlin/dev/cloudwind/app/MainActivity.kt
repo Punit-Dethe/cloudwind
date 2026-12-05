@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -15,6 +14,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.core.content.FileProvider
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -115,22 +115,24 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        // Keep the native launch splash up for the ~20-40ms initial DB/pairing check so
+        // Keep the dark launch splash up for the ~20-40ms initial DB/pairing check so
         // the Pairing screen never flashes before Home appears.
         val launchStart = SystemClock.elapsedRealtime()
-        val contentView = findViewById<android.view.View>(android.R.id.content)
-        contentView.viewTreeObserver.addOnPreDrawListener(
-            object : ViewTreeObserver.OnPreDrawListener {
-                override fun onPreDraw(): Boolean {
-                    val ready = vm.state.value.loaded || (SystemClock.elapsedRealtime() - launchStart) > 1500L
-                    if (ready) {
-                        contentView.viewTreeObserver.removeOnPreDrawListener(this)
-                    }
-                    return ready
-                }
-            },
+        splash.setKeepOnScreenCondition {
+            !vm.state.value.loaded && (SystemClock.elapsedRealtime() - launchStart) <= 1500L
+        }
+        splash.setOnExitAnimationListener { splashView ->
+            splashView.view.animate()
+                .alpha(0f)
+                .setDuration(150L)
+                .withEndAction { splashView.remove() }
+                .start()
+        }
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         setContent {
             val ui by vm.state.collectAsState()
@@ -253,7 +255,7 @@ fun PairingScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 BrandGlyphIcon(col.blue)
-                Text("Cloudwind", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp, color = col.ink1)
+                Text("Slipstream", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp, color = col.ink1)
             }
             Box(
                 modifier = Modifier
@@ -320,7 +322,7 @@ fun PairingScreen(
             ) {
                 Text("Pair with your PC", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
                 Text(
-                    "Open Cloudwind on your PC and click Pair Phone (or run `cloudwind pair`), then scan the QR code.",
+                    "Open Slipstream on your PC and click Pair Phone, then scan the QR code.",
                     fontSize = 13.5.sp,
                     lineHeight = 19.sp,
                     color = col.ink2,
@@ -345,7 +347,7 @@ fun PairingScreen(
                 OutlinedTextField(
                     value = pasted,
                     onValueChange = { pasted = it },
-                    placeholder = { Text("cloudwind://pair/…", color = col.ink3, fontSize = 13.5.sp) },
+                    placeholder = { Text("Paste pairing code…", color = col.ink3, fontSize = 13.5.sp) },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     shape = RoundedCornerShape(12.dp),

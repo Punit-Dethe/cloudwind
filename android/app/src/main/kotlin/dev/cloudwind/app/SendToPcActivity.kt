@@ -107,7 +107,7 @@ class SendToPcActivity : ComponentActivity() {
             ShareDestination.QUICK_SEND -> lifecycleScope.launch {
                 val ctx = applicationContext
                 val message = withContext(Dispatchers.IO) {
-                    if (!SecureStore(ctx).hasPairing()) return@withContext "Open Cloudwind to pair your PC first"
+                    if (!SecureStore(ctx).hasPairing()) return@withContext "Open Slipstream to pair your PC first"
                     if (uris.isEmpty() && sharedText == null) return@withContext "Nothing to send"
                     val queue = SendQueue(ctx)
                     var queued = 0
@@ -643,8 +643,8 @@ private fun AddToCategorySheetHost(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Text("Not paired", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = col.ink1)
-                            Text("Open Cloudwind to pair your PC first.", fontSize = 14.sp, color = col.ink2)
-                            PillPrimaryButton("Open Cloudwind", onClick = onOpenApp, modifier = Modifier.fillMaxWidth())
+                            Text("Open Slipstream to pair your PC first.", fontSize = 14.sp, color = col.ink2)
+                            PillPrimaryButton("Open Slipstream", onClick = onOpenApp, modifier = Modifier.fillMaxWidth())
                         }
                     }
 

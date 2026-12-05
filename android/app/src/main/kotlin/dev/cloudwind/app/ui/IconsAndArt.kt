@@ -40,18 +40,29 @@ import kotlinx.coroutines.withContext
 @Composable
 fun BrandGlyphIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
     Canvas(modifier) {
-        val sx = size.width / 24f
-        val sy = size.height / 20f
-        val stroke = Stroke(width = 2.0f * sx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val cloud = Path().apply {
-            moveTo(6.5f * sx, 16.5f * sy)
-            lineTo(17f * sx, 16.5f * sy)
-            cubicTo(21.2f * sx, 16.5f * sy, 21.8f * sx, 9.6f * sy, 17.7f * sx, 8.6f * sy)
-            cubicTo(16.6f * sx, 3.2f * sy, 8.8f * sx, 3.0f * sy, 7.0f * sx, 6.8f * sy)
-            cubicTo(2.4f * sx, 7.3f * sy, 2.3f * sx, 16.5f * sy, 6.5f * sx, 16.5f * sy)
+        val s = size.minDimension * 1.18f
+        val ox = (size.width - s) / 2f
+        val oy = (size.height - s) / 2f
+        val mark = Path().apply {
+            for (side in intArrayOf(-1, 1)) {
+                fun x(u: Float) = ox + (if (side == -1) u else 1f - u) * s
+                fun y(v: Float) = oy + v * s
+                moveTo(x(0.478f), y(0.135f))
+                lineTo(x(0.478f), y(0.353f))
+                cubicTo(x(0.478f), y(0.415f), x(0.440f), y(0.466f), x(0.336f), y(0.495f))
+                cubicTo(x(0.438f), y(0.514f), x(0.478f), y(0.554f), x(0.478f), y(0.620f))
+                lineTo(x(0.478f), y(0.684f))
+                lineTo(x(0.153f), y(0.863f))
+                lineTo(x(0.153f), y(0.776f))
+                cubicTo(x(0.153f), y(0.728f), x(0.168f), y(0.706f), x(0.194f), y(0.683f))
+                lineTo(x(0.314f), y(0.587f))
+                lineTo(x(0.171f), y(0.635f))
+                lineTo(x(0.171f), y(0.495f))
+                cubicTo(x(0.171f), y(0.452f), x(0.186f), y(0.431f), x(0.215f), y(0.402f))
+                close()
+            }
         }
-        drawPath(cloud, tint, style = stroke)
-        drawLine(tint, Offset(2.2f * sx, 12.2f * sy), Offset(9.2f * sx, 12.2f * sy), strokeWidth = 2.0f * sx, cap = StrokeCap.Round)
+        drawPath(mark, tint)
     }
 }
 
