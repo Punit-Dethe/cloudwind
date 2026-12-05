@@ -1,10 +1,11 @@
 package dev.cloudwind.app.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,27 +15,43 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.cloudwind.app.QuarantinedShelfOp
 import dev.cloudwind.app.UiState
 import dev.cloudwind.core.ShelfCategory
 import dev.cloudwind.core.ShelfSync
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 sealed interface ClipsFilter {
     data object All : ClipsFilter
@@ -44,10 +61,92 @@ sealed interface ClipsFilter {
     data class Type(val kind: String) : ClipsFilter
 }
 
+enum class ConnectionTone {
+    CONNECTED,
+    SYNCING,
+    WARNING,
+    DISCONNECTED,
+}
+
+data class ConnectionPopoverModel(
+    val title: String,
+    val statusText: String,
+    val tone: ConnectionTone,
+    val lastSyncText: String,
+    val actionLabel: String,
+)
+
+private val LAST_SYNC_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val LAST_SYNC_MONTH_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d")
+private val LAST_SYNC_FULL_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy MMM d")
+
+fun connectionButtonContentDescription(
+    connected: Boolean,
+    pcName: String,
+): String {
+    if (!connected) return "Not connected"
+    val clean = pcName.trim()
+    return if (clean.isNotEmpty()) "Connected to $clean" else "Connected to PC"
+}
+
+fun formatLastSyncDateTime(
+    lastSyncedAtMs: Long,
+    nowMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.getDefault(),
+): String {
+    if (lastSyncedAtMs <= 0L) return "Never synced"
+    val synced = Instant.ofEpochMilli(lastSyncedAtMs).atZone(zoneId)
+    val time = LAST_SYNC_TIME_FMT.withLocale(locale).format(synced)
+    if (nowMs > 0L) {
+        val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+        val syncedDate = synced.toLocalDate()
+        return when {
+            syncedDate == today -> "Today, $time"
+            syncedDate == today.minusDays(1) -> "Yesterday, $time"
+            syncedDate.year == today.year -> "${LAST_SYNC_MONTH_DAY_FMT.withLocale(locale).format(synced)}, $time"
+            else -> "${LAST_SYNC_FULL_DATE_FMT.withLocale(locale).format(synced)}, $time"
+        }
+    }
+    return "${LAST_SYNC_FULL_DATE_FMT.withLocale(locale).format(synced)}, $time"
+}
+
+fun connectionPopoverModel(
+    ui: UiState,
+    nowMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.getDefault(),
+): ConnectionPopoverModel {
+    val cleanPcName = ui.pcName.trim()
+    val hasPcName = cleanPcName.isNotEmpty()
+    val title = when {
+        hasPcName -> cleanPcName
+        ui.pcOnNetwork -> "Connected"
+        else -> "Not connected"
+    }
+    val editWord = if (ui.shelfPendingCount == 1) "edit" else "edits"
+    val (tone, statusText) = when {
+        ui.shelfUnsupported -> ConnectionTone.WARNING to (
+            if (hasPcName) "Update Cloudwind on $cleanPcName" else "Update Cloudwind on your PC"
+            )
+        ui.pcOnNetwork && ui.shelfPendingCount > 0 -> ConnectionTone.SYNCING to "Syncing ${ui.shelfPendingCount} $editWord…"
+        ui.pcOnNetwork -> ConnectionTone.CONNECTED to (if (hasPcName) "Connected on home Wi-Fi" else "On home Wi-Fi")
+        ui.shelfPendingCount > 0 -> ConnectionTone.WARNING to "Not connected · ${ui.shelfPendingCount} pending"
+        hasPcName -> ConnectionTone.DISCONNECTED to "Not connected"
+        else -> ConnectionTone.DISCONNECTED to "Waiting on home Wi-Fi"
+    }
+    return ConnectionPopoverModel(
+        title = title,
+        statusText = statusText,
+        tone = tone,
+        lastSyncText = formatLastSyncDateTime(ui.shelfLastSyncedAtMs, nowMs, zoneId, locale),
+        actionLabel = if (ui.pcOnNetwork) "Sync now" else "Reconnect",
+    )
+}
+
 /**
  * Clipboard-first Home screen:
- *  - "Cloudwind" title, Settings gear
- *  - Compact PC connection status row
+ *  - "Cloudwind" title, compact PC connection status button, Settings gear
  *  - All Clips / Favorites / From your PC
  *  - Collections (shared categories with color + count, New Collection)
  *  - Types (Text, Link, Image, File, Color, Code with counts)
@@ -66,7 +165,6 @@ fun ShelfHomeScreen(
     onDeleteQuarantined: (QuarantinedShelfOp) -> Unit = {},
 ) {
     val col = CwTheme.colors
-    val nowMs = if (ui.nowSecs > 0L) ui.nowSecs * 1000L else System.currentTimeMillis()
     val allCount = ui.shelfItems.size
     val favCount = ui.shelfItems.count { it.favorite }
     val fromPcCount = ui.fromPc.size + ui.pendingFromPc.size
@@ -92,7 +190,7 @@ fun ShelfHomeScreen(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // ---- Top Header: "Cloudwind" + Settings ----
+        // ---- Top Header: "Cloudwind" + Connection Status + Settings ----
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -111,12 +209,20 @@ fun ShelfHomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                ConnectionStatusButton(
+                    ui = ui,
+                    onSyncNow = onSyncNow,
+                )
                 Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
                         .background(col.pillBg)
                         .border(0.5.dp, col.cardBorder, CircleShape)
+                        .semantics {
+                            contentDescription = "Settings"
+                            role = Role.Button
+                        }
                         .springClickable(onClick = onOpenSettings),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -124,13 +230,6 @@ fun ShelfHomeScreen(
                 }
             }
         }
-
-        // ---- Compact Connection Status Row ----
-        ConnectionStatusPill(
-            ui = ui,
-            nowMs = nowMs,
-            onSyncNow = onSyncNow,
-        )
 
         // ---- Quarantined ("Not synced") Banner / List ----
         if (ui.quarantinedOps.isNotEmpty()) {
@@ -299,61 +398,199 @@ fun ShelfHomeScreen(
 }
 
 @Composable
-private fun ConnectionStatusPill(
+internal fun ConnectionStatusButton(
     ui: UiState,
-    nowMs: Long,
     onSyncNow: () -> Unit,
 ) {
     val col = CwTheme.colors
-    val pcTitle = ui.pcName.ifBlank { "Home PC" }
-    val (dotColor, statusText) = when {
-        ui.shelfUnsupported -> col.amberSolid to (if (ui.pcName.isNotBlank()) "Update Cloudwind on ${ui.pcName}" else "Update Cloudwind on your PC")
-        ui.pcOnNetwork && ui.shelfPendingCount > 0 -> col.blue to "Syncing ${ui.shelfPendingCount} edit(s)…"
-        ui.pcOnNetwork && ui.shelfLastSyncedAtMs > 0L -> col.greenSolid to "Connected · synced ${relativeTimeAgo(ui.shelfLastSyncedAtMs, nowMs)}"
-        ui.pcOnNetwork -> col.greenSolid to "Connected on home Wi-Fi"
-        ui.shelfPendingCount > 0 -> col.amberSolid to (if (ui.pcName.isNotBlank()) "${ui.pcName} offline · ${ui.shelfPendingCount} pending" else "PC offline · ${ui.shelfPendingCount} pending")
-        ui.shelfLastSyncedAtMs > 0L -> col.ink3 to "Offline · synced ${relativeTimeAgo(ui.shelfLastSyncedAtMs, nowMs)}"
-        else -> col.ink3 to (if (ui.pcName.isNotBlank()) "Waiting for ${ui.pcName} on home Wi-Fi" else "Waiting for PC on home Wi-Fi")
+    var expanded by remember { mutableStateOf(false) }
+    val buttonDescription = connectionButtonContentDescription(
+        connected = ui.pcOnNetwork,
+        pcName = ui.pcName,
+    )
+
+    Box(contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = buttonDescription
+                    role = Role.Button
+                }
+                .springClickable(onClick = { expanded = !expanded }),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clip(CircleShape)
+                    .background(col.pillBg)
+                    .border(0.5.dp, col.cardBorder, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                PcTileIcon(
+                    tint = if (ui.pcOnNetwork) col.ink1 else col.slateTile,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+            if (ui.pcOnNetwork) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 1.dp, y = 1.dp)
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(col.bgApp)
+                        .padding(1.5.dp)
+                        .clip(CircleShape)
+                        .background(col.greenSolid),
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            offset = DpOffset(x = 0.dp, y = 8.dp),
+            containerColor = col.menuBg,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.5.dp, col.cardBorder),
+        ) {
+            val nowMs = if (ui.nowSecs > 0L) ui.nowSecs * 1000L else System.currentTimeMillis()
+            ConnectionStatusPopoverContent(
+                model = connectionPopoverModel(ui, nowMs),
+                onAction = {
+                    expanded = false
+                    onSyncNow()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ConnectionStatusPopoverCard(
+    model: ConnectionPopoverModel,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val col = CwTheme.colors
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(col.menuBg)
+            .border(0.5.dp, col.cardBorder, shape)
+            .padding(vertical = 8.dp),
+    ) {
+        ConnectionStatusPopoverContent(
+            model = model,
+            onAction = onAction,
+        )
+    }
+}
+
+@Composable
+internal fun ConnectionStatusPopoverContent(
+    model: ConnectionPopoverModel,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val col = CwTheme.colors
+    val dotColor = when (model.tone) {
+        ConnectionTone.CONNECTED -> col.greenSolid
+        ConnectionTone.SYNCING -> col.blue
+        ConnectionTone.WARNING -> col.amberSolid
+        ConnectionTone.DISCONNECTED -> col.slateTile
+    }
+    val statusColor = when (model.tone) {
+        ConnectionTone.CONNECTED -> col.green
+        ConnectionTone.SYNCING -> col.blue
+        ConnectionTone.WARNING -> col.amber
+        ConnectionTone.DISCONNECTED -> col.ink2
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(col.bgCard)
-            .border(0.5.dp, col.cardBorder, RoundedCornerShape(14.dp))
-            .clickable(onClick = onSyncNow)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Column(
+        modifier = modifier
+            .widthIn(min = 228.dp, max = 272.dp)
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = model.title,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = col.ink1,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = model.statusText,
+                    fontSize = 12.5.sp,
+                    color = statusColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
         Box(
             Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(dotColor),
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(col.cardBorder),
         )
-        Text(
-            text = pcTitle,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = col.ink1,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = "·",
-            fontSize = 13.sp,
-            color = col.ink3,
-        )
-        Text(
-            text = statusText,
-            fontSize = 13.sp,
-            color = col.ink2,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Last sync",
+                fontSize = 12.5.sp,
+                color = col.ink2,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = model.lastSyncText,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = col.ink1,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(col.blueTint)
+                .semantics { role = Role.Button }
+                .springClickable(onClick = onAction),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = model.actionLabel,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = col.blue,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -491,3 +728,95 @@ private fun NotSyncedBannerCard(
 }
 
 private const val MAX_NOT_SYNCED_ROWS = 5
+
+@Preview(name = "Home - Connected (Dark)", showBackground = true, backgroundColor = 0xFF000000)
+@Composable
+private fun ShelfHomeConnectedPreview() {
+    val nowSecs = 1_795_800_000L
+    CloudwindDesignTheme(dark = true) {
+        ShelfHomeScreen(
+            ui = UiState(
+                loaded = true,
+                paired = true,
+                pcOnNetwork = true,
+                pcName = "Studio PC",
+                nowSecs = nowSecs,
+                shelfLastSyncedAtMs = nowSecs * 1000L - 60_000L,
+            ),
+            onOpenClips = {},
+            onNewCollection = {},
+            onEditCollection = {},
+            onOpenSettings = {},
+            onSyncNow = {},
+        )
+    }
+}
+
+@Preview(name = "Home - Disconnected (Dark)", showBackground = true, backgroundColor = 0xFF000000)
+@Composable
+private fun ShelfHomeDisconnectedPreview() {
+    val nowSecs = 1_795_800_000L
+    CloudwindDesignTheme(dark = true) {
+        ShelfHomeScreen(
+            ui = UiState(
+                loaded = true,
+                paired = true,
+                pcOnNetwork = false,
+                pcName = "Studio PC",
+                nowSecs = nowSecs,
+                shelfLastSyncedAtMs = nowSecs * 1000L - 86_400_000L,
+            ),
+            onOpenClips = {},
+            onNewCollection = {},
+            onEditCollection = {},
+            onOpenSettings = {},
+            onSyncNow = {},
+        )
+    }
+}
+
+@Preview(name = "Connection Popover - Connected (Dark)", showBackground = true, backgroundColor = 0xFF000000)
+@Composable
+private fun ConnectionPopoverConnectedPreview() {
+    val nowMs = 1_795_800_000_000L
+    CloudwindDesignTheme(dark = true) {
+        Box(Modifier.padding(16.dp)) {
+            ConnectionStatusPopoverCard(
+                model = connectionPopoverModel(
+                    ui = UiState(
+                        pcOnNetwork = true,
+                        pcName = "Studio PC",
+                        shelfLastSyncedAtMs = nowMs - 60_000L,
+                    ),
+                    nowMs = nowMs,
+                    zoneId = ZoneId.of("UTC"),
+                    locale = Locale.US,
+                ),
+                onAction = {},
+            )
+        }
+    }
+}
+
+@Preview(name = "Connection Popover - Disconnected (Dark)", showBackground = true, backgroundColor = 0xFF000000)
+@Composable
+private fun ConnectionPopoverDisconnectedPreview() {
+    val nowMs = 1_795_800_000_000L
+    CloudwindDesignTheme(dark = true) {
+        Box(Modifier.padding(16.dp)) {
+            ConnectionStatusPopoverCard(
+                model = connectionPopoverModel(
+                    ui = UiState(
+                        pcOnNetwork = false,
+                        pcName = "Studio PC",
+                        shelfLastSyncedAtMs = nowMs - 86_400_000L,
+                    ),
+                    nowMs = nowMs,
+                    zoneId = ZoneId.of("UTC"),
+                    locale = Locale.US,
+                ),
+                onAction = {},
+            )
+        }
+    }
+}
