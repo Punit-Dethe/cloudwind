@@ -241,7 +241,7 @@ impl PillSwap {
         };
         window.set_pill_phase_progress(progress);
         let anim_count = if self.showing_filters {
-            filter_count + 1
+            filter_count
         } else {
             tab_count + 2
         };
@@ -1022,13 +1022,13 @@ impl ShelfController {
         state.commit_pending_delete(&self.window);
         state.hide_toast(&self.window);
         state.pill_timer.stop();
-        state.filter_mode = false;
-        state.type_filter = None;
+        // Type-filter mode and the selected filter are sticky for the session: they survive a
+        // hide/show and only the grid pill leaves filter mode. Only the presence cache and
+        // the pill model are dropped here; `resume` recomputes them from the store.
         state.present_types_cache = None;
-        state.pill_swap.snap_to(false);
+        let showing_filters = state.filter_mode;
+        state.pill_swap.snap_to(showing_filters);
         state.pill_swap.apply(&self.window, 1 + state.categories.len(), 0);
-        self.window.set_filter_mode(false);
-        self.window.set_active_type_filter("".into());
         self.window.set_filter_pills(ModelRc::default());
         self.window.set_card_dragging(false);
         state.suspended = true;
@@ -1314,17 +1314,6 @@ impl ShelfController {
                         s.reload_items_only(&w);
                     }
                     w.invoke_reset_scroll();
-                }
-            });
-        }
-
-        // Close / clear filter mode (via "×" pill or Esc)
-        {
-            let st = Rc::clone(state);
-            let weak = window.as_weak();
-            window.on_filter_mode_closed(move || {
-                if let Some(w) = weak.upgrade() {
-                    ControllerState::close_filter_mode(&st, &w);
                 }
             });
         }

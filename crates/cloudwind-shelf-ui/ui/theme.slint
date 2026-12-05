@@ -7,14 +7,15 @@
 import { ShelfTheme } from "types.slint";
 
 
-// Card geometry and type scale for the three card sizes (0 Small, 1 Medium, 2 Large). Cards
-// lay out against their own width and height, so a host can stretch them (a vertical column,
-// for example); these set the default footprint and the type scale only.
+// Card geometry and type scale for the three card sizes (0 Small, 1 Medium, 2 Large). This is
+// the single source of truth for every mount edge: a top/bottom row and a left/right column
+// use exactly this footprint, padding, radius, type scale and footer. The column is
+// `width + 24px` wide (12px gutters) and only narrows on a work area too shallow to fit it.
 export global CardMetrics {
     in-out property <int> size: 1;
 
-    out property <length> width: size == 0 ? 128px : size == 2 ? 184px : 148px;
-    out property <length> height: size == 0 ? 96px : size == 2 ? 144px : 112px;
+    out property <length> width: size == 0 ? 156px : size == 2 ? 228px : 188px;
+    out property <length> height: size == 0 ? 112px : size == 2 ? 164px : 132px;
     out property <length> gap: size == 0 ? 10px : size == 2 ? 14px : 12px;
     out property <length> radius: size == 0 ? 12px : size == 2 ? 16px : 14px;
     out property <length> pad: size == 0 ? 10px : size == 2 ? 14px : 12px;
