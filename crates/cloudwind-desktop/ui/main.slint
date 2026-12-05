@@ -86,6 +86,7 @@ component NavItem inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "Slipstream";
+    icon: @image-url("../../../assets/brand/slipstream-icon-64.png");
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 820px;
@@ -102,7 +103,7 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
 
-        // Sidebar with wordmark aligned to the top 36px drag band
+        // Sidebar with a drag strip above the brand and navigation.
         sidebar := Rectangle {
             width: root.width < 950px ? 148px : 200px;
             background: #060607;
@@ -113,7 +114,7 @@ export component MainWindow inherits Window {
                 spacing: 0px;
                 alignment: start;
 
-                // Top 36px wordmark band (part of the window drag region on Windows)
+                // Continue the 36px title-bar drag region across the sidebar.
                 Rectangle {
                     height: 36px;
                     background: transparent;
@@ -126,16 +127,29 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
+
+                HorizontalLayout {
+                    height: 48px;
+                    padding-left: 12px;
+                    padding-right: 10px;
+                    spacing: 7px;
+                    alignment: start;
+
+                    Image {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../../../assets/brand/slipstream-icon-64.png");
+                        image-fit: contain;
+                    }
 
                     Text {
-                        x: 21px;
-                        height: 100%;
                         text: "Slipstream";
-                        color: TitleBarState.window-active ? Theme.ink : Theme.ink-2;
+                        color: Theme.ink;
                         font-family: Theme.font-sans;
-                        font-size: 14px;
-                        font-weight: 600;
-                        letter-spacing: -0.2px;
+                        font-size: 20px;
+                        font-weight: 700;
                         vertical-alignment: center;
                     }
                 }

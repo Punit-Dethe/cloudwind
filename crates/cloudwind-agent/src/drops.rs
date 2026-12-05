@@ -534,7 +534,7 @@ impl DropStore {
             return Ok(false);
         };
         if !allow_saved && items[idx].mode != DropMode::Quick {
-            bail!("only temporary Quick Send files can be deleted from Cloudwind");
+            bail!("only temporary Quick Send files can be deleted from Slipstream");
         }
         let path = items[idx].path.clone();
         if items[idx].mode == DropMode::Quick && path.exists() && is_inside_temp_dir(&path) {

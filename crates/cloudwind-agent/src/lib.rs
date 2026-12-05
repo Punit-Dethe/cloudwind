@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 
 
 #[derive(Parser)]
-#[command(name = "cloudwind", version, about = "Cloudwind PC agent")]
+#[command(name = "cloudwind", version, about = "Slipstream PC agent")]
 struct Cli {
     /// Config file (default: ~/.config/cloudwind/config.json)
     #[arg(long, global = true)]
@@ -73,17 +73,17 @@ enum Cmd {
         /// Do not show the system tray icon (run in terminal only).
         #[arg(long)]
         no_tray: bool,
-        /// Open the Cloudwind desktop app on startup.
+        /// Open the Slipstream desktop app on startup.
         #[arg(long)]
         open: bool,
     },
-    /// Install Cloudwind into Windows Apps & Start Menu (per-user, no admin required).
+    /// Install Slipstream into Windows Apps & Start Menu (per-user, no admin required).
     Install {
-        /// Also enable starting Cloudwind automatically when Windows starts.
+        /// Also enable starting Slipstream automatically when Windows starts.
         #[arg(long)]
         autostart: bool,
     },
-    /// Remove Cloudwind from Windows Apps, Start Menu, and Startup (keeps your received files and config).
+    /// Remove Slipstream from Windows Apps, Start Menu, and Startup (keeps your received files and config).
     Uninstall,
     /// Show a single-use LAN pairing QR code for the phone.
     Pair {
@@ -870,7 +870,7 @@ pub fn run_cli() -> Result<()> {
                 fs::write(&svg_path, image)?;
                 eprintln!("Wrote {} (delete it after pairing).", svg_path.display());
             }
-            println!("{qr}\nScan this with the Cloudwind app (if it won't scan, try `cloudwind pair --light`). Keep this pairing code private.\n\nOr paste this code into the app:\n{code}");
+            println!("{qr}\nScan this with the Slipstream app (if it won't scan, try `cloudwind pair --light`). Keep this pairing code private.\n\nOr paste this code into the app:\n{code}");
         }
         Cmd::Run { bind, port, ui_port, no_ui, no_tray, open } => {
             let (cfg, key) = load(&path)?;

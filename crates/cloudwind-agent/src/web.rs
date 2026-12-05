@@ -349,7 +349,7 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, drops: &DropStore) {
                 &mut stream,
                 "200 OK",
                 "text/plain; charset=utf-8",
-                b"Cloudwind local API (JSON only). Open the Cloudwind desktop app to use Cloudwind.\n",
+                b"Slipstream local API (JSON only). Open the Slipstream desktop app.\n",
             );
         }
         ("GET", "/api/status") => {

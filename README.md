@@ -93,7 +93,7 @@ The Shelf is a pure-black panel anchored to the top of your monitor that holds i
 
 ### Native Desktop App (`cloudwind-desktop`)
 
-Besides the Shelf, the desktop app is Cloudwind's only UI (the old browser dashboard is retired). Click the tray icon (or choose **Open Cloudwind** / **Send…**) to launch it on demand; it is a separate `cloudwind-desktop.exe` that talks to the agent's loopback-only JSON API (`127.0.0.1:47616`) and exits completely when closed, so the always-running agent carries no UI. If `cloudwind-desktop.exe` is missing, the tray shows a message asking you to reinstall.
+Besides the Shelf, the desktop app is Cloudwind's only UI (the old browser dashboard is retired). Click the tray icon (or choose **Open Slipstream** / **Send…**) to launch it on demand; it is a separate `cloudwind-desktop.exe` that talks to the agent's loopback-only JSON API (`127.0.0.1:47616`) and exits completely when closed, so the always-running agent carries no UI. If `cloudwind-desktop.exe` is missing, the tray shows a message asking you to reinstall.
 
 - **Library:** Full-window search, type filters (Text, Code, Links, Images, Files, Colors), shared & private categories, drag-to-category, and a right-hand detail inspector (**Open**, **Show in folder**, **Send to…**, **Copy to clipboard**).
 - **Send:** Drag-and-drop or **Paste & send** to your paired phone, monitor outgoing progress, and **Save** / **Open** / **Delete** received files.
@@ -147,7 +147,7 @@ To set up from PowerShell:
 ```
 
 - **`init`** creates `%USERPROFILE%\.config\cloudwind\config.json`.
-- **`install --autostart`** registers Cloudwind in your Start Menu and starts it quietly in the system tray at login. Click the tray icon (or **Open Cloudwind**) and go to **Devices → Show QR** (or run `.\cloudwind.exe pair --svg pair.svg` / `.\cloudwind.exe run`).
+- **`install --autostart`** registers Slipstream in your Start Menu and starts it quietly in the system tray at login. Click the tray icon (or **Open Slipstream**) and go to **Devices → Show QR** (or run `.\cloudwind.exe pair --svg pair.svg` / `.\cloudwind.exe run`).
 - **Windows Firewall:** Allow `cloudwind` when prompted on the first run (for Private networks, or Public if your home Wi-Fi is marked Public) so your phone can connect directly.
 
 ### 2. Set up the phone
