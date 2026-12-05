@@ -1,3 +1,7 @@
+<p>
+  <img src="assets/brand/slipstream-icon-1024.png" width="84" alt="Slipstream logo">
+</p>
+
 # slipstream
 
 **AirDrop meets clipboard manager for Windows and Android — fast two-way transfer and a screen-edge Shelf over your home Wi-Fi.**
