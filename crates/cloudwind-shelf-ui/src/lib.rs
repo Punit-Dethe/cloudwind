@@ -2045,8 +2045,8 @@ impl ShelfController {
         self.state.borrow_mut().sync_visible_cards(&self.window);
     }
 
-    /// Apply the card size (Small / Medium / Large). The shelf re-lays out at once in both
-    /// row (top/bottom) and column (left/right) layouts; the host resizes and re-places its
+    /// Apply the card size (Small / Medium / Default / Large). The shelf re-lays out at once in
+    /// both row (top/bottom) and column (left/right) layouts; the host resizes and re-places its
     /// window to the new `shelf-canvas-width` / `shelf-canvas-height`.
     pub fn set_card_size(&self, size: CardSize) {
         let value = card_size_index(size);
@@ -2066,8 +2066,9 @@ impl ShelfController {
     pub fn card_size(&self) -> CardSize {
         match self.window.global::<CardMetrics>().get_size() {
             0 => CardSize::Small,
-            2 => CardSize::Large,
-            _ => CardSize::Medium,
+            1 => CardSize::Medium,
+            3 => CardSize::Large,
+            _ => CardSize::Default,
         }
     }
 
@@ -2300,7 +2301,8 @@ fn card_size_index(size: CardSize) -> i32 {
     match size {
         CardSize::Small => 0,
         CardSize::Medium => 1,
-        CardSize::Large => 2,
+        CardSize::Default => 2,
+        CardSize::Large => 3,
     }
 }
 

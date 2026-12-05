@@ -189,8 +189,8 @@ mod measure {
         file(&video, "video/mp4", NOW - 4)?;
 
         let ui = ShelfWindow::new()?;
-        ui.global::<CardMetrics>().set_size(1);
-        let _ = CardSize::Medium;
+        ui.global::<CardMetrics>().set_size(2);
+        let _ = CardSize::Default;
         let api = Arc::new(FakeShelfApi::with_store(store, vec![]));
         let ctrl = ShelfController::attach_deterministic(ui, api as Arc<dyn ShelfApi>, NOW);
         ctrl.set_reduced_motion(true);

@@ -8,11 +8,13 @@
 use std::sync::Arc;
 
 use cloudwind_platform::ShelfWindowHandle;
-use cloudwind_shelf_core::{fake::FakeShelfApi, CardSize, ShelfApi, ShelfEdge};
+use cloudwind_shelf_core::{
+    fake::FakeShelfApi, CardSize, SendProgress, SendState, ShelfApi, ShelfEdge,
+};
 use cloudwind_shelf_ui::{
     slint::{
-        platform::{Key, WindowEvent},
-        ComponentHandle, LogicalSize, Model,
+        platform::{Key, PointerEventButton, WindowEvent},
+        ComponentHandle, LogicalPosition, LogicalSize, Model,
     },
     windows::{select_notch_backend, NotchSurface},
     NotchEdge, ShelfController, ShelfMode, ShelfWindow,
@@ -85,8 +87,9 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
     ctrl.window().show().expect("show window");
     let w = ctrl.window();
 
-    // The default (top) canvas: 992 x 258 (110 px chrome + a 132 px Medium card + 16 px).
+    // The default (top) canvas: 992 x 258 (110 px chrome + a 132 px Default card + 16 px).
     assert_eq!(w.get_edge(), NotchEdge::Top);
+    assert_eq!(ctrl.card_size(), CardSize::Default);
     assert_eq!(
         (w.get_shelf_canvas_width(), w.get_shelf_canvas_height()),
         (992.0, 258.0)
@@ -227,13 +230,18 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
         ctrl.set_mode(ShelfMode::Normal);
     }
 
-    // 4. Card sizes (Small / Medium / Large) visibly scale column width, card width, card
-    // height and canvas width on left/right edges, keeping near-square card proportions and
+    // 4. Card sizes (Small / Medium / Default / Large) visibly scale column width, card width,
+    // card height and canvas width on left/right edges, keeping near-square card proportions and
     // working drag-mode hit-testing at every size.
     for edge in [ShelfEdge::Left, ShelfEdge::Right] {
         mount(&ctrl, &surface, edge, (1920.0, 1032.0));
         let mut dims = Vec::new();
-        for size in [CardSize::Small, CardSize::Medium, CardSize::Large] {
+        for size in [
+            CardSize::Small,
+            CardSize::Medium,
+            CardSize::Default,
+            CardSize::Large,
+        ] {
             ctrl.set_card_size(size);
             w.window().set_size(LogicalSize::new(
                 w.get_shelf_canvas_width(),
@@ -264,18 +272,21 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
             assert_eq!(ctrl.drop_target_at(center, bottom - 12.0 - 58.0), "quick-send");
             ctrl.set_mode(ShelfMode::Normal);
         }
-        assert!(dims[0].0 < dims[1].0 && dims[1].0 < dims[2].0, "side width scales: {dims:?}");
-        assert!(dims[0].1 < dims[1].1 && dims[1].1 < dims[2].1, "card width scales: {dims:?}");
-        assert!(dims[0].2 < dims[1].2 && dims[1].2 < dims[2].2, "card height scales: {dims:?}");
-        assert!(dims[0].3 < dims[1].3 && dims[1].3 < dims[2].3, "canvas width scales: {dims:?}");
+        for pair in dims.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "side width scales: {dims:?}");
+            assert!(pair[0].1 < pair[1].1, "card width scales: {dims:?}");
+            assert!(pair[0].2 < pair[1].2, "card height scales: {dims:?}");
+            assert!(pair[0].3 < pair[1].3, "canvas width scales: {dims:?}");
+        }
     }
 
     // 5. One card footprint per size on every edge: top/bottom cards are exactly the side
     // cards (CardMetrics), the row shelf is 110 px of chrome plus one card, and drag mode's
     // drop zone and Quick Send box stay inside the body at every size.
-    const SIZES: [(CardSize, f32, f32); 3] = [
+    const SIZES: [(CardSize, f32, f32); 4] = [
         (CardSize::Small, 156.0, 112.0),
-        (CardSize::Medium, 188.0, 132.0),
+        (CardSize::Medium, 172.0, 122.0),
+        (CardSize::Default, 188.0, 132.0),
         (CardSize::Large, 228.0, 164.0),
     ];
     for edge in EDGES {
@@ -356,5 +367,111 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
             ctrl.set_mode(ShelfMode::Normal);
         }
     }
-    ctrl.set_card_size(CardSize::Medium);
+
+    // 6. SendStatusPill sizes to its text up to max width (210 px on row mounts, capped to the
+    // column on side mounts), grows leftward from its right edge, and keeps its close X pinned
+    // and clickable at the same coordinates regardless of text length on every edge.
+    ctrl.set_card_size(CardSize::Default);
+    let sending = SendProgress {
+        state: SendState::Sending,
+        bytes_sent: 1_000,
+        bytes_total: 4_000,
+        items_done: 0,
+        items_total: 1,
+    };
+    let failed = SendProgress {
+        state: SendState::Failed("connection refused".into()),
+        bytes_sent: 0,
+        bytes_total: 4_000,
+        items_done: 0,
+        items_total: 1,
+    };
+    let long_alias = "Living Room Samsung Galaxy S24 Ultra (Work Profile)";
+    for edge in EDGES {
+        mount(&ctrl, &surface, edge, (1920.0, 1032.0));
+        let max_w = if edge.is_vertical() {
+            (w.get_side_width() - 24.0).clamp(120.0, 210.0)
+        } else {
+            210.0
+        };
+
+        // Short closable pill ("Sending…").
+        ctrl.set_send_progress("", Some(&sending));
+        surface.present(w.window()).expect("present short pill");
+        let short_x = w.get_send_pill_x();
+        let short_y = w.get_send_pill_y();
+        let short_w = w.get_send_pill_width();
+        let short_h = w.get_send_pill_height();
+        let short_right = short_x + short_w;
+        assert!(
+            short_w > 40.0 && short_w < max_w - 20.0,
+            "{edge:?}: short pill width {short_w} should shrink below max {max_w}"
+        );
+
+        // Longer closable pill ("Sending to Pixel 8…"): wider than short, same right edge.
+        ctrl.set_send_progress("Pixel 8", Some(&sending));
+        surface.present(w.window()).expect("present medium pill");
+        let mid_x = w.get_send_pill_x();
+        let mid_w = w.get_send_pill_width();
+        let mid_right = mid_x + mid_w;
+        assert!(
+            mid_w > short_w && mid_w <= max_w,
+            "{edge:?}: medium pill width {mid_w} should grow past {short_w} (max {max_w})"
+        );
+        assert!(
+            (mid_right - short_right).abs() < 1.0,
+            "{edge:?}: pill must grow leftward (right {short_right} -> {mid_right})"
+        );
+        assert!(mid_x < short_x, "{edge:?}: left edge moves left ({short_x} -> {mid_x})");
+
+        // Overflowing error pill: clamps at max_w, right edge still identical.
+        ctrl.set_send_progress(long_alias, Some(&failed));
+        surface.present(w.window()).expect("present long pill");
+        let long_x = w.get_send_pill_x();
+        let long_w = w.get_send_pill_width();
+        let long_right = long_x + long_w;
+        assert!(
+            (long_w - max_w).abs() < 1.0,
+            "{edge:?}: overflowing pill width {long_w} must clamp at max {max_w}"
+        );
+        assert!(
+            (long_right - short_right).abs() < 1.0,
+            "{edge:?}: overflowing pill right edge {long_right} must match {short_right}"
+        );
+
+        // Close X sits pinned 4 px from the pill's right edge (18 px button -> center at right - 13).
+        // Clicking that same coordinate dismisses both the long error pill and a short pill.
+        let close_pos = LogicalPosition::new(short_right - 13.0, short_y + short_h / 2.0);
+        w.window().dispatch_event(WindowEvent::PointerMoved { position: close_pos });
+        w.window().dispatch_event(WindowEvent::PointerPressed {
+            position: close_pos,
+            button: PointerEventButton::Left,
+        });
+        w.window().dispatch_event(WindowEvent::PointerReleased {
+            position: close_pos,
+            button: PointerEventButton::Left,
+        });
+        assert!(
+            !w.get_send_status().active,
+            "{edge:?}: clicking pinned close X at {close_pos:?} must dismiss long pill"
+        );
+
+        ctrl.set_send_progress("", Some(&failed));
+        surface.present(w.window()).expect("present short error pill");
+        w.window().dispatch_event(WindowEvent::PointerMoved { position: close_pos });
+        w.window().dispatch_event(WindowEvent::PointerPressed {
+            position: close_pos,
+            button: PointerEventButton::Left,
+        });
+        w.window().dispatch_event(WindowEvent::PointerReleased {
+            position: close_pos,
+            button: PointerEventButton::Left,
+        });
+        assert!(
+            !w.get_send_status().active,
+            "{edge:?}: clicking same close X at {close_pos:?} must dismiss short pill"
+        );
+    }
+
+    ctrl.set_card_size(CardSize::Default);
 }

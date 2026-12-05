@@ -475,6 +475,11 @@ export component ShelfWindow inherits Window {
     in property <string> selected-device-alias: "";
     in property <bool> selected-device-awaits-checkin: false;
     in property <SendStatusData> send-status;
+    // Reported geometry of the visible SendStatusPill in window coordinates (for layout tests).
+    out property <length> send-pill-x: 0px;
+    out property <length> send-pill-y: 0px;
+    out property <length> send-pill-width: 0px;
+    out property <length> send-pill-height: 0px;
     in-out property <string> hovered-drop-target: "";
 
     // Toast feedback (see toast.slint). `toast-shown` fades it; the text outlives the fade.
@@ -831,6 +836,7 @@ export component ShelfWindow inherits Window {
                     // Search field with a native text caret.
                     Rectangle {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         height: 26px;
 
                         HorizontalLayout {
@@ -913,13 +919,20 @@ export component ShelfWindow inherits Window {
                         }
                     }
 
-                    // Compact send status pill in normal mode (fixed width; successes clear
-                    // themselves, errors keep a dismiss control). A column shelf gives it its
-                    // own row below the search field.
+                    // Compact send status pill in normal mode: sizes to content up to 210px and
+                    // grows leftward while keeping the close X pinned at the right edge. A column
+                    // shelf gives it its own right-aligned row below the search field.
                     if root.send-status.active && root.mode == UiShelfMode.normal && !root.vertical : SendStatusPill {
                         horizontal-stretch: 0;
+                        limit-width: min(210px, max(120px, root.shelf-width - 140px));
                         status: root.send-status;
                         dismiss => { root.dismiss-send-status(); }
+                        geometry-changed(px, py, pw, ph) => {
+                            root.send-pill-x = px;
+                            root.send-pill-y = py;
+                            root.send-pill-width = pw;
+                            root.send-pill-height = ph;
+                        }
                     }
 
                     // About button: icon only, no border/background, hover tints the icon
@@ -946,11 +959,18 @@ export component ShelfWindow inherits Window {
                 if root.send-status.active && root.mode == UiShelfMode.normal && root.vertical : HorizontalLayout {
                     z: 1;
                     padding-top: 8px;
-                    alignment: start;
+                    alignment: end;
                     SendStatusPill {
-                        width: min(210px, max(120px, root.side-width - 24px));
+                        limit-width: min(210px, max(120px, root.side-width - 24px));
+                        tooltip-limit-width: max(120px, root.side-width - 24px);
                         status: root.send-status;
                         dismiss => { root.dismiss-send-status(); }
+                        geometry-changed(px, py, pw, ph) => {
+                            root.send-pill-x = px;
+                            root.send-pill-y = py;
+                            root.send-pill-width = pw;
+                            root.send-pill-height = ph;
+                        }
                     }
                 }
 

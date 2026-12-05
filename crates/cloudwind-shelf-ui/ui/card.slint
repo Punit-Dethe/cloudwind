@@ -1,7 +1,7 @@
 // Shelf card: one component for every kind (text, link, image, video, file, colour).
 //
 // Layout is relative to the card's own width and height, with the type scale taken from
-// `CardMetrics` (Small / Medium / Large), so the same card works in a horizontal row and in a
+// `CardMetrics` (Small / Medium / Default / Large), so the same card works in a horizontal row and in a
 // vertical column. Every kind shares one anatomy:
 //   - content bottom-aligns above the footer across every kind (text up to 3 lines, file name,
 //     link title/path, colour hex), leaving calm breathing room at the top for the hover controls
@@ -99,7 +99,7 @@ export component ShelfCard inherits Rectangle {
     private property <length> pad: CardMetrics.pad;
     private property <length> footer-h: CardMetrics.footer-h;
     private property <length> footer-y: root.height - root.pad - root.footer-h;
-    private property <length> content-bottom: root.footer-y - (CardMetrics.size == 0 ? 6px : 8px);
+    private property <length> content-bottom: root.footer-y - (CardMetrics.size == 0 ? 6px : CardMetrics.size == 1 ? 7px : 8px);
     private property <length> content-w: root.width - root.pad * 2;
     private property <length> line: CardMetrics.body-line;
 
@@ -145,7 +145,7 @@ export component ShelfCard inherits Rectangle {
 
     // Video: centred translucent play badge
     if data.kind == CardKind.video : Rectangle {
-        private property <length> d: CardMetrics.size == 0 ? 26px : CardMetrics.size == 2 ? 36px : 30px;
+        private property <length> d: CardMetrics.size == 0 ? 26px : CardMetrics.size == 1 ? 28px : CardMetrics.size == 3 ? 36px : 30px;
         x: (parent.width - self.width) / 2;
         y: (root.footer-y - self.height) / 2 + 2px;
         width: self.d;
@@ -194,14 +194,14 @@ export component ShelfCard inherits Rectangle {
         width: root.content-w;
         height: root.content-bottom - root.pad;
         alignment: end;
-        spacing: CardMetrics.size == 0 ? 4px : 6px;
+        spacing: CardMetrics.size == 0 ? 4px : CardMetrics.size == 1 ? 5px : 6px;
 
         HorizontalLayout {
             spacing: 6px;
             alignment: start;
 
             Rectangle {
-                width: CardMetrics.size == 0 ? 17px : CardMetrics.size == 2 ? 24px : 20px;
+                width: CardMetrics.size == 0 ? 17px : CardMetrics.size == 1 ? 18px : CardMetrics.size == 3 ? 24px : 20px;
                 height: self.width;
 
                 if data.link-artwork == LinkArtwork.favicon : Image {
@@ -266,7 +266,7 @@ export component ShelfCard inherits Rectangle {
             height: parent.g;
             family: data.file-family;
             icon-color: root.file-accent.with-alpha(0.38);
-            stroke-w: CardMetrics.size == 0 ? 1.5px : CardMetrics.size == 2 ? 2px : 1.75px;
+            stroke-w: CardMetrics.size == 0 ? 1.5px : CardMetrics.size == 1 ? 1.65px : CardMetrics.size == 3 ? 2px : 1.75px;
         }
 
         // Unknown formats: the extension sits inside the page outline, so the fallback is
@@ -414,7 +414,7 @@ export component ShelfCard inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 icon-color: root.meta-ink;
-                stroke-w: CardMetrics.size == 0 ? 1.0px : CardMetrics.size == 2 ? 1.2px : 1.1px;
+                stroke-w: CardMetrics.size == 0 ? 1.0px : CardMetrics.size == 1 ? 1.05px : CardMetrics.size == 3 ? 1.2px : 1.1px;
             }
 
             if !data.has-source-icon && data.source-glyph == "phone" : PhoneIcon {
