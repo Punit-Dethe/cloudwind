@@ -34,6 +34,7 @@ import { DragDropRow } from "drag_view.slint";
 import { SendStatusPill } from "send_status.slint";
 import { AboutOverlay } from "about.slint";
 import { ShelfToast } from "toast.slint";
+import { PreviewPanel, PreviewData, PreviewColorRow } from "preview.slint";
 
 export {
     NotchEdge,
@@ -48,6 +49,8 @@ export {
     CategoryOption,
     DeviceChipData,
     SendStatusData,
+    PreviewData,
+    PreviewColorRow,
 }
 
 // Card-drop feedback layered under a pill's content. The hover wash is deliberately not
@@ -350,10 +353,12 @@ export component ShelfWindow inherits Window {
 
     // 110px of chrome (search, tabs, padding) plus one card row; follows the card size.
     out property <length> shelf-height: 110px + CardMetrics.height;
+    // The preview panel (ui/preview.slint) grows the canvas away from the edge by
+    // `preview-reserve` while it is shown; Rust sets it and resizes the window.
     out property <length> shelf-canvas-width: root.vertical
-        ? root.side-width + 16px : root.row-max-width + root.canvas-slack;
+        ? root.side-width + 16px + root.preview-reserve : root.row-max-width + root.canvas-slack;
     out property <length> shelf-canvas-height: root.vertical
-        ? root.side-length + root.canvas-slack : root.shelf-height + 16px;
+        ? root.side-length + root.canvas-slack : root.shelf-height + 16px + root.preview-reserve;
     out property <length> shelf-extra-spacing: root.shelf-height - 206px;
     // Row body width (top/bottom).
     out property <length> shelf-width: min(root.row-max-width,
@@ -368,6 +373,26 @@ export component ShelfWindow inherits Window {
     in property <length> notch-width: root.shelf-along;
     out property <length> visible-notch-width: panel.notch-width;
     out property <length> visible-notch-height: panel.notch-height;
+
+    // Preview panel (src/preview_view.rs drives these; docs/SHELF_PREVIEW.md).
+    in property <PreviewData> preview;
+    in property <float> preview-reveal: 0;
+    in property <float> preview-content: 1;
+    in property <length> preview-panel-width: 0px;
+    in property <length> preview-panel-height: 0px;
+    in property <length> preview-reserve: 0px;
+    callback preview-copy();
+    callback preview-reveal-file();
+    callback preview-open();
+    callback preview-close();
+    callback key-preview-toggle();
+    // The visible shelf including the preview, for the hover watcher's keep-open bounds.
+    out property <length> hover-width: root.preview-reserve <= 0px ? panel.notch-width
+        : root.vertical ? panel.notch-width + root.preview-reserve
+        : max(panel.notch-width, root.preview-panel-width);
+    out property <length> hover-height: root.preview-reserve <= 0px ? panel.notch-height
+        : root.vertical ? max(panel.notch-height, root.preview-panel-height)
+        : panel.notch-height + root.preview-reserve;
     callback shelf-width-changed();
     changed shelf-along => { root.shelf-width-changed(); }
     in property <bool> keyboard-active: false;
@@ -681,6 +706,10 @@ export component ShelfWindow inherits Window {
                     root.new-category-name = "";
                     return accept;
                 }
+                if root.preview.active {
+                    root.preview-close();
+                    return accept;
+                }
                 if root.filter-mode {
                     root.filter-mode-closed();
                     return accept;
@@ -740,6 +769,10 @@ export component ShelfWindow inherits Window {
             if ev.text == Key.End {
                 root.keyboard-nav = true;
                 root.key-jump(true);
+                return accept;
+            }
+            if ev.text == " " && !ev.modifiers.control && !ev.modifiers.alt {
+                root.key-preview-toggle();
                 return accept;
             }
             if ev.text == Key.Return {
@@ -1641,6 +1674,43 @@ export component ShelfWindow inherits Window {
                 shown: root.toast-shown;
                 action-clicked => { root.toast-action-clicked(); }
                 animate y { duration: Theme.anim-med; easing: ease-out; }
+            }
+        }
+
+        // Preview panel: under a top shelf, over a bottom one, beside a side column toward the
+        // screen centre. It slides a few px out of the shelf, expands and fades in
+        // (`preview-reveal`); it fades with the shelf when the shelf hides.
+        if root.preview-reserve > 0px : Rectangle {
+            private property <float> r: root.preview-reveal;
+            private property <length> slide: (1 - self.r) * 14px;
+            private property <length> pw: root.preview-panel-width;
+            private property <length> ph: root.preview-panel-height;
+            // Expand from the shelf side: 88% to 100% of the panel's depth.
+            private property <float> grow: 0.88 + 0.12 * self.r;
+            width: root.vertical ? self.pw * self.grow : self.pw;
+            height: root.vertical ? self.ph : self.ph * self.grow;
+            x: root.edge == NotchEdge.left ? root.shelf-depth + 8px - self.slide
+                : root.edge == NotchEdge.right ? root.width - root.shelf-depth - 8px - self.width + self.slide
+                : (root.width - self.width) / 2;
+            y: root.edge == NotchEdge.top ? root.shelf-depth + 8px - self.slide
+                : root.edge == NotchEdge.bottom ? root.height - root.shelf-depth - 8px - self.height + self.slide
+                : (root.height - self.height) / 2;
+            opacity: self.r * root.notch-opacity;
+            visible: self.r > 0;
+            border-radius: 18px;
+            clip: true;
+
+            PreviewPanel {
+                width: parent.pw;
+                height: parent.ph;
+                x: root.edge == NotchEdge.right ? parent.width - self.width : 0px;
+                y: root.edge == NotchEdge.bottom ? parent.height - self.height : 0px;
+                data: root.preview;
+                content: root.preview-content;
+                copy-clicked => { root.preview-copy(); }
+                reveal-clicked => { root.preview-reveal-file(); }
+                open-clicked => { root.preview-open(); }
+                close-clicked => { root.preview-close(); }
             }
         }
     }

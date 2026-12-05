@@ -13,6 +13,12 @@ cloudwind-shelf-core = { path = "../cloudwind-shelf-core", features = ["thumbnai
 cloudwind-platform = { path = "../cloudwind-platform" }
 anyhow = "1"
 png = "0.18"
+# Preview panel: image headers (same crate and features shelf-core already builds) and SVG
+# rasterizing without text shaping or system fonts (no fontdb scan, no font memory).
+image = { version = "0.25", default-features = false }
+resvg = { version = "0.49", default-features = false }
+# Reads optional link metadata fields by name (already in the tree through shelf-core).
+serde_json = "1"
 # Windows uses a native Win32 layered-window Slint platform with the software renderer (no winit).
 # Non-Windows targets keep the winit software backend, and Windows spike examples can opt in via
 # `--features backend-winit`.
