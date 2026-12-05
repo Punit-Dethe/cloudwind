@@ -1,5 +1,9 @@
 <p>
-  <img src="assets/brand/slipstream-icon-1024.png" width="84" alt="Slipstream logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/slipstream-mark-gradient.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/slipstream-mark-gradient-light.svg">
+    <img src="assets/brand/slipstream-mark-gradient.svg" width="76" alt="Slipstream logo">
+  </picture>
 </p>
 
 # slipstream
