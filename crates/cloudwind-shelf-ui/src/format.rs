@@ -171,8 +171,37 @@ pub fn file_extension_badge(name: &str) -> String {
     }
 }
 
+/// Whether `origin` is a local PC item with no attributed application: `app: None`, an empty
+/// name, the `"clipboard:unknown"` pseudo-key, or the neutral `"Clipboard"` source stored by
+/// clipboard capture and legacy items.
+pub fn is_neutral_clipboard_origin(origin: &Origin) -> bool {
+    if origin.device != Origin::THIS_PC {
+        return false;
+    }
+    let Some(app) = origin.app.as_ref() else {
+        return true;
+    };
+    if app
+        .key
+        .as_deref()
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case(cloudwind_shelf_core::UNKNOWN_CLIPBOARD_KEY))
+    {
+        return true;
+    }
+    let name = app.name.trim();
+    name.is_empty()
+        || (app.key.is_none()
+            && (name.eq_ignore_ascii_case("clipboard")
+                || name.eq_ignore_ascii_case(cloudwind_shelf_core::UNKNOWN_CLIPBOARD_NAME)))
+        || (app.icon_png.is_none() && name.eq_ignore_ascii_case("clipboard"))
+}
+
 /// Returns `(display_source_name, 1..2 char monogram, RGB badge tint)` for an item's origin.
 pub fn source_badge_info(origin: &Origin) -> (String, String, (u8, u8, u8)) {
+    if is_neutral_clipboard_origin(origin) {
+        return ("Clipboard".to_owned(), "Cl".to_owned(), (72, 72, 78));
+    }
+
     if let Some(app) = origin.app.as_ref().filter(|_| origin.device == Origin::THIS_PC) {
         let name = app.name.trim();
         let (mono, rgb) = match name {
@@ -408,7 +437,7 @@ pub fn file_family(ext: &str) -> &'static str {
 pub fn source_glyph(origin: &Origin) -> &'static str {
     if origin.device != Origin::THIS_PC {
         "phone"
-    } else if origin.app.is_none() {
+    } else if is_neutral_clipboard_origin(origin) {
         "clipboard"
     } else {
         ""
@@ -500,6 +529,44 @@ mod card_format_tests {
     #[test]
     fn clipboard_and_devices_get_glyphs_apps_keep_monograms() {
         assert_eq!(source_glyph(&Origin::pc(None)), "clipboard");
+        // Capture fallback stores a neutral SourceApp named "Clipboard" with key: None.
+        let neutral_fallback = Origin::pc(Some(cloudwind_shelf_core::SourceApp {
+            name: "Clipboard".into(),
+            key: None,
+            icon_png: None,
+        }));
+        assert_eq!(source_glyph(&neutral_fallback), "clipboard");
+        assert_eq!(source_badge_info(&neutral_fallback).0, "Clipboard");
+        // Case-insensitive / legacy / unknown-key variants also get the clipboard glyph.
+        for origin in [
+            Origin::pc(Some(cloudwind_shelf_core::SourceApp {
+                name: "clipboard".into(),
+                key: None,
+                icon_png: None,
+            })),
+            Origin::pc(Some(cloudwind_shelf_core::SourceApp {
+                name: "Clipboard".into(),
+                key: Some("legacy".into()),
+                icon_png: None,
+            })),
+            Origin::pc(Some(cloudwind_shelf_core::SourceApp {
+                name: "Clipboard (unknown app)".into(),
+                key: None,
+                icon_png: None,
+            })),
+            Origin::pc(Some(cloudwind_shelf_core::SourceApp {
+                name: "Unknown".into(),
+                key: Some(cloudwind_shelf_core::UNKNOWN_CLIPBOARD_KEY.into()),
+                icon_png: None,
+            })),
+            Origin::pc(Some(cloudwind_shelf_core::SourceApp {
+                name: "   ".into(),
+                key: None,
+                icon_png: None,
+            })),
+        ] {
+            assert_eq!(source_glyph(&origin), "clipboard", "{origin:?}");
+        }
         let app = Origin::pc(Some(cloudwind_shelf_core::SourceApp {
             name: "Figma".into(),
             key: None,

@@ -224,7 +224,7 @@ export component QuickSendBox inherits Rectangle {
     if root.send-status.is-error && qs-ta.has-hover : StatusTooltip {
         x: root.tooltip-above ? 0px : -self.width - 8px;
         y: root.tooltip-above ? -self.height - 8px : 0px;
-        limit-width: 280px;
+        limit-width: root.tooltip-above ? max(120px, root.width) : 280px;
         text: root.send-status.full-text;
     }
 }
@@ -321,6 +321,8 @@ component DropZone inherits Rectangle {
     }
 
     VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
         alignment: center;
         spacing: 6px;
 
@@ -343,6 +345,7 @@ component DropZone inherits Rectangle {
                 font-size: 12px;
                 font-weight: 600;
                 horizontal-alignment: center;
+                wrap: word-wrap;
             }
             if !root.collection-hot : Text {
                 text: "Or drop onto a collection above";
@@ -350,6 +353,7 @@ component DropZone inherits Rectangle {
                 font-family: Theme.font-sans;
                 font-size: 10.5px;
                 horizontal-alignment: center;
+                wrap: word-wrap;
             }
         }
     }

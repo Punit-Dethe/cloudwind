@@ -496,10 +496,12 @@ export component FolderPlusIcon inherits Rectangle {
     }
 }
 
-// Neutral "Clipboard" source glyph: a slim board with its clip, no badge behind it.
+// Proprietary neutral "Clipboard" source mark: a sleek rounded board with a capsule clasp,
+// a single interior slip line, and a lifted bottom-right corner fold. Tuned for 12-16 px
+// monochrome rendering with generous inner negative space so strokes never merge.
 export component ClipboardIcon inherits Rectangle {
     in property <color> icon-color: #ffffff;
-    in property <length> stroke-w: 1.3px;
+    in property <length> stroke-w: 1.1px;
     width: 14px;
     height: 14px;
 
@@ -515,7 +517,7 @@ export component ClipboardIcon inherits Rectangle {
         stroke-width: root.stroke-w;
         stroke-line-cap: round;
         stroke-line-join: round;
-        commands: "M 8.75 4.25 H 7.25 A 2.25 2.25 0 0 0 5 6.5 V 19 A 2.25 2.25 0 0 0 7.25 21.25 H 16.75 A 2.25 2.25 0 0 0 19 19 V 6.5 A 2.25 2.25 0 0 0 16.75 4.25 H 15.25 M 9.75 2.75 H 14.25 A 1 1 0 0 1 15.25 3.75 V 4.75 A 1 1 0 0 1 14.25 5.75 H 9.75 A 1 1 0 0 1 8.75 4.75 V 3.75 A 1 1 0 0 1 9.75 2.75 Z M 8.75 11 H 15.25 M 8.75 14.75 H 12.75";
+        commands: "M 8.25 4.375 H 7 A 2.5 2.5 0 0 0 4.5 6.875 V 18.75 A 2.5 2.5 0 0 0 7 21.25 H 13.5 L 19.5 15.25 V 6.875 A 2.5 2.5 0 0 0 17 4.375 H 15.75 M 10.375 2.25 H 13.625 A 2.125 2.125 0 0 1 13.625 6.5 H 10.375 A 2.125 2.125 0 0 1 10.375 2.25 Z M 13.5 21.25 V 16.75 A 1.5 1.5 0 0 1 15 15.25 H 19.5 M 8.5 10.75 H 15.5";
     }
 }
 
