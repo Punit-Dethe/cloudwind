@@ -63,6 +63,8 @@ struct ShelfPayload {
     #[serde(default)]
     link_preview_opt_in: bool,
     #[serde(default)]
+    card_size: String,
+    #[serde(default)]
     retention: RetentionPayload,
 }
 
@@ -194,6 +196,14 @@ pub fn attach(window: &MainWindow, api: Api) {
         let (weak, api) = (weak.clone(), api.clone());
         s.on_set_auto_reveal(move |v| {
             patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "auto_reveal": v } }), "Auto-reveal updated");
+        });
+    }
+    {
+        let (weak, api) = (weak.clone(), api.clone());
+        s.on_set_card_size(move |size| {
+            let size = size.to_string();
+            set_card_size_now(&weak, &size);
+            patch(weak.clone(), api.clone(), serde_json::json!({ "shelf": { "card_size": size } }), "Card size updated");
         });
     }
     {
@@ -442,6 +452,7 @@ fn apply_settings(w: &MainWindow, snap: SettingsPayload) {
             s.set_hover_open_delay_ms(shelf.hover_open_delay_ms.to_string().into());
             s.set_auto_reveal(shelf.auto_reveal);
             s.set_link_previews(shelf.link_preview_opt_in);
+            s.set_card_size(normalize_card_size(&shelf.card_size).into());
             s.set_clipboard_capture(shelf.clipboard_capture);
             s.set_clipboard_max_items(shelf.retention.clipboard_max_items.to_string().into());
             let days = shelf.retention.clipboard_max_age_secs as f64 / 86_400.0;
@@ -487,5 +498,33 @@ fn set_feedback(weak: &Weak<MainWindow>, msg: &str, is_error: bool) {
         let s = w.global::<SettingsState>();
         s.set_feedback(msg.into());
         s.set_feedback_error(is_error);
+    }
+}
+
+/// The agent sends "small" | "medium" | "large"; anything else (an older agent) shows Medium.
+fn normalize_card_size(raw: &str) -> &'static str {
+    match raw {
+        "small" => "small",
+        "large" => "large",
+        _ => "medium",
+    }
+}
+
+/// Reflect the choice in the segmented control at once; the agent's reply confirms it.
+fn set_card_size_now(weak: &Weak<MainWindow>, size: &str) {
+    if let Some(w) = weak.upgrade() {
+        w.global::<SettingsState>()
+            .set_card_size(normalize_card_size(size).into());
+    }
+}
+
+#[cfg(test)]
+mod card_size_tests {
+    #[test]
+    fn unknown_or_missing_card_size_shows_medium() {
+        assert_eq!(super::normalize_card_size("small"), "small");
+        assert_eq!(super::normalize_card_size("large"), "large");
+        assert_eq!(super::normalize_card_size(""), "medium");
+        assert_eq!(super::normalize_card_size("huge"), "medium");
     }
 }

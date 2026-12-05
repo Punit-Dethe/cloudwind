@@ -15,7 +15,7 @@ use cloudwind_platform::{
     DropGuard, DropSink, HotkeyGuard, HoverWindowState, IncomingDrag, MonitorChoice, Point,
     ShelfWindowHandle, Size,
 };
-use cloudwind_shelf_core::{CategoryId, ItemId, SendHandle};
+use cloudwind_shelf_core::{CardSize, CategoryId, ItemId, SendHandle};
 use cloudwind_shelf_ui::{
     slint::{self, platform::WindowEvent, ComponentHandle, LogicalPosition, Timer, TimerMode},
     windows::{select_notch_backend, NotchSurface},
@@ -196,6 +196,9 @@ struct Host {
 impl Host {
     fn refresh_inputs(&self) {
         let window = self.window.borrow();
+        if let Some(window) = window.as_ref() {
+            window.apply_card_size(self.runtime.with_shelf_settings(|s| s.card_size));
+        }
         if let Some(ui) = self.runtime.shelf_ui.get() {
             self.inputs.borrow_mut().refresh(
                 &self.runtime,
@@ -430,6 +433,9 @@ impl DesktopWindow {
                 (MonitorChoice::UnderCursor, false)
             }
         };
+        if let Some(size) = with_host(|host| host.runtime.with_shelf_settings(|s| s.card_size)) {
+            self.apply_card_size(size);
+        }
         if !was_shown || drag {
             place_notch_top_center(
                 &self.native,
@@ -481,6 +487,43 @@ impl DesktopWindow {
             self.activate();
         }
         Ok(())
+    }
+
+    /// Follow the Card size setting: the shelf re-lays out at once and the window takes the new
+    /// canvas height (re-placed on its monitor when it is showing).
+    fn apply_card_size(&self, size: CardSize) {
+        if self.controller.card_size() == size {
+            return;
+        }
+        self.controller.set_card_size(size);
+        let ui = self.ui();
+        ui.window().set_size(slint::LogicalSize::new(
+            ui.get_shelf_canvas_width(),
+            ui.get_shelf_canvas_height(),
+        ));
+        if self.shown.get() {
+            let scale = ui.window().scale_factor();
+            let pos = ui.window().position();
+            let anchor = Point {
+                x: pos.x + (ui.get_shelf_canvas_width() * scale / 2.0) as i32,
+                y: pos.y + 1,
+            };
+            if let Err(error) = place_notch_top_center(
+                &self.native,
+                Size {
+                    width: ui.get_shelf_canvas_width() as u32,
+                    height: ui.get_shelf_canvas_height() as u32,
+                },
+                MonitorChoice::ContainingPoint(anchor),
+            ) {
+                with_host(|host| {
+                    host.runtime
+                        .record_error(format!("Shelf could not resize: {error:#}"))
+                });
+            }
+            self.publish_notch_size();
+            ui.window().request_redraw();
+        }
     }
 
     fn animate_arrival(&self, id: ItemId) {
@@ -841,7 +884,8 @@ impl DesktopWindow {
 
     fn show_drop_error(&self, message: impl Into<String>) {
         self.set_mode(ShelfMode::Normal);
-        self.controller.show_toast(message);
+        self.controller
+            .show_toast_kind(cloudwind_shelf_ui::ToastKind::Error, message);
     }
 }
 
