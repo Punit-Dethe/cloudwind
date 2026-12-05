@@ -50,8 +50,13 @@ fn drag_mode_targets_pills_zone_and_quick_send() {
     assert_eq!(ctrl.drop_target_at(left + 10.0, y), "");
     assert_eq!(ctrl.drop_target_at(shelf_left + 200.0, row_y), "");
 
+    // Even if type-filter mode is open, entering drag mode shows the tab pills (drop targets),
+    // never the filter pills.
+    ctrl.set_filter_mode(true);
+    assert!(w.get_show_filter_row(), "filter pills shown before drag");
     ctrl.set_mode(ShelfMode::Drag);
     assert_eq!(w.get_mode(), UiShelfMode::Drag);
+    assert!(!w.get_show_filter_row(), "drag mode must show tab pills, not filter pills");
     surface.present(w.window()).expect("present drag mode");
 
     // Sweep the tab row: History first, then collections in on-screen order.

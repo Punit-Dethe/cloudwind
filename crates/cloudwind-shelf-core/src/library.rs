@@ -80,6 +80,18 @@ impl TypeFilter {
         }
     }
 
+    /// User-visible plural/category label used in filter pills.
+    pub fn label(self) -> &'static str {
+        match self {
+            TypeFilter::Text => "Text",
+            TypeFilter::Link => "Links",
+            TypeFilter::Image => "Images",
+            TypeFilter::File => "Files",
+            TypeFilter::Color => "Colors",
+            TypeFilter::Code => "Code",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "text" => TypeFilter::Text,

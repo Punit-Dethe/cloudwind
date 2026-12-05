@@ -118,7 +118,7 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
 
     // 2. Keyboard follows the card axis.
     mount(&ctrl, &surface, ShelfEdge::Left, (1920.0, 1032.0));
-    ctrl.select_tab("all");
+    ctrl.select_tab("history");
     w.invoke_focus_cards();
     let start = focused_index(w);
     press(w, Key::RightArrow);
@@ -138,7 +138,25 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
     assert_ne!(focused_index(w), start, "right moves in a row");
 
     // 3. Drag mode in a column: the zone fills the column, Quick Send sits at the bottom
-    // spanning its width, and the tab pills stay drop targets.
+    // spanning its width, and the tab pills stay drop targets. Also verify Quick Send is
+    // icon-only on left/right edges, shifting the "All" (history) pill left to free room.
+    mount(&ctrl, &surface, ShelfEdge::Top, (1920.0, 1032.0));
+    ctrl.set_mode(ShelfMode::Drag);
+    surface.present(w.window()).expect("present top drag mode");
+    let top_row_y = w.get_tab_row_y() + w.get_tab_row_height() / 2.0;
+    let top_clip_x = w.get_tab_clip_x();
+    let mut top_history_offset = None;
+    let mut scan_x = top_clip_x;
+    while scan_x < top_clip_x + w.get_tab_clip_width() {
+        if ctrl.drop_target_at(scan_x, top_row_y) == "history" {
+            top_history_offset = Some(scan_x - top_clip_x);
+            break;
+        }
+        scan_x += 1.0;
+    }
+    let top_history_offset = top_history_offset.expect("All (history) pill found on top edge");
+    ctrl.set_mode(ShelfMode::Normal);
+
     for edge in [ShelfEdge::Left, ShelfEdge::Right] {
         mount(&ctrl, &surface, edge, (1920.0, 1032.0));
         ctrl.select_tab("history");
@@ -165,28 +183,47 @@ fn every_edge_fits_its_work_area_and_columns_behave() {
         // A pill in the (scrollable) tab row still takes the drop; in a narrow column the
         // leading view pills can push History past the clip edge until the row auto-scrolls.
         let row_y = w.get_tab_row_y() + w.get_tab_row_height() / 2.0;
+        let side_clip_x = w.get_tab_clip_x();
         let scan_row = || {
             let mut hits = Vec::new();
-            let mut x = w.get_tab_clip_x();
-            while x < w.get_tab_clip_x() + w.get_tab_clip_width() {
+            let mut history_offset = None;
+            let mut x = side_clip_x;
+            while x < side_clip_x + w.get_tab_clip_width() {
                 let target = ctrl.drop_target_at(x, row_y);
-                if !target.is_empty() && !hits.contains(&target) {
-                    hits.push(target);
+                if !target.is_empty() {
+                    if target == "history" && history_offset.is_none() {
+                        history_offset = Some(x - side_clip_x);
+                    }
+                    if !hits.contains(&target) {
+                        hits.push(target);
+                    }
                 }
                 x += 1.0;
             }
-            hits
+            (hits, history_offset)
         };
-        let mut hits = scan_row();
+        let (mut hits, side_history_offset) = scan_row();
+        let mut scrolled = false;
         if hits.is_empty() {
-            let scroll_x = w.get_tab_clip_x() + w.get_tab_clip_width() - 8.0;
+            // In the narrowest column the leading pills can push All past the clip edge until
+            // the row auto-scrolls.
+            let scroll_x = side_clip_x + w.get_tab_clip_width() - 8.0;
             for _ in 0..16 {
                 w.invoke_scroll_drop_targets(scroll_x, row_y);
             }
             surface.present(w.window()).expect("present scrolled tab row");
-            hits = scan_row();
+            hits = scan_row().0;
+            scrolled = true;
         }
         assert_eq!(hits.first().map(String::as_str), Some("history"), "{edge:?} {hits:?}");
+        if !scrolled {
+            let side_history_offset =
+                side_history_offset.expect("All (history) pill found on side edge");
+            assert!(
+                side_history_offset + 50.0 < top_history_offset,
+                "icon-only Quick Send on {edge:?} must free >50px (side={side_history_offset}, top={top_history_offset})"
+            );
+        }
         ctrl.set_mode(ShelfMode::Normal);
     }
 

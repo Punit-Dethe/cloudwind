@@ -12,7 +12,7 @@ use cloudwind_shelf_core::{CategoryId, Item};
 
 /// Pseudo-tab id of the Favorites (star) pill.
 pub const FAVORITES_TAB: &str = "favorites";
-/// Tab id of the History pill.
+/// Tab id of the History lane pill (labeled "All" in the shelf UI).
 pub const HISTORY_TAB: &str = "history";
 
 /// A pill in the tab row, in logical pixels relative to the tab row's origin.
@@ -36,14 +36,15 @@ pub struct RowGeometry {
     pub clip_right: f32,
 }
 
-/// Which tabs accept a dropped card. History, All and Quick Send are views, not containers.
+/// Which tabs accept a dropped card. The type-filter toggle, Quick Send, and All (History)
+/// are not card-drop containers.
 pub fn is_droppable(tab_id: &str, categories: &[CategoryId]) -> bool {
     tab_id == FAVORITES_TAB || categories.iter().any(|c| c.as_str() == tab_id)
 }
 
-/// Which tabs accept something dragged in from another app: History (saved with no category)
-/// and every collection. Favorites, All and the Quick Send lane are not import targets; the
-/// Quick Send box beside the drop zone is.
+/// Which tabs accept something dragged in from another app: All (the History lane, saved with
+/// no category) and every collection. Favorites, the type-filter toggle, and the Quick Send
+/// lane pill are not import targets; the Quick Send box beside the drop zone is.
 pub fn accepts_import(tab_id: &str, categories: &[CategoryId]) -> bool {
     tab_id == HISTORY_TAB || categories.iter().any(|c| c.as_str() == tab_id)
 }
@@ -150,13 +151,29 @@ mod tests {
             x,
             width,
         };
+        // Top/bottom row: Star (40), Grid filter toggle (28, not in pills), Quick Send (95, not in pills),
+        // All/history (45), categories.
         vec![
             p("favorites", 0.0, 40.0),
-            p("all", 46.0, 33.0),
-            p("quick-send", 85.0, 90.0),
-            p("history", 181.0, 70.0),
-            p("cat-a", 257.0, 60.0),
-            p("cat-b", 323.0, 60.0),
+            p("history", 178.0, 45.0),
+            p("cat-a", 228.0, 60.0),
+            p("cat-b", 293.0, 60.0),
+        ]
+    }
+
+    fn side_pills() -> Vec<PillRect> {
+        let p = |id: &str, x: f32, width: f32| PillRect {
+            id: id.into(),
+            x,
+            width,
+        };
+        // Side-column row: Star (28), Grid filter toggle (28), icon-only Quick Send (28),
+        // All/history (45) starts at 99px instead of 178px, freeing space for collections.
+        vec![
+            p("favorites", 0.0, 28.0),
+            p("history", 99.0, 45.0),
+            p("cat-a", 149.0, 60.0),
+            p("cat-b", 214.0, 60.0),
         ]
     }
 
@@ -178,15 +195,35 @@ mod tests {
     fn hits_favorites_and_categories() {
         let (row, pills, cats) = (row(), pills(), cats());
         assert_eq!(tab_at(&row, &pills, &cats, 110.0, 50.0), Some("favorites"));
-        assert_eq!(tab_at(&row, &pills, &cats, 357.0, 40.0), Some("cat-a"));
-        // Right edge of a pill is exclusive.
-        assert_eq!(tab_at(&row, &pills, &cats, 417.0, 50.0), None);
+        assert_eq!(tab_at(&row, &pills, &cats, 328.0, 40.0), Some("cat-a"));
+        // Right edge of a pill is exclusive (228 + 60 = 288 -> window 388).
+        assert_eq!(tab_at(&row, &pills, &cats, 388.0, 50.0), None);
+    }
+
+    #[test]
+    fn side_layout_icon_only_quick_send_shifts_targets_left() {
+        let (row, pills, cats) = (row(), side_pills(), cats());
+        // Grid toggle (local 33..61) and icon-only Quick Send (local 66..94) are never targets.
+        for x in [140.0, 175.0] {
+            assert_eq!(tab_at(&row, &pills, &cats, x, 50.0), None, "card drop x={x}");
+            assert_eq!(
+                import_target_at(&row, &pills, &cats, x, 50.0),
+                None,
+                "import x={x}"
+            );
+        }
+        // "All" (history) sits at local 99..144 -> window 199..244.
+        assert_eq!(import_target_at(&row, &pills, &cats, 210.0, 50.0), Some("history"));
+        assert_eq!(tab_at(&row, &pills, &cats, 210.0, 50.0), None);
+        // cat-a sits at local 149..209 -> window 249..309.
+        assert_eq!(tab_at(&row, &pills, &cats, 260.0, 50.0), Some("cat-a"));
+        assert_eq!(import_target_at(&row, &pills, &cats, 260.0, 50.0), Some("cat-a"));
     }
 
     #[test]
     fn views_and_gaps_are_not_targets() {
         let (row, pills, cats) = (row(), pills(), cats());
-        for x in [150.0, 200.0, 300.0, 143.0] {
+        for x in [150.0, 200.0, 290.0, 143.0] {
             assert_eq!(tab_at(&row, &pills, &cats, x, 50.0), None, "x={x}");
         }
     }
@@ -196,19 +233,19 @@ mod tests {
         let (row, pills, cats) = (row(), pills(), cats());
         assert_eq!(tab_at(&row, &pills, &cats, 110.0, 39.0), None);
         assert_eq!(tab_at(&row, &pills, &cats, 110.0, 66.0), None);
-        // cat-b at 423..483 is scrolled past the clip edge (400).
-        assert_eq!(tab_at(&row, &pills, &cats, 430.0, 50.0), None);
+        // cat-b at 393..453 is clipped past clip_right (400).
+        assert_eq!(tab_at(&row, &pills, &cats, 410.0, 50.0), None);
     }
 
     #[test]
     fn honours_scroll_offset() {
         let (pills, cats) = (pills(), cats());
         let scrolled = RowGeometry {
-            origin_x: 100.0 - 200.0,
+            origin_x: 100.0 - 150.0,
             ..row()
         };
-        // cat-b's local 323..383 now sits at window 223..283.
-        assert_eq!(tab_at(&scrolled, &pills, &cats, 230.0, 50.0), Some("cat-b"));
+        // cat-b's local 293..353 now sits at window 243..303.
+        assert_eq!(tab_at(&scrolled, &pills, &cats, 250.0, 50.0), Some("cat-b"));
         // favorites scrolled out to the left of the clip.
         assert_eq!(tab_at(&scrolled, &pills, &cats, 90.0, 50.0), None);
     }
@@ -217,7 +254,7 @@ mod tests {
     fn stale_or_deleted_categories_are_ignored() {
         let (row, pills) = (row(), pills());
         let only_b = vec![CategoryId("cat-b".into())];
-        assert_eq!(tab_at(&row, &pills, &only_b, 357.0, 50.0), None);
+        assert_eq!(tab_at(&row, &pills, &only_b, 330.0, 50.0), None);
     }
 
     #[test]
@@ -231,13 +268,13 @@ mod tests {
     fn imports_target_history_and_collections_only() {
         let (row, pills, cats) = (row(), pills(), cats());
         assert_eq!(import_target_at(&row, &pills, &cats, 290.0, 50.0), Some("history"));
-        assert_eq!(import_target_at(&row, &pills, &cats, 357.0, 50.0), Some("cat-a"));
-        // Favorites, All and the Quick Send lane pill are views, not import targets.
+        assert_eq!(import_target_at(&row, &pills, &cats, 330.0, 50.0), Some("cat-a"));
+        // Favorites, Grid filter toggle, and the Quick Send lane pill are not import targets.
         for x in [110.0, 150.0, 200.0] {
             assert_eq!(import_target_at(&row, &pills, &cats, x, 50.0), None, "x={x}");
         }
         // Clipped and off-row points miss.
-        assert_eq!(import_target_at(&row, &pills, &cats, 430.0, 50.0), None);
+        assert_eq!(import_target_at(&row, &pills, &cats, 410.0, 50.0), None);
         assert_eq!(import_target_at(&row, &pills, &cats, 290.0, 70.0), None);
     }
 
@@ -263,7 +300,7 @@ mod tests {
         let (row, pills, cats) = (row(), pills(), cats());
         let in_a = item(true, Some("cat-a"));
         assert_eq!(
-            drop_target_at(&row, &pills, &cats, &in_a, 357.0, 50.0),
+            drop_target_at(&row, &pills, &cats, &in_a, 330.0, 50.0),
             None
         );
         assert_eq!(
@@ -272,7 +309,7 @@ mod tests {
         );
         let plain = item(false, None);
         assert_eq!(
-            drop_target_at(&row, &pills, &cats, &plain, 357.0, 50.0),
+            drop_target_at(&row, &pills, &cats, &plain, 330.0, 50.0),
             Some("cat-a")
         );
         assert_eq!(
@@ -288,6 +325,7 @@ mod tests {
         assert_eq!(resolve("favorites", &item(true, None), &cats), None);
         assert_eq!(resolve("history", &item(false, Some("cat-a")), &cats), None);
         assert_eq!(resolve("all", &item(false, None), &cats), None);
+        assert_eq!(resolve("filter", &item(false, None), &cats), None);
         assert_eq!(resolve("quick-send", &item(false, None), &cats), None);
         assert_eq!(resolve("gone", &item(false, None), &cats), None);
     }

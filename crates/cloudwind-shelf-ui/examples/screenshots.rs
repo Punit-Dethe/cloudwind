@@ -77,7 +77,7 @@ fn showcase(store: Arc<FakeStore>, size: CardSize) -> anyhow::Result<ShelfContro
     ctrl.set_reduced_motion(true);
     ctrl.set_theme(ThemeMode::Dark);
     ctrl.window().show()?;
-    ctrl.select_tab("all");
+    ctrl.select_tab("history");
     Ok(ctrl)
 }
 
@@ -263,9 +263,37 @@ fn main() -> anyhow::Result<()> {
     ctrl.select_tab("quick-send");
     render_window_to_png(&out_dir.join("02_quick_send_ttl.png"), false)?;
 
-    // 3. All tab (Grid chip selected)
-    ctrl.select_tab("all");
-    render_window_to_png(&out_dir.join("03_all_tab.png"), false)?;
+    // 3. Type-filter mode (Grid toggle): present types only, selected filter, filter + search,
+    //    and mid-animation staggered fade-out / fade-in frames.
+    ctrl.select_tab("history");
+    ctrl.set_filter_mode(true);
+    render_window_to_png(&out_dir.join("03a_filter_mode_all.png"), false)?;
+
+    // Sparse collection (Inspirations has only Links + Images): absent types are omitted.
+    ctrl.select_tab(CAT_INSPIRATIONS);
+    render_window_to_png(&out_dir.join("03b_filter_mode_present_only.png"), false)?;
+
+    // Selected filter ("Links" in white-selected style) on the All (History) tab.
+    ctrl.select_tab("history");
+    ctrl.select_type_filter(Some(cloudwind_shelf_core::TypeFilter::Link));
+    render_window_to_png(&out_dir.join("03c_filter_selected.png"), false)?;
+
+    // Filter + Search combined ("Links" + "Firefox").
+    ctrl.set_search("Firefox");
+    render_window_to_png(&out_dir.join("03d_filter_selected_with_search.png"), false)?;
+    ctrl.set_search("");
+    ctrl.set_filter_mode(false);
+
+    // Mid-animation frames (staggered fade-out of tabs at 75 ms, then staggered fade-in of
+    // filter pills at 75 ms into the second phase).
+    ctrl.set_reduced_motion(false);
+    ctrl.set_filter_mode(true);
+    ctrl.step_pill_transition(std::time::Duration::from_millis(75));
+    render_window_to_png(&out_dir.join("03e_filter_anim_fade_out.png"), false)?;
+    ctrl.step_pill_transition(std::time::Duration::from_millis(160));
+    render_window_to_png(&out_dir.join("03f_filter_anim_fade_in.png"), false)?;
+    ctrl.set_reduced_motion(true);
+    ctrl.set_filter_mode(false);
 
     // 4. Favorites tab (Star chip selected)
     ctrl.select_tab("favorites");
@@ -285,6 +313,7 @@ fn main() -> anyhow::Result<()> {
     render_window_to_png(&out_dir.join("08_category_inspirations.png"), false)?;
 
     // 9. Search results (Colors from Figma + Links with preview & domain-only fallback from Firefox)
+    ctrl.select_tab("history");
     ctrl.set_search("Figma");
     render_window_to_png(&out_dir.join("09_search_results.png"), false)?;
 
@@ -760,7 +789,7 @@ fn main() -> anyhow::Result<()> {
         shot("33_position_right.png", ShelfEdge::Right)?;
 
         // Column with many cards, scrolled to the middle (both fades) with a keyboard focus.
-        pos.select_tab("all");
+        pos.select_tab("history");
         pos.window().set_keyboard_nav(true);
         pos.window().invoke_key_navigate(1);
         for _ in 0..8 {

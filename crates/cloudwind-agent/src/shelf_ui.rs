@@ -698,6 +698,10 @@ impl DesktopWindow {
         // Slint key handler closes menus/prompts first and then requests close itself.
         let drag = self.ui().get_mode() == UiShelfMode::Drag;
         if input.escape && !previous.escape && (drag || !self.ui().get_keyboard_active()) {
+            if !drag && self.ui().get_filter_mode() {
+                self.ui().invoke_filter_mode_closed();
+                return;
+            }
             self.hide();
             return;
         }

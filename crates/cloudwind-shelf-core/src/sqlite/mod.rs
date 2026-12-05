@@ -1968,6 +1968,19 @@ impl ItemStore for SqliteStore {
         self.try_recent_source_apps(limit).unwrap_or_default()
     }
 
+    fn try_list_filtered(
+        &self,
+        filter: &crate::LibraryFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Item>> {
+        self.library_items(filter, limit, offset)
+    }
+
+    fn try_present_types(&self, tab: &crate::LibraryTab) -> Result<Vec<crate::TypeFilter>> {
+        self.present_types(tab)
+    }
+
     fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item> {
         self.try_list_items(q, limit, offset).unwrap_or_default()
     }

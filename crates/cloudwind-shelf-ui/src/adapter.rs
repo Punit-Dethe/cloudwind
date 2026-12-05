@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use cloudwind_shelf_core::{
-    Category, Counts, Device, DeviceId, DeviceType, Item, ItemId, Kind, Lane, Payload, Query,
-    SendProgress, SendState,
+    Category, CategoryId, Counts, Device, DeviceId, DeviceType, Item, ItemId, Kind, Lane,
+    LibraryFilter, LibraryTab, Payload, Query, SendProgress, SendState, TypeFilter,
 };
 use slint::{Color, Image, SharedString};
 
@@ -17,14 +17,15 @@ use crate::{
         use_dark_text_on_color,
     },
     placeholder::ThumbnailCache,
-    CardData, CardKind, CategoryOption, DeviceChipData, SendStatusData, TabChipData,
+    CardData, CardKind, CategoryOption, DeviceChipData, FilterChipData, SendStatusData,
+    TabChipData,
 };
 
-/// Which tab is active in Normal mode.
+/// Which tab is active in Normal mode. Quick Send is never mixed with other items: there is no
+/// combined "All" view. The Clipboard/History lane is labeled `"All"` in the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveTab {
     Favorites,
-    All,
     QuickSend,
     History,
     Category(String),
@@ -34,9 +35,9 @@ impl ActiveTab {
     pub fn from_tab_id(id: &str) -> Self {
         match id {
             "favorites" => Self::Favorites,
-            "all" => Self::All,
             "quick-send" => Self::QuickSend,
-            "history" => Self::History,
+            // Legacy `"all"` maps to the History (Clipboard) lane so Quick Send is never mixed in.
+            "history" | "all" => Self::History,
             other => Self::Category(other.to_owned()),
         }
     }
@@ -44,26 +45,82 @@ impl ActiveTab {
     pub fn tab_id(&self) -> String {
         match self {
             Self::Favorites => "favorites".to_owned(),
-            Self::All => "all".to_owned(),
             Self::QuickSend => "quick-send".to_owned(),
             Self::History => "history".to_owned(),
             Self::Category(id) => id.clone(),
         }
     }
 
-    pub fn to_query(&self, search_query: &str) -> Query {
-        let trimmed = search_query.trim();
-        if !trimmed.is_empty() {
-            return Query::shelf_search(trimmed);
-        }
+    pub fn to_library_tab(&self) -> LibraryTab {
         match self {
-            Self::Favorites => Query::Favorites,
-            Self::All => Query::All,
-            Self::QuickSend => Query::Lane(Lane::QuickSend),
-            Self::History => Query::Lane(Lane::Clipboard),
-            Self::Category(id) => Query::Category(id.as_str().into()),
+            Self::Favorites => LibraryTab::Favorites,
+            Self::QuickSend => LibraryTab::QuickSend,
+            Self::History => LibraryTab::History,
+            Self::Category(id) => LibraryTab::Category(CategoryId(id.clone())),
         }
     }
+
+    /// Combine this tab, an optional type filter pill, and the search text (with optional leading
+    /// `type:<kind>` qualifier) using AND semantics. Returns `None` when a selected type filter
+    /// and a `type:` search qualifier are mutually exclusive (meaning zero items can match).
+    pub fn to_filter(
+        &self,
+        selected_type: Option<TypeFilter>,
+        search_query: &str,
+    ) -> Option<LibraryFilter> {
+        let trimmed = search_query.trim();
+        let (kind, search) = match Query::shelf_search(trimmed) {
+            Query::TypedSearch {
+                kind: search_kind,
+                search,
+            } => {
+                let merged = match selected_type {
+                    None => Some(search_kind),
+                    Some(pill) if pill == search_kind => Some(pill),
+                    Some(TypeFilter::Text) if search_kind == TypeFilter::Code => {
+                        Some(TypeFilter::Code)
+                    }
+                    Some(TypeFilter::Code) if search_kind == TypeFilter::Text => {
+                        Some(TypeFilter::Code)
+                    }
+                    Some(_) => return None,
+                };
+                (merged, search)
+            }
+            _ => (selected_type, trimmed.to_owned()),
+        };
+        Some(LibraryFilter {
+            tab: self.to_library_tab(),
+            kind,
+            search,
+        })
+    }
+}
+
+/// Display order of type filter pills (matches the desktop Library filter strip).
+pub const TYPE_FILTER_ORDER: [TypeFilter; 6] = [
+    TypeFilter::Text,
+    TypeFilter::Code,
+    TypeFilter::Link,
+    TypeFilter::Image,
+    TypeFilter::File,
+    TypeFilter::Color,
+];
+
+/// Build the type filter pill models for the types present in the current tab.
+pub fn build_filter_chips(
+    present: &[TypeFilter],
+    active: Option<TypeFilter>,
+) -> Vec<FilterChipData> {
+    TYPE_FILTER_ORDER
+        .into_iter()
+        .filter(|tf| present.contains(tf))
+        .map(|tf| FilterChipData {
+            id: tf.as_str().into(),
+            label: tf.label().into(),
+            active: active == Some(tf),
+        })
+        .collect()
 }
 
 /// Computes the half-open slice range `[start, end)` to materialize for horizontal virtualization.
@@ -86,25 +143,23 @@ pub fn virtualized_window(
     (start, end)
 }
 
-/// Build the tab chips list (`History` + user categories; Favorites, All, and Quick Send are
-/// dedicated leading icon/lane chips in the Slint header).
+/// Build the tab chips list (`All` [internally History] + user categories; Favorites, the
+/// type-filter toggle, and Quick Send are dedicated leading chips in the Slint header).
 pub fn build_tab_chips(
     counts: &Counts,
     categories: &[Category],
     active: &ActiveTab,
-    searching: bool,
 ) -> Vec<TabChipData> {
     let mut chips = Vec::with_capacity(1 + categories.len());
     chips.push(TabChipData {
         id: "history".into(),
-        label: "History".into(),
+        label: "All".into(),
         count: counts.clipboard.min(i32::MAX as u32) as i32,
-        active: !searching && *active == ActiveTab::History,
+        active: *active == ActiveTab::History,
         is_category: false,
     });
     for cat in categories {
-        let is_active =
-            !searching && matches!(active, ActiveTab::Category(cid) if cid == cat.id.as_str());
+        let is_active = matches!(active, ActiveTab::Category(cid) if cid == cat.id.as_str());
         chips.push(TabChipData {
             id: cat.id.as_str().into(),
             label: cat.name.as_str().into(),
@@ -293,17 +348,30 @@ pub fn empty_send_status() -> SendStatusData {
     }
 }
 
-/// Tailored empty-state title and subtitle for the current tab or search query.
+/// Tailored empty-state title and subtitle for the current tab, active type filter, or search query.
 pub fn empty_state_copy(
     active: &ActiveTab,
+    type_filter: Option<TypeFilter>,
     search_query: &str,
     categories: &[Category],
 ) -> (String, String) {
     let q = search_query.trim();
     if !q.is_empty() {
+        if let Some(tf) = type_filter {
+            return (
+                format!("No {} matching \"{q}\"", tf.label().to_ascii_lowercase()),
+                "Try clearing the search or picking another type filter.".to_owned(),
+            );
+        }
         return (
             format!("No matches for \"{q}\""),
             "Try searching by filename, URL, text snippet, or source app.".to_owned(),
+        );
+    }
+    if let Some(tf) = type_filter {
+        return (
+            format!("No {} items", tf.label().to_ascii_lowercase()),
+            "Select another type filter or press Esc to show everything in this tab.".to_owned(),
         );
     }
     match active {
@@ -311,16 +379,12 @@ pub fn empty_state_copy(
             "No favorites yet".to_owned(),
             "Star any card to pin it permanently and exempt it from expiry.".to_owned(),
         ),
-        ActiveTab::All => (
-            "Your shelf is empty".to_owned(),
-            "Copy something on this PC or send a file from your phone to get started.".to_owned(),
-        ),
         ActiveTab::QuickSend => (
             "No Quick Send items".to_owned(),
             "Files and notes sent from your phone appear here with automatic expiry.".to_owned(),
         ),
         ActiveTab::History => (
-            "History is empty".to_owned(),
+            "No items yet".to_owned(),
             "Copied text, links, colors, images, and files will show up here.".to_owned(),
         ),
         ActiveTab::Category(cid) => {
