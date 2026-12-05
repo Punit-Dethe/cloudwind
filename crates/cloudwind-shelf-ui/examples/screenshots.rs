@@ -20,7 +20,10 @@ use cloudwind_shelf_core::{
     Lane, LinkMeta, NewItem, Origin, SendProgress, SendState, ShelfApi, ShelfEdge, SourceApp,
 };
 use cloudwind_shelf_core::{CardSize, CategoryId, ItemStore};
-use cloudwind_shelf_ui::{CardMetrics, ShelfController, ShelfMode, ShelfWindow, ThemeMode};
+use cloudwind_shelf_ui::{
+    configure_status_notch, CardMetrics, ShelfController, ShelfMode, ShelfWindow, StatusNotch,
+    StatusNotice, ThemeMode,
+};
 use slint::{
     platform::{
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
@@ -1348,8 +1351,32 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    status_notch_shots(&out_dir)?;
     preview_shots(&out_dir, SCALE)?;
 
+    Ok(())
+}
+
+/// The small status notch shown while the shelf is closed: "Received from" (D1) and "Sent to"
+/// (D2), settled with the tick drawn, on the top edge and on a right-hand shelf.
+fn status_notch_shots(out_dir: &Path) -> anyhow::Result<()> {
+    let shots = [
+        ("60_notch_received.png", StatusNotice::Received, "Pixel 8", ShelfEdge::Top),
+        ("61_notch_sent.png", StatusNotice::Sent, "Pixel 8", ShelfEdge::Top),
+        ("62_notch_received_right.png", StatusNotice::Received, "Galaxy S25 Ultra", ShelfEdge::Right),
+    ];
+    for (name, notice, device, edge) in shots {
+        // Each new window becomes the one `render_edge_to_png` captures.
+        let notch = StatusNotch::new()?;
+        configure_status_notch(&notch, notice, device, edge, true);
+        notch.window().set_size(LogicalSize::new(
+            notch.get_canvas_width(),
+            notch.get_canvas_height(),
+        ));
+        notch.show()?;
+        notch.set_shown(true);
+        render_edge_to_png(&out_dir.join(name), false, edge)?;
+    }
     Ok(())
 }
 

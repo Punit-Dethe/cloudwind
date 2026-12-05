@@ -113,9 +113,14 @@ impl ToastKind {
 /// How long a delete can be undone. The items stay in the store (hidden) until then.
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
 
+/// Host hook for a finished send, called with the target device's name.
+type SendSucceededHook = Rc<dyn Fn(&str)>;
+
 struct ActiveTransfer {
     handle: SendHandle,
     target_alias: String,
+    // The success hook already ran for this transfer.
+    success_reported: bool,
 }
 
 /// Duration of each half of the pill-row staggered swap (fade-out phase, then fade-in phase).
@@ -277,6 +282,8 @@ struct ControllerState {
     send_clear_timer: Timer,
     // Host hook run whenever the send status goes away (auto-clear or dismiss).
     on_send_cleared: Option<Rc<dyn Fn()>>,
+    // Host hook run once when a transfer finishes successfully, with the target's name.
+    on_send_succeeded: Option<SendSucceededHook>,
     refresh_timer: Timer,
     toast_timer: Timer,
     // Deleted items waiting out the Undo window: hidden from the shelf, removed from the store
@@ -775,6 +782,7 @@ impl ControllerState {
                 state_rc.borrow_mut().active_transfer = Some(ActiveTransfer {
                     handle,
                     target_alias: target_alias.clone(),
+                    success_reported: false,
                 });
                 Self::apply_send_progress(state_rc, window, &target_alias, &initial_progress);
 
@@ -830,6 +838,23 @@ impl ControllerState {
         progress: &SendProgress,
     ) {
         window.set_send_status(build_send_status(alias, progress));
+        if progress.state == cloudwind_shelf_core::SendState::Done {
+            let hook = {
+                let mut st = state_rc.borrow_mut();
+                let first = st
+                    .active_transfer
+                    .as_mut()
+                    .is_some_and(|t| !std::mem::replace(&mut t.success_reported, true));
+                if first {
+                    st.on_send_succeeded.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(hook) = hook {
+                hook(alias);
+            }
+        }
         let st = state_rc.borrow();
         match send_status_lifetime(&progress.state) {
             SendStatusLifetime::InProgress => st.send_clear_timer.stop(),
@@ -952,6 +977,7 @@ impl ShelfController {
             poll_timer: Timer::default(),
             send_clear_timer: Timer::default(),
             on_send_cleared: None,
+            on_send_succeeded: None,
             refresh_timer: Timer::default(),
             toast_timer: Timer::default(),
             pending_delete: Vec::new(),
@@ -1042,6 +1068,8 @@ impl ShelfController {
         state.commit_pending_delete(&self.window);
         state.hide_toast(&self.window);
         state.pill_timer.stop();
+        // A send in flight keeps its `poll_timer`: closing the shelf never stops a transfer, and
+        // its status (and the host's success hook) still update while hidden.
         // Type-filter mode and the selected filter are sticky for the session: they survive a
         // hide/show and only the grid pill leaves filter mode. Only the presence cache and
         // the pill model are dropped here; `resume` recomputes them from the store.
@@ -1231,6 +1259,13 @@ impl ShelfController {
     /// uses it to leave drag mode once the Quick Send box is back to normal.
     pub fn on_send_cleared(&self, hook: impl Fn() + 'static) {
         self.state.borrow_mut().on_send_cleared = Some(Rc::new(hook));
+    }
+
+    /// Run `hook` once per transfer when it finishes successfully, with the target device's
+    /// name. Transfers keep being tracked while the shelf is hidden, so the host can show the
+    /// "Sent to" notch for a send the user walked away from.
+    pub fn on_send_succeeded(&self, hook: impl Fn(&str) + 'static) {
+        self.state.borrow_mut().on_send_succeeded = Some(Rc::new(hook));
     }
 
     /// Whether a success is waiting to clear itself (for tests).
@@ -2331,6 +2366,52 @@ fn discount_pending(counts: &mut Counts, pending: &[Item]) {
     }
 }
 
+/// What the small status notch announces while the shelf is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusNotice {
+    /// Something arrived from another device.
+    Received,
+    /// A Quick Send finished.
+    Sent,
+}
+
+/// The notch's two text runs: `("Received from", "Pixel 8")`, or just `("Received", "")` when the
+/// device has no usable name (this PC's own `"pc"` origin counts as none).
+pub fn status_notch_text(notice: StatusNotice, device: &str) -> (String, String) {
+    let device = device.split_whitespace().collect::<Vec<_>>().join(" ");
+    let named = !device.is_empty() && device != cloudwind_shelf_core::Origin::THIS_PC;
+    let (lead, bare) = match notice {
+        StatusNotice::Received => ("Received from", "Received"),
+        StatusNotice::Sent => ("Sent to", "Sent"),
+    };
+    if named {
+        (lead.to_owned(), device)
+    } else {
+        (bare.to_owned(), String::new())
+    }
+}
+
+/// Fill a [`StatusNotch`] for `notice` from `device`, hanging from `edge`. The window's size is
+/// `canvas-width` x `canvas-height` (logical px), fixed for a given edge.
+pub fn configure_status_notch(
+    notch: &StatusNotch,
+    notice: StatusNotice,
+    device: &str,
+    edge: ShelfEdge,
+    reduced_motion: bool,
+) {
+    let (lead, device) = status_notch_text(notice, device);
+    notch.set_edge(match edge {
+        ShelfEdge::Top => NotchEdge::Top,
+        ShelfEdge::Bottom => NotchEdge::Bottom,
+        ShelfEdge::Left => NotchEdge::Left,
+        ShelfEdge::Right => NotchEdge::Right,
+    });
+    notch.set_lead(lead.into());
+    notch.set_device(device.into());
+    notch.set_reduced_motion(reduced_motion);
+}
+
 /// Show the shelf window and run the Slint event loop until it closes. Must be called on the
 /// thread that owns the UI event loop (see SHELF_PLAN 4.4).
 pub fn run_shelf(api: Arc<dyn ShelfApi>) -> anyhow::Result<()> {
@@ -2349,6 +2430,21 @@ mod tests {
     };
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn status_notch_text_names_the_device_or_falls_back() {
+        let text = status_notch_text;
+        assert_eq!(
+            text(StatusNotice::Received, " Pixel   8 "),
+            ("Received from".into(), "Pixel 8".into())
+        );
+        assert_eq!(
+            text(StatusNotice::Sent, "Pixel 8"),
+            ("Sent to".into(), "Pixel 8".into())
+        );
+        assert_eq!(text(StatusNotice::Received, "pc"), ("Received".into(), String::new()));
+        assert_eq!(text(StatusNotice::Sent, "  "), ("Sent".into(), String::new()));
+    }
 
     #[test]
     fn fake_api_fits_run_shelf_signature() {
