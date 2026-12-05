@@ -73,6 +73,7 @@ struct Target {
 }
 
 struct Inner {
+    shelf_hiding: bool,
     enabled: bool,
     reduced_motion: bool,
     /// Load inline instead of on a worker (tests and screenshots).
@@ -107,6 +108,7 @@ impl PreviewView {
         Rc::new_cyclic(|this| Self {
             window: window.as_weak(),
             inner: RefCell::new(Inner {
+                shelf_hiding: false,
                 enabled: true,
                 reduced_motion: false,
                 sync_loading,
@@ -268,7 +270,7 @@ impl PreviewView {
         let (info, spec, footer, job) = build_request(item, kind, &layout, scale);
         {
             let mut inner = self.inner.borrow_mut();
-            if !inner.enabled {
+            if !inner.enabled || inner.shelf_hiding {
                 return;
             }
             inner.generation += 1;
@@ -312,7 +314,7 @@ impl PreviewView {
         };
         {
             let mut inner = self.inner.borrow_mut();
-            if !inner.motion.is_open() {
+            if inner.shelf_hiding || !inner.motion.is_open() {
                 return;
             }
             inner.motion.close();
@@ -326,6 +328,26 @@ impl PreviewView {
         self.after_change(&window);
     }
 
+    /// Hold the displayed frame and canvas until the shelf's fade completes.
+    pub(crate) fn begin_shelf_hide(&self) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        inner.shelf_hiding = true;
+        inner.pending = None;
+        inner.loader = Loader::default();
+        inner.last_tick = None;
+        self.timer.stop();
+        inner.reserve > 0.0
+    }
+
+    pub(crate) fn finish_shelf_hide(&self) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.shelf_hiding = false;
+            inner.last_click = None;
+        }
+        self.close_now();
+    }
+
     /// Close at once and free everything (the shelf hides, the mode or edge changes).
     pub(crate) fn close_now(&self) {
         let Some(window) = self.window.upgrade() else {
@@ -333,6 +355,9 @@ impl PreviewView {
         };
         let changed = {
             let mut inner = self.inner.borrow_mut();
+            if inner.shelf_hiding {
+                return;
+            }
             let idle = inner.motion == PreviewMotion::default()
                 && inner.reserve == 0.0
                 && inner.target.is_none()
@@ -363,6 +388,9 @@ impl PreviewView {
         };
         {
             let mut inner = self.inner.borrow_mut();
+            if inner.shelf_hiding {
+                return;
+            }
             let Some(target) = inner.target.clone().filter(|_| inner.motion.is_open()) else {
                 return;
             };
@@ -469,6 +497,9 @@ impl PreviewView {
     /// Poll the loader, advance the motion and push the state to the window. Returns
     /// `(still animating, canvas size changed)`.
     fn tick_inner(&self, inner: &mut Inner, window: &ShelfWindow, dt_ms: f32) -> (bool, bool) {
+        if inner.shelf_hiding {
+            return (false, false);
+        }
         let reserve_before = inner.reserve;
         // Poll the worker.
         let polled = inner.loader.in_flight.as_ref().map(|rx| rx.try_recv());

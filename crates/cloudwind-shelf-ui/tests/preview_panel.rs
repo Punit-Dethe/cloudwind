@@ -150,6 +150,7 @@ fn preview_panel_state_machine() {
     let preview = w.get_preview();
     assert!(preview.active);
     assert_eq!(preview.kind.as_str(), "image");
+    assert!(preview.can_copy && preview.can_open && preview.can_reveal);
     assert_eq!(preview.dims_text.as_str(), "3840 × 2160");
     assert!(preview.has_image);
     let size = preview.image.size();
@@ -192,12 +193,14 @@ fn preview_panel_state_machine() {
     ctrl.click_card(2);
     let p = w.get_preview();
     assert_eq!(p.kind.as_str(), "text");
+    assert!(p.can_copy && !p.can_open);
     assert!(p.body_text.contains("Line two"));
     assert_eq!(p.dims_text.as_str(), "3 lines");
     assert_eq!(ctrl.preview_held_bytes(), 0, "text holds no raster");
     ctrl.click_card(3);
     let p = w.get_preview();
     assert_eq!(p.kind.as_str(), "color");
+    assert!(p.can_copy && !p.can_open);
     let rows: Vec<(String, String)> = slint::Model::iter(&p.color_rows)
         .map(|r| (r.label.to_string(), r.value.to_string()))
         .collect();
@@ -213,6 +216,7 @@ fn preview_panel_state_machine() {
     ctrl.click_card(4);
     let p = w.get_preview();
     assert_eq!(p.kind.as_str(), "svg");
+    assert!(p.can_copy && !p.can_open, "copied SVG has no file to open");
     assert!(p.has_image, "SVG rasterized");
     assert!(p.body_text.starts_with("<svg"));
 
@@ -238,6 +242,7 @@ fn preview_panel_state_machine() {
     let p = w.get_preview();
     assert_eq!(p.kind.as_str(), "link");
     assert!(p.link_thumb && p.has_image);
+    assert!(p.can_open);
     assert_eq!(p.title.as_str(), "Rolling hills poster");
     assert_eq!(p.link_host.as_str(), "dribbble.com");
     assert_eq!(p.link_desc_lines, 2);
@@ -250,6 +255,7 @@ fn preview_panel_state_machine() {
     ctrl.click_card(8);
     let p = w.get_preview();
     assert!(!p.link_thumb, "favicon is not shown big");
+    assert!(p.can_open);
     assert!(p.has_image);
     let logo = p.image.size();
     assert!(logo.width <= 28 && logo.height <= 28, "favicon decoded at logo size: {logo:?}");
@@ -287,14 +293,32 @@ fn preview_panel_state_machine() {
         api.store().list(&cloudwind_shelf_core::Query::All, 2, 0)[1].id
     );
 
-    // Hiding the shelf frees everything.
+    // The shelf takes over a panel close in progress. Its frame and canvas stay
+    // unchanged through the fade, even if the preview's own close time elapses.
+    let held = ctrl.preview_held_bytes();
+    let reserve = ctrl.preview_reserve();
+    ctrl.set_reduced_motion(false);
+    ctrl.close_preview();
+    ctrl.step_preview(Duration::from_millis(16));
+    let reveal = w.get_preview_reveal();
+    assert!(ctrl.begin_hide());
+    w.set_notch_opacity(0.5);
+    assert!(!ctrl.step_preview(Duration::from_millis(CLOSE_MS as u64)));
+    assert_eq!(w.get_preview_reveal(), reveal);
+    assert_eq!(ctrl.preview_held_bytes(), held);
+    assert_eq!(ctrl.preview_reserve(), reserve);
+
+    // Finishing the hide frees everything, and showing again starts empty.
     ctrl.suspend();
     assert!(!ctrl.preview_open());
     assert_eq!(ctrl.preview_held_bytes(), 0);
     assert_eq!(ctrl.preview_reserve(), 0.0);
     assert!(!w.get_preview().has_image);
     assert_eq!(w.get_preview_reserve(), 0.0);
+    w.set_notch_opacity(1.0);
+    ctrl.set_reduced_motion(true);
     ctrl.resume();
+    assert!(!w.get_preview().active);
 
     // Turning previews off closes an open one and makes clicks select only.
     ctrl.click_card(0);
@@ -337,6 +361,19 @@ fn preview_panel_state_machine() {
     ctrl.click_card(2);
     ctrl.click_card(2);
     assert!(ctrl.preview_open(), "second click of a double-click is ignored");
+
+    // Hover and hotkey reveals use the same deferred search focus. Printable
+    // keys reach the search query even before the notch exposes the input.
+    ctrl.close_preview();
+    w.set_notch_reveal(0.2);
+    w.invoke_focus_cards();
+    w.invoke_focus_search();
+    w.window().dispatch_event(WindowEvent::KeyPressed { text: "a".into() });
+    assert_eq!(w.get_search_query().as_str(), "a");
+    w.set_notch_reveal(1.0);
+    slint::platform::update_timers_and_animations();
+    w.window().dispatch_event(WindowEvent::KeyPressed { text: "b".into() });
+    assert_eq!(w.get_search_query().as_str(), "ab");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

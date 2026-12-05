@@ -76,7 +76,6 @@ States: `Disarmed` → `Watching` ↔ `Leaving { left_at }` → `CloseRequested`
 - When the pointer leaves `hover_keep_open_rect` for `400 ms`, `on_hover_close` hides the Shelf. Re-entering before
   `400 ms` cancels the countdown.
 - **Engaged signals** (pauses and resets `left_at` so a full `400 ms` grace starts after disengagement):
-  - Search or text input focused (`keyboard_active`)
   - Context menu or overlay open (`category_menu_open`, `adding_category`, `show_about`)
   - Drag active in or out (`UiShelfMode::Drag`, `controller.is_dragging()`, `drop_pending`, `drag_position.is_some()`)
   - Quick Send active or awaiting dismissal (`send_status.active`)

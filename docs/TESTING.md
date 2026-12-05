@@ -247,7 +247,8 @@ Turn on **Clipboard capture** first. The History lane is the clipboard lane.
 
 ### Preview panel
 See `docs/SHELF_PREVIEW.md`. Automated: `cargo test -p cloudwind-shelf-ui` (`tests/preview_panel.rs` and the
-`preview` unit tests). Screenshots `5*_preview_*.png` come from the shelf screenshots example; set
+`preview` unit tests). Run `cargo run -p cloudwind-shelf-ui --example screenshots -- 2.0` for
+the preview screenshots alone (the argument is the display scale). Set
 `CLOUDWIND_PREVIEW_VIDEO` to a video file for a real poster. RAM: `cargo run --release -p cloudwind-shelf-ui --example
 preview_memory -- 1.5 <video>`.
 - [ ] Click an image card → the panel slides out under the Shelf with the image; click another image → it cross-fades
@@ -269,7 +270,7 @@ preview_memory -- 1.5 <video>`.
 ### Top-center hover open and auto-close
 See `docs/HOVER_TRIGGER.md` for the adaptive polling design, idle measurements, and state machines.
 - [ ] Move the pointer to the top center of the monitor and rest for ~220 ms with no mouse button held → the Shelf opens
-  in normal mode on that monitor without stealing keyboard focus from Notepad/browser.
+  in normal mode on that monitor and focuses search.
 - [ ] Maximized browser with tabs at `y = 0`: sweep quickly across the top center, and click several tabs near the top
   center (leaving the pointer resting on the clicked tab) → clicks reach the tabs normally and the Shelf does **not**
   open. Move down into the page and back to the top center without clicking → opens cleanly.
@@ -285,7 +286,7 @@ See `docs/HOVER_TRIGGER.md` for the adaptive polling design, idle measurements, 
 - [ ] Hover-open the Shelf, move the pointer outside the Shelf + ~24 px margin → stays open if you move back inside
   within ~400 ms; stays outside >400 ms → closes automatically.
 - [ ] Hover-open the Shelf, then engage it and move the pointer far outside for >2 s:
-  - Click the search field (or press **Ctrl+F**) → stays open while focused; **Esc** closes and restores focus.
+  - Type in search, then leave the Shelf and preview → hides after the pointer grace period and restores focus.
   - Open a card's **Move to category** menu, **+** add-category prompt, or **About** overlay → stays open while open;
     once dismissed, auto-closes ~400 ms after pointer is outside.
   - Drag a card out of the Shelf into Explorer → stays open during the OLE drag; auto-closes ~400 ms after drop.
@@ -301,8 +302,9 @@ The integrated shelf opens at the top center of the monitor **under the pointer*
 arrival and drag mode. Where an item above says "primary monitor", expect the pointer's monitor instead. See
 `docs/SPIKE_RESULTS.md` → *Shelf integration* for the scripted checks already run.
 - [ ] With a maximized browser (and, if you have one, an always-on-top window) in front, hover the hot zone → the Shelf
-  appears **on top** of both and Notepad/the browser keeps focus. Press the Shelf hotkey instead → it appears on top
-  **and** takes focus: the arrow keys move between cards, Enter copies and hides, and Ctrl+V in the previous app pastes.
+  appears **on top** and focuses search. Type during the reveal and check the whole query appears. Move off the Shelf
+  and panel → the Shelf hides and the previous app gets focus back. Open with the Shelf hotkey and check that
+  the first typed character goes to search as the Shelf reveals, then dismiss with Esc to check focus restoration.
 - [ ] Open the Shelf with the hotkey while typing in Notepad, then click the search field → the search caret blinks. Press **Esc** → the Shelf hides and Notepad has focus again with the caret where it was.
 - [ ] Open the Shelf, then press **Ctrl+F** → the search field takes focus. Press the Shelf hotkey again → it closes and
   Notepad gets focus back. With the Shelf closed, **Ctrl+F** in a browser still opens the browser's Find.

@@ -23,13 +23,15 @@ use cloudwind_shelf_ui::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
+    System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
         HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetForegroundWindow, IsWindow, SetForegroundWindow, WindowFromPoint,
+            GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+            SetForegroundWindow, WindowFromPoint,
         },
     },
 };
@@ -424,8 +426,15 @@ impl DesktopWindow {
 
     fn open(self: &Rc<Self>, reason: Reveal) -> Result<()> {
         let was_shown = self.shown.get();
-        if was_shown && matches!(reason, Reveal::Hover(_)) {
+        let hover = matches!(reason, Reveal::Hover(_));
+        if was_shown && hover {
             return Ok(());
+        }
+        if !was_shown && self.mapped.get() {
+            // A new reveal can arrive during the fade. Unmap before freeing and
+            // repositioning the old canvas so bottom and right mounts stay anchored.
+            self.motion.stop();
+            self.finish_hide();
         }
         let drag = matches!(reason, Reveal::Drag);
         let hotkey = matches!(reason, Reveal::Hotkey);
@@ -486,8 +495,7 @@ impl DesktopWindow {
                 return Err(error.into());
             }
         } else {
-            // Still mapped (open, or reopened mid-close): an always-on-top window may have been
-            // raised over it since.
+            // An always-on-top window may have been raised over it since.
             self.surface.raise();
         }
         self.shown.set(true);
@@ -508,7 +516,9 @@ impl DesktopWindow {
                     }
                 });
         }
-        if hotkey {
+        if hover {
+            self.focus_search();
+        } else if hotkey {
             self.activate();
         }
         Ok(())
@@ -580,7 +590,7 @@ impl DesktopWindow {
     /// Follow the Card size setting: the shelf re-lays out at once and the window takes the new
     /// canvas size (re-placed on its current edge and monitor when it is showing).
     fn apply_card_size(&self, size: CardSize) {
-        if self.controller.card_size() == size {
+        if (self.mapped.get() && !self.shown.get()) || self.controller.card_size() == size {
             return;
         }
         let ui = self.ui();
@@ -635,6 +645,7 @@ impl DesktopWindow {
         if !self.shown.replace(false) {
             return;
         }
+        let has_preview = self.controller.begin_hide();
         HOVER_STATE.set_open(false, false);
         self.input_timer.stop();
         self.search_hotkey.borrow_mut().take();
@@ -653,7 +664,7 @@ impl DesktopWindow {
         self.ui().set_adding_category(false);
         self.ui().set_new_category_name("".into());
         self.ui().set_show_about(false);
-        self.motion.close();
+        self.motion.close_with_preview(has_preview);
     }
 
     fn finish_hide(&self) {
@@ -679,19 +690,20 @@ impl DesktopWindow {
         self.surface.raise();
         let current = foreground();
         if current != self.hwnd() {
-            if unsafe { SetForegroundWindow(self.hwnd()) } == 0 {
+            if !activate_foreground(self.hwnd(), current, HOVER_STATE.read().opened_by_hover) {
                 return;
             }
             self.previous.set(current);
         }
         self.arrival_idle.set(None);
         self.ui().set_keyboard_active(true);
-        HOVER_STATE.set_engaged(true);
+        HOVER_STATE.set_engaged(self.is_engaged());
     }
 
     fn is_engaged(&self) -> bool {
         let ui = self.ui();
-        ui.get_keyboard_active()
+        // Hover grants keyboard focus automatically. The pointer can still dismiss the shelf.
+        (ui.get_keyboard_active() && !HOVER_STATE.read().opened_by_hover)
             || ui.get_category_menu_open()
             || ui.get_adding_category()
             || ui.get_show_about()
@@ -757,12 +769,10 @@ impl DesktopWindow {
         // Slint key handler closes menus/prompts first and then requests close itself.
         let drag = self.ui().get_mode() == UiShelfMode::Drag;
         // Type-filter mode is sticky, so Esc closes the shelf as usual and never leaves it.
-        if input.escape && !previous.escape && (drag || !self.ui().get_keyboard_active()) {
-            // Esc closes an open preview first, then the shelf.
-            if !drag && self.controller.preview_open() {
-                self.controller.close_preview();
-                return;
-            }
+        if input.escape
+            && !previous.escape
+            && (drag || !self.ui().get_keyboard_active() || foreground() != self.hwnd())
+        {
             self.hide();
             return;
         }
@@ -986,6 +996,30 @@ impl DesktopWindow {
 
 fn foreground() -> HWND {
     unsafe { GetForegroundWindow() }
+}
+
+fn activate_foreground(shelf: HWND, previous: HWND, hover: bool) -> bool {
+    unsafe {
+        if SetForegroundWindow(shelf) != 0 {
+            return true;
+        }
+        if !hover || previous.is_null() || foreground() != previous {
+            return false;
+        }
+        // Unlike WM_HOTKEY, a hover notification doesn't grant foreground permission.
+        // Share the foreground input queue for the request, then detach immediately.
+        let current_thread = GetCurrentThreadId();
+        let foreground_thread = GetWindowThreadProcessId(previous, ptr::null_mut());
+        if foreground_thread == 0
+            || foreground_thread == current_thread
+            || AttachThreadInput(current_thread, foreground_thread, 1) == 0
+        {
+            return false;
+        }
+        let activated = SetForegroundWindow(shelf) != 0;
+        AttachThreadInput(current_thread, foreground_thread, 0);
+        activated
+    }
 }
 
 fn cursor_position() -> Option<POINT> {

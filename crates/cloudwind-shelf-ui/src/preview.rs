@@ -320,7 +320,7 @@ pub const FOOTER_H: f32 = 28.0;
 pub const MIN_MEDIA_H: f32 = 120.0;
 pub const MAX_PANEL_H: f32 = 620.0;
 /// Fixed bodies.
-pub const COLOR_BODY_H: f32 = 96.0 + 10.0 + 4.0 * 20.0;
+pub const COLOR_BODY_H: f32 = 128.0 + 10.0 + 4.0 * 20.0;
 pub const SVG_RENDER_H: f32 = 150.0;
 pub const SVG_MARKUP_H: f32 = 132.0;
 pub const SVG_BODY_H: f32 = SVG_RENDER_H + 10.0 + 16.0 + SVG_MARKUP_H;
@@ -373,7 +373,8 @@ impl ShelfLayout {
         } else {
             self.work_depth - self.canvas_depth - PANEL_GAP - WORK_MARGIN
         };
-        room.min(MAX_PANEL_H).max(chrome_height(true) + MIN_MEDIA_H.min(80.0))
+        room.min(MAX_PANEL_H)
+            .max(panel_chrome_height(self.panel_width(), true) + MIN_MEDIA_H.min(80.0))
     }
 
     /// Extra canvas depth (across the edge) for a panel of `size`.
@@ -388,6 +389,11 @@ impl ShelfLayout {
 /// Header, padding and (optionally) the file-name line around a body.
 pub fn chrome_height(footer: bool) -> f32 {
     2.0 * PANEL_PAD + HEADER_H + HEADER_GAP + if footer { FOOTER_H } else { 0.0 }
+}
+
+fn panel_chrome_height(width: f32, footer: bool) -> f32 {
+    // Keep the narrow header's action row in sync with PreviewPanel.
+    chrome_height(footer) + if width < 480.0 { 30.0 } else { 0.0 }
 }
 
 /// What decides the body's height.
@@ -442,7 +448,7 @@ pub fn description_lines(description: Option<&str>, content_w: f32) -> u8 {
 pub fn panel_size(layout: &ShelfLayout, spec: BodySpec, footer: bool) -> PanelSize {
     let width = layout.panel_width();
     let content_w = (width - 2.0 * PANEL_PAD).max(1.0);
-    let chrome = chrome_height(footer);
+    let chrome = panel_chrome_height(width, footer);
     let max_h = layout.max_panel_height();
     let max_body = (max_h - chrome).max(1.0);
     let body = match spec {
@@ -490,7 +496,7 @@ pub fn estimate_lines(text: &str, content_w: f32) -> u32 {
 pub fn media_box(size: PanelSize, footer: bool, scale: f32) -> (u32, u32) {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let w = (size.width - 2.0 * PANEL_PAD).max(1.0) * scale;
-    let h = (size.height - chrome_height(footer)).max(1.0) * scale;
+    let h = (size.height - panel_chrome_height(size.width, footer)).max(1.0) * scale;
     (w.round() as u32, h.round() as u32)
 }
 
@@ -498,7 +504,8 @@ pub fn media_box(size: PanelSize, footer: bool, scale: f32) -> (u32, u32) {
 pub fn link_media_box(size: PanelSize, desc_lines: u8, scale: f32) -> (u32, u32) {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let w = (size.width - 2.0 * PANEL_PAD).max(1.0) * scale;
-    let h = (size.height - chrome_height(false) - 10.0 - link_text_h(desc_lines)).max(1.0) * scale;
+    let h = (size.height - panel_chrome_height(size.width, false) - 10.0 - link_text_h(desc_lines))
+        .max(1.0) * scale;
     (w.round() as u32, h.round() as u32)
 }
 

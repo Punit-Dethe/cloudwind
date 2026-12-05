@@ -1023,6 +1023,12 @@ impl ShelfController {
         state.reload_all(&self.window);
     }
 
+    /// Freeze the preview's canvas and stop loading while the shelf fades.
+    /// Returns whether the shelf needs the shared fade.
+    pub fn begin_hide(&self) -> bool {
+        self.preview().begin_shelf_hide()
+    }
+
     /// Suspend store refreshes and release models and cached images when hidden.
     pub fn suspend(&self) {
         let mut state = self.state.borrow_mut();
@@ -1040,7 +1046,7 @@ impl ShelfController {
         self.window.set_filter_pills(ModelRc::default());
         self.window.set_card_dragging(false);
         // Free the preview's raster, text and canvas with the rest.
-        state.preview.close_now();
+        state.preview.finish_shelf_hide();
         state.suspended = true;
         state.refresh_timer = Timer::default();
         state.items = Vec::new();
