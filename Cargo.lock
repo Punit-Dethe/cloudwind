@@ -879,7 +879,6 @@ dependencies = [
  "png",
  "raw-window-handle",
  "resvg",
- "serde_json",
  "slint",
  "slint-build",
  "tempfile",
