@@ -759,6 +759,7 @@ mod tests {
         let patch = || ureq::post(&settings_url);
 
         assert_eq!(get(&settings_url)["shelf"]["hover_open_enabled"], true);
+        assert_eq!(get(&settings_url)["shelf"]["card_size"], "medium");
         assert_eq!(
             get(&settings_url)["shelf"]["hover_open_delay_ms"],
             cloudwind_shelf_core::DEFAULT_HOVER_OPEN_DELAY_MS
@@ -775,13 +776,14 @@ mod tests {
                 "shelf": {
                     "hotkey": "Alt+Space", "hot_zone_edge": "left",
                     "hover_open_enabled": false, "hover_open_delay_ms": 50,
-                    "retention": {"clipboard_max_items": 42},
+                    "retention": {"clipboard_max_items": 42}, "card_size": "large",
                 }
             }))
             .unwrap()
             .into_json::<Value>()
             .unwrap();
         assert_eq!(updated["shelf"]["hot_zone_edge"], "left");
+        assert_eq!(updated["shelf"]["card_size"], "large");
         assert_eq!(updated["shelf"]["hover_open_enabled"], false);
         assert_eq!(
             updated["shelf"]["hover_open_delay_ms"],
@@ -795,6 +797,7 @@ mod tests {
         );
         let reloaded = crate::load(&config).unwrap().0.shelf;
         assert!(!reloaded.hover_open_enabled);
+        assert_eq!(reloaded.card_size, cloudwind_shelf_core::CardSize::Large);
         assert_eq!(
             reloaded.hover_open_delay_ms,
             cloudwind_shelf_core::MIN_HOVER_OPEN_DELAY_MS
