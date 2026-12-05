@@ -7,12 +7,17 @@ plugins {
     id("app.cash.paparazzi")
 }
 
-val keystoreProps = Properties().apply {
-    val f = rootProject.file("keystore.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+val keystorePropsFile: File? = run {
+    val configured = System.getenv("SLIPSTREAM_KEYSTORE_PROPERTIES")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("CLOUDWIND_KEYSTORE_PROPERTIES")?.takeIf { it.isNotBlank() }
+        ?: (findProperty("slipstream.keystoreProperties") as String?)?.takeIf { it.isNotBlank() }
+    configured?.let { File(it) }?.takeIf { it.exists() }
 }
-fun signingProp(propName: String, envName: String): String? =
-    System.getenv(envName)?.takeIf { it.isNotBlank() }
+val keystoreProps = Properties().apply {
+    keystorePropsFile?.inputStream()?.use { load(it) }
+}
+fun signingProp(propName: String, vararg envNames: String): String? =
+    envNames.firstNotNullOfOrNull { System.getenv(it)?.takeIf { v -> v.isNotBlank() } }
         ?: keystoreProps.getProperty(propName)?.takeIf { it.isNotBlank() }
 
 android {
@@ -23,21 +28,26 @@ android {
         applicationId = "dev.cloudwind.app"
         minSdk = 30 // MediaStore.createDeleteRequest (batch delete with one prompt) needs Android 11
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.0"
         // App strings are English-only; drop unused AndroidX / Play Services locale tables.
         resourceConfigurations += listOf("en")
     }
 
-    val releaseStorePath = signingProp("storeFile", "CLOUDWIND_KEYSTORE_PATH")
-    val releaseStorePass = signingProp("storePassword", "CLOUDWIND_KEYSTORE_PASSWORD")
-    val releaseKeyAlias = signingProp("keyAlias", "CLOUDWIND_KEY_ALIAS")
-    val releaseKeyPass = signingProp("keyPassword", "CLOUDWIND_KEY_PASSWORD")
+    val releaseStorePath = signingProp("storeFile", "SLIPSTREAM_KEYSTORE_PATH", "CLOUDWIND_KEYSTORE_PATH")
+    val releaseStorePass = signingProp("storePassword", "SLIPSTREAM_KEYSTORE_PASSWORD", "CLOUDWIND_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = signingProp("keyAlias", "SLIPSTREAM_KEY_ALIAS", "CLOUDWIND_KEY_ALIAS")
+    val releaseKeyPass = signingProp("keyPassword", "SLIPSTREAM_KEY_PASSWORD", "CLOUDWIND_KEY_PASSWORD")
 
     signingConfigs {
         if (releaseStorePath != null && releaseStorePass != null && releaseKeyAlias != null && releaseKeyPass != null) {
             create("release") {
-                storeFile = file(releaseStorePath)
+                val rawFile = File(releaseStorePath)
+                storeFile = if (rawFile.isAbsolute) {
+                    rawFile
+                } else {
+                    keystorePropsFile?.parentFile?.resolve(releaseStorePath) ?: file(releaseStorePath)
+                }
                 storePassword = releaseStorePass
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPass

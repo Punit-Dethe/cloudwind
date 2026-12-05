@@ -248,7 +248,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = "Slipstream 0.1.1",
+                text = "Slipstream 0.1.0",
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = col.ink2,
