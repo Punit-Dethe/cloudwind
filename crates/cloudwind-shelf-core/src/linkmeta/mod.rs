@@ -12,7 +12,8 @@
 //! - no cookies, a fixed generic User-Agent, no `Accept-Language`, no proxy from the environment;
 //! - at most 3 redirects, never `https` -> `http`;
 //! - reads at most 512 KB of HTML (stops after `</head>`), parses `<title>`, `og:title`,
-//!   `og:image` (relative URLs resolved, `<base href>` honoured) and `twitter:image`;
+//!   `og:image` (relative URLs resolved, `<base href>` honoured) and `twitter:image`, with a
+//!   declared favicon as the image fallback when there is no social image;
 //! - fetches the image with a 2 MB cap, only `image/*` (not SVG) whose bytes sniff as PNG,
 //!   JPEG, GIF, WebP, BMP, ICO or AVIF, and stores it through a caller-supplied [`ImageWriter`]
 //!   (e.g. [`sqlite_image_writer`], temp-then-rename into the app-owned `thumbs/` folder).

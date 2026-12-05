@@ -10,7 +10,8 @@
 //! - **Thumbnails**: a [`ThumbCache`] (Windows shell thumbnails) for file-backed items, requested
 //!   on `ShelfEvent::Added` and, bounded, for existing items missing a thumbnail at startup.
 //! - **Link previews** (`link_preview_opt_in`, off by default): a [`LinkPreviewer`] for Link
-//!   items on `Added`; turning the setting off cancels pending fetches. Failures are silent and
+//!   items on `Added` and when a History item without a preview is refreshed; turning the
+//!   setting off cancels pending fetches. Failures are silent and
 //!   only the link's host may appear in debug output (`CLOUDWIND_DEBUG=1`).
 //!
 //! Dropping [`ShelfServices`] stops the thread and every service it owns.
@@ -222,12 +223,7 @@ impl ShelfServices {
     /// Capture one clipboard update (what the OS watcher calls). Exposed for tests.
     #[cfg(test)]
     fn capture(&self, input: &CaptureInput) -> Option<CaptureOutcome> {
-        capture(
-            &self.shared.store,
-            &self.shared.runtime,
-            input.clone(),
-            &self.shared.policy(),
-        )
+        self.shared.capture(input.clone(), &self.shared.policy())
     }
 }
 
@@ -368,7 +364,44 @@ fn set_thumb(store: &SqliteStore, id: &ItemId, path: &Path) -> bool {
     store.set_thumb(id, Some(path)).is_ok()
 }
 
+fn unpreviewed_url(item: &Item) -> Option<&str> {
+    let Payload::Url(url) = &item.payload else {
+        return None;
+    };
+    item.link_meta
+        .as_ref()
+        .is_none_or(|meta| meta.title.is_none() && meta.image.is_none())
+        .then_some(url.as_str())
+}
+
 impl Shared {
+    /// Store a clipboard update and retry missing previews when History reuses a row.
+    fn capture(&self, input: CaptureInput, policy: &CapturePolicy) -> Option<CaptureOutcome> {
+        match execute_owned_capture(&*self.store, &*self.store, input, policy, now_secs()) {
+            Ok(outcome) => {
+                match &outcome {
+                    CaptureOutcome::Stored(items) => {
+                        // Newly inserted items are handled through the store's Added event.
+                        for result in items.iter().filter(|result| !result.inserted) {
+                            self.request_link_preview(&result.item);
+                        }
+                    }
+                    CaptureOutcome::Partial { failed_files, .. } => {
+                        self.runtime.record_error(format!(
+                            "Clipboard capture could not save {failed_files} file(s)"
+                        ));
+                    }
+                    CaptureOutcome::Skipped(_) => {}
+                }
+                Some(outcome)
+            }
+            Err(_) => {
+                self.runtime.record_error("Clipboard capture could not save an item".into());
+                None
+            }
+        }
+    }
+
     fn toggle_pause(&self) -> bool {
         let paused = !self.capture_paused.fetch_xor(true, Ordering::SeqCst);
         self.runtime.record_info(if paused {
@@ -398,12 +431,16 @@ impl Shared {
             queued = backlog.push(job, true);
             self.drain_thumb_backlog(backlog);
         }
-        if let (Payload::Url(url), None) = (&item.payload, &item.link_meta) {
+        self.request_link_preview(&item);
+        queued
+    }
+
+    fn request_link_preview(&self, item: &Item) {
+        if let Some(url) = unpreviewed_url(item) {
             if let Some(previewer) = self.previewer().as_ref() {
                 previewer.request(item.id.clone(), url);
             }
         }
-        queued
     }
 
     fn drain_thumb_backlog(&self, backlog: &mut ThumbBacklog) {
@@ -448,38 +485,12 @@ impl Shared {
             // Backfill the most recent links saved while previews were off.
             self.store
                 .list(&Query::All, LINK_BACKFILL * 4, 0)
-                .into_iter()
-                .filter_map(|item| match (item.payload, item.link_meta) {
-                    (Payload::Url(url), None) => Some((item.id, url)),
-                    _ => None,
-                })
+                .iter()
+                .filter_map(|item| Some((&item.id, unpreviewed_url(item)?)))
                 .take(LINK_BACKFILL)
                 .for_each(|(id, url)| {
-                    previewer.request(id, &url);
+                    previewer.request(id.clone(), url);
                 });
-        }
-    }
-}
-
-/// Store one clipboard update. Never logs content; errors are reported without details.
-fn capture(
-    store: &SqliteStore,
-    runtime: &Runtime,
-    input: CaptureInput,
-    policy: &CapturePolicy,
-) -> Option<CaptureOutcome> {
-    match execute_owned_capture(store, store, input, policy, now_secs()) {
-        Ok(outcome) => {
-            if let CaptureOutcome::Partial { failed_files, .. } = &outcome {
-                runtime.record_error(format!(
-                    "Clipboard capture could not save {failed_files} file(s)"
-                ));
-            }
-            Some(outcome)
-        }
-        Err(_) => {
-            runtime.record_error("Clipboard capture could not save an item".into());
-            None
         }
     }
 }
@@ -554,7 +565,7 @@ mod native {
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
     };
 
-    use super::{capture, capture_input, Shared};
+    use super::{capture_input, Shared};
 
     /// OS registrations owned by the services thread (the hotkey must be dropped there).
     #[derive(Default)]
@@ -577,10 +588,7 @@ mod native {
                 if !policy.is_active() || shared.runtime.is_shutdown() {
                     return;
                 }
-                let store = shared.store.clone();
-                let runtime = shared.runtime.clone();
-                drop(shared);
-                capture(&store, &runtime, capture_input(snapshot), &policy);
+                shared.capture(capture_input(snapshot), &policy);
             })) {
                 Ok(guard) => self.watcher = Some(guard),
                 Err(err) => {
