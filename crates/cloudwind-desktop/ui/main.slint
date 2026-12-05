@@ -5,6 +5,12 @@ import { LibraryPage, LibraryState } from "pages/library.slint";
 import { SendPage, SendState, SendTarget, OutgoingItemView, ReceivedItemView } from "pages/send.slint";
 import { DevicesPage, DevicesState, PairedPhoneView } from "pages/devices.slint";
 import { SettingsPage, SettingsState, ActivityView } from "pages/settings.slint";
+import {
+    CaptureRulesState,
+    CaptureRuleView,
+    SourceAppOption,
+    RuleCategoryOption,
+} from "settings/capture_rules.slint";
 
 export {
     PathDisplay,
@@ -16,6 +22,10 @@ export {
     PairedPhoneView,
     SettingsState,
     ActivityView,
+    CaptureRulesState,
+    CaptureRuleView,
+    SourceAppOption,
+    RuleCategoryOption,
 }
 
 component NavItem inherits Rectangle {
