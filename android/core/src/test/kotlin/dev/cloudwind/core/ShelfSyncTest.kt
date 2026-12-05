@@ -131,6 +131,38 @@ class ShelfSyncParsingTest {
         assertEquals(ShelfSync.KIND_CODE, ShelfSync.classifyTextKind("fun greet() {\n  return 42;\n}"))
         assertEquals(ShelfSync.KIND_TEXT, ShelfSync.classifyTextKind("Remember to buy milk"))
     }
+
+    @Test
+    fun extracts_shared_urls_and_normalizes_shared_text() {
+        assertEquals("https://example.com/a?b=1#c", ShelfSync.extractSharedUrl("https://example.com/a?b=1#c"))
+        assertEquals("HTTPS://EXAMPLE.COM/page", ShelfSync.extractSharedUrl("  HTTPS://EXAMPLE.COM/page  \n"))
+        assertEquals("https://example.com/article", ShelfSync.extractSharedUrl("Article Title\nhttps://example.com/article"))
+        assertEquals("https://example.com/jp", ShelfSync.extractSharedUrl("日本語タイトル\r\nhttps://example.com/jp"))
+        assertEquals("https://example.com/post", ShelfSync.extractSharedUrl("\"Cool Title\" - https://example.com/post."))
+        assertEquals(
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+            ShelfSync.extractSharedUrl("See (https://en.wikipedia.org/wiki/Rust_(programming_language))."),
+        )
+        assertEquals("https://example.com/wrapped", ShelfSync.extractSharedUrl("<https://example.com/wrapped>"))
+        assertEquals("https://example.com/foo", ShelfSync.extractSharedUrl("https://example.com/foo\nShared via Chrome"))
+
+        assertEquals(ShelfSync.KIND_LINK to "https://example.com/guide", ShelfSync.normalizeSharedText("Page Title\nhttps://example.com/guide"))
+        assertEquals(ShelfSync.KIND_COLOR to "#0A84FF", ShelfSync.normalizeSharedText("  #0A84FF  "))
+        assertEquals(ShelfSync.KIND_TEXT to "Remember to buy milk", ShelfSync.normalizeSharedText("Remember to buy milk"))
+
+        // Non-links, multiple URLs, code, and long notes remain text/code.
+        assertEquals(null, ShelfSync.extractSharedUrl("Remember to buy milk"))
+        assertEquals(null, ShelfSync.extractSharedUrl("Compare https://a.com and https://b.com"))
+        assertEquals(null, ShelfSync.extractSharedUrl("ftp://example.com"))
+        assertEquals(null, ShelfSync.extractSharedUrl("https://"))
+        assertEquals(null, ShelfSync.extractSharedUrl("https://..."))
+        assertEquals(null, ShelfSync.extractSharedUrl("foohttps://example.com"))
+        assertEquals(null, ShelfSync.extractSharedUrl("git clone https://example.com/repo.git"))
+        assertEquals(null, ShelfSync.extractSharedUrl("curl https://example.com/api"))
+        assertEquals(null, ShelfSync.extractSharedUrl("fun main() {\n  // https://example.com\n  return 1;\n}"))
+        assertEquals(null, ShelfSync.extractSharedUrl("${"word ".repeat(80)} https://example.com"))
+        assertEquals(null, ShelfSync.extractSharedUrl("line1\nline2\nline3\nline4\nhttps://example.com"))
+    }
 }
 
 class ShelfSyncClientTest {

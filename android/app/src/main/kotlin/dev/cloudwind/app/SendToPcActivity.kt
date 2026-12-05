@@ -392,8 +392,8 @@ private fun AddToCategorySheetHost(
                         if (ShelfShareLimits.isTextTooLarge(sharedText)) {
                             throw ShelfFileTooLargeException("Shared text", sharedText.toByteArray(Charsets.UTF_8).size.toLong())
                         }
-                        val kind = ShelfSync.classifyTextKind(sharedText)
-                        db.enqueueAddTextItem(categoryId, kind, sharedText)
+                        val (kind, normalizedText) = ShelfSync.normalizeSharedText(sharedText)
+                        db.enqueueAddTextItem(categoryId, kind, normalizedText)
                         enqueued = true
                     }
                     Result.success(Unit)

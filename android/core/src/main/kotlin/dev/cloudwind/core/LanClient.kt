@@ -17,6 +17,8 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** `Authorization` token for the LAN link. Derived from the library key, so only paired phones can compute it. */
 class UploadInterrupted : java.io.IOException("transfer paused")
@@ -41,6 +43,7 @@ fun lanAuthToken(key: ByteArray): String {
     val pc_name: String? = null,
     val device_id: String? = null,
     val addrs: List<String> = emptyList(),
+    val quick_text: Boolean = false,
 )
 @Serializable data class LanPairReply(
     val v: Int = 1,
@@ -71,6 +74,23 @@ fun lanAuthToken(key: ByteArray): String {
 @Serializable private data class LanPlanRequest(val items: List<LanPlanItem>)
 @Serializable private data class HaveBody(val have: Long = 0)
 @Serializable private data class PutStoredBody(val stored: Boolean = true, val duplicate: Boolean = false, val drop_id: String? = null)
+@Serializable private data class QuickTextStoredBody(
+    val stored: Boolean = true,
+    val duplicate: Boolean = false,
+    val item_id: String? = null,
+    val kind: String? = null,
+)
+
+sealed interface LanQuickTextResult {
+    /** Stored as a first-class Quick Send shelf item on the PC. */
+    data class Stored(val itemId: String?, val kind: String?, val duplicate: Boolean) : LanQuickTextResult
+    /** Older PC or non-Shelf build that does not accept `POST /lan/v1/quick` (fall back to file upload). */
+    data object Unsupported : LanQuickTextResult
+    /** Inline text exceeded the PC's 1 MiB limit (fall back to file upload). */
+    data object TooLarge : LanQuickTextResult
+    /** Another request for the same `client_id` is in flight on the PC. */
+    data object Busy : LanQuickTextResult
+}
 
 sealed interface LanSend {
     /** Verified and stored on the PC. `duplicate` means it already had these bytes. */
@@ -134,6 +154,9 @@ class LanClient(
 
     @Volatile
     private var useLegacyEventsPath: Boolean = false
+
+    @Volatile
+    private var quickTextUnsupported: Boolean = false
 
     internal fun recordPcName(raw: String?) {
         val clean = raw?.trim()?.take(64)?.takeIf { it.isNotEmpty() } ?: return
@@ -241,6 +264,62 @@ class LanClient(
         }
         observePcNameHeader(r)
         return json.decodeFromString(LanPlan.serializer(), text)
+    }
+
+    /**
+     * Send an inline Quick Send text/link/color item (`POST /lan/v1/quick`).
+     * Reuses the same per-device `client_id` idempotency window as `PUT /lan/v1/file`.
+     * Returns [LanQuickTextResult.Unsupported] on older or non-Shelf PCs so callers can fall back
+     * to the legacy `.txt` file upload.
+     */
+    fun sendQuickText(
+        kind: String,
+        text: String,
+        clientId: String? = null,
+    ): LanQuickTextResult {
+        if (quickTextUnsupported) return LanQuickTextResult.Unsupported
+        val cleanClientId = clientId?.trim()?.ifEmpty { null }
+        val payload = buildJsonObject {
+            if (cleanClientId != null) put("client_id", cleanClientId)
+            put("kind", kind)
+            put("text", text)
+        }.toString().toByteArray(Charsets.UTF_8)
+        val r = http.exchange(
+            method = "POST",
+            path = "/lan/v1/quick",
+            headers = auth + ("Content-Type" to "application/json; charset=utf-8"),
+            length = payload.size.toLong(),
+        ) { it.write(payload) }
+        val code = r.code
+        val body = r.text()
+        if (code in 200..299) observePcNameHeader(r)
+        return when (code) {
+            200, 201 -> {
+                val parsed = try {
+                    json.decodeFromString(QuickTextStoredBody.serializer(), body)
+                } catch (_: Exception) {
+                    null
+                }
+                val duplicate = parsed?.let { it.duplicate || !it.stored } ?: body.contains("\"duplicate\":true")
+                LanQuickTextResult.Stored(
+                    itemId = parsed?.item_id,
+                    kind = parsed?.kind,
+                    duplicate = duplicate,
+                )
+            }
+            404 -> {
+                quickTextUnsupported = true
+                LanQuickTextResult.Unsupported
+            }
+            400 -> LanQuickTextResult.Unsupported
+            413 -> LanQuickTextResult.TooLarge
+            423 -> LanQuickTextResult.Busy
+            401, 403 -> throwAuthError(code, body)
+            else -> {
+                val err = parseErrorCode(body)
+                throw IOException("PC replied HTTP $code${err?.let { " ($it)" } ?: ""}")
+            }
+        }
     }
 
     /**

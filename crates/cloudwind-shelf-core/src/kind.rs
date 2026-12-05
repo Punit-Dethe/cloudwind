@@ -1,6 +1,10 @@
 //! Pure kind detection for text-like content.
 
+use crate::library::looks_like_code;
 use crate::model::Kind;
+
+const MAX_SHARED_URL_SURROUNDING_CHARS: usize = 300;
+const MAX_SHARED_URL_SURROUNDING_LINES: usize = 3;
 
 /// Classify a piece of text (clipboard text, a received text message, a dropped string).
 ///
@@ -16,6 +20,159 @@ pub fn detect_kind(s: &str) -> Kind {
         return Kind::Link;
     }
     Kind::Text
+}
+
+/// Extract a single `http://` or `https://` URL from text shared by a mobile browser or app
+/// (for example `"https://example.com"` or Chrome's `"Page Title\nhttps://example.com"`).
+///
+/// Returns `Some(url)` only when the text contains exactly one valid `http://`/`https://` URL
+/// and either:
+/// - the whole trimmed text is that URL (optionally wrapped in `<…>`, `(…)`, or quotes), or
+/// - the text does not look like code and the surrounding text is short share-wrapper text
+///   (at most 3 non-empty lines and 300 characters).
+pub fn extract_shared_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_valid_http_url(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+
+    let mut found: Option<(usize, usize, String)> = None;
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // ASCII prefixes can only start on a UTF-8 char boundary.
+        let scheme_len = if bytes[i..].get(..8).is_some_and(|s| s.eq_ignore_ascii_case(b"https://")) {
+            8
+        } else if bytes[i..].get(..7).is_some_and(|s| s.eq_ignore_ascii_case(b"http://")) {
+            7
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let preceded_by_word = raw[..i]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        if preceded_by_word {
+            i += scheme_len;
+            continue;
+        }
+
+        let mut end = i + scheme_len;
+        for (rel, ch) in raw[i + scheme_len..].char_indices() {
+            if is_url_stop(ch) {
+                end = i + scheme_len + rel;
+                break;
+            }
+            end = i + scheme_len + rel + ch.len_utf8();
+        }
+
+        let candidate = trim_trailing_url_punct(&raw[i..end]);
+        if is_valid_http_url(candidate) {
+            if found.is_some() {
+                // Multiple URLs: keep as plain text so nothing is lost.
+                return None;
+            }
+            let cand_end = i + candidate.len();
+            found = Some((i, cand_end, candidate.to_owned()));
+        }
+        i = end.max(i + scheme_len);
+    }
+
+    let (start, end, url) = found?;
+    let before = raw[..start].trim();
+    let after = raw[end..].trim();
+    if is_simple_url_wrapper(before, after) {
+        return Some(url);
+    }
+    if looks_like_code(raw) {
+        return None;
+    }
+    let non_empty_lines = before
+        .lines()
+        .chain(after.lines())
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let surrounding_chars = before.chars().count() + after.chars().count();
+    if non_empty_lines <= MAX_SHARED_URL_SURROUNDING_LINES
+        && surrounding_chars <= MAX_SHARED_URL_SURROUNDING_CHARS
+    {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_url_stop(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(ch, '<' | '>' | '"' | '`' | '{' | '}' | '|' | '^' | '\\')
+}
+
+fn trim_trailing_url_punct(mut s: &str) -> &str {
+    loop {
+        let Some(last) = s.chars().next_back() else {
+            break;
+        };
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' | '…' | '”' | '’' | '»'
+            | '›' => true,
+            ')' => s.matches(')').count() > s.matches('(').count(),
+            ']' => s.matches(']').count() > s.matches('[').count(),
+            _ => false,
+        };
+        if strip {
+            s = &s[..s.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn is_simple_url_wrapper(before: &str, after: &str) -> bool {
+    matches!(
+        (before, after),
+        ("", "")
+            | ("<", ">")
+            | ("(", ")")
+            | ("[", "]")
+            | ("\"", "\"")
+            | ("'", "'")
+            | ("“", "”")
+    )
+}
+
+fn is_valid_http_url(t: &str) -> bool {
+    if !is_single_http_url(t) {
+        return false;
+    }
+    let rest = if starts_with_ignore_ascii_case(t, "https://") {
+        &t[8..]
+    } else {
+        &t[7..]
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 fn is_single_http_url(t: &str) -> bool {
@@ -180,5 +337,59 @@ mod tests {
         assert_eq!(kind_for_file("", "photo.HEIC"), Kind::Image);
         assert_eq!(kind_for_file("application/pdf", "doc.pdf"), Kind::File);
         assert_eq!(kind_for_file("", "noext"), Kind::File);
+    }
+
+    #[test]
+    fn shared_url_extraction() {
+        assert_eq!(
+            extract_shared_url("https://example.com/a?b=1#c").as_deref(),
+            Some("https://example.com/a?b=1#c")
+        );
+        assert_eq!(
+            extract_shared_url("  HTTPS://EXAMPLE.COM/page  \n").as_deref(),
+            Some("HTTPS://EXAMPLE.COM/page")
+        );
+        assert_eq!(
+            extract_shared_url("Article Title\nhttps://example.com/article").as_deref(),
+            Some("https://example.com/article")
+        );
+        assert_eq!(
+            extract_shared_url("日本語タイトル 🎉\r\nhttps://example.com/jp").as_deref(),
+            Some("https://example.com/jp")
+        );
+        assert_eq!(
+            extract_shared_url("\"Cool Title\" - https://example.com/post.").as_deref(),
+            Some("https://example.com/post")
+        );
+        assert_eq!(
+            extract_shared_url("See (https://en.wikipedia.org/wiki/Rust_(programming_language)).").as_deref(),
+            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)")
+        );
+        assert_eq!(
+            extract_shared_url("<https://example.com/wrapped>").as_deref(),
+            Some("https://example.com/wrapped")
+        );
+        assert_eq!(
+            extract_shared_url("https://example.com/foo\nShared via Chrome").as_deref(),
+            Some("https://example.com/foo")
+        );
+
+        // Non-links / multi-link / code / long notes stay plain text.
+        assert_eq!(extract_shared_url("Remember to buy milk"), None);
+        assert_eq!(extract_shared_url("#0080ff"), None);
+        assert_eq!(extract_shared_url("Compare https://a.com and https://b.com"), None);
+        assert_eq!(extract_shared_url("ftp://example.com"), None);
+        assert_eq!(extract_shared_url("https://"), None);
+        assert_eq!(extract_shared_url("https://..."), None);
+        assert_eq!(extract_shared_url("foohttps://example.com"), None);
+        assert_eq!(extract_shared_url("git clone https://example.com/repo.git"), None);
+        assert_eq!(
+            extract_shared_url("fn main() {\n    // https://example.com\n    let x = 1;\n}"),
+            None
+        );
+        let long_note = format!("{} https://example.com", "word ".repeat(80));
+        assert_eq!(extract_shared_url(&long_note), None);
+        let many_lines = "line1\nline2\nline3\nline4\nhttps://example.com";
+        assert_eq!(extract_shared_url(many_lines), None);
     }
 }

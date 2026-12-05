@@ -210,6 +210,65 @@ class LanQuickSendIdempotencyTest {
             assertEquals(2, putRequests)
         }
     }
+
+    @Test
+    fun quick_text_sends_inline_json_dedupes_and_falls_back_on_404_or_400() {
+        val receipts = LinkedHashMap<String, String>()
+        var quickHits = 0
+        var mode = "ok"
+
+        val pc = startPc { ex, body ->
+            val path = ex.requestURI.path
+            if (path != "/lan/v1/quick") {
+                ex.reply(404, """{"error":"not_found"}""")
+                return@startPc
+            }
+            quickHits++
+            when (mode) {
+                "404" -> ex.reply(404, """{"error":"not_found"}""")
+                "400" -> ex.reply(400, """{"error":"bad_request"}""")
+                "413" -> ex.reply(413, """{"error":"too_large"}""")
+                "423" -> ex.reply(423, """{"error":"busy"}""")
+                "revoked" -> ex.reply(401, """{"error":"device_revoked"}""")
+                else -> {
+                    val raw = body.toString(Charsets.UTF_8)
+                    val cid = Regex("\"client_id\":\"([^\"]+)\"").find(raw)?.groupValues?.get(1)
+                    val kind = Regex("\"kind\":\"([^\"]+)\"").find(raw)?.groupValues?.get(1) ?: "text"
+                    if (cid != null && cid in receipts) {
+                        ex.reply(200, """{"stored":true,"duplicate":true,"item_id":"${receipts[cid]}","kind":"$kind"}""")
+                    } else {
+                        val id = "it-${receipts.size + 1}"
+                        if (cid != null) receipts[cid] = id
+                        ex.reply(200, """{"stored":true,"item_id":"$id","kind":"$kind"}""")
+                    }
+                }
+            }
+        }
+
+        LanClient("127.0.0.1", pc.port, pc.pin, token).use { lan ->
+            val r1 = lan.sendQuickText("link", "https://example.com", "cid-t1")
+            assertEquals(LanQuickTextResult.Stored("it-1", "link", duplicate = false), r1)
+            val r2 = lan.sendQuickText("link", "https://example.com", "cid-t1")
+            assertEquals(LanQuickTextResult.Stored("it-1", "link", duplicate = true), r2)
+
+            mode = "400"
+            assertEquals(LanQuickTextResult.Unsupported, lan.sendQuickText("text", "hi", "cid-t2"))
+            mode = "413"
+            assertEquals(LanQuickTextResult.TooLarge, lan.sendQuickText("text", "big", "cid-t3"))
+            mode = "423"
+            assertEquals(LanQuickTextResult.Busy, lan.sendQuickText("text", "busy", "cid-t4"))
+            mode = "revoked"
+            assertFailsWith<LanRevoked> { lan.sendQuickText("text", "rev", "cid-t5") }
+
+            // 404 caches unsupported on this client instance so subsequent calls skip network round trips.
+            mode = "404"
+            val before404 = quickHits
+            assertEquals(LanQuickTextResult.Unsupported, lan.sendQuickText("text", "old pc", "cid-t6"))
+            assertEquals(before404 + 1, quickHits)
+            assertEquals(LanQuickTextResult.Unsupported, lan.sendQuickText("text", "old pc 2", "cid-t7"))
+            assertEquals(before404 + 1, quickHits)
+        }
+    }
 }
 
 /**
@@ -562,5 +621,113 @@ class LanEndToEndTest {
             openSocket = routedSocket,
         )
         assertNull(wrongPin)
+    }
+
+    @Test
+    fun quick_send_inline_text_links_and_legacy_shim_against_live_agent() {
+        if (bin.isNullOrEmpty()) return
+        dir = File.createTempFile("cwqtext", "").also { it.delete(); it.mkdirs() }
+        val cfg = File(dir, "config.json")
+        val recvDir = File(dir, "received").apply { mkdirs() }
+
+        fun runAgent(vararg args: String): ProcessBuilder = ProcessBuilder(bin, *args).apply {
+            environment()["USERPROFILE"] = dir.absolutePath
+            environment()["HOME"] = dir.absolutePath
+            redirectErrorStream(true)
+        }
+
+        check(runAgent("--config", cfg.path, "init").start().waitFor() == 0)
+        val rawCfg = cfg.readText().trimEnd()
+        val escapedRecv = recvDir.absolutePath.replace("\\", "\\\\")
+        cfg.writeText(rawCfg.removeSuffix("}") + """, "receive_dir": "$escapedRecv"}""")
+
+        val lanPort = 49915
+        val uiPort = 49916
+        proc = runAgent(
+            "--config", cfg.path, "run",
+            "--bind", "127.0.0.1",
+            "--port", lanPort.toString(),
+            "--ui-port", uiPort.toString(),
+            "--no-tray",
+        ).start()
+
+        val reader = proc!!.inputStream.bufferedReader()
+        var fp: String? = null
+        val deadline = System.currentTimeMillis() + 15_000L
+        while (System.currentTimeMillis() < deadline && fp == null) {
+            val line = reader.readLine() ?: break
+            val m = Regex("listening on 127\\.0\\.0\\.1:$lanPort \\(certificate ([0-9a-f]{64})\\)").find(line)
+            if (m != null) fp = m.groupValues[1]
+        }
+        val pin = checkNotNull(fp) { "agent did not report listening certificate on port $lanPort" }
+        Thread { while (reader.readLine() != null) {} }.apply { isDaemon = true; start() }
+
+        fun apiGet(path: String): Pair<Int, String> {
+            val conn = java.net.URL("http://127.0.0.1:$uiPort$path").openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 5000
+            conn.readTimeout = 10_000
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: ByteArrayInputStream(ByteArray(0)))
+            return code to stream.bufferedReader().use { it.readText() }
+        }
+
+        var pairCode: String? = null
+        for (i in 0 until 20) {
+            try {
+                val (code, body) = apiGet("/api/pair")
+                if (code == 200) {
+                    pairCode = Regex("\"code\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+                    if (pairCode != null) break
+                }
+            } catch (_: Exception) {}
+            Thread.sleep(150)
+        }
+        val pairing = checkNotNull(Pairing.parse(checkNotNull(pairCode) { "failed to fetch /api/pair" }))
+        val pairReply = LanClient("127.0.0.1", lanPort, pin, "", deviceName = "Live Link Phone").use {
+            it.pair(checkNotNull(pairing.pairToken), "Live Link Phone")
+        }
+
+        LanClient("127.0.0.1", lanPort, pin, pairReply.lan_token, deviceName = "Live Link Phone").use { lan ->
+            val hello = checkNotNull(lan.helloInfo())
+            assertTrue(hello.quick_text, "shelf-enabled PC must advertise quick_text in /hello")
+
+            // 1. Inline Quick Send link (Chrome title + URL) + idempotent replay.
+            val rLink = lan.sendQuickText("link", "Rust Book\nhttps://doc.rust-lang.org/book/", "live-cid-link")
+            assertTrue(rLink is LanQuickTextResult.Stored && !rLink.duplicate && rLink.kind == "link", "got $rLink")
+            val rLinkDup = lan.sendQuickText("link", "Rust Book\nhttps://doc.rust-lang.org/book/", "live-cid-link")
+            assertEquals(LanQuickTextResult.Stored((rLink as LanQuickTextResult.Stored).itemId, "link", duplicate = true), rLinkDup)
+
+            // 2. Inline Quick Send plain text.
+            val rText = lan.sendQuickText("text", "Pick up coffee beans", "live-cid-text")
+            assertTrue(rText is LanQuickTextResult.Stored && !rText.duplicate && rText.kind == "text", "got $rText")
+
+            // 3. Legacy older-phone shim: PUT "Shared link.txt" -> becomes Kind::Link with no .txt file on disk.
+            val legacyBytes = "https://example.org/from-old-phone".toByteArray(Charsets.UTF_8)
+            val legacySha = Crypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(legacyBytes))
+            val rLegacy = lan.send(
+                legacySha, legacyBytes.size.toLong(), 0, "Shared link.txt", 1_700_000_000,
+                { ByteArrayInputStream(legacyBytes) }, delivery = "quick", clientId = "live-cid-legacy",
+            )
+            assertEquals(LanSend.Stored(duplicate = false), rLegacy)
+
+            // 4. Verify PC's Shelf API lists all 3 items in quick_send with proper kinds and NO .txt files in Temp/.
+            val (listCode, listBody) = apiGet("/api/shelf/items?tab=quick_send")
+            assertEquals(200, listCode, listBody)
+            assertTrue(listBody.contains("\"kind\":\"link\""), listBody)
+            assertTrue(listBody.contains("https://doc.rust-lang.org/book/"), listBody)
+            assertTrue(listBody.contains("https://example.org/from-old-phone"), listBody)
+            assertTrue(listBody.contains("\"kind\":\"text\""), listBody)
+            assertTrue(listBody.contains("Pick up coffee beans"), listBody)
+            val tempDir = File(recvDir, "Temp")
+            assertTrue(!tempDir.exists() || tempDir.listFiles().isNullOrEmpty(), "No .txt files should be left in Temp/")
+
+            // 5. Category share ("Add to category") with Chrome-shaped link creates a link item.
+            val cat = lan.createShelfCategory("live-cat-links", "Reading", "#0A84FF")
+            val (catKind, catText) = ShelfSync.normalizeSharedText("Cloudwind Docs\nhttps://cloudwind.dev/docs")
+            assertEquals(ShelfSync.KIND_LINK, catKind)
+            val catItem = lan.addShelfTextItem("live-cat-item-1", cat.id, catKind, catText)
+            assertEquals(ShelfSync.KIND_LINK, catItem.kind)
+            assertEquals("https://cloudwind.dev/docs", catItem.url)
+        }
     }
 }

@@ -34,6 +34,10 @@ const MAX_PAIR_BODY: u64 = 4096;
 const QUICK_IDEMPOTENCY_TTL_SECS: u64 = 24 * 3600;
 const MAX_QUICK_RECEIPTS: usize = 512;
 const MAX_CLIENT_ID_LEN: usize = 128;
+#[cfg(feature = "shelf")]
+const MAX_QUICK_TEXT_BYTES: usize = cloudwind_shelf_core::DEFAULT_MAX_TEXT_BYTES;
+#[cfg(feature = "shelf")]
+const MAX_QUICK_JSON_BODY: u64 = MAX_QUICK_TEXT_BYTES as u64 + 64 * 1024;
 
 // ---- identity (certificate) ------------------------------------------------------------------
 
@@ -135,6 +139,9 @@ pub enum Received {
         drop_id: String,
         duplicate: bool,
     },
+    /// Legacy `.txt` Quick Send converted into a first-class shelf text/link item (no `client_id`).
+    #[cfg(feature = "shelf")]
+    TextStored { item_id: String },
     /// The offset didn't match what the PC holds; resume from `have`.
     Conflict { have: u64 },
     /// Hash mismatch: the partial file was discarded, start again from 0.
@@ -250,6 +257,8 @@ pub struct Lan {
     #[cfg(feature = "shelf")]
     outbox: Option<Arc<crate::outbox::Outbox>>,
     #[cfg(feature = "shelf")]
+    shelf_store: Option<Arc<cloudwind_shelf_core::sqlite::SqliteStore>>,
+    #[cfg(feature = "shelf")]
     shelf_sync: Option<Arc<crate::shelf_sync::ShelfSync>>,
 }
 
@@ -286,8 +295,28 @@ impl Lan {
             #[cfg(feature = "shelf")]
             outbox: None,
             #[cfg(feature = "shelf")]
+            shelf_store: None,
+            #[cfg(feature = "shelf")]
             shelf_sync: None,
         }
+    }
+
+    #[cfg(feature = "shelf")]
+    pub(crate) fn with_shelf_store(
+        mut self,
+        store: Option<Arc<cloudwind_shelf_core::sqlite::SqliteStore>>,
+    ) -> Self {
+        self.shelf_store = store;
+        self
+    }
+
+    #[cfg(feature = "shelf")]
+    fn shelf_store(&self) -> Option<Arc<cloudwind_shelf_core::sqlite::SqliteStore>> {
+        self.shelf_store.clone().or_else(|| {
+            self.runtime
+                .as_ref()
+                .and_then(|rt| rt.shelf_bridge.get().map(|b| b.store().clone()))
+        })
     }
 
     #[cfg(feature = "shelf")]
@@ -332,6 +361,9 @@ impl Lan {
                     ob.notify_shelf_changed(cursor);
                 }
             });
+        }
+        if self.shelf_store.is_none() {
+            self.shelf_store = sync.as_ref().map(|s| s.store().clone());
         }
         self.shelf_sync = sync;
         self
@@ -455,10 +487,41 @@ impl Lan {
     }
 
     /// Per-device receive with optional `client_id` idempotency for Quick Send / Save to PC drops.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn receive_for_device(
         &self,
         device_id: &str,
+        sha256: &str,
+        size: u64,
+        offset: u64,
+        name: &str,
+        delivery: Option<&str>,
+        client_id: Option<&str>,
+        modified: Option<u64>,
+        now: u64,
+        body: &mut dyn Read,
+    ) -> Result<Received> {
+        self.receive_for_device_with_origin(
+            device_id,
+            None,
+            sha256,
+            size,
+            offset,
+            name,
+            delivery,
+            client_id,
+            modified,
+            now,
+            body,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn receive_for_device_with_origin(
+        &self,
+        device_id: &str,
+        device_name: Option<&str>,
         sha256: &str,
         size: u64,
         offset: u64,
@@ -550,6 +613,56 @@ impl Lan {
             let _ = fs::remove_file(&part);
             return Ok(Received::BadHash);
         }
+
+        // Legacy compatibility shim: older phones upload Quick Send text/links as a file named
+        // exactly "Shared link.txt" or "Shared note.txt". Convert <= 1 MiB UTF-8 payloads into
+        // first-class shelf text/link items instead of leaving a .txt file in Temp/.
+        #[cfg(feature = "shelf")]
+        if mode == DropMode::Quick
+            && size > 0
+            && size <= MAX_QUICK_TEXT_BYTES as u64
+            && is_legacy_quick_text_name(name)
+        {
+            if let Some(store) = self.shelf_store() {
+                if let Ok(text) = fs::read_to_string(&part) {
+                    if !text.trim().is_empty() {
+                        let (kind, payload) = classify_shared_text(&text);
+                        let external_id = match clean_client_id {
+                            Some(cid) => format!("quick:{device_id}:{cid}"),
+                            None => format!("quick:anon:{}", crate::files::random_id()),
+                        };
+                        if let Ok((item, created)) = self.insert_quick_shelf_item(
+                            &store,
+                            device_name,
+                            kind,
+                            payload,
+                            &external_id,
+                            now,
+                        ) {
+                            let _ = fs::remove_file(&part);
+                            if created {
+                                println!("received quick {} (legacy shim)", item.kind.as_str());
+                                if let Some(rt) = &self.runtime {
+                                    rt.record_drop(quick_activity_label(item.kind), true);
+                                }
+                            }
+                            crate::runtime::trim_memory_when_idle();
+                            if let Some(cid) = clean_client_id {
+                                self.quick_receipts.record(device_id, cid, &item.id.0, now);
+                                return Ok(Received::DropStored {
+                                    path: None,
+                                    drop_id: item.id.0,
+                                    duplicate: !created,
+                                });
+                            }
+                            return Ok(Received::TextStored { item_id: item.id.0 });
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "shelf"))]
+        let _ = device_name;
 
         let drops = self.drops.as_ref().context("Send to PC drop store not configured")?;
         let recv_dir = self
@@ -796,7 +909,7 @@ impl Lan {
             }
         }
         #[cfg(not(feature = "shelf"))]
-        let _ = (name_changed, explicit_device_name);
+        let _ = name_changed;
 
         let (status, body) = match (req.method.as_str(), path.as_str()) {
             ("GET", "/lan/v1/hello") => {
@@ -810,7 +923,15 @@ impl Lan {
                 if self.paired_devices.is_some() {
                     obj["device_id"] = serde_json::Value::String(device_id);
                 }
+                #[cfg(feature = "shelf")]
+                if self.shelf_store().is_some() {
+                    obj["quick_text"] = serde_json::Value::Bool(true);
+                }
                 (200, obj.to_string())
+            }
+            #[cfg(feature = "shelf")]
+            ("POST", "/lan/v1/quick") => {
+                self.handle_quick(&device_id, explicit_device_name.as_deref(), req)
             }
             ("POST", "/lan/v1/plan") => {
                 let mut buf = String::new();
@@ -823,7 +944,7 @@ impl Lan {
             }
             ("PUT", p) if p.starts_with("/lan/v1/file/") => {
                 let sha = p.trim_start_matches("/lan/v1/file/").to_string();
-                self.handle_put(&device_id, req, &sha, &query)
+                self.handle_put(&device_id, explicit_device_name.as_deref(), req, &sha, &query)
             }
             _ => (404, r#"{"error":"not_found"}"#.to_string()),
         };
@@ -833,6 +954,7 @@ impl Lan {
     fn handle_put(
         &self,
         device_id: &str,
+        device_name: Option<&str>,
         req: &mut crate::lan_http::Request<'_>,
         sha: &str,
         query: &str,
@@ -855,8 +977,9 @@ impl Lan {
         }
         let name = get("name").unwrap_or("file");
         let modified = get("modified").and_then(|v| v.parse().ok());
-        match self.receive_for_device(
+        match self.receive_for_device_with_origin(
             device_id,
+            device_name,
             sha,
             size,
             offset,
@@ -869,6 +992,8 @@ impl Lan {
         ) {
             Ok(Received::Progress { have }) => (202, format!(r#"{{"have":{have}}}"#)),
             Ok(Received::Stored { path }) => (200, format!(r#"{{"stored":{}}}"#, path.is_some())),
+            #[cfg(feature = "shelf")]
+            Ok(Received::TextStored { .. }) => (200, r#"{"stored":true}"#.into()),
             Ok(Received::DropStored { drop_id, duplicate, .. }) => {
                 if duplicate {
                     (
@@ -943,7 +1068,296 @@ fn outbox_wait(query: &str) -> Duration {
 }
 
 #[cfg(feature = "shelf")]
+fn is_legacy_quick_text_name(name: &str) -> bool {
+    matches!(name, "Shared link.txt" | "Shared note.txt")
+}
+
+#[cfg(feature = "shelf")]
+fn quick_activity_label(kind: cloudwind_shelf_core::Kind) -> &'static str {
+    match kind {
+        cloudwind_shelf_core::Kind::Link => "Shared link",
+        cloudwind_shelf_core::Kind::Color => "Shared color",
+        _ => "Shared text",
+    }
+}
+
+#[cfg(feature = "shelf")]
+fn classify_shared_text(text: &str) -> (cloudwind_shelf_core::Kind, cloudwind_shelf_core::Payload) {
+    use cloudwind_shelf_core::{extract_shared_url, normalize_hex, Kind, Payload};
+    if let Some(hex) = normalize_hex(text) {
+        return (Kind::Color, Payload::Hex(hex));
+    }
+    if let Some(url) = extract_shared_url(text) {
+        return (Kind::Link, Payload::Url(url));
+    }
+    (Kind::Text, Payload::Text(text.to_owned()))
+}
+
+#[cfg(feature = "shelf")]
+fn classify_quick_text(
+    requested_kind: Option<&str>,
+    text: &str,
+) -> std::result::Result<(cloudwind_shelf_core::Kind, cloudwind_shelf_core::Payload), &'static str> {
+    use cloudwind_shelf_core::{extract_shared_url, normalize_hex, Kind, Payload};
+    match requested_kind.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(classify_shared_text(text)),
+        Some("link") => match extract_shared_url(text) {
+            Some(url) => Ok((Kind::Link, Payload::Url(url))),
+            None => Ok((Kind::Text, Payload::Text(text.to_owned()))),
+        },
+        Some("color") => match normalize_hex(text) {
+            Some(hex) => Ok((Kind::Color, Payload::Hex(hex))),
+            None => Err("bad_color"),
+        },
+        Some("text" | "code") => Ok((Kind::Text, Payload::Text(text.to_owned()))),
+        Some(_) => Err("bad_kind"),
+    }
+}
+
+#[cfg(feature = "shelf")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QuickTextReceived {
+    Stored {
+        item_id: String,
+        kind: &'static str,
+        duplicate: bool,
+    },
+    Busy,
+    Revoked,
+    ShelfUnavailable,
+    BadRequest(&'static str),
+}
+
+#[cfg(feature = "shelf")]
 impl Lan {
+    fn insert_quick_shelf_item(
+        &self,
+        store: &cloudwind_shelf_core::sqlite::SqliteStore,
+        device_name: Option<&str>,
+        kind: cloudwind_shelf_core::Kind,
+        payload: cloudwind_shelf_core::Payload,
+        external_id: &str,
+        now: u64,
+    ) -> Result<(cloudwind_shelf_core::Item, bool)> {
+        use cloudwind_shelf_core::{quick_send_expires_at, Lane, NewItem, Origin, RetentionPolicy};
+        let ttl_secs = self
+            .runtime
+            .as_ref()
+            .map(|rt| rt.quick_send_ttl_secs())
+            .unwrap_or(crate::drops::DEFAULT_QUICK_TTL_SECS);
+        let policy = RetentionPolicy {
+            quick_send_ttl_secs: ttl_secs,
+            ..RetentionPolicy::default()
+        };
+        let origin = Origin::device(
+            device_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Phone"),
+        );
+        let new_item = NewItem {
+            kind,
+            lane: Lane::QuickSend,
+            payload,
+            origin,
+            created_at: now,
+            expires_at: Some(quick_send_expires_at(now, &policy)),
+            favorite: false,
+            category: None,
+            thumb: None,
+        };
+        Ok(store.insert_external(external_id, new_item)?)
+    }
+
+    pub(crate) fn receive_quick_text_for_device(
+        &self,
+        device_id: &str,
+        device_name: Option<&str>,
+        requested_kind: Option<&str>,
+        text: &str,
+        client_id: Option<&str>,
+        now: u64,
+    ) -> Result<QuickTextReceived> {
+        use cloudwind_shelf_core::{ItemId, ItemStore};
+        let Some(store) = self.shelf_store() else {
+            return Ok(QuickTextReceived::ShelfUnavailable);
+        };
+        if text.trim().is_empty() {
+            return Ok(QuickTextReceived::BadRequest("bad_request"));
+        }
+        let clean_client_id = client_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(cid) = clean_client_id {
+            if !valid_client_id(cid) {
+                return Ok(QuickTextReceived::BadRequest("bad_client_id"));
+            }
+        }
+        let (kind, payload) = match classify_quick_text(requested_kind, text) {
+            Ok(pair) => pair,
+            Err(code) => return Ok(QuickTextReceived::BadRequest(code)),
+        };
+
+        let _flight = if let Some(cid) = clean_client_id {
+            if let Some(existing) = self.quick_receipts.lookup(device_id, cid, now) {
+                let existing_kind = store
+                    .get(&ItemId(existing.drop_id.clone()))
+                    .map(|it| it.kind.as_str())
+                    .unwrap_or(kind.as_str());
+                return Ok(QuickTextReceived::Stored {
+                    item_id: existing.drop_id,
+                    kind: existing_kind,
+                    duplicate: true,
+                });
+            }
+            let flight_key = format!("drop:{device_id}:{cid}");
+            let Some(gen) = self.acquire(&flight_key) else {
+                return Ok(QuickTextReceived::Busy);
+            };
+            let flight = Flight {
+                lan: self,
+                sha: flight_key,
+                gen,
+            };
+            if let Some(existing) = self.quick_receipts.lookup(device_id, cid, now) {
+                let existing_kind = store
+                    .get(&ItemId(existing.drop_id.clone()))
+                    .map(|it| it.kind.as_str())
+                    .unwrap_or(kind.as_str());
+                return Ok(QuickTextReceived::Stored {
+                    item_id: existing.drop_id,
+                    kind: existing_kind,
+                    duplicate: true,
+                });
+            }
+            Some(flight)
+        } else {
+            None
+        };
+
+        if !self.is_device_active(device_id) {
+            return Ok(QuickTextReceived::Revoked);
+        }
+
+        let external_id = match clean_client_id {
+            Some(cid) => format!("quick:{device_id}:{cid}"),
+            None => format!("quick:anon:{}", crate::files::random_id()),
+        };
+        let (item, created) =
+            self.insert_quick_shelf_item(&store, device_name, kind, payload, &external_id, now)?;
+        if created {
+            println!("received quick {} (direct)", item.kind.as_str());
+            if let Some(rt) = &self.runtime {
+                rt.record_drop(quick_activity_label(item.kind), true);
+            }
+        }
+        if let Some(cid) = clean_client_id {
+            self.quick_receipts.record(device_id, cid, &item.id.0, now);
+        }
+        crate::runtime::trim_memory_when_idle();
+        Ok(QuickTextReceived::Stored {
+            item_id: item.id.0,
+            kind: item.kind.as_str(),
+            duplicate: !created,
+        })
+    }
+
+    fn handle_quick(
+        &self,
+        device_id: &str,
+        device_name: Option<&str>,
+        req: &mut crate::lan_http::Request<'_>,
+    ) -> (u16, String) {
+        #[derive(Deserialize)]
+        struct QuickTextReq {
+            #[serde(default)]
+            client_id: Option<String>,
+            #[serde(default)]
+            kind: Option<String>,
+            text: String,
+        }
+        if self.shelf_store().is_none() {
+            return (404, r#"{"error":"not_found"}"#.into());
+        }
+        if req
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|len| len > MAX_QUICK_JSON_BODY)
+        {
+            req.close_after();
+            return (413, r#"{"error":"too_large"}"#.into());
+        }
+        let mut buf = Vec::new();
+        if req
+            .take(MAX_QUICK_JSON_BODY + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return (400, r#"{"error":"bad_request"}"#.into());
+        }
+        if buf.len() as u64 > MAX_QUICK_JSON_BODY {
+            req.close_after();
+            return (413, r#"{"error":"too_large"}"#.into());
+        }
+        if !self.is_device_active(device_id) {
+            req.close_after();
+            return (401, r#"{"error":"device_revoked"}"#.into());
+        }
+        let Ok(parsed) = serde_json::from_slice::<QuickTextReq>(&buf) else {
+            return (400, r#"{"error":"bad_request"}"#.into());
+        };
+        if parsed.text.len() > MAX_QUICK_TEXT_BYTES {
+            req.close_after();
+            return (413, r#"{"error":"too_large"}"#.into());
+        }
+        match self.receive_quick_text_for_device(
+            device_id,
+            device_name,
+            parsed.kind.as_deref(),
+            &parsed.text,
+            parsed.client_id.as_deref(),
+            crate::paired_devices::now_secs(),
+        ) {
+            Ok(QuickTextReceived::Stored {
+                item_id,
+                kind,
+                duplicate,
+            }) => {
+                if duplicate {
+                    (
+                        200,
+                        serde_json::json!({
+                            "stored": true,
+                            "duplicate": true,
+                            "item_id": item_id,
+                            "kind": kind,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "stored": true,
+                            "item_id": item_id,
+                            "kind": kind,
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            Ok(QuickTextReceived::Busy) => (423, r#"{"error":"busy"}"#.into()),
+            Ok(QuickTextReceived::Revoked) => {
+                req.close_after();
+                (401, r#"{"error":"device_revoked"}"#.into())
+            }
+            Ok(QuickTextReceived::ShelfUnavailable) => (404, r#"{"error":"not_found"}"#.into()),
+            Ok(QuickTextReceived::BadRequest(code)) => (400, format!(r#"{{"error":"{code}"}}"#)),
+            Err(e) => (
+                500,
+                format!(r#"{{"error":"{}"}}"#, e.to_string().replace('"', "'")),
+            ),
+        }
+    }
+
     fn handle_outbox(
         &self,
         outbox: &crate::outbox::Outbox,
@@ -1434,5 +1848,355 @@ mod tests {
             .unwrap();
         assert!(matches!(r_old, Received::Stored { path: Some(_) }));
         assert_eq!(drops.quick_count(86_400), 4);
+    }
+
+    #[cfg(feature = "shelf")]
+    #[test]
+    fn quick_text_endpoint_creates_link_and_text_items_with_idempotency_and_size_limit() {
+        use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, ItemStore, Kind, Lane, Payload, Query};
+        use std::io::{BufRead, BufReader};
+
+        let d = tempfile::tempdir().unwrap();
+        let state_dir = d.path().join("state");
+        let identity = load_or_create_identity(&d.path().join("id")).unwrap();
+        let state = Arc::new(State::load(&state_dir).unwrap());
+        let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+        let store = Arc::new(SqliteStore::open_in_state_dir(&state_dir).unwrap());
+        let key = LibraryKey::generate();
+        let recv = d.path().join("recv");
+        let lan = Arc::new(
+            Lan::new(state.clone(), &key)
+                .with_drops(drops.clone(), recv.clone())
+                .with_shelf_store(Some(store.clone())),
+        );
+        let (server, addr) = start(&identity, "127.0.0.1", 0).unwrap();
+        let srv = server.clone();
+        let t = std::thread::spawn(move || serve(lan, srv));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pem_to_der(&identity.cert_pem).unwrap().into()).unwrap();
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let connect = || {
+            let conn = rustls::ClientConnection::new(cfg.clone(), "cloudwind.local".try_into().unwrap()).unwrap();
+            BufReader::new(rustls::StreamOwned::new(conn, std::net::TcpStream::connect(addr).unwrap()))
+        };
+        fn response(
+            r: &mut BufReader<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>,
+        ) -> (u16, String, bool) {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let status: u16 = line.split(' ').nth(1).unwrap().parse().unwrap();
+            let (mut len, mut close) = (0usize, false);
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                let h = h.trim_end().to_ascii_lowercase();
+                if h.is_empty() {
+                    break;
+                }
+                if let Some(v) = h.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                close |= h == "connection: close";
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            (status, String::from_utf8(body).unwrap(), close)
+        }
+        let auth = format!("Authorization: Bearer {}\r\n", key.lan_auth_token());
+        let post_quick = |c: &mut BufReader<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>,
+                          payload: &str| {
+            write!(
+                c.get_mut(),
+                "POST /lan/v1/quick HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+            c.get_mut().flush().unwrap();
+            response(c)
+        };
+
+        let mut c = connect();
+        // 1. /hello advertises quick_text capability.
+        write!(c.get_mut(), "GET /lan/v1/hello HTTP/1.1\r\nHost: x\r\n{auth}\r\n").unwrap();
+        let (st, hello_body, _) = response(&mut c);
+        assert_eq!(st, 200);
+        let hello: serde_json::Value = serde_json::from_str(&hello_body).unwrap();
+        assert_eq!(hello["quick_text"], true);
+
+        // 2. Inline link (Chrome title + URL shape) creates Kind::Link Quick Send item, no .txt file.
+        let link_req = serde_json::json!({
+            "client_id": "cid-link-1",
+            "kind": "link",
+            "text": "Rust Programming Language\nhttps://www.rust-lang.org/learn"
+        })
+        .to_string();
+        let (st, body, close) = post_quick(&mut c, &link_req);
+        assert_eq!((st, close), (200, false), "{body}");
+        let link_reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(link_reply["stored"], true);
+        assert_eq!(link_reply["kind"], "link");
+        let link_id = link_reply["item_id"].as_str().unwrap().to_owned();
+        let link_item = store.get(&ItemId(link_id.clone())).unwrap();
+        assert_eq!(link_item.lane, Lane::QuickSend);
+        assert_eq!(link_item.kind, Kind::Link);
+        assert_eq!(link_item.payload, Payload::Url("https://www.rust-lang.org/learn".into()));
+        assert!(link_item.expires_at.is_some());
+        assert_eq!(drops.quick_count(86_400), 0);
+        assert!(!recv.join("Temp").exists());
+
+        // 3. Replay with same client_id returns duplicate=true and original item_id.
+        let (st, body, _) = post_quick(&mut c, &link_req);
+        assert_eq!(st, 200, "{body}");
+        let dup_reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(dup_reply["stored"], true);
+        assert_eq!(dup_reply["duplicate"], true);
+        assert_eq!(dup_reply["item_id"], link_id);
+        assert_eq!(store.list(&Query::Lane(Lane::QuickSend), 10, 0).len(), 1);
+
+        // 4. Plain text becomes Kind::Text Quick Send item.
+        let text_req = serde_json::json!({
+            "client_id": "cid-text-1",
+            "kind": "text",
+            "text": "Buy oat milk on the way home"
+        })
+        .to_string();
+        let (st, body, _) = post_quick(&mut c, &text_req);
+        assert_eq!(st, 200, "{body}");
+        let text_reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let text_item = store
+            .get(&ItemId(text_reply["item_id"].as_str().unwrap().to_owned()))
+            .unwrap();
+        assert_eq!(text_item.lane, Lane::QuickSend);
+        assert_eq!(text_item.kind, Kind::Text);
+        assert_eq!(text_item.payload, Payload::Text("Buy oat milk on the way home".into()));
+
+        // 5. Validation errors: bad client_id, bad kind, blank text.
+        assert_eq!(
+            post_quick(&mut c, r#"{"client_id":"bad id","kind":"text","text":"hi"}"#).0,
+            400
+        );
+        assert_eq!(
+            post_quick(&mut c, r#"{"client_id":"cid-3","kind":"unknown","text":"hi"}"#).0,
+            400
+        );
+        assert_eq!(
+            post_quick(&mut c, r#"{"client_id":"cid-4","kind":"text","text":"   "}"#).0,
+            400
+        );
+
+        // 6. Oversized text (> 1 MiB) returns 413 with Connection: close.
+        let huge = serde_json::json!({
+            "client_id": "cid-huge",
+            "kind": "text",
+            "text": "a".repeat(MAX_QUICK_TEXT_BYTES + 1)
+        })
+        .to_string();
+        let (st, body, close) = post_quick(&mut c, &huge);
+        assert_eq!((st, close), (413, true), "{body}");
+
+        server.unblock();
+        t.join().unwrap();
+
+        // 7. Receipt survives Lan reload across restart and is scoped per device.
+        let reloaded = Lan::new(state, &key)
+            .with_drops(drops, recv)
+            .with_shelf_store(Some(store.clone()));
+        let now = crate::paired_devices::now_secs();
+        assert_eq!(
+            reloaded
+                .receive_quick_text_for_device(
+                    crate::paired_devices::LEGACY_DEVICE_ID,
+                    None,
+                    Some("link"),
+                    "https://www.rust-lang.org/learn",
+                    Some("cid-link-1"),
+                    now,
+                )
+                .unwrap(),
+            QuickTextReceived::Stored {
+                item_id: link_id.clone(),
+                kind: "link",
+                duplicate: true,
+            }
+        );
+        let other = reloaded
+            .receive_quick_text_for_device(
+                "other-phone",
+                Some("Pixel 9"),
+                Some("link"),
+                "https://www.rust-lang.org/learn",
+                Some("cid-link-1"),
+                now,
+            )
+            .unwrap();
+        let QuickTextReceived::Stored { item_id: other_id, duplicate: false, .. } = other else {
+            panic!("expected new item for other device, got {other:?}");
+        };
+        assert_ne!(other_id, link_id);
+        assert_eq!(store.get(&ItemId(other_id)).unwrap().origin.device, "Pixel 9");
+    }
+
+    #[cfg(feature = "shelf")]
+    #[test]
+    fn legacy_quick_send_txt_shim_converts_shared_link_and_note_but_keeps_real_files() {
+        use cloudwind_shelf_core::{sqlite::SqliteStore, ItemId, ItemStore, Kind, Lane, Payload, Query};
+
+        let d = tempfile::tempdir().unwrap();
+        let state_dir = d.path().join("state");
+        let state = Arc::new(State::load(&state_dir).unwrap());
+        let drops = Arc::new(DropStore::load(&state_dir).unwrap());
+        let store = Arc::new(SqliteStore::open_in_state_dir(&state_dir).unwrap());
+        let recv = d.path().join("received");
+        let lan = Lan::new(state, &LibraryKey::generate())
+            .with_drops(drops.clone(), recv.clone())
+            .with_shelf_store(Some(store.clone()));
+        let now = crate::paired_devices::now_secs();
+
+        // 1. Legacy "Shared link.txt" with client_id -> Kind::Link item, no .txt file, idempotent.
+        let url_bytes = b"https://example.com/legacy";
+        let url_sha = sha(url_bytes);
+        let r1 = lan
+            .receive_for_device(
+                "dev-old",
+                &url_sha,
+                url_bytes.len() as u64,
+                0,
+                "Shared link.txt",
+                Some("quick"),
+                Some("legacy-cid-1"),
+                None,
+                now,
+                &mut Cursor::new(url_bytes),
+            )
+            .unwrap();
+        let Received::DropStored { path: None, drop_id: link_id, duplicate: false } = r1 else {
+            panic!("expected legacy shim DropStored, got {r1:?}");
+        };
+        let item = store.get(&ItemId(link_id.clone())).unwrap();
+        assert_eq!(item.lane, Lane::QuickSend);
+        assert_eq!(item.kind, Kind::Link);
+        assert_eq!(item.payload, Payload::Url("https://example.com/legacy".into()));
+        assert_eq!(drops.quick_count(86_400), 0);
+        assert!(!recv.join("Temp").exists());
+
+        // Retry of the same legacy upload deduplicates via quick_receipts.
+        let r1_dup = lan
+            .receive_for_device(
+                "dev-old",
+                &url_sha,
+                url_bytes.len() as u64,
+                0,
+                "Shared link.txt",
+                Some("quick"),
+                Some("legacy-cid-1"),
+                None,
+                now + 5,
+                &mut Cursor::new(url_bytes),
+            )
+            .unwrap();
+        assert_eq!(
+            r1_dup,
+            Received::DropStored {
+                path: None,
+                drop_id: link_id,
+                duplicate: true,
+            }
+        );
+
+        // 2. Legacy "Shared note.txt" containing Chrome's "Title\nhttps://..." -> Kind::Link!
+        let chrome_bytes = "Cool Article\nhttps://example.org/news".as_bytes();
+        let chrome_sha = sha(chrome_bytes);
+        let r2 = lan
+            .receive_for_device(
+                "dev-old",
+                &chrome_sha,
+                chrome_bytes.len() as u64,
+                0,
+                "Shared note.txt",
+                Some("quick"),
+                None,
+                None,
+                now,
+                &mut Cursor::new(chrome_bytes),
+            )
+            .unwrap();
+        let Received::TextStored { item_id: chrome_id } = r2 else {
+            panic!("expected TextStored for legacy upload without client_id, got {r2:?}");
+        };
+        let chrome_item = store.get(&ItemId(chrome_id)).unwrap();
+        assert_eq!(chrome_item.kind, Kind::Link);
+        assert_eq!(chrome_item.payload, Payload::Url("https://example.org/news".into()));
+
+        // 3. Legacy "Shared note.txt" containing plain text -> Kind::Text item.
+        let note_bytes = b"Pick up groceries";
+        let note_sha = sha(note_bytes);
+        let r3 = lan
+            .receive_for_device(
+                "dev-old",
+                &note_sha,
+                note_bytes.len() as u64,
+                0,
+                "Shared note.txt",
+                Some("quick"),
+                Some("legacy-cid-2"),
+                None,
+                now,
+                &mut Cursor::new(note_bytes),
+            )
+            .unwrap();
+        let Received::DropStored { path: None, drop_id: note_id, duplicate: false } = r3 else {
+            panic!("expected DropStored, got {r3:?}");
+        };
+        let note_item = store.get(&ItemId(note_id)).unwrap();
+        assert_eq!(note_item.kind, Kind::Text);
+        assert_eq!(note_item.payload, Payload::Text("Pick up groceries".into()));
+        assert_eq!(store.list(&Query::Lane(Lane::QuickSend), 10, 0).len(), 3);
+        assert_eq!(drops.quick_count(86_400), 0);
+
+        // 4. Real user .txt file ("notes.txt") is NOT shimmed; it stays a file drop in Temp/.
+        let real_bytes = b"https://example.com";
+        let real_sha = sha(real_bytes);
+        let r4 = lan
+            .receive_for_device(
+                "dev-old",
+                &real_sha,
+                real_bytes.len() as u64,
+                0,
+                "notes.txt",
+                Some("quick"),
+                Some("legacy-cid-real"),
+                None,
+                now,
+                &mut Cursor::new(real_bytes),
+            )
+            .unwrap();
+        assert!(matches!(r4, Received::DropStored { path: Some(_), duplicate: false, .. }));
+        assert_eq!(drops.quick_count(86_400), 1);
+
+        // 5. "Shared note.txt" with delivery=save stays a file in receive_dir.
+        let save_res = lan
+            .receive_for_device(
+                "dev-old",
+                &note_sha,
+                note_bytes.len() as u64,
+                0,
+                "Shared note.txt",
+                Some("save"),
+                Some("legacy-cid-save"),
+                None,
+                now,
+                &mut Cursor::new(note_bytes),
+            )
+            .unwrap();
+        let Received::DropStored { path: Some(saved_path), duplicate: false, .. } = save_res else {
+            panic!("expected file drop for delivery=save, got {save_res:?}");
+        };
+        assert_eq!(saved_path, recv.join("Shared note.txt"));
     }
 }

@@ -596,3 +596,29 @@ fn audit_trusted_413_closes_connection_instead_of_draining_oversized_body() {
         "expected server to close connection immediately after rejecting >DRAIN_LIMIT body, got: {next:?}"
     );
 }
+
+#[test]
+fn category_link_item_extracts_url_from_browser_share_shape() {
+    let e = env();
+    let (s, cat) = e.json(
+        "POST",
+        "/shelf/categories",
+        json!({"client_id": "cat-links", "name": "Reading"}),
+    );
+    assert_eq!(s, 200);
+    let cid = cat["id"].as_str().unwrap().to_owned();
+
+    let (s, link) = e.json(
+        "POST",
+        "/shelf/items",
+        json!({
+            "client_id": "cat-link-1",
+            "category": cid,
+            "kind": "link",
+            "text": "Page Title\nhttps://example.com/guide"
+        }),
+    );
+    assert_eq!(s, 200, "{link}");
+    assert_eq!(link["kind"], "link");
+    assert_eq!(link["url"], "https://example.com/guide");
+}

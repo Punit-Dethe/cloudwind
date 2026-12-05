@@ -456,6 +456,39 @@ fn link_previews_are_opt_in_and_stored() {
 }
 
 #[test]
+fn phone_quick_send_link_triggers_link_preview() {
+    let server = PreviewServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    rt.load_shelf_settings(settings(|s| s.link_preview_opt_in = true));
+    let store = Arc::new(SqliteStore::open_in_state_dir(dir.path()).unwrap());
+    let config = LinkPreviewConfig {
+        allow_non_public_targets: true,
+        ..LinkPreviewConfig::default()
+    };
+    let services = ShelfServices::start_with(rt, store.clone(), options(config));
+
+    let url = format!("{}/from-phone", server.url);
+    let (item, created) = store
+        .insert_external(
+            "quick:dev-1:cid-phone-link",
+            NewItem::from_text(Lane::QuickSend, url, Origin::device("Pixel 9"), now_secs())
+                .expiring_at(Some(now_secs() + 3600)),
+        )
+        .unwrap();
+    assert!(created);
+    assert_eq!(item.kind, Kind::Link);
+    assert_eq!(item.lane, Lane::QuickSend);
+
+    let meta_of = |id: &ItemId| store.get(id).and_then(|i| i.link_meta);
+    wait_for("phone link preview", || meta_of(&item.id).is_some());
+    let meta = meta_of(&item.id).unwrap();
+    assert_eq!(meta.title.as_deref(), Some("Loopback Page"));
+    assert!(meta.image.is_some_and(|p| p.is_file()));
+    drop(services);
+}
+
+#[test]
 fn snapshot_converts_to_capture_input() {
     let input = capture_input(ClipboardSnapshot {
         sequence: 7,

@@ -439,6 +439,10 @@ impl ShelfSync {
         })
     }
 
+    pub(crate) fn store(&self) -> &Arc<SqliteStore> {
+        &self.store
+    }
+
     /// Remember the phone's display name (`X-Cloudwind-Device-Name`, URL-encoded). Persisted in
     /// `shelf.db` and shown on the shelf device chip.
     pub(crate) fn record_device_name(&self, raw: &str) {
@@ -729,7 +733,10 @@ impl ShelfSync {
         let (kind, payload) = match kind {
             // The PC shelf has no separate code kind: code is stored as text.
             "text" | "code" => (Kind::Text, Payload::Text(text.to_owned())),
-            "link" => (Kind::Link, Payload::Url(text.trim().to_owned())),
+            "link" => match cloudwind_shelf_core::extract_shared_url(text) {
+                Some(url) => (Kind::Link, Payload::Url(url)),
+                None => (Kind::Text, Payload::Text(text.to_owned())),
+            },
             "color" => match normalize_hex(text) {
                 Some(h) => (Kind::Color, Payload::Hex(h)),
                 None => return SyncReply::error(400, "bad_color"),
