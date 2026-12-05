@@ -11,9 +11,9 @@ use std::{
 
 use anyhow::Result;
 use cloudwind_platform::{
-    client_area_animations, place_notch, register_drop_target, register_global_hotkey,
+    client_area_animations, edge_rect, place_notch, register_drop_target, register_global_hotkey,
     shelf_monitor, DropGuard, DropSink, Edge, HotkeyGuard, HoverWindowState, IncomingDrag,
-    MonitorChoice, Point, ShelfWindowHandle, Size,
+    MonitorChoice, MonitorMetrics, Point, ShelfWindowHandle, Size,
 };
 use cloudwind_shelf_core::{CardSize, CategoryId, ItemId, SendHandle, ShelfEdge};
 use cloudwind_shelf_ui::{
@@ -209,6 +209,9 @@ impl Host {
         let window = self.window.borrow();
         if let Some(window) = window.as_ref() {
             window.apply_card_size(self.runtime.with_shelf_settings(|s| s.card_size));
+            window
+                .controller
+                .set_previews_enabled(self.runtime.with_shelf_settings(|s| s.show_previews));
         }
         if let Some(ui) = self.runtime.shelf_ui.get() {
             self.inputs.borrow_mut().refresh(
@@ -325,6 +328,8 @@ struct DesktopWindow {
     drop_pending: Cell<bool>,
     /// The edge the shelf was last placed on.
     placed_edge: Cell<Option<ShelfEdge>>,
+    /// The monitor the shelf was last placed on (the preview grows the canvas there).
+    placed_metrics: Cell<Option<MonitorMetrics>>,
 }
 
 impl DesktopWindow {
@@ -366,6 +371,7 @@ impl DesktopWindow {
             drop_worker: Cell::new(None),
             drop_pending: Cell::new(false),
             placed_edge: Cell::new(None),
+            placed_metrics: Cell::new(None),
         });
 
         // A Quick Send dropped in drag mode shows its result in the drag view; once the status
@@ -379,6 +385,18 @@ impl DesktopWindow {
                 });
             });
         });
+
+        // The preview panel grows or shrinks the canvas. Resize after the current event (a click
+        // or key) has been dispatched; the move lands with the next frame (`fit_canvas`).
+        window.controller.on_preview_canvas_changed(|| {
+            Timer::single_shot(Duration::ZERO, || {
+                with_window(DesktopWindow::fit_canvas);
+            });
+        });
+        if let Some(show) = with_host(|host| host.runtime.with_shelf_settings(|s| s.show_previews))
+        {
+            window.controller.set_previews_enabled(show);
+        }
 
         let ui = window.ui();
         ui.on_request_close(|| queue(Host::hide));
@@ -515,8 +533,48 @@ impl DesktopWindow {
             edge,
         )?;
         self.placed_edge.set(Some(position));
+        self.placed_metrics.set(Some(metrics));
         HOVER_STATE.set_edge(position);
         Ok(())
+    }
+
+    /// The preview opened, closed or changed height: give the window the canvas the UI now asks
+    /// for, flush with the same edge of the same monitor. While shown, the move, the resize and
+    /// the new frame reach the compositor in one `UpdateLayeredWindowIndirect`, so a canvas that
+    /// grows up from a bottom shelf or left from a right one never jumps.
+    fn fit_canvas(&self) {
+        let ui = self.ui();
+        let logical = (ui.get_shelf_canvas_width(), ui.get_shelf_canvas_height());
+        let (Some(metrics), Some(edge)) = (self.placed_metrics.get(), self.placed_edge.get()) else {
+            ui.window()
+                .set_size(slint::LogicalSize::new(logical.0, logical.1));
+            return;
+        };
+        let size = Size {
+            width: logical.0.ceil() as u32,
+            height: logical.1.ceil() as u32,
+        };
+        let bounds = edge_rect(metrics.work, size, metrics.scale, platform_edge(edge));
+        if !self.mapped.get() {
+            // Hidden: the next open places it anyway; just keep Slint's size in step.
+            ui.window()
+                .set_size(slint::LogicalSize::new(logical.0, logical.1));
+            return;
+        }
+        let pos = ui.window().position();
+        let current = ui.window().size();
+        if pos.x == bounds.x
+            && pos.y == bounds.y
+            && current.width == bounds.width
+            && current.height == bounds.height
+        {
+            return;
+        }
+        self.surface.set_bounds(bounds);
+        // Opening a preview raises the shelf like any open does.
+        self.surface.raise();
+        self.publish_notch_size();
+        ui.window().request_redraw();
     }
 
     /// Follow the Card size setting: the shelf re-lays out at once and the window takes the new
@@ -680,9 +738,10 @@ impl DesktopWindow {
     fn publish_notch_size(&self) {
         let ui = self.ui();
         let scale = ui.window().scale_factor();
+        // The preview panel counts as part of the shelf for the hover keep-open bounds.
         HOVER_STATE.set_notch_size(Size {
-            width: (ui.get_visible_notch_width() * scale).round() as u32,
-            height: (ui.get_visible_notch_height() * scale).round() as u32,
+            width: (ui.get_hover_width() * scale).round() as u32,
+            height: (ui.get_hover_height() * scale).round() as u32,
         });
     }
 
@@ -698,6 +757,11 @@ impl DesktopWindow {
         // Slint key handler closes menus/prompts first and then requests close itself.
         let drag = self.ui().get_mode() == UiShelfMode::Drag;
         if input.escape && !previous.escape && (drag || !self.ui().get_keyboard_active()) {
+            // Esc closes the preview first, then the type filters, then the shelf.
+            if !drag && self.controller.preview_open() {
+                self.controller.close_preview();
+                return;
+            }
             if !drag && self.ui().get_filter_mode() {
                 self.ui().invoke_filter_mode_closed();
                 return;

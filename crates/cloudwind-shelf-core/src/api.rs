@@ -175,6 +175,10 @@ pub struct ShelfSettings {
     pub link_preview_opt_in: bool,
     /// Size of the shelf's cards (the shelf re-lays out live when it changes).
     pub card_size: CardSize,
+    /// Clicking a card opens its preview panel (images, videos, SVG, text, colours). On by
+    /// default; configs written before the setting existed load as on. An open preview holds
+    /// one raster at panel size and grows the shelf window (docs/SHELF_PREVIEW.md).
+    pub show_previews: bool,
     /// Ordered per-app capture routing rules (first enabled match wins).
     #[serde(default)]
     pub capture_rules: Vec<CaptureRule>,
@@ -195,6 +199,7 @@ impl Default for ShelfSettings {
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
             card_size: CardSize::Medium,
+            show_previews: true,
             capture_rules: Vec::new(),
         }
     }
@@ -272,6 +277,10 @@ mod tests {
         assert_eq!(p.hot_zone_edge, ShelfEdge::Top);
         assert_eq!(p.position, ShelfEdge::Top);
         assert_eq!(p.card_size, CardSize::Medium, "old configs load as Medium");
+        assert!(p.show_previews, "old configs load with previews on");
+        assert!(s.show_previews);
+        let off: ShelfSettings = serde_json::from_str(r#"{"show_previews":false}"#).unwrap();
+        assert!(!off.show_previews);
         let large: ShelfSettings = serde_json::from_str(r#"{"card_size":"large"}"#).unwrap();
         assert_eq!(large.card_size, CardSize::Large);
         assert_eq!(serde_json::to_value(CardSize::Small).unwrap(), "small");
