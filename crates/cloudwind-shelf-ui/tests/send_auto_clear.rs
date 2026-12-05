@@ -1,10 +1,11 @@
 //! Quick Send status lifetime on the real Slint event loop: a successful send shows "Sent to …"
 //! briefly and then clears itself (running the host hook), while an error stays until the user
-//! dismisses it.
+//! dismisses it. Closing the shelf mid-send keeps tracking it, and the host hears once about the
+//! success (for the "Sent to" notch).
 
 #![cfg(windows)]
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::{Cell, RefCell}, rc::Rc, sync::Arc, time::Duration};
 
 use cloudwind_platform::ShelfWindowHandle;
 use cloudwind_shelf_core::{fake::FakeShelfApi, ItemId, Query, ShelfApi, ShelfError};
@@ -49,6 +50,11 @@ fn success_clears_itself_and_errors_stay_until_dismissed() {
         let cleared = cleared.clone();
         ctrl.on_send_cleared(move || cleared.set(cleared.get() + 1));
     }
+    let succeeded = Rc::new(RefCell::new(Vec::<String>::new()));
+    {
+        let succeeded = succeeded.clone();
+        ctrl.on_send_succeeded(move |alias| succeeded.borrow_mut().push(alias.to_owned()));
+    }
 
     // 1. A send that completes: progress, then "Sent to Pixel 8", then nothing.
     let device = api
@@ -61,6 +67,10 @@ fn success_clears_itself_and_errors_stay_until_dismissed() {
     ctrl.track_send("Pixel 8".into(), handle);
     let status = ctrl.window().get_send_status();
     assert!(status.active && !status.finished, "starts in progress");
+
+    // Close the shelf while it sends: the transfer keeps being tracked while hidden.
+    ctrl.window().hide().expect("hide window");
+    ctrl.suspend();
 
     // The fake finishes after five polls (450 ms apart); stop just after it reports Done.
     let mut saw_sent = false;
@@ -79,6 +89,13 @@ fn success_clears_itself_and_errors_stay_until_dismissed() {
     run_for(2000);
     assert!(!ctrl.window().get_send_status().active, "success clears itself");
     assert_eq!(cleared.get(), 1, "the host hook runs once on auto-clear");
+    assert_eq!(
+        *succeeded.borrow(),
+        vec!["Pixel 8".to_owned()],
+        "the success hook runs exactly once, even with the shelf closed"
+    );
+    ctrl.resume();
+    ctrl.window().show().expect("show window");
 
     // 2. A send that fails: sticky until dismissed.
     ctrl.track_send(
@@ -97,4 +114,5 @@ fn success_clears_itself_and_errors_stay_until_dismissed() {
     ctrl.window().invoke_dismiss_send_status();
     assert!(!ctrl.window().get_send_status().active, "dismiss clears the error");
     assert_eq!(cleared.get(), 2, "the host hook runs on dismiss too");
+    assert_eq!(succeeded.borrow().len(), 1, "a failed send never reports success");
 }

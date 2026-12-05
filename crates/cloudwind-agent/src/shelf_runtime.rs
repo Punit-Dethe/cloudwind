@@ -362,7 +362,7 @@ impl Drop for ShelfRuntime {
 }
 
 #[cfg(windows)]
-use windows::arrival_suppressed;
+pub(crate) use windows::arrival_suppressed;
 #[cfg(windows)]
 pub(crate) use windows::NativeInputs;
 
@@ -542,7 +542,8 @@ mod windows {
         }
     }
 
-    pub(super) fn arrival_suppressed() -> bool {
+    /// Fullscreen video, a game or presentation mode: no shelf reveals and no status notch.
+    pub(crate) fn arrival_suppressed() -> bool {
         unsafe {
             let mut state = 0;
             if SHQueryUserNotificationState(&mut state) >= 0
