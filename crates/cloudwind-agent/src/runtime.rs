@@ -90,6 +90,7 @@ pub struct SettingsPatch {
 pub struct ShelfSettingsPatch {
     enabled: Option<bool>,
     hotkey: Option<String>,
+    position: Option<ShelfEdge>,
     hot_zone_enabled: Option<bool>,
     hot_zone_edge: Option<ShelfEdge>,
     hover_open_enabled: Option<bool>,
@@ -126,6 +127,11 @@ impl ShelfSettingsPatch {
         s.enabled = self.enabled.unwrap_or(s.enabled);
         s.hot_zone_enabled = self.hot_zone_enabled.unwrap_or(s.hot_zone_enabled);
         s.hot_zone_edge = self.hot_zone_edge.unwrap_or(s.hot_zone_edge);
+        if let Some(position) = self.position {
+            // The drag strip follows the position; keep the legacy field in step for old clients.
+            s.position = position;
+            s.hot_zone_edge = position;
+        }
         s.hover_open_enabled = self.hover_open_enabled.unwrap_or(s.hover_open_enabled);
         if let Some(delay_ms) = self.hover_open_delay_ms {
             s.hover_open_delay_ms = clamp_hover_open_delay_ms(delay_ms);

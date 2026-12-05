@@ -799,6 +799,21 @@ mod tests {
             reloaded.hover_open_delay_ms,
             cloudwind_shelf_core::MIN_HOVER_OPEN_DELAY_MS
         );
+        assert_eq!(reloaded.position, cloudwind_shelf_core::ShelfEdge::Top);
+        let moved = patch()
+            .send_json(json!({"shelf": {"position": "right"}}))
+            .unwrap()
+            .into_json::<Value>()
+            .unwrap();
+        assert_eq!(moved["shelf"]["position"], "right");
+        assert_eq!(moved["shelf"]["hot_zone_edge"], "right");
+        assert!(patch()
+            .send_json(json!({"shelf": {"position": "middle"}}))
+            .is_err());
+        assert_eq!(
+            crate::load(&config).unwrap().0.shelf.position,
+            cloudwind_shelf_core::ShelfEdge::Right
+        );
         let clamped_high = patch()
             .send_json(json!({"shelf": {"hover_open_enabled": true, "hover_open_delay_ms": 5000}}))
             .unwrap()
