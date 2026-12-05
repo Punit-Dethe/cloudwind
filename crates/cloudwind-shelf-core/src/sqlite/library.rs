@@ -347,7 +347,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open_in_memory(dir.path()).unwrap();
         store
-            .upsert_category(Category { id: "c1".into(), name: "Work".into(), position: 0 })
+            .upsert_category(Category {
+                id: "c1".into(),
+                name: "Work".into(),
+                position: 0,
+                color: None,
+            })
             .unwrap();
         let texts = [
             (Lane::Clipboard, "hello world"),
@@ -402,6 +407,7 @@ mod tests {
                     id: "c-code".into(),
                     name: "CodeOnly".into(),
                     position: 0,
+                    color: None,
                 })
                 .unwrap();
             store
@@ -409,6 +415,7 @@ mod tests {
                     id: "c-media".into(),
                     name: "Media".into(),
                     position: 1,
+                    color: None,
                 })
                 .unwrap();
             store
@@ -416,6 +423,7 @@ mod tests {
                     id: "c-empty".into(),
                     name: "Empty".into(),
                     position: 2,
+                    color: None,
                 })
                 .unwrap();
 
@@ -565,6 +573,7 @@ mod tests {
                     id: "c1".into(),
                     name: "Work".into(),
                     position: 0,
+                    color: None,
                 })
                 .unwrap();
 

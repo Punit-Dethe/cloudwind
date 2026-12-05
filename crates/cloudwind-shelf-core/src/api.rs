@@ -239,6 +239,10 @@ pub trait ShelfApi: Send + Sync {
     fn set_category_shared(&self, _id: &CategoryId, _shared: bool) -> Result<()> {
         Err(crate::ShelfError::Unsupported("shared categories".into()))
     }
+    /// Set or clear a category's pill background colour (`#RRGGBB` or `None` for the default).
+    fn set_category_color(&self, _id: &CategoryId, _color: Option<String>) -> Result<()> {
+        Err(crate::ShelfError::Unsupported("category colours".into()))
+    }
     /// Delete a category. Its items are kept and become uncategorized.
     fn delete_category(&self, _id: &CategoryId) -> Result<()> {
         Err(crate::ShelfError::Unsupported("deleting categories".into()))

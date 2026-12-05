@@ -290,6 +290,12 @@ impl ShelfApi for AgentShelfApi {
         self.bridge.store().set_category_shared(id, shared)
     }
 
+    fn set_category_color(&self, id: &CategoryId, color: Option<String>) -> Result<()> {
+        self.bridge
+            .store()
+            .set_category_color(id, color.as_deref())
+    }
+
     fn delete_category(&self, id: &CategoryId) -> Result<()> {
         let _settings = self.runtime.lock_settings();
         match self.bridge.store().delete_category(id)? {

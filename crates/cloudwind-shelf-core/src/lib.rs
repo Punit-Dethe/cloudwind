@@ -49,11 +49,14 @@ pub use capture::{
 pub use dedupe::{dedupe_key, find_duplicate, is_duplicate, is_history_recopy, DEDUPE_WINDOW_SECS};
 pub use error::{Result, ShelfError};
 pub use health::{default_message as storage_health_message, StorageHealth, StorageHealthKind};
-pub use kind::{detect_kind, extract_shared_url, kind_for_file, normalize_hex};
+pub use kind::{
+    detect_kind, extract_shared_url, kind_for_file, normalize_category_color, normalize_hex,
+};
 pub use library::{looks_like_code, LibraryFilter, LibraryPage, LibraryTab, TypeFilter};
 pub use model::{
-    Category, CategoryId, FileProvenance, Item, ItemId, Kind, Lane, LinkImageKind, LinkMeta, NewItem, Origin,
-    Payload, SourceApp,
+    Category, CategoryColorPreset, CategoryId, FileProvenance, Item, ItemId, Kind, Lane,
+    LinkImageKind, LinkMeta, NewItem, Origin, Payload, SourceApp, CATEGORY_COLORS_MUTED,
+    CATEGORY_COLORS_TONAL,
 };
 pub use retention::{
     clipboard_survivors, is_exempt, items_to_expire, quick_send_expires_at, RetentionPolicy,

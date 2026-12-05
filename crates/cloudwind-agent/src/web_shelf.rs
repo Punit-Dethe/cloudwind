@@ -376,7 +376,12 @@ pub(crate) fn handle(
             };
             let id = CategoryId(format!("cat-{:016x}", rand::random::<u64>()));
             let position = existing.iter().map(|c| c.position + 1).max().unwrap_or(0);
-            match store.upsert_category(Category { id: id.clone(), name: name.to_owned(), position }) {
+            match store.upsert_category(Category {
+                id: id.clone(),
+                name: name.to_owned(),
+                position,
+                color: None,
+            }) {
                 Ok(()) => send_json(&mut stream, &json!({ "id": id.0 })),
                 Err(e) => send_shelf_error(&mut stream, e),
             }

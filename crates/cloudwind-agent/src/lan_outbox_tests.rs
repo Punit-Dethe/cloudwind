@@ -1099,11 +1099,13 @@ fn instant_receive_events_wake_on_shared_category_changes_and_coalesce_bursts() 
         id: cloudwind_shelf_core::CategoryId("cat-shared".into()),
         name: "Shared".into(),
         position: 0,
+        color: None,
     };
     let private_cat = cloudwind_shelf_core::Category {
         id: cloudwind_shelf_core::CategoryId("cat-private".into()),
         name: "Private".into(),
         position: 1,
+        color: None,
     };
     api.store().upsert_category(shared_cat.clone()).unwrap();
     api.store().upsert_category(private_cat.clone()).unwrap();

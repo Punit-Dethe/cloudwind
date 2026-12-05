@@ -248,6 +248,7 @@ mod tests {
                 id: "kept".into(),
                 name: "Kept".into(),
                 position: 0,
+                color: None,
             })
             .unwrap();
         let origin = Origin::pc(None);

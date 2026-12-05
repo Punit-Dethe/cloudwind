@@ -389,6 +389,37 @@ pub(crate) fn valid_thumbnail_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// One preset in the category pill colour palette (6 hues × 2 shades).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategoryColorPreset {
+    /// Human-readable label for accessibility and tests.
+    pub name: &'static str,
+    /// Uppercase `#RRGGBB` fill stored in `Category::color`.
+    pub hex: &'static str,
+}
+
+/// Row 1 of the category palette: muted dark tints with readable light text on a black shelf
+/// (navy blue, wine red, forest green, dark amber, plum purple, deep teal).
+pub const CATEGORY_COLORS_MUTED: [CategoryColorPreset; 6] = [
+    CategoryColorPreset { name: "Navy", hex: "#1A2B45" },
+    CategoryColorPreset { name: "Wine", hex: "#3E1D24" },
+    CategoryColorPreset { name: "Forest", hex: "#1B3526" },
+    CategoryColorPreset { name: "Bronze", hex: "#3C2A16" },
+    CategoryColorPreset { name: "Plum", hex: "#2E2042" },
+    CategoryColorPreset { name: "Deep Teal", hex: "#163538" },
+];
+
+/// Row 2 of the category palette: brighter Material You–style dark-mode tonal containers for the
+/// same 6 hues (blue, red, green, amber, purple, teal).
+pub const CATEGORY_COLORS_TONAL: [CategoryColorPreset; 6] = [
+    CategoryColorPreset { name: "Blue", hex: "#1E56A0" },
+    CategoryColorPreset { name: "Red", hex: "#8F2838" },
+    CategoryColorPreset { name: "Green", hex: "#1E6B42" },
+    CategoryColorPreset { name: "Amber", hex: "#8F5414" },
+    CategoryColorPreset { name: "Purple", hex: "#6038A0" },
+    CategoryColorPreset { name: "Teal", hex: "#146A73" },
+];
+
 /// A user-created category (e.g. Prompts, Colors). Items in a category are permanent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Category {
@@ -396,6 +427,9 @@ pub struct Category {
     pub name: String,
     /// Sort order of the tab chips (ascending).
     pub position: u32,
+    /// Optional `#RRGGBB` (uppercase) pill background colour; `None` uses the default grey pill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 #[cfg(test)]
