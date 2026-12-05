@@ -60,13 +60,10 @@ The LocalSend receiver limits a sender to 300 requests a minute, so its small-fi
 Things that were **not** bottlenecks:
 
 - **No double encryption on the LAN.** Direct uploads and outbox downloads are raw bytes inside TLS (pinned
-  certificate + auth token). Only the cloud fallback encrypts the payload (`Crypto.encrypt`), and the cloud
-  inbox stays end-to-end encrypted.
+  certificate + auth token).
 - **Placement.** The PC renames the verified file into place (same volume). It copies only across drives.
 - **Scheduling of user sends.** The share sheet sends immediately in the sheet's own coroutine. WorkManager
-  (expedited, network constraint) only picks up leftovers and hand-offs. Backups wait out the 60 s new-photo
-  grace period on purpose ("Back Up Now" skips it). The foreground-service budget only limits multi-hour
-  backlogs. Backups keep their existing transfer path.
+  (expedited, network constraint) picks up leftovers and hand-offs.
 
 ## Results
 
@@ -125,8 +122,6 @@ this change.
   plus (on Android, unverified) possibly a new TLS handshake. That is ~30–60 ms per file at 5 ms RTT. New: one plan
   per batch, and each file's PUT answer overlaps with the other stream's upload. Expect ~1 RTT plus 1–2 ms per
   file.
-- **Backups** (`SyncRunner`) keep their design: hashes are cached in the database, 50-item plan batches, files sent
-  in order (dedupe has to be decided before upload). They gain from items 1–6.
 
 ## Compatibility
 

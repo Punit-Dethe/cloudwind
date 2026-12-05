@@ -7,10 +7,6 @@ The on-demand desktop app (`crates/cloudwind-desktop`, Slint, dark only) is the 
 The agent's port `127.0.0.1:47616` now serves only the JSON API the desktop app uses; `GET /` returns a one-line
 plain-text note and everything else that isn't an API route is `404`.
 
-Rules applied: "if it is not that useful, drop it"; dark only (no theme or light-mode switch); the cloud is for
-phone backup only, so cloud settings and status live only in **Settings → Phone backup**
-([DIRECTION.md](DIRECTION.md)). LocalSend items were out of scope here; LocalSend interop was removed by its own work package.
-
 ## Inventory
 
 Status: **ported** = new in the desktop app with this change; **in app** = the desktop app already had it;
@@ -23,10 +19,7 @@ Status: **ported** = new in the desktop app with this change; **in app** = the d
 | Agent status chip (Connecting / Online / Syncing) | in app | Every page shows a load error bar when the agent is unreachable; **Sync now** shows "Syncing…". |
 | Overview / Received / Settings tabs | in app | Library, Send, Devices, Settings pages. |
 | Received badge (temporary item count) | in app | Library **Quick Send** tab count and the Send page's Received list. |
-| Sidebar summary: On this PC / In cloud | in app | Settings → Phone backup tiles (Stored on PC, Left to sync). |
 | Sidebar summary: LAN address | in app | Devices → This PC (addresses and port). |
-| Sync Now | in app | Settings → Phone backup → **Sync now**. |
-| Open Library | in app | Settings → Phone backup → Photo Library folder → **Open**. |
 | Pair Phone dialog (QR, copy code) | in app | Devices → Pair phone (QR rendered natively, copy code, new QR). |
 | Version label | in app | Settings header pill. |
 | Light / dark theme toggle | dropped | Owner: dark only. The desktop app's own Pure Black / Dark / System switch was removed too; the window is always black. |
@@ -39,22 +32,13 @@ Status: **ported** = new in the desktop app with this change; **in app** = the d
 | Dashboard item | Status | Where / why |
 | --- | --- | --- |
 | Uptime ("Running for …") | dropped | Not useful to the user; the tray icon already shows the agent is running. |
-| Phone-stalled warning banner | in app | Settings → Phone backup: phone note turns orange when the phone stopped checking in. |
-| Error banner: cloud sync error, LAN address announcement error | ported | Settings → Phone backup: red bar "Cloud sync: …" / "LAN address announcement: …" (`last_sync_error`, `last_hint_error`). |
 | Pipeline hero: % synced ring, "Left to sync" title and pill | in app (simplified) | **Left to sync** tile (count and bytes). The ring/percent repeated the same number. |
 | Route chip ("Listening on Wi-Fi") and session transfer count | dropped | Redundant with the Session direct / cloud tile. |
 | Phone stage: sent this session, direct vs cloud split | in app | **Session direct / cloud** tile. |
-| Cloud stage: pending count, inbox usage bar, "waiting room" note | in app | Cloud inbox usage bar and Left to sync tile. |
 | PC stage: files stored, % verified, retrying | in app | **Stored on PC** and **Retrying** tiles. "% verified" was always 100% minus retrying, so it is dropped. |
 | PC stage: items on the Quick Send shelf | in app | Library Quick Send tab. |
-| "Phone seen: …" | in app | Phone note under the cloud inbox bar ("Phone last contacted the inbox …"). |
-| Throughput chart (1 h buckets) | in app | Throughput bars in Phone backup. |
 | Throughput legend split Direct / Cloud / Shelf and live readout | dropped | Too detailed for an add-on status view; totals stay. |
-| Destinations: Photo Library path (click opens) | in app | Phone backup → Photo Library folder (Save / Open). |
-| Destinations: Files Backup path (click opens) | in app | Phone backup → Files folder (moved here from the Folders section, since it only receives phone backup files). |
 | Destinations: Direct address | in app | Devices → This PC. |
-| Destinations: Cloud worker host | ported | Phone backup → **Cloud inbox** row (host only; "Not set up" when backup is LAN-only). |
-| Destinations: Last check | ported | Phone backup → **Last cloud check** row. |
 | Destinations: Retrying count | in app | Retrying tile. |
 | Quick Send & Shelf list (All / Temporary / Saved filters, Open folder, Manage all) | in app | Send page → Received (Temporary / Saved, Save / Open / Show in folder / Delete, Open folder) and Library. |
 | Sending to your phone (outbox, Cancel) | in app | Send page outgoing queue with Cancel. |
@@ -75,10 +59,6 @@ Status: **ported** = new in the desktop app with this change; **in app** = the d
 | Dashboard item | Status | Where / why |
 | --- | --- | --- |
 | Start with Windows | in app | Settings → Startup & system. |
-| Check interval (30 s – 10 min) | in app | Phone backup → Cloud check interval. |
-| Photo Library folder | in app | Phone backup. |
-| Files Backup folder | in app | Phone backup (moved, see above). |
-| Organize into subfolders | in app | Phone backup. |
 | Dashboard port | in app | Startup & system → Local API port. |
 | Received folder | in app | Received files & Quick Send. |
 | Keep temporary files (1 h – 7 d) | in app | Received files & Quick Send. |

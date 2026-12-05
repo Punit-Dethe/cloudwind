@@ -1,13 +1,12 @@
 # Cloudwind
 
-**A clipboard-first shelf and fast two-way phone ↔ PC transfer app over your home Wi-Fi — with optional end-to-end encrypted phone backup.**
+**A clipboard-first shelf and fast two-way phone ↔ PC transfer app over your home Wi-Fi.**
 
 Cloudwind pairs your Android phone and Windows PC once over your local network (no cloud account required) so you can:
 
 - **Drop into a pure-black top-edge Shelf** on Windows for clipboard history, favorites, Quick Send arrivals, and organized categories.
 - **Sync shared categories two ways** between PC and phone over home Wi-Fi — add a clip on your phone and it appears on your PC Shelf; organize on your PC and it appears on your phone.
 - **Send files, text, and links both ways at LocalSend speeds**.
-- **Optionally back up your phone's photos, videos, and files** straight to your PC on Wi-Fi, with your own encrypted Cloudflare inbox as an away-from-home waiting room.
 
 ---
 
@@ -53,22 +52,21 @@ Launched on demand from the system tray — stays at **0 MB** when closed so the
   <img src="docs/screenshots/android/home-dark.png" width="195" alt="Android Home screen: paired PC connection status, All Clips, Favorites, From your PC, shared Collections, and Types">
   <img src="docs/screenshots/android/clips-dark.png" width="195" alt="Android All Clips 2-column grid with type filters for Text, Code, Link, Image, Color, and File cards">
   <img src="docs/screenshots/android/detail-dark.png" width="195" alt="Android Clip Detail view with collection picker, star/delete actions, Copy to clipboard, Open, and Share">
-  <img src="docs/screenshots/android/settings-dark.png" width="195" alt="Android Settings: Device Name, PC Pairing, Sync Clips Now, Instant receive toggle, Dark OLED Theme, and Backup add-on">
+  <img src="docs/screenshots/android/settings-dark.png" width="195" alt="Android Settings: Device Name, PC Pairing, Sync Clips Now, Instant receive toggle, Dark OLED Theme">
 </p>
 
 ---
 
 ## Direction going forward
 
-Cloudwind started as a phone-to-PC photo backup tool and is now evolving into a **clipboard-first shelf with fast two-way phone ↔ PC transfer**, with full phone backup as an optional add-on (see [`docs/DIRECTION.md`](docs/DIRECTION.md) for the full design decisions):
+Cloudwind is a **clipboard-first shelf with fast two-way phone ↔ PC transfer** (see [`docs/DIRECTION.md`](docs/DIRECTION.md) for the full design decisions):
 
 1. **Clipboard and Shelf first.** The top-edge Shelf (History, Quick Send, Favorites, and custom categories) and the on-demand native desktop Library are the heart of Cloudwind.
 2. **LocalSend-fast two-way transfer over LAN.** Pair once with a compact QR code (no cloud required) and name each device. Transfers between paired devices are accepted automatically over pinned keep-alive TLS at LocalSend-beating speeds.
 3. **Shared categories by default, private when you want.** Shelf categories mirror two ways between PC and phone over home Wi-Fi with the PC as the single source of truth. Mark any category **private** to keep it strictly on the PC. Raw PC clipboard **History** is never synced.
-4. **The cloud is for backup only.** Clipboard items, Shelf categories, shared-category sync, Quick Send, and PC ↔ phone sends are **100% LAN-only** — they never touch a cloud server. If the PC is unreachable on Wi-Fi, they queue or show a clear message instead of falling back to the cloud.
+4. Clipboard items, Shelf categories, shared-category sync, Quick Send, and PC ↔ phone sends are **100% LAN-only** — they never touch a cloud server. If the PC is unreachable on Wi-Fi, they queue or show a clear message instead of falling back to the cloud.
 5. **Simple, privacy-respecting phone input — no IME, no clipboard snooping, no FCM.** Cloudwind will never ship an Android keyboard or read your phone's clipboard in the background. Items enter from the Android **Share sheet** with two direct actions: **Quick Send to PC** and **Add to category**. For background PC → phone delivery while the app is closed, turn on the opt-in **Instant receive** toggle (a lightweight `connectedDevice` foreground service holding a single LAN connection, off by default, with a 15-minute fallback check and zero cloud push).
 6. **Runtime memory and speed above all.** Low RAM usage is the #1 priority, followed by LAN transfer speed. The native desktop UI (`cloudwind-desktop.exe`) is a separate on-demand executable so the background agent stays tiny (~3 MiB private bytes, event-driven ~11–40 idle wakeups/s).
-7. **Phone backup stays as an optional add-on.** End-to-end encrypted photo, video, and non-media file backup — direct over home Wi-Fi or via your own free Cloudflare R2/D1 encrypted waiting room — lives cleanly under **Settings → Backup (add-on)**.
 
 ---
 
@@ -100,7 +98,7 @@ Besides the Shelf, the desktop app is Cloudwind's only UI (the old browser dashb
 - **Library:** Full-window search, type filters (Text, Code, Links, Images, Files, Colors), shared & private categories, drag-to-category, and a right-hand detail inspector (**Open**, **Show in folder**, **Send to…**, **Copy to clipboard**).
 - **Send:** Drag-and-drop or **Paste & send** to your paired phone, monitor outgoing progress, and **Save** / **Open** / **Delete** received files.
 - **Devices:** Rename this PC, view the compact LAN pairing QR code, and manage per-phone pairing records (rename or revoke access).
-- **Settings:** Configure Shelf triggers, clipboard capture & retention, folders, autostart, the Start Menu install, and optional phone backup (photo library, cloud inbox status, last check, sync errors, throughput). A **Recent activity** list shows this session's backups, received files, and errors. Dark only.
+- **Settings:** Configure Shelf triggers, clipboard capture & retention, folders, autostart, and the Start Menu install. A **Recent activity** list shows this session's received files and errors. Dark only.
 
 ### Shared categories & two-way Android app
 
@@ -120,63 +118,35 @@ Measured on Windows 11 x64 (details in [`docs/LAN_SPEED.md`](docs/LAN_SPEED.md) 
 
 ---
 
-## Optional add-on: Phone Backup (Photos, Videos & Files)
-
-Cloudwind's full phone backup stays built in as an optional add-on under **Settings → Phone backup** in the desktop app.
-
-- **Direct at home, encrypted cloud inbox away from home:** On home Wi-Fi, photos and files transfer directly to your PC with no size limits. Away from home, cloud-enabled folders encrypt on-device with **XChaCha20-Poly1305** and upload to your own free Cloudflare R2/D1 inbox, which drains automatically once your PC verifies each file's SHA-256 hash.
-- **Media & Files tabs:** Auto-discovers Camera, WhatsApp, Telegram, Canva, Screenshots, and more (mapped to clean 1-level PC subfolders in your **Photo Library**), plus a dedicated **Files** tab for Documents, Downloads, Music, Recordings, WhatsApp Documents, and custom SAF folders (backed up into a separate **Files Backup** folder preserving nested subfolders). Every folder supports custom PC folder mapping and a **Home Wi-Fi Only** toggle.
-- **Safe "Free up space":** Only offers to remove photos verified byte-for-byte on your PC, moving them to Android's trash (restorable for 30 days). Edited photos and non-media Files Backup items are never offered for deletion.
-- **Resilient controls:** Optional **Start Delay** grace period (`Off`–`10 min`, default `1 min`), **Large Files** threshold (default `50 MB`), **Wi-Fi Only** and **Wait for Charger / Battery** gates, persistent 4-column **History** with cached 320px WebP thumbnails, and stall warnings.
-
-<details>
-  <summary>Backup add-on screenshots</summary>
-  <p>
-    <img src="docs/screenshots/sync-dark.png" width="195" alt="Backup Sync screen in OLED Dark Mode: 3-color precision ring while connected directly to Home PC">
-    <img src="docs/screenshots/folders-dark.png" width="195" alt="Backup Folders screen in OLED Dark Mode: auto-discovered device folders and custom folder picker">
-    <img src="docs/screenshots/history-dark.png" width="195" alt="Backup History screen in OLED Dark Mode: 4-column backed-up photo grid with cached thumbnails">
-    <img src="docs/screenshots/settings-dark.png" width="195" alt="Backup Rules &amp; Settings in OLED Dark Mode: Start Delay, Large Files, Wi-Fi Only, and Battery rules">
-  </p>
-  <p>
-    <img src="docs/screenshots/desktop/04_settings_full.png" width="796" alt="Desktop Settings page, Phone backup section: stored and pending counts, cloud inbox usage, throughput, cloud worker host, last check, folders, and Recent activity">
-  </p>
-</details>
-
-**Works with your photo app:** Point [Immich](https://immich.app) (External library + periodic scan), [LibrePhotos](https://librephotos.com), [PhotoPrism](https://www.photoprism.app), [Nextcloud](https://nextcloud.com), or plain File Explorer at your Photo Library folder — Cloudwind writes plain, normal files there. Don't put a photo app's own database/thumbnails inside the library folder.
-
----
-
 ## Setup
 
 ### What you need
 
 - **Windows PC** (ready-made downloads in [Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest)); Linux and macOS can build the agent from source.
 - **Android phone** running **Android 11 or newer** (iOS is out of scope due to background execution limits).
-- **No cloud account required** for LAN pairing, Shelf, shared categories, Quick Send, or PC ↔ phone transfers. A free **Cloudflare account** is only needed if you turn on away-from-home cloud backup.
+- **No cloud account required** for LAN pairing, Shelf, shared categories, Quick Send, or PC ↔ phone transfers.
 
 ### 1. Set up the PC
 
 Download `cloudwind-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) (or [build from source](#build-from-source) with `--features shelf` for the Shelf preview) and extract `cloudwind.exe`, `cloudwind-app.exe`, and `cloudwind-desktop.exe` anywhere: the zip is portable.
 
-**First run needs no terminal:** double-click `cloudwind-app.exe`. If there is no config yet, it creates one with the same defaults as `cloudwind init` (a fresh library key, LAN only, Shelf on, no cloud backup), starts in the system tray, and opens the desktop window once. Where things live:
+**First run needs no terminal:** double-click `cloudwind-app.exe`. If there is no config yet, it creates one with the same defaults as `cloudwind init` (LAN pairing and Shelf enabled), starts in the system tray, and opens the desktop window once. Where things live:
 
 | What | Where |
 | --- | --- |
 | Config, library key, TLS certificate, Shelf database | `%USERPROFILE%\.config\cloudwind` (`config.json` and `state\`) |
 | Files received from the phone (Save to PC, Quick Send) | `%USERPROFILE%\Downloads\Cloudwind` |
-| Other backed-up files (documents, audio, …) | `%USERPROFILE%\Documents\Cloudwind` |
-| Backed-up photos and videos | `%USERPROFILE%\Pictures\Cloudwind` |
 
 The three folders can be changed later in Settings. An existing config is never overwritten; if it can't be read, Cloudwind shows an error instead of replacing it. Deleting the program folder doesn't remove your data; delete `%USERPROFILE%\.config\cloudwind` too for a clean slate.
 
-To choose the photo folder yourself, or to start with Windows, use PowerShell instead:
+To set up from PowerShell:
 
 ```powershell
-.\cloudwind.exe init --library D:\Photos
+.\cloudwind.exe init
 .\cloudwind.exe install --autostart
 ```
 
-- **`init`** generates your config, TLS certificate, and **library key** (`%USERPROFILE%\.config\cloudwind\config.json`). Save the key somewhere safe if you plan to use the cloud backup inbox.
+- **`init`** creates `%USERPROFILE%\.config\cloudwind\config.json`.
 - **`install --autostart`** registers Cloudwind in your Start Menu and starts it quietly in the system tray at login. Click the tray icon (or **Open Cloudwind**) and go to **Devices → Show QR** (or run `.\cloudwind.exe pair --svg pair.svg` / `.\cloudwind.exe run`).
 - **Windows Firewall:** Allow `cloudwind` when prompted on the first run (for Private networks, or Public if your home Wi-Fi is marked Public) so your phone can connect directly.
 
@@ -187,36 +157,10 @@ To choose the photo folder yourself, or to start with Windows, use PowerShell in
 3. **Allow notifications** so PC → phone sends appear with **Copy / Open / View** actions.
 4. *(Optional)* Turn on **Settings → Instant receive** if you want PC → phone sends to arrive within seconds while the app is closed, and set Cloudwind's Android battery usage to **Unrestricted**.
 
-### 3. Optional: Create your encrypted cloud inbox (for away-from-home backup)
-
-Skip this step if you only use LAN pairing, Shelf, shared categories, Quick Send, and PC ↔ phone transfer.
-
-With [Node.js](https://nodejs.org) installed, generate two 64-hex random tokens (`openssl rand -hex 32`) for `PHONE_TOKEN` and `AGENT_TOKEN`, then deploy the Worker on your own Cloudflare account:
-
-```sh
-cd worker
-npm install
-npx wrangler login                                                    # sign in to Cloudflare
-npx wrangler r2 bucket create cloudwind-inbox
-npx wrangler d1 create cloudwind-status                               # copy database_id into wrangler.toml
-npx wrangler d1 execute cloudwind-status --remote --file=schema.sql   # fresh installs only
-npx wrangler deploy                                                   # prints https://cloudwind.<you>.workers.dev
-npx wrangler secret put PHONE_TOKEN                                   # paste phone token
-npx wrangler secret put AGENT_TOKEN                                   # paste PC token
-```
-
-Then pass `--worker-url https://cloudwind.<you>.workers.dev` (with `CLOUDWIND_AGENT_TOKEN` and `CLOUDWIND_PHONE_TOKEN` set) during `cloudwind init`, or add a `worker` block (`url`, `agent_token`, `phone_token`) to `config.json`, restart the agent, and re-pair the phone. In the Android app, open **Settings → Backup (add-on)**, choose **Allow all** for photos/videos, and set battery usage to **Unrestricted**.
-
-**Cloudflare free-tier guardrails:** Cloudflare's free plan gives 10 GB-month R2 storage and 100,000 Worker requests/day. Cloudwind caps the inbox at **8 GB**, cleans up verified copies after **7 days** (or sooner above 60% full — unsynced files are *never* evicted), allows single cloud files up to **5 GB**, and uses ~3 requests per photo. Customize in `worker/wrangler.toml`.
-
----
-
 ## Privacy and security
 
 - **LAN-only Shelf, categories, and Quick Send:** Clipboard history, Shelf categories, shared-category sync, Quick Send, and PC ↔ phone sends stay strictly on your local network and never touch a cloud server.
 - **Pinned TLS + per-device revocation:** Every LAN connection uses HTTPS pinned to your PC's certificate fingerprint learned at pairing, authenticated with per-device bearer tokens that you can rename or revoke individually from **Devices**.
-- **End-to-end encrypted cloud backup:** When the optional backup inbox is enabled, every file — including its name, size, and timestamp — is encrypted on the phone with **XChaCha20-Poly1305** before leaving the device. Your library key is wrapped by Android Keystore on the phone and never sent to the cloud.
-- **Your infrastructure, your keys:** The optional cloud inbox runs on your own Cloudflare account with separate non-destructive phone and PC tokens.
 
 ---
 
@@ -264,14 +208,6 @@ Always copy **`shelf.db` and `state\shelf\` together** so database rows and owne
 **PC → phone sends take a while when the Android app is closed.**
 - By default, Cloudwind checks every 15 minutes in the background. Enable **Settings → Instant receive** on Android for seconds-fast LAN delivery while the app is closed, and set Android battery optimization for Cloudwind to **Unrestricted**.
 
-**Backups stopped after a while, or a file says "waiting for Wi-Fi / home network".**
-- Set Cloudwind's battery setting to **Unrestricted**.
-- "Waiting for Wi-Fi" comes from the **Wi-Fi Only** rule for large cloud uploads (adjust the **Large Files** threshold or toggle off).
-- "Waiting for your home network" means that folder has **Home Wi-Fi Only** turned on in **Backup → Folders**.
-
-**The PC prints `FAILED … not a Cloudwind file`.**
-- An object in the cloud inbox was encrypted with a different key (for example, from an old pairing or test). The PC backs off up to 6 hours automatically and never loops tightly.
-
 ---
 
 ## Status
@@ -285,16 +221,14 @@ Cloudwind is an active, working build on Windows and Android.
   - **Clipboard-first Android app** (OLED dark mode): Home, All Clips grid, Clip Detail, Android Share sheet (**Quick Send to PC** & **Add to category**), **From your PC** feed, and opt-in **Instant receive** (`connectedDevice` foreground service over LAN, no FCM).
   - **LocalSend-level LAN transfer speed** (keep-alive `rustls` server + `LanHttp` client, on-the-fly hashing, batched planning).
   - **Event-driven low-footprint agent** (~3 MiB idle RAM, ~11–40 idle wakeups/s).
-  - **Optional Phone Backup add-on:** encrypted cloud inbox + direct Wi-Fi sync, resumable large-file transfers, Media & Files backup with nested subfolder preservation, Start Delay, edit detection, persistent History cache, and trash-safe **Free up space**.
 - **Tested:**
-  - Automated Rust (`cargo test`), Kotlin (`:core:test`, `:app:testDebugUnitTest`), Paparazzi UI snapshots, Shelf/Desktop visual & live drag/memory harnesses, LAN benchmarks, and live Cloudflare Worker end-to-end tests.
-  - Real-hardware Android ↔ Windows 11 direct sync, Quick Send, Files Backup, and Shelf workflows.
+  - Automated Rust (`cargo test`), Kotlin (`:core:test`, `:app:testDebugUnitTest`), Paparazzi UI snapshots, Shelf/Desktop visual & live drag/memory harnesses, LAN benchmarks,.
+  - Real-hardware Android ↔ Windows 11 Quick Send, shared categories, and Shelf workflows.
 - **Next / Planned:**
   - Promote Shelf from `--features shelf` preview into the default Windows release build.
   - Private-category UX polish and device measurements for Instant receive battery/latency.
   - Zero-config LAN discovery without re-pairing on IP changes (mDNS).
   - Prebuilt Linux and macOS binaries & guided first-run wizard.
-  - Optional photo-app scan hooks (e.g. Immich library scan trigger) and local search enhancements.
 
 ---
 
@@ -331,14 +265,14 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | Path | What |
 | --- | --- |
 | `crates/cloudwind-core` | Encrypted file format and crypto (XChaCha20-Poly1305 STREAM, Rust). |
-| `crates/cloudwind-agent` | Background PC agent (`init`, `pair`, `run`, `sync`, `status`), LAN server, cloud pull, tray, and the loopback JSON API the desktop app uses (no UI of its own). `--features shelf` enables the Shelf. |
+| `crates/cloudwind-agent` | Background PC agent (`init`, `pair`, `run`), LAN server, tray, and the loopback JSON API the desktop app uses (no UI of its own). `--features shelf` enables the Shelf. |
 | `crates/cloudwind-shelf-core` | Shelf item model, SQLite store, shared-category sync, retention, clipboard capture rules, thumbnails, and link previews (OS-independent). |
 | `crates/cloudwind-platform` | Native Windows Shelf bindings: no-focus notch window, OLE drag-and-drop, hot zone, hover trigger, hotkeys, clipboard listener, and shell thumbnails. |
 | `crates/cloudwind-shelf-ui` | The top-edge Shelf window (Slint). |
 | `crates/cloudwind-desktop` | On-demand native desktop app (Slint), the only Cloudwind UI: Library, Send, Devices, and Settings. |
-| `worker/` | Optional Cloudflare Worker (R2 inbox + D1 status DB) for away-from-home phone backup. |
-| `android/core` | Plain Kotlin: crypto, file format, keep-alive `LanHttp`, shelf sync, outbox, and cloud clients. |
-| `android/app` | Clipboard-first Android app (Jetpack Compose, WorkManager, and optional Backup add-on). |
+| `worker/` | Standalone Cloudflare Worker (R2 and D1). |
+| `android/core` | Plain Kotlin: crypto, file format, keep-alive `LanHttp`, shelf sync and outbox. |
+| `android/app` | Clipboard-first Android app (Jetpack Compose and WorkManager). |
 
 ### Deeper docs
 
@@ -348,11 +282,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - [`docs/PHONE_OUTBOX.md`](docs/PHONE_OUTBOX.md) — PC → phone Quick Send outbox and Instant receive protocol.
 - [`docs/LAN_SPEED.md`](docs/LAN_SPEED.md) — LAN throughput benchmarks vs LocalSend.
 - [`docs/SIZE_MEMORY.md`](docs/SIZE_MEMORY.md) — Binary size, runtime RAM, and idle wakeup measurements.
-- [`docs/DIRECT_SYNC.md`](docs/DIRECT_SYNC.md) — Home-network backup protocol and rules.
 - [`docs/HOVER_TRIGGER.md`](docs/HOVER_TRIGGER.md) — Top-center Shelf hover trigger design.
 - [`docs/TESTING.md`](docs/TESTING.md) — Manual test checklist (Windows Shelf, desktop app, and Android).
 - [`docs/research/BACKGROUND_DELIVERY.md`](docs/research/BACKGROUND_DELIVERY.md) — Android background delivery research.
-- [`docs/PLAN.md`](docs/PLAN.md) & [`docs/HANDOFF.md`](docs/HANDOFF.md) — Original backup product plan and contributor history.
 
 ---
 

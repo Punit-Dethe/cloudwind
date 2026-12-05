@@ -8,7 +8,7 @@ by the waves in section 7.
 
 ## 0. Rules for the orchestrator and every agent
 
-1. **Read first:** `README.md`, `docs/PLAN.md`, `docs/HANDOFF.md`, `docs/TESTING.md`. Then the files named in section 1.
+1. **Read first:** `README.md`, `docs/DIRECTION.md`, `docs/TESTING.md`. Then the files named in section 1.
 2. **Branching:** all work lands on the designated development branch (`claude/clever-noether-4ty5oc`). Parallel agents
    should use isolated git worktrees and the orchestrator merges them into that branch. Do not push any other branch and
    do not open pull requests unless the user asks.
@@ -31,29 +31,26 @@ by the waves in section 7.
 
 ## 1. What exists today (repo map)
 
-Cloudwind backs up an Android phone's photos and files to a home PC and adds "Save to PC" and "Quick Send" share
-targets. Transfers go directly over Wi-Fi when home and through an end-to-end-encrypted Cloudflare inbox when away.
-
 ```
-Cargo.toml                       workspace: crates/cloudwind-core, crates/cloudwind-agent
+Cargo.toml                       Rust workspace
 crates/cloudwind-core/           crypto + file format (XChaCha20-Poly1305, library key, SHA-256 helpers)
 crates/cloudwind-agent/          the PC agent (Rust, std threads, no async runtime)
   src/lib.rs                     CLI (clap), daemon(), run_desktop_app() (the tray app entry), run_cli()
   src/bin/cloudwind-app.rs       Windows GUI-subsystem binary: calls run_desktop_app()
-  src/lan.rs                     direct phone->PC receiver: tiny_http + rustls, port 47615, pinned self-signed cert,
+  src/lan.rs                     direct phone->PC receiver: rustls, port 47615, pinned self-signed cert,
                                  plan/receive protocol, resume, SHA-256 verification
   src/drops.rs                   Send-to-PC: DropStore (drops.json), DropItem{id,name,path,size,sha256,mode,source,
-                                 received_at,saved_at,cloud_id}, DropMode{Save,Quick}, place/promote/delete_quick/
+                                 received_at,saved_at}, DropMode{Save,Quick}, place/promote/delete_quick/
                                  sweep_expired/snapshot. Quick Send files live in <receive_dir>/Temp with a TTL
                                  (default 24h, min 5 min, max 30 days). Save files are permanent in <receive_dir>.
   src/web.rs                     local dashboard HTTP API on 127.0.0.1:47616 (GET /, /api/status, /api/drops, POST
-                                 /api/drops/{save,delete,open,reveal}, /api/settings, /api/pair, /api/sync, ...)
+                                 /api/drops/{save,delete,open,reveal}, /api/settings, /api/pair, ...)
   src/ui.html                    (retired 2026-12: the desktop app replaced the browser dashboard; see DASHBOARD_RETIREMENT.md)
   src/runtime.rs                 shared live state: Runtime (recent activity, settings, shutdown, trim_memory(),
                                  open_target(), reveal_in_folder())
   src/tray.rs                    Windows-only system tray (tray-icon + windows-sys Win32 message loop)
-  src/sync.rs, remote.rs, inbox.rs, state.rs, install.rs, autostart.rs   cloud pull, worker client, seen-set, installer
-worker/                          Cloudflare Worker (TypeScript) + D1 + R2: the encrypted waiting-room inbox
+  src/state.rs, install.rs, autostart.rs  LAN transfer staging and Windows setup
+worker/                          Cloudflare Worker (TypeScript) + D1 + R2: standalone cloud storage service
 android/                         Kotlin / Jetpack Compose app (do not touch unless a WP says so)
 ```
 
@@ -69,11 +66,10 @@ Facts that matter:
 
 ## 2. Product vision
 
-Cloudwind becomes three things in one small desktop app:
-1. **Backup** (exists): phone photos and files to the PC.
-2. **A shelf**: a floating, Supaste-style window (a wide dropdown "notch/island" at the top-center of the screen) that
+Cloudwind combines two features in one small desktop app:
+1. **A shelf**: a floating, Supaste-style window (a wide dropdown "notch/island" at the top-center of the screen) that
    holds everything you send, copy, or drop, with drag-in and drag-out.
-3. **AirDrop-style two-way sending**: drop something on the shelf's Quick Send box and it goes to your phone or another
+2. **AirDrop-style two-way sending**: drop something on the shelf's Quick Send box and it goes to your phone or another
    device. Items from the phone appear on the shelf instantly.
 
 Later (not part of this plan's milestones): a clipboard-manager feature set (category organization, search) and semantic
@@ -361,7 +357,7 @@ Goal: prove or kill the Slint plan on Windows. Split into three sub-agents that 
   Slint attribution on the README/download page; docs (README section, `docs/TESTING.md` manual checklist).
 - Owns: `crates/cloudwind-agent/src/lib.rs` shelf wiring, `crates/cloudwind-agent/src/shelf_api.rs` (new), `tray.rs` (menu
   item only), `README.md`, `docs/**`.
-- Acceptance: the full manual checklist passes on Windows; the existing receiver, backup, and tests are unaffected.
+- Acceptance: the full manual checklist passes on Windows; the existing receiver and tests are unaffected.
 
 ### WP-H: Sending from the PC (Wave 3, depends on WP-M)
 - Queue Quick Send items in the agent outbox for delivery over Cloudwind LAN to a paired phone.
@@ -441,7 +437,7 @@ hardware; the orchestrator should prepare the checklists early so the user can t
 | Slint cannot do a no-focus window, OS blur, or native drag cleanly | GPUI + gpui-component with the same `cloudwind-platform` crate (Windows is first-class there; pre-1.0 API) |
 | Hot-zone detection conflicts with Aero Snap or maximized windows | Mouse-hook heuristic, or hotkey/edge-hover only with no drag mode |
 | Tray message loop and Slint event loop fight | One loop on the main thread, or run the shelf on its own thread |
-| Router AP isolation blocks device-to-device traffic | Detect and show a clear message; existing cloud path remains for backup |
+| Router AP isolation blocks device-to-device traffic | Detect and show a clear message |
 | Memory budget missed | Hide releases textures; smaller renderer; lazy-create the window on first use |
 | WinUI/SwiftUI would be nicer later | The core stays UI-agnostic; a native shell can replace `shelf-ui` |
 

@@ -216,8 +216,7 @@ Get-Item target\release\cloudwind.exe, target\release\cloudwind-app.exe | Select
 1. Initialize a scratch config in `$env:TEMP`:
    ```powershell
    $temp = Join-Path $env:TEMP ("cloudwind-mem-" + [guid]::NewGuid())
-   New-Item -ItemType Directory -Path "$temp\inbox" | Out-Null
-   .\target\release\cloudwind.exe --config "$temp\config.json" init --library "$temp\photos" --inbox "$temp\inbox"
+   .\target\release\cloudwind.exe --config "$temp\config.json" init
    ```
 2. Set `files_dir`, `receive_dir`, and `shelf` (`hotkey: "Ctrl+Alt+Shift+M"`, `clipboard_capture: false`, `link_previews: false`, `auto_reveal: false`) in `$temp\config.json`.
 3. Start the agent with `--bind 127.0.0.1 --port 48115 --ui-port 48116` (or any free pair; WP-W1 used
