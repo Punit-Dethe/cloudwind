@@ -163,6 +163,7 @@ fun ShelfHomeScreen(
     onMoveQuarantined: (QuarantinedShelfOp) -> Unit = {},
     onQuickSendQuarantined: (QuarantinedShelfOp) -> Unit = {},
     onDeleteQuarantined: (QuarantinedShelfOp) -> Unit = {},
+    onSendFiles: () -> Unit = {},
 ) {
     val col = CwTheme.colors
     val allCount = ui.shelfItems.size
@@ -180,16 +181,20 @@ fun ShelfHomeScreen(
         ShelfSync.KIND_CODE to "Code",
     )
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(col.bgApp)
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)
-            .navigationBarsPadding(),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+            .background(col.bgApp),
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
         // ---- Top Header: "Slipstream" + Connection Status + Settings ----
         Row(
             modifier = Modifier
@@ -393,7 +398,13 @@ fun ShelfHomeScreen(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(FabScrollClearance))
+        }
+
+        SendToPcFab(
+            onClick = onSendFiles,
+            modifier = Modifier.align(Alignment.BottomEnd),
+        )
     }
 }
 

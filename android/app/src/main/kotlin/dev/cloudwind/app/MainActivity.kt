@@ -1,5 +1,6 @@
 package dev.cloudwind.app
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.provider.Settings as AndroidSettings
 import android.content.Intent
@@ -10,8 +11,10 @@ import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.FileProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -51,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +74,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.cloudwind.app.ui.BrandGlyphIcon
 import dev.cloudwind.app.ui.CategoryEditorSheet
+import dev.cloudwind.app.ui.CategoryFileTooLargeSheet
 import dev.cloudwind.app.ui.CategoryPickerSheet
 import dev.cloudwind.app.ui.CheckSmallIcon
 import dev.cloudwind.app.ui.ClipDetailSheet
@@ -415,12 +420,45 @@ fun ClipboardFirstHost(
     var showNewCategory by remember { mutableStateOf(false) }
     var homePcSheetOpen by remember { mutableStateOf(false) }
     var toastText by remember { mutableStateOf<String?>(null) }
+    var pendingPickerCategoryId by rememberSaveable { mutableStateOf<String?>(null) }
+    var oversizedCategoryPick by remember { mutableStateOf<Triple<String, Long, List<Uri>>?>(null) }
 
     fun showToast(msg: String) {
         toastText = msg
         scope.launch {
             delay(2300)
             if (toastText == msg) toastText = null
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        val targetCategoryId = pendingPickerCategoryId
+        pendingPickerCategoryId = null
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        if (targetCategoryId == null) {
+            vm.quickSendPickedFiles(uris) { msg -> showToast(msg) }
+        } else {
+            val catName = ui.shelfCategories.firstOrNull { it.id == targetCategoryId }?.name ?: "collection"
+            vm.addPickedFilesToCategory(targetCategoryId, catName, uris) { outcome ->
+                when (outcome) {
+                    is CategoryAddOutcome.Added -> showToast(outcome.toastMessage())
+                    is CategoryAddOutcome.TooLarge -> oversizedCategoryPick = Triple(outcome.fileName, outcome.sizeBytes, uris)
+                    CategoryAddOutcome.Empty -> Unit
+                    CategoryAddOutcome.NotPaired, is CategoryAddOutcome.Error -> showToast(outcome.toastMessage())
+                }
+            }
+        }
+    }
+
+    fun launchFilePicker(categoryId: String?) {
+        pendingPickerCategoryId = categoryId
+        try {
+            filePickerLauncher.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            pendingPickerCategoryId = null
+            showToast("No file picker available")
         }
     }
 
@@ -450,6 +488,7 @@ fun ClipboardFirstHost(
                     vm.deleteQuarantined(q.opId)
                     showToast("Removed unsynced item")
                 },
+                onSendFiles = { launchFilePicker(categoryId = null) },
             )
 
             is MainRoute.Clips -> ClipsGridScreen(
@@ -460,6 +499,7 @@ fun ClipboardFirstHost(
                 onSelectClip = { item -> selectedClipId = item.id },
                 onRequestThumb = vm::requestThumb,
                 onSearchIds = vm::searchShelfIds,
+                onAddFilesToCategory = { catId -> launchFilePicker(categoryId = catId) },
             )
 
             MainRoute.Settings -> SettingsScreen(
@@ -652,6 +692,20 @@ fun ClipboardFirstHost(
                 ui = ui,
                 a = homeActions,
                 onDismiss = { homePcSheetOpen = false },
+            )
+        }
+
+        // ---- Category >50 MB Quick Send Fallback Sheet ----
+        val oversized = oversizedCategoryPick
+        if (oversized != null) {
+            CategoryFileTooLargeSheet(
+                fileName = oversized.first,
+                sizeBytes = oversized.second,
+                onQuickSendInstead = {
+                    oversizedCategoryPick = null
+                    vm.quickSendPickedFiles(oversized.third) { msg -> showToast(msg) }
+                },
+                onDismiss = { oversizedCategoryPick = null },
             )
         }
 

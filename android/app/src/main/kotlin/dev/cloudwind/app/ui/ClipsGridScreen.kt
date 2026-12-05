@@ -68,6 +68,7 @@ fun ClipsGridScreen(
     onSelectClip: (ShelfItem) -> Unit,
     onRequestThumb: (String) -> Unit,
     onSearchIds: suspend (String) -> Set<String>? = { null },
+    onAddFilesToCategory: (String) -> Unit = {},
 ) {
     val col = CwTheme.colors
     if (filter == ClipsFilter.FromPc) {
@@ -118,12 +119,18 @@ fun ClipsGridScreen(
         }
     }
 
-    Column(
+    val isCategoryScreen = filter is ClipsFilter.Collection
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(col.bgApp)
-            .statusBarsPadding(),
+            .background(col.bgApp),
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
+        ) {
         // ---- Top Navigation Row ----
         Row(
             modifier = Modifier
@@ -298,7 +305,12 @@ fun ClipsGridScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .navigationBarsPadding(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 4.dp,
+                    bottom = if (isCategoryScreen) FabScrollClearance else 28.dp,
+                ),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -314,6 +326,15 @@ fun ClipsGridScreen(
                     )
                 }
             }
+        }
+        }
+
+        if (filter is ClipsFilter.Collection) {
+            AddToCategoryFab(
+                categoryName = screenTitle,
+                onClick = { onAddFilesToCategory(filter.categoryId) },
+                modifier = Modifier.align(Alignment.BottomEnd),
+            )
         }
     }
 }
