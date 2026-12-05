@@ -14,6 +14,7 @@ export struct PreviewColorRow {
 export struct PreviewData {
     active: bool,
     id: string,
+    revision: int,
     // "image" | "video" | "svg" | "text" | "color" | "link"
     kind: string,
     type-label: string,
@@ -186,21 +187,21 @@ component PreviewMedia inherits Rectangle {
     in property <PreviewData> data;
     callback drag-started();
     callback sharpen-image();
-    private property <float> zoom: 1;
-    private property <length> offset-x;
-    private property <length> offset-y;
+    private property <int> zoom-revision: -1;
+    private property <float> stored-zoom: 1;
+    private property <length> stored-x;
+    private property <length> stored-y;
+    // A new preview resets the view even if the same item is reopened before a frame.
+    private property <bool> zoom-current: root.zoom-revision == root.data.revision;
+    private property <float> zoom: root.zoom-current ? root.stored-zoom : 1;
+    private property <length> offset-x: root.zoom-current ? root.stored-x : 0px;
+    private property <length> offset-y: root.zoom-current ? root.stored-y : 0px;
     // Use the same fit as MediaImage to ignore wheel input over letterboxing.
     private property <float> ratio: root.data.image.width / max(1, root.data.image.height);
     private property <bool> cover: abs(root.width / max(1px, root.height) / max(0.001, root.ratio) - 1) < 0.03;
     private property <length> image-width: !root.cover ? min(root.width, root.height * root.ratio)
         : max(root.width, root.height * root.ratio);
     private property <length> image-height: root.image-width / max(0.001, root.ratio);
-    private property <string> item-id: root.data.id;
-    changed item-id => {
-        root.zoom = 1;
-        root.offset-x = 0px;
-        root.offset-y = 0px;
-    }
 
     border-radius: 10px;
     clip: true;
@@ -224,9 +225,10 @@ component PreviewMedia inherits Rectangle {
             }
             let next = clamp(root.zoom * (1 + clamp(ev.delta-y / 300px, -0.2, 0.25)), 1, 2);
             let factor = next / root.zoom;
-            root.offset-x = clamp(self.mouse-x + (root.offset-x - self.mouse-x) * factor, root.width * (1 - next), 0px);
-            root.offset-y = clamp(self.mouse-y + (root.offset-y - self.mouse-y) * factor, root.height * (1 - next), 0px);
-            root.zoom = next;
+            root.stored-x = clamp(self.mouse-x + (root.offset-x - self.mouse-x) * factor, root.width * (1 - next), 0px);
+            root.stored-y = clamp(self.mouse-y + (root.offset-y - self.mouse-y) * factor, root.height * (1 - next), 0px);
+            root.stored-zoom = next;
+            root.zoom-revision = root.data.revision;
             if next > 1 && factor > 1 {
                 root.sharpen-image();
             }

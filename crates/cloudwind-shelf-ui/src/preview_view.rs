@@ -269,7 +269,7 @@ impl PreviewView {
         };
         let layout = read_layout(&window);
         let scale = window.window().scale_factor();
-        let (info, spec, footer, job) = build_request(item, kind, &layout, scale);
+        let (mut info, spec, footer, job) = build_request(item, kind, &layout, scale);
         {
             let mut inner = self.inner.borrow_mut();
             if !inner.enabled || inner.shelf_hiding {
@@ -277,6 +277,7 @@ impl PreviewView {
             }
             inner.generation += 1;
             let generation = inner.generation;
+            info.revision = generation as i32;
             let size = panel_size(&layout, spec, footer);
             inner.panel = size;
             inner.target = Some(Target {
