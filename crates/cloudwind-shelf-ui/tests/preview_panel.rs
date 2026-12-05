@@ -170,6 +170,20 @@ fn preview_panel_state_machine() {
     // Landscape 16:9 on a ~900 px panel: the body follows the aspect ratio.
     let landscape_h = w.get_preview_panel_height();
 
+    let image_point = slint::LogicalPosition::new(
+        w.get_shelf_canvas_width() / 2.0,
+        w.get_shelf_depth() + 8.0 + landscape_h / 2.0,
+    );
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: image_point,
+        delta_x: 0.0,
+        delta_y: 60.0,
+    });
+    let sharpened = w.get_preview().image.size();
+    assert!(sharpened.width > size.width);
+    assert!(sharpened.width <= (2 * size.width).min(1536));
+    assert_eq!(ctrl.preview_held_bytes(), (sharpened.width * sharpened.height * 4) as usize);
+
     // Another card switches: one raster, taller panel for the portrait (clamped).
     ctrl.click_card(1);
     assert_eq!(ctrl.preview_item().unwrap(), api.store().list(&cloudwind_shelf_core::Query::All, 2, 0)[1].id);
@@ -374,6 +388,24 @@ fn preview_panel_state_machine() {
     slint::platform::update_timers_and_animations();
     w.window().dispatch_event(WindowEvent::KeyPressed { text: "b".into() });
     assert_eq!(w.get_search_query().as_str(), "ab");
+
+    // Dragging from the preview tears down its raster and reserve before native drag dispatch.
+    w.set_search_query("".into());
+    w.invoke_search_changed("".into());
+    ctrl.set_preview_double_click_interval(Duration::ZERO);
+    ctrl.click_card(0);
+    fit(&ctrl);
+    w.window().dispatch_event(WindowEvent::PointerPressed {
+        position: image_point,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(image_point.x + 16.0, image_point.y),
+    });
+    assert!(ctrl.is_dragging());
+    assert!(ctrl.preview_closed());
+    assert_eq!(ctrl.preview_held_bytes(), 0);
+    assert_eq!(ctrl.preview_reserve(), 0.0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

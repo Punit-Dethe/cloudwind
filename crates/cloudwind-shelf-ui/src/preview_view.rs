@@ -87,6 +87,7 @@ struct Inner {
     /// What the window shows now.
     shown: PreviewData,
     loader: Loader,
+    zoom_load: Option<LoadJob>,
     last_tick: Option<Instant>,
     last_click: Option<(ItemId, Instant)>,
     double_click: Duration,
@@ -119,6 +120,7 @@ impl PreviewView {
                 pending_ready: false,
                 shown: PreviewData::default(),
                 loader: Loader::default(),
+                zoom_load: None,
                 last_tick: None,
                 last_click: None,
                 double_click: Duration::from_millis(500),
@@ -267,7 +269,7 @@ impl PreviewView {
         };
         let layout = read_layout(&window);
         let scale = window.window().scale_factor();
-        let (info, spec, footer, job) = build_request(item, kind, &layout, scale);
+        let (mut info, spec, footer, job) = build_request(item, kind, &layout, scale);
         {
             let mut inner = self.inner.borrow_mut();
             if !inner.enabled || inner.shelf_hiding {
@@ -275,6 +277,7 @@ impl PreviewView {
             }
             inner.generation += 1;
             let generation = inner.generation;
+            info.revision = generation as i32;
             let size = panel_size(&layout, spec, footer);
             inner.panel = size;
             inner.target = Some(Target {
@@ -285,6 +288,7 @@ impl PreviewView {
             inner.motion.request(size.height);
             inner.pending = Some(info);
             inner.pending_ready = false;
+            inner.zoom_load = job.as_ref().filter(|job| job.kind == PreviewKind::Image).cloned();
             inner.reserve = inner.reserve.max(layout.reserve_for(size));
             match job {
                 Some(mut job) => {
@@ -305,6 +309,40 @@ impl PreviewView {
             }
         }
         self.after_change(&window);
+    }
+
+    /// Upgrade the current image once on demand, using the ordinary preview worker.
+    pub(crate) fn sharpen(&self) {
+        const MAX_ZOOM_SIDE: u32 = 1536;
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.pending.is_some() || !inner.shown.active || !inner.shown.has_image {
+                return;
+            }
+            let Some(mut job) = inner.zoom_load.take() else {
+                return;
+            };
+            let (w, h) = media_box(inner.panel, true, window.window().scale_factor());
+            let raster = inner.shown.image.size();
+            if raster.width.max(raster.height) >= MAX_ZOOM_SIDE
+                || job.src_dims.is_some_and(|(w, h)| w <= raster.width && h <= raster.height)
+            {
+                return;
+            }
+            job.box_w = w.saturating_mul(2).min(MAX_ZOOM_SIDE);
+            job.box_h = h.saturating_mul(2).min(MAX_ZOOM_SIDE);
+            job.generation = inner.generation;
+            if inner.sync_loading {
+                let loaded = finish_job(&job);
+                Self::accept_loaded(&mut inner, &window, &read_layout(&window), loaded);
+            } else {
+                inner.loader.in_flight = Some(spawn_load(job));
+            }
+        }
+        self.ensure_timer();
     }
 
     /// Close with the slide-out; the content is freed when it has gone.
@@ -535,6 +573,7 @@ impl PreviewView {
         }
         if step.closed {
             inner.target = None;
+            inner.zoom_load = None;
             inner.pending = None;
             inner.pending_ready = false;
             inner.loader = Loader::default();
@@ -553,6 +592,15 @@ impl PreviewView {
             return;
         }
         let Some(pending) = inner.pending.as_mut() else {
+            if let Some(buffer) = loaded.buffer {
+                let current = inner.shown.image.size();
+                if buffer.width() > current.width || buffer.height() > current.height {
+                    inner.shown.image = Image::default();
+                    window.set_preview(inner.shown.clone());
+                    inner.shown.image = Image::from_rgba8(buffer);
+                    window.set_preview(inner.shown.clone());
+                }
+            }
             return;
         };
         // Release the outgoing raster before the incoming one is installed: never two at once.

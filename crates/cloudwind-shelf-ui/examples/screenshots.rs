@@ -253,6 +253,16 @@ fn main() -> anyhow::Result<()> {
     ctrl.set_reduced_motion(true);
     ctrl.window().show()?;
 
+    let weak = ctrl.window().as_weak();
+    ctrl.window().on_menu_canvas_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().set_size(LogicalSize::new(
+                ui.get_shelf_canvas_width(),
+                ui.get_shelf_canvas_height(),
+            ));
+        }
+    });
+
     // 1. Normal History tab (Dark theme)
     ctrl.set_theme(ThemeMode::Dark);
     ctrl.set_mode(ShelfMode::Normal);
@@ -267,6 +277,10 @@ fn main() -> anyhow::Result<()> {
     // 2. Quick Send lane tab (showing TTL countdown badges & all media/file/text/link/color kinds)
     ctrl.select_tab("quick-send");
     render_window_to_png(&out_dir.join("02_quick_send_ttl.png"), false)?;
+
+    ctrl.set_force_hover_index(Some(0));
+    render_window_to_png(&out_dir.join("02b_received_hover_save.png"), false)?;
+    ctrl.set_force_hover_index(None);
 
     // 3. Type-filter mode (Grid toggle): present types only, selected filter, filter + search,
     //    and mid-animation staggered fade-out / fade-in frames.
@@ -346,7 +360,7 @@ fn main() -> anyhow::Result<()> {
     ctrl.window().set_category_menu_open(false);
     ctrl.window().set_category_menu_page("main".into());
 
-    // 12c. Menu near the right edge stays inside the window (Quick Send card: Save permanently)
+    // 12c. Quick Send menu opens at a card near the right edge.
     ctrl.select_tab("quick-send");
     ctrl.window().invoke_open_menu_for_slot(4, 900.0, 60.0);
     render_window_to_png(&out_dir.join("12c_card_menu_edge_quick_send.png"), false)?;
@@ -1561,6 +1575,21 @@ fn preview_shots(out_dir: &Path, scale: f32) -> anyhow::Result<()> {
         fit_canvas(&ctrl);
         render_window_to_png(&out_dir.join(name), false)?;
     }
+
+    ctrl.click_card(0);
+    fit_canvas(&ctrl);
+    let ui = ctrl.window();
+    for _ in 0..4 {
+        ui.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(
+                ui.get_shelf_canvas_width() * 0.66,
+                ui.get_shelf_depth() + 8.0 + ui.get_preview_panel_height() * 0.5,
+            ),
+            delta_x: 0.0,
+            delta_y: 75.0,
+        });
+    }
+    render_window_to_png(&out_dir.join("50b_preview_image_zoomed.png"), false)?;
 
     // Bottom mount: the panel sits over the shelf.
     ctrl.click_card(5);

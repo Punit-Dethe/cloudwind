@@ -240,6 +240,18 @@ component FilterTabChip inherits Rectangle {
     }
 }
 
+global MenuMetrics {
+    out property <length> row-height: 26px;
+    out property <length> separator-height: 9px;
+    out property <length> padding: 5px;
+    out property <length> spacing: 1px;
+
+    // Each page has one separator and one gap per action.
+    public pure function page-height(actions: int) -> length {
+        return 2 * self.padding + actions * (self.row-height + self.spacing) + self.separator-height;
+    }
+}
+
 // One row of the card menu.
 component MenuRow inherits Rectangle {
     in property <string> text;
@@ -250,7 +262,7 @@ component MenuRow inherits Rectangle {
     in property <bool> checked: false;
     callback clicked();
 
-    height: 26px;
+    height: MenuMetrics.row-height;
     border-radius: 7px;
     background: enabled && ta.has-hover ? (danger ? Theme.red-tint : Theme.popup-hover) : transparent;
 
@@ -306,7 +318,7 @@ component MenuRow inherits Rectangle {
 }
 
 component MenuSeparator inherits Rectangle {
-    height: 9px;
+    height: MenuMetrics.separator-height;
     Rectangle {
         x: 8px;
         y: 4px;
@@ -357,10 +369,51 @@ export component ShelfWindow inherits Window {
     out property <length> shelf-height: 110px + CardMetrics.height;
     // The preview panel (ui/preview.slint) grows the canvas away from the edge by
     // `preview-reserve` while it is shown; Rust sets it and resizes the window.
-    out property <length> shelf-canvas-width: root.vertical
+    private property <length> base-canvas-width: root.vertical
         ? root.side-width + 16px + root.preview-reserve : root.row-max-width + root.canvas-slack;
-    out property <length> shelf-canvas-height: root.vertical
+    private property <length> base-canvas-height: root.vertical
         ? root.side-length + root.canvas-slack : root.shelf-height + 16px + root.preview-reserve;
+    out property <length> shelf-canvas-width: root.category-menu-open
+        ? max(root.base-canvas-width, root.menu-canvas-width) : root.base-canvas-width;
+    out property <length> shelf-canvas-height: root.category-menu-open
+        ? max(root.base-canvas-height, root.menu-canvas-height) : root.base-canvas-height;
+    callback menu-canvas-changed();
+    changed menu-canvas-width => { if root.category-menu-open { root.menu-canvas-changed(); } }
+    changed menu-canvas-height => { if root.category-menu-open { root.menu-canvas-changed(); } }
+    changed category-menu-open => { root.menu-canvas-changed(); }
+
+    // Menu anchor and geometry are in monitor work-area coordinates. The canvas is flush
+    // with its mounted edge and centred on the other axis, even while it grows.
+    private property <length> work-width: root.vertical ? root.work-depth : root.work-along;
+    private property <length> work-height: root.vertical ? root.work-along : root.work-depth;
+    private property <length> canvas-left: root.edge == NotchEdge.right ? root.work-width - root.width
+        : root.edge == NotchEdge.left ? 0px : (root.work-width - root.width) / 2;
+    private property <length> canvas-top: root.edge == NotchEdge.bottom ? root.work-height - root.height
+        : root.edge == NotchEdge.top ? 0px : (root.work-height - root.height) / 2;
+    private property <length> menu-width: min(196px, max(1px, root.work-width - 12px));
+    private property <bool> menu-can-open: root.menu-card.kind != CardKind.text && root.menu-card.kind != CardKind.color;
+    private property <bool> menu-can-reveal: root.menu-card.kind == CardKind.file || root.menu-card.kind == CardKind.image || root.menu-card.kind == CardKind.video;
+    private property <length> main-menu-height: MenuMetrics.page-height(3
+        + (root.menu-can-open ? 1 : 0) + (root.menu-can-reveal ? 1 : 0)
+        + (root.menu-card.can-save ? 1 : 0));
+    private property <length> category-page-height: MenuMetrics.page-height(2 + root.categories.length);
+    private property <length> menu-height: min(
+        root.category-menu-page == "main" ? root.main-menu-height : root.category-page-height,
+        540px, max(1px, root.work-height - 12px));
+    private property <length> menu-left: clamp(
+        root.category-menu-x + (root.category-menu-x + root.menu-width + 6px > root.work-width ? -root.menu-width : 0px),
+        6px, max(6px, root.work-width - root.menu-width - 6px));
+    private property <length> menu-top: clamp(
+        root.category-menu-y + (root.category-menu-y + root.menu-height + 6px > root.work-height ? -root.menu-height : 0px),
+        6px, max(6px, root.work-height - root.menu-height - 6px));
+    private property <length> menu-canvas-width: min(root.work-width, 2px + (
+        root.edge == NotchEdge.left ? root.menu-left + root.menu-width
+        : root.edge == NotchEdge.right ? root.work-width - root.menu-left
+        : 2 * max(root.work-width / 2 - root.menu-left, root.menu-left + root.menu-width - root.work-width / 2)));
+    private property <length> menu-canvas-height: min(root.work-height, 2px + (
+        root.edge == NotchEdge.top ? root.menu-top + root.menu-height
+        : root.edge == NotchEdge.bottom ? root.work-height - root.menu-top
+        : 2 * max(root.work-height / 2 - root.menu-top, root.menu-top + root.menu-height - root.work-height / 2)));
     out property <length> shelf-extra-spacing: root.shelf-height - 206px;
     // Row body width (top/bottom).
     out property <length> shelf-width: min(root.row-max-width,
@@ -387,6 +440,7 @@ export component ShelfWindow inherits Window {
     callback preview-reveal-file();
     callback preview-open();
     callback preview-close();
+    callback preview-sharpen();
     callback key-preview-toggle();
     // The visible shelf including the preview, for the hover watcher's keep-open bounds.
     out property <length> hover-width: root.preview-reserve <= 0px ? panel.notch-width
@@ -696,8 +750,8 @@ export component ShelfWindow inherits Window {
         root.category-menu-item-id = card.id;
         root.category-menu-current-cat = card.category-id;
         root.category-menu-page = "main";
-        root.category-menu-x = align-right ? x - 196px : x;
-        root.category-menu-y = y;
+        root.category-menu-x = root.canvas-left + x - (align-right ? root.menu-width : 0px);
+        root.category-menu-y = root.canvas-top + y;
         root.category-menu-open = true;
     }
 
@@ -1439,6 +1493,7 @@ export component ShelfWindow inherits Window {
                                 delete-clicked(id) => {
                                     root.card-delete(id);
                                 }
+                                save-clicked(id) => { root.card-save(id); }
                                 favorite-clicked(id) => {
                                     root.card-favorite(id);
                                 }
@@ -1517,151 +1572,6 @@ export component ShelfWindow inherits Window {
                 }
             }
 
-            // Card menu: drawn inside the shelf window (no native popup window, so it can never
-            // steal focus or activate anything). Outside click or Esc dismisses it.
-            if root.category-menu-open : menu-layer := Rectangle {
-                width: 100%;
-                height: 100%;
-                background: Theme.menu-backdrop;
-
-                TouchArea {
-                    width: 100%;
-                    height: 100%;
-                    clicked => { root.close-card-menu(); }
-                    pointer-event(ev) => {
-                        if ev.kind == PointerEventKind.down && ev.button != PointerEventButton.left {
-                            root.close-card-menu();
-                        }
-                    }
-                    scroll-event(ev) => {
-                        root.close-card-menu();
-                        accept
-                    }
-                }
-
-                menu-box := Rectangle {
-                    // Anchor arrives in window coordinates; convert to this layer and keep inside.
-                    x: clamp(root.category-menu-x - menu-layer.absolute-position.x, 6px, parent.width - self.width - 6px);
-                    y: clamp(root.category-menu-y - menu-layer.absolute-position.y, 6px, max(6px, parent.height - self.height - 6px));
-                    width: min(196px, max(120px, parent.width - 12px));
-                    height: min(
-                        root.category-menu-page == "main" ? main-col.preferred-height : cat-col.preferred-height,
-                        parent.height - 12px
-                    );
-                    border-radius: Theme.radius-menu;
-                    background: Theme.popup-bg;
-                    border-width: 1px;
-                    border-color: Theme.popup-border;
-                    clip: true;
-
-                    // Swallow clicks on the menu chrome so they don't dismiss it.
-                    TouchArea {}
-
-                    main-col := VerticalLayout {
-                        visible: root.category-menu-page == "main";
-                        padding: 5px;
-                        spacing: 1px;
-
-                        if root.menu-card.kind != CardKind.text && root.menu-card.kind != CardKind.color : MenuRow {
-                            text: "Open";
-                            clicked => {
-                                root.close-card-menu();
-                                root.card-double-clicked(root.menu-card.id);
-                            }
-                            OpenIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                        }
-
-                        if root.menu-card.kind == CardKind.file || root.menu-card.kind == CardKind.image || root.menu-card.kind == CardKind.video : MenuRow {
-                            text: "Show in folder";
-                            clicked => {
-                                root.close-card-menu();
-                                root.card-reveal(root.menu-card.id);
-                            }
-                            FolderIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                        }
-
-                        MenuRow {
-                            text: "Send to device";
-                            enabled: root.has-sendable-device;
-                            detail: root.has-sendable-device ? root.selected-device-alias : "Offline";
-                            clicked => {
-                                root.close-card-menu();
-                                root.card-send(root.menu-card.id);
-                            }
-                            SendIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.accent; }
-                        }
-
-                        if root.menu-card.can-save : MenuRow {
-                            text: "Save permanently";
-                            clicked => {
-                                root.close-card-menu();
-                                root.card-save(root.menu-card.id);
-                            }
-                            SaveIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                        }
-
-                        MenuRow {
-                            text: "Move to category";
-                            submenu: true;
-                            clicked => { root.category-menu-page = "categories"; }
-                            FolderIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
-                        }
-
-                        MenuSeparator {}
-
-                        MenuRow {
-                            text: "Delete";
-                            danger: true;
-                            clicked => {
-                                root.close-card-menu();
-                                root.card-delete(root.menu-card.id);
-                            }
-                            TrashIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.red; }
-                        }
-                    }
-
-                    Flickable {
-                        visible: root.category-menu-page == "categories";
-                        width: 100%;
-                        height: 100%;
-                        mouse-drag-pan-enabled: false;
-                        content-height: cat-col.preferred-height;
-
-                        cat-col := VerticalLayout {
-                            padding: 5px;
-                            spacing: 1px;
-
-                            MenuRow {
-                                text: "Move to category";
-                                clicked => { root.category-menu-page = "main"; }
-                                ChevronLeftIcon { y: 8px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
-                            }
-
-                            MenuSeparator {}
-
-                            MenuRow {
-                                text: "None (All)";
-                                checked: root.category-menu-current-cat == "";
-                                clicked => {
-                                    root.card-move-to-category(root.category-menu-item-id, "");
-                                    root.close-card-menu();
-                                }
-                            }
-
-                            for cat in root.categories : MenuRow {
-                                text: cat.name;
-                                detail: cat.count;
-                                checked: root.category-menu-current-cat == cat.id;
-                                clicked => {
-                                    root.card-move-to-category(root.category-menu-item-id, cat.id);
-                                    root.close-card-menu();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             // About overlay (required Slint Royalty-Free AboutSlint widget)
             if root.show-about : AboutOverlay {
                 app-version: root.app-version;
@@ -1723,8 +1633,169 @@ export component ShelfWindow inherits Window {
                 reveal-clicked => { root.preview-reveal-file(); }
                 open-clicked => { root.preview-open(); }
                 close-clicked => { root.preview-close(); }
+                drag-started => {
+                    if root.preview.active {
+                        root.card-drag-started(root.preview.id);
+                    }
+                }
+                sharpen-image => { root.preview-sharpen(); }
             }
         }
+
+        // Paint above the notch and preview in the same layered window.
+        if root.category-menu-open : menu-layer := Rectangle {
+            width: 100%;
+            height: 100%;
+            Rectangle {
+                x: root.edge == NotchEdge.left ? 0px : root.edge == NotchEdge.right ? parent.width - self.width : (parent.width - self.width) / 2;
+                y: root.edge == NotchEdge.top ? 0px : root.edge == NotchEdge.bottom ? parent.height - self.height : (parent.height - self.height) / 2;
+                width: root.vertical ? root.shelf-depth : root.shelf-along;
+                height: root.vertical ? root.shelf-along : root.shelf-depth;
+                border-radius: 18px;
+                background: Theme.menu-backdrop;
+            }
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { root.close-card-menu(); }
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down && ev.button != PointerEventButton.left {
+                        root.close-card-menu();
+                    }
+                }
+                scroll-event(ev) => {
+                    root.close-card-menu();
+                    accept
+                }
+            }
+
+            menu-box := Rectangle {
+                x: root.menu-left - root.canvas-left;
+                y: root.menu-top - root.canvas-top;
+                width: root.menu-width;
+                height: root.menu-height;
+                border-radius: Theme.radius-menu;
+                background: Theme.popup-bg;
+                border-width: 1px;
+                border-color: Theme.popup-border;
+                clip: true;
+
+                // Swallow clicks on the menu chrome so they don't dismiss it.
+                TouchArea {}
+
+                Flickable {
+                    visible: root.category-menu-page == "main";
+                    width: 100%;
+                    height: 100%;
+                    mouse-drag-pan-enabled: false;
+                    content-height: root.main-menu-height;
+
+                    VerticalLayout {
+                        padding: MenuMetrics.padding;
+                        spacing: MenuMetrics.spacing;
+
+                        if root.menu-can-open : MenuRow {
+                            text: "Open";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-double-clicked(root.menu-card.id);
+                            }
+                            OpenIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                        }
+
+                        if root.menu-can-reveal : MenuRow {
+                            text: "Show in folder";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-reveal(root.menu-card.id);
+                            }
+                            FolderIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                        }
+
+                        MenuRow {
+                            text: "Send to device";
+                            enabled: root.has-sendable-device;
+                            detail: root.has-sendable-device ? root.selected-device-alias : "Offline";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-send(root.menu-card.id);
+                            }
+                            SendIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.accent; }
+                        }
+
+                        if root.menu-card.can-save : MenuRow {
+                            text: "Save to device";
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-save(root.menu-card.id);
+                            }
+                            SaveIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                        }
+
+                        MenuRow {
+                            text: "Move to category";
+                            submenu: true;
+                            clicked => { root.category-menu-page = "categories"; }
+                            FolderIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                        }
+
+                        MenuSeparator {}
+
+                        MenuRow {
+                            text: "Delete";
+                            danger: true;
+                            clicked => {
+                                root.close-card-menu();
+                                root.card-delete(root.menu-card.id);
+                            }
+                            TrashIcon { y: 6.5px; width: 13px; height: 13px; icon-color: Theme.red; }
+                        }
+                    }
+                }
+
+                Flickable {
+                    visible: root.category-menu-page == "categories";
+                    width: 100%;
+                    height: 100%;
+                    mouse-drag-pan-enabled: false;
+                    content-height: root.category-page-height;
+
+                    VerticalLayout {
+                        padding: MenuMetrics.padding;
+                        spacing: MenuMetrics.spacing;
+
+                        MenuRow {
+                            text: "Move to category";
+                            clicked => { root.category-menu-page = "main"; }
+                            ChevronLeftIcon { y: 8px; width: 10px; height: 10px; icon-color: Theme.ink-2; }
+                        }
+
+                        MenuSeparator {}
+
+                        MenuRow {
+                            text: "None (All)";
+                            checked: root.category-menu-current-cat == "";
+                            clicked => {
+                                root.card-move-to-category(root.category-menu-item-id, "");
+                                root.close-card-menu();
+                            }
+                        }
+
+                        for cat in root.categories : MenuRow {
+                            text: cat.name;
+                            detail: cat.count;
+                            checked: root.category-menu-current-cat == cat.id;
+                            clicked => {
+                                root.card-move-to-category(root.category-menu-item-id, cat.id);
+                                root.close-card-menu();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
     }
 }
 

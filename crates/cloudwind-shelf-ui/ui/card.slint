@@ -20,6 +20,7 @@ import { CardData, CardKind, LinkArtwork } from "types.slint";
 import { Theme, CardMetrics } from "theme.slint";
 import {
     CopyIcon,
+    SaveIcon,
     StarIcon,
     PlayIcon,
     TrashIcon,
@@ -78,6 +79,7 @@ export component ShelfCard inherits Rectangle {
     callback card-double-clicked(id: string);
     callback copy-clicked(id: string);
     callback favorite-clicked(id: string);
+    callback save-clicked(id: string);
     callback delete-clicked(id: string);
     // Open the card menu anchored at (x, y) in window coordinates.
     // `align-right`: the menu's right edge goes at x (the "more" button) instead of its left edge.
@@ -596,8 +598,22 @@ export component ShelfCard inherits Rectangle {
                 }
             }
 
-            OverlayButton {
+            if data.show-save-button : OverlayButton {
                 x: root.width - 6px - CardMetrics.button * 2 - 2px;
+                y: 6px;
+                label: "Save to device";
+                clicked => { root.save-clicked(data.id); }
+                right-clicked(x, y) => { root.menu-requested(data.id, x, y, false); }
+                SaveIcon {
+                    width: CardMetrics.button-icon;
+                    height: CardMetrics.button-icon;
+                    icon-color: #ffffff;
+                }
+            }
+
+            OverlayButton {
+                x: root.width - 6px - CardMetrics.button
+                    - (data.show-save-button ? 0px : CardMetrics.button + 2px);
                 y: 6px;
                 label: "Copy";
                 clicked => { root.copy-clicked(data.id); }
@@ -614,7 +630,8 @@ export component ShelfCard inherits Rectangle {
 
         // The star keeps one spot: an outline on hover, filled in place once favorited.
         star := OverlayButton {
-            x: root.width - 6px - CardMetrics.button;
+            x: root.width - 6px - CardMetrics.button
+                - (data.show-save-button ? (CardMetrics.button + 2px) * 2 : 0px);
             y: 6px;
             plate: root.show-actions;
             opacity: root.show-actions || data.favorite ? 1 : 0;

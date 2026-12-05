@@ -620,7 +620,7 @@ impl ControllerState {
             let model_index = start + idx;
             let selected = self.selection.selected.contains(&item.id);
             let focused = model_index == self.selection.focused_index && !self.items.is_empty();
-            cards.push(item_to_card_data(
+            let mut card = item_to_card_data(
                 item,
                 model_index,
                 now,
@@ -628,7 +628,12 @@ impl ControllerState {
                 focused,
                 bg_rgb,
                 &mut self.thumbs,
-            ));
+            );
+            card.can_save = self.api.can_save(item);
+            card.show_save_button = card.can_save
+                && item.lane == Lane::QuickSend
+                && item.origin.device != cloudwind_shelf_core::Origin::THIS_PC;
+            cards.push(card);
         }
 
         window.set_visible_cards(ModelRc::new(VecModel::from(cards)));
@@ -1639,6 +1644,10 @@ impl ShelfController {
                         let target = s.filter_mode;
                         s.pill_swap.snap_to(target);
                     }
+                    let preview = Rc::clone(&st.borrow().preview);
+                    #[cfg(windows)]
+                    let preview_was_visible = preview.reserve() > 0.0;
+                    preview.close_now();
                     w.set_card_dragging(true);
                     let weak = w.as_weak();
                     let state = Rc::clone(&st);
@@ -1648,6 +1657,10 @@ impl ShelfController {
                             let win_handle = w.window().window_handle();
                             match ShelfWindowHandle::from_window(&win_handle) {
                                 Ok(handle) => {
+                                    #[cfg(windows)]
+                                    if preview_was_visible {
+                                        windows::present_before_drag(&handle);
+                                    }
                                     if let Err(err) = start_drag(&handle, payload, None) {
                                         state.borrow().show_error(&w, format!("Drag error: {err}"));
                                     }
@@ -1787,6 +1800,11 @@ impl ShelfController {
         }
         {
             let st = Rc::clone(state);
+            let zoom_state = Rc::clone(state);
+            window.on_preview_sharpen(move || {
+                let preview = Rc::clone(&zoom_state.borrow().preview);
+                preview.sharpen();
+            });
             window.on_preview_close(move || {
                 let preview = Rc::clone(&st.borrow().preview);
                 preview.close();

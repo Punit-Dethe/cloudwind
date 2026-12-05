@@ -1279,6 +1279,19 @@ impl WindowAdapterInternal for Win32WindowAdapter {
     }
 }
 
+/// Present the collapsed preview before entering the OLE modal loop.
+pub(crate) fn present_before_drag(handle: &ShelfWindowHandle) {
+    if let Some(window) = handle.hwnd().and_then(|hwnd| find_window(hwnd as HWND)) {
+        if window.is_visible() {
+            if let Err(err) = window.present() {
+                if let Some(on_error) = window.on_error.borrow().as_ref() {
+                    on_error(err);
+                }
+            }
+        }
+    }
+}
+
 fn find_window(hwnd: HWND) -> Option<Rc<Win32WindowAdapter>> {
     WINDOWS.with(|list| {
         list.borrow()

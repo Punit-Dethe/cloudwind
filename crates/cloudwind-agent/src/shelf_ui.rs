@@ -401,6 +401,11 @@ impl DesktopWindow {
         }
 
         let ui = window.ui();
+        ui.on_menu_canvas_changed(|| {
+            Timer::single_shot(Duration::ZERO, || {
+                with_window(DesktopWindow::fit_canvas);
+            });
+        });
         ui.on_request_close(|| queue(Host::hide));
         ui.on_item_picked(|| queue(Host::hide));
         ui.on_request_text_focus(|| {
@@ -773,7 +778,12 @@ impl DesktopWindow {
             && !previous.escape
             && (drag || !self.ui().get_keyboard_active() || foreground() != self.hwnd())
         {
-            self.hide();
+            let ui = self.ui();
+            if ui.get_category_menu_open() {
+                ui.set_category_menu_open(false);
+            } else {
+                self.hide();
+            }
             return;
         }
         if !drag

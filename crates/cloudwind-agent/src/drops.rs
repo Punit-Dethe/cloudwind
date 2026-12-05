@@ -67,6 +67,8 @@ pub struct DropItem {
     kept: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     favorite_keep: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    favorite_only_save: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -379,6 +381,7 @@ impl DropStore {
             },
             kept: Some(false),
             favorite_keep: false,
+            favorite_only_save: false,
         };
         let pruned = self.commit_move(&mut items, tmp, &entry, modified)?;
         events.push(DropEvent::Placed(entry.clone()));
@@ -446,6 +449,7 @@ impl DropStore {
                 next[idx].favorite_keep = true;
             } else {
                 next[idx].kept = Some(true);
+                next[idx].favorite_only_save = false;
             }
             if next[idx] != items[idx] {
                 Self::persist(&self.manifest_path, &next)?;
@@ -466,11 +470,24 @@ impl DropStore {
         promoted.saved_at = Some(at);
         promoted.kept = Some(!favorite);
         promoted.favorite_keep = favorite;
+        promoted.favorite_only_save = favorite;
 
         let pruned = self.commit_move(&mut items, &src, &promoted, None)?;
         events.push(DropEvent::Promoted(promoted.clone()));
         events.extend(pruned.into_iter().map(DropEvent::Removed));
         Ok(promoted)
+    }
+
+    #[cfg(feature = "shelf")]
+    pub fn was_saved_only_for_favorite(&self, id: &str) -> bool {
+        let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        items.iter().any(|it| {
+            it.id == id
+                && it.mode == DropMode::Save
+                && it.kept == Some(false)
+                // Older favorite promotions recorded the save time, but had no separate flag.
+                && (it.favorite_only_save || it.saved_at != Some(it.received_at))
+        })
     }
 
     /// Unstarring returns a favorite-only save to the receive-activity limit.
