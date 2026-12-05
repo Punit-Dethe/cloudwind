@@ -1,4 +1,4 @@
-# Cloudwind
+# slipstream
 
 **A clipboard-first shelf and fast two-way phone ↔ PC transfer app over your home Wi-Fi.**
 
