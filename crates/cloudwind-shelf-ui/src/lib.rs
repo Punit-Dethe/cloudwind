@@ -921,6 +921,12 @@ impl ShelfController {
         subscribe_live: bool,
     ) -> Self {
         window.set_app_version(env!("CARGO_PKG_VERSION").into());
+        window.on_about_icon(|| {
+            placeholder::decode_png_image(include_bytes!(
+                "../../../assets/brand/slipstream-icon-64.png"
+            ))
+            .unwrap_or_default()
+        });
         window.global::<Theme>().set_variant(ShelfTheme::Dark);
         window.invoke_sync_palette();
 
