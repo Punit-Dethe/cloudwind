@@ -20,7 +20,7 @@ use crate::{
 
 pub const DEFAULT_UI_PORT: u16 = 47616;
 const MAX_HEADER_LINES: usize = 64;
-const MAX_POST_BODY: usize = 16 * 1024;
+const MAX_POST_BODY: usize = 64 * 1024;
 #[cfg(feature = "shelf")]
 const MAX_SEND_BODY: usize = 2 * 1024 * 1024;
 #[cfg(feature = "shelf")]

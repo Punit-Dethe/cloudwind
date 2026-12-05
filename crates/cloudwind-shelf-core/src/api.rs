@@ -12,6 +12,7 @@ use crate::{
     error::Result,
     model::{CategoryId, ItemId},
     retention::RetentionPolicy,
+    routing::CaptureRule,
     store::ItemStore,
 };
 
@@ -174,6 +175,9 @@ pub struct ShelfSettings {
     pub link_preview_opt_in: bool,
     /// Size of the shelf's cards (the shelf re-lays out live when it changes).
     pub card_size: CardSize,
+    /// Ordered per-app capture routing rules (first enabled match wins).
+    #[serde(default)]
+    pub capture_rules: Vec<CaptureRule>,
 }
 
 impl Default for ShelfSettings {
@@ -191,6 +195,7 @@ impl Default for ShelfSettings {
             retention: RetentionPolicy::default(),
             link_preview_opt_in: false,
             card_size: CardSize::Medium,
+            capture_rules: Vec::new(),
         }
     }
 }

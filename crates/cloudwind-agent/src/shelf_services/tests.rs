@@ -103,6 +103,7 @@ fn clipboard_capture_follows_settings_and_pause() {
     let password_manager = CaptureInput {
         source: Some(cloudwind_shelf_core::SourceApp {
             name: "KeePassXC.exe".into(),
+            key: None,
             icon_png: None,
         }),
         ..text_input("hunter2")

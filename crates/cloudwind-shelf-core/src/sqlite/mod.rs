@@ -87,7 +87,7 @@ const FTS_MIN_CHARS: usize = 3;
 const COLS: &str = "id, kind, lane, ptype, text, file_path, file_name, file_size, mime, sha256, \
     origin_device, app_name, (SELECT png FROM source_icons WHERE id = items.source_icon_id), \
     created_at, expires_at, favorite, category, thumb, \
-    link_present, link_title, link_image, link_fetched_at";
+    link_present, link_title, link_image, link_fetched_at, app_key, hidden_from_history";
 
 const ORDER_NEWEST: &str = "ORDER BY created_at DESC, COALESCE(refreshed_order, seq) DESC";
 
@@ -279,6 +279,7 @@ fn row_to_item_at(r: &Row<'_>, o: usize) -> rusqlite::Result<Item> {
                 .map(|name| -> rusqlite::Result<SourceApp> {
                     Ok(SourceApp {
                         name,
+                        key: r.get(o + 22)?,
                         icon_png: r.get(o + 12)?,
                     })
                 })
@@ -288,6 +289,7 @@ fn row_to_item_at(r: &Row<'_>, o: usize) -> rusqlite::Result<Item> {
         expires_at: r.get::<_, Option<i64>>(o + 14)?.map(from_db),
         favorite: r.get(o + 15)?,
         category: r.get::<_, Option<String>>(o + 16)?.map(CategoryId),
+        hidden_from_history: r.get::<_, bool>(o + 23)?,
         thumb: r.get::<_, Option<String>>(o + 17)?.map(PathBuf::from),
         link_meta: if link_present {
             Some(LinkMeta {
@@ -1060,7 +1062,7 @@ impl SqliteStore {
                         created_at=?14, expires_at=?15, favorite=?16, category=?17, thumb=?18,
                         link_present=?19, link_title=?20, link_image=?21, link_fetched_at=?22,
                         dedupe_key=?23, search_body=?24, is_code=?25,
-                        thumb_bytes=?26, link_image_bytes=?27
+                        thumb_bytes=?26, link_image_bytes=?27, app_key=?28, hidden_from_history=?29
                      WHERE id=?1",
                     params![
                         item.id.0,
@@ -1090,6 +1092,8 @@ impl SqliteStore {
                         library::payload_is_code(&item.payload),
                         self.preview_size(item.thumb.as_deref()),
                         self.preview_size(link.and_then(|m| m.image.as_deref())),
+                        item.origin.app.as_ref().and_then(|a| a.key.as_deref()),
+                        item.hidden_from_history,
                     ],
                 )
                 .db()?;
@@ -1140,7 +1144,8 @@ impl SqliteStore {
             tx.execute(
                 "UPDATE items SET kind=?2, lane=?3, ptype=?4, text=?5, file_path=?6, file_name=?7,
                     file_size=?8, mime=?9, sha256=?10, origin_device=?11, app_name=?12, source_icon_id=?13,
-                    created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18
+                    created_at=?14, expires_at=?15, dedupe_key=?16, search_body=?17, is_code=?18,
+                    app_key=?19
                  WHERE id=?1",
                 params![
                     updated.id.0,
@@ -1161,6 +1166,7 @@ impl SqliteStore {
                     dedupe_key(&updated.payload),
                     search_body(&updated),
                     library::payload_is_code(&updated.payload),
+                    updated.origin.app.as_ref().and_then(|a| a.key.as_deref()),
                 ],
             )
             .db()?;
@@ -1355,6 +1361,10 @@ impl SqliteStore {
             let conn = self.lock();
             let (filter, arg): (&str, Option<Box<dyn ToSql>>) = match q {
                 Query::All => ("", None),
+                Query::Lane(Lane::Clipboard) => (
+                    "WHERE lane = ?3 AND hidden_from_history = 0",
+                    Some(Box::new(Lane::Clipboard.as_str())),
+                ),
                 Query::Lane(l) => ("WHERE lane = ?3", Some(Box::new(l.as_str()))),
                 Query::Category(c) => ("WHERE category = ?3", Some(Box::new(c.0.clone()))),
                 Query::Favorites => ("WHERE favorite = 1", None),
@@ -1396,7 +1406,8 @@ impl SqliteStore {
             let conn = self.lock();
             let mut c = conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(lane = 'quick_send'), 0),
-                        COALESCE(SUM(lane = 'clipboard'), 0), COALESCE(SUM(favorite), 0)
+                        COALESCE(SUM(lane = 'clipboard' AND hidden_from_history = 0), 0),
+                        COALESCE(SUM(favorite), 0)
                  FROM items",
                 [],
                 |r| {
@@ -1440,6 +1451,57 @@ impl SqliteStore {
                 })
             })?;
             rows.collect()
+        })()
+        .db();
+        self.observe(res, false)
+    }
+
+    /// Distinct recently seen local source applications with stable keys, newest first.
+    pub fn try_recent_source_apps(&self, limit: usize) -> Result<Vec<SourceApp>> {
+        let res = (|| -> rusqlite::Result<Vec<SourceApp>> {
+            let conn = self.lock();
+            let mut st = conn.prepare(
+                "SELECT i.app_name, i.app_key,
+                        (SELECT png FROM source_icons WHERE id = i.source_icon_id)
+                 FROM items i
+                 JOIN (
+                     SELECT app_key, MAX(seq) AS max_seq, MAX(created_at) AS max_created
+                     FROM items
+                     WHERE origin_device = 'pc' AND app_key IS NOT NULL AND app_key != ''
+                       AND app_name IS NOT NULL AND app_name != ''
+                     GROUP BY app_key
+                 ) latest ON latest.app_key = i.app_key AND latest.max_seq = i.seq
+                 ORDER BY latest.max_created DESC, latest.max_seq DESC
+                 LIMIT ?1",
+            )?;
+            let rows = st.query_map([to_db_limit(limit)], |r| {
+                Ok(SourceApp {
+                    name: r.get(0)?,
+                    key: r.get(1)?,
+                    icon_png: r.get(2)?,
+                })
+            })?;
+            rows.collect()
+        })()
+        .db();
+        self.observe(res, false)
+    }
+
+    /// Latest cached PNG icon for a stable `app_key`.
+    pub fn source_app_icon(&self, app_key: &str) -> Result<Option<Vec<u8>>> {
+        let res = (|| -> rusqlite::Result<Option<Vec<u8>>> {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT s.png
+                 FROM items i
+                 JOIN source_icons s ON s.id = i.source_icon_id
+                 WHERE i.origin_device = 'pc' AND lower(i.app_key) = lower(?1)
+                 ORDER BY i.created_at DESC, i.seq DESC
+                 LIMIT 1",
+                [app_key],
+                |r| r.get(0),
+            )
+            .optional()
         })()
         .db();
         self.observe(res, false)
@@ -1645,9 +1707,9 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
         "INSERT INTO items (seq, id, kind, lane, ptype, text, file_path, file_name, file_size, mime,
             sha256, origin_device, app_name, source_icon_id, created_at, expires_at, favorite, category,
             thumb, link_present, link_title, link_image, link_fetched_at, dedupe_key, search_body,
-            external_id, is_code)
+            external_id, is_code, app_key, hidden_from_history)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22, ?23)",
+            ?19, 0, NULL, NULL, NULL, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             seq,
             item.id.0,
@@ -1672,6 +1734,8 @@ fn insert_row(conn: &Connection, n: NewItem, external_id: Option<&str>) -> Resul
             search_body(&item),
             external_id,
             library::payload_is_code(&item.payload),
+            item.origin.app.as_ref().and_then(|a| a.key.as_deref()),
+            item.hidden_from_history,
         ],
     )
     .db()?;
@@ -1900,6 +1964,10 @@ impl ItemStore for SqliteStore {
         self.try_categories_list()
     }
 
+    fn recent_source_apps(&self, limit: usize) -> Vec<SourceApp> {
+        self.try_recent_source_apps(limit).unwrap_or_default()
+    }
+
     fn list(&self, q: &Query, limit: usize, offset: usize) -> Vec<Item> {
         self.try_list_items(q, limit, offset).unwrap_or_default()
     }
@@ -1968,10 +2036,11 @@ impl ItemStore for SqliteStore {
                         if dup.origin.app != item.origin.app {
                             dup.origin = item.origin;
                             tx.execute(
-                                "UPDATE items SET app_name = ?1, source_icon_id = ?2,
-                                    search_body = ?3 WHERE id = ?4",
+                                "UPDATE items SET app_name = ?1, app_key = ?2, source_icon_id = ?3,
+                                    search_body = ?4 WHERE id = ?5",
                                 params![
                                     dup.origin.app.as_ref().map(|app| &app.name),
+                                    dup.origin.app.as_ref().and_then(|app| app.key.as_deref()),
                                     source_icon_id(&tx, dup.origin.app.as_ref())?,
                                     search_body(&dup),
                                     dup.id.0,
@@ -2000,12 +2069,19 @@ impl ItemStore for SqliteStore {
         let res = (|| {
             let conn = self.lock();
             check_category(&conn, &c)?;
-            let n = conn
-                .execute(
+            let n = if c.is_none() {
+                conn.execute(
+                    "UPDATE items SET category = NULL, hidden_from_history = 0 WHERE id = ?1",
+                    [&id.0],
+                )
+                .db()?
+            } else {
+                conn.execute(
                     "UPDATE items SET category = ?1 WHERE id = ?2",
                     params![c.as_ref().map(|c| &c.0), id.0],
                 )
-                .db()?;
+                .db()?
+            };
             if n == 0 {
                 return Err(ShelfError::ItemNotFound(id.0.clone()));
             }

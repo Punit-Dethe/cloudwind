@@ -1,0 +1,548 @@
+// Self-contained Capture Routing Rules section for the Settings page.
+import { Theme } from "../../../cloudwind-shelf-ui/ui/theme.slint";
+import {
+    ButtonFocus,
+    SectionHeader,
+    SurfaceCard,
+    Hairline,
+    ToggleSwitch,
+    PillButton,
+    StatusPill,
+    SegChoice,
+} from "controls.slint";
+
+export struct CaptureRuleView {
+    app-key: string,
+    app-name: string,
+    // "" (any) | "text" | "link" | "image" | "file" | "color" | "code"
+    kind: string,
+    kind-label: string,
+    category-id: string,
+    category-name: string,
+    category-missing: bool,
+    keep-in-history: bool,
+    enabled: bool,
+    is-unknown-clipboard: bool,
+    has-icon: bool,
+    icon: image,
+}
+
+export struct SourceAppOption {
+    key: string,
+    name: string,
+    is-unknown-clipboard: bool,
+    has-icon: bool,
+    icon: image,
+}
+
+export struct RuleCategoryOption {
+    id: string,
+    name: string,
+}
+
+export global CaptureRulesState {
+    in-out property <[CaptureRuleView]> rules: [];
+    in-out property <[SourceAppOption]> source-apps: [];
+    in-out property <[RuleCategoryOption]> categories: [];
+
+    // Inline editor state (-1 = adding a new rule, >= 0 = editing an existing rule).
+    in-out property <bool> editor-open: false;
+    in-out property <int> editing-index: -1;
+    in-out property <string> draft-app-key: "";
+    in-out property <string> draft-app-name: "";
+    in-out property <string> draft-kind: "";
+    in-out property <string> draft-category-id: "";
+    in-out property <bool> draft-keep-in-history: false;
+    in-out property <bool> draft-enabled: true;
+
+    callback open-add-editor();
+    callback open-edit-editor(int);
+    callback cancel-editor();
+    callback save-editor();
+    callback select-draft-app(string, string);
+    callback select-draft-kind(string);
+    callback select-draft-category(string);
+    callback toggle-rule-enabled(int, bool);
+    callback move-rule-up(int);
+    callback move-rule-down(int);
+    callback delete-rule(int);
+}
+
+component AppIconBadge inherits Rectangle {
+    in property <bool> has-icon: false;
+    in property <image> icon;
+    in property <bool> unknown: false;
+    in property <string> label: "";
+    in property <length> size: 20px;
+
+    width: root.size;
+    height: root.size;
+    border-radius: 5px;
+    background: root.unknown ? Theme.orange-tint : #1f1f24;
+    border-width: 1px;
+    border-color: root.unknown ? #ff9f0a40 : #ffffff18;
+    clip: true;
+
+    if root.has-icon: Image {
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        x: 1px;
+        y: 1px;
+        source: root.icon;
+        image-fit: contain;
+    }
+    if !root.has-icon: Text {
+        text: root.unknown ? "?" : root.label;
+        color: root.unknown ? Theme.orange : Theme.ink-2;
+        font-family: Theme.font-sans;
+        font-size: 10px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component SelectableChip inherits Rectangle {
+    in property <string> label;
+    in property <string> sub-badge: "";
+    in property <bool> active: false;
+    in property <bool> show-icon: false;
+    in property <bool> has-icon: false;
+    in property <image> icon;
+    in property <bool> unknown: false;
+    callback clicked();
+
+    height: 30px;
+    horizontal-stretch: 0;
+    border-radius: 9px;
+    background: root.active ? Theme.accent-tint : ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : focus.has-focus ? #ffffffa0 : #ffffff16;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.show-icon: AppIconBadge {
+            size: 16px;
+            has-icon: root.has-icon;
+            icon: root.icon;
+            unknown: root.unknown;
+            label: "";
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? #ffffff : Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+
+        if root.sub-badge != "": Text {
+            text: root.sub-badge;
+            color: root.active ? #ffd180 : Theme.orange;
+            font-family: Theme.font-sans;
+            font-size: 10px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    focus := ButtonFocus { activate => { root.clicked(); } }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.clicked(); }
+    }
+}
+
+export component CaptureRulesSection inherits VerticalLayout {
+    spacing: 10px;
+
+    HorizontalLayout {
+        alignment: space-between;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+            SectionHeader {
+                title: "CAPTURE ROUTING RULES";
+                badge: CaptureRulesState.rules.length == 0
+                    ? ""
+                    : CaptureRulesState.rules.length == 1
+                    ? "1 rule"
+                    : CaptureRulesState.rules.length + " rules";
+            }
+        }
+
+        if !CaptureRulesState.editor-open: PillButton {
+            label: "+ Add rule";
+            variant: "primary";
+            btn-height: 28px;
+            clicked => { CaptureRulesState.open-add-editor(); }
+        }
+    }
+
+    // Inline Add / Edit rule editor
+    if CaptureRulesState.editor-open: SurfaceCard {
+        border-color: #0a84ff55;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 14px;
+
+            Text {
+                text: CaptureRulesState.editing-index < 0 ? "New capture routing rule" : "Edit capture routing rule";
+                color: Theme.ink;
+                font-family: Theme.font-sans;
+                font-size: 13.5px;
+                font-weight: 600;
+            }
+
+            // 1. Source app picker
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "When copied from";
+                    color: Theme.ink-2;
+                    font-family: Theme.font-sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                }
+                Flickable {
+                    height: 36px;
+                    content-width: apps-row.preferred-width;
+                    content-height: 36px;
+                    apps-row := HorizontalLayout {
+                        spacing: 6px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        alignment: start;
+                        for app in CaptureRulesState.source-apps: SelectableChip {
+                            label: app.name;
+                            sub-badge: app.is-unknown-clipboard ? "Best-effort" : "";
+                            active: CaptureRulesState.draft-app-key == app.key;
+                            show-icon: true;
+                            has-icon: app.has-icon;
+                            icon: app.icon;
+                            unknown: app.is-unknown-clipboard;
+                            clicked => { CaptureRulesState.select-draft-app(app.key, app.name); }
+                        }
+                    }
+                }
+                if CaptureRulesState.draft-app-key == "clipboard:unknown": Text {
+                    text: "Best-effort: matches items whose writer could not be verified (such as background speech-to-text tools or ownerless clipboard writes).";
+                    wrap: word-wrap;
+                    color: Theme.orange;
+                    font-family: Theme.font-sans;
+                    font-size: 11px;
+                }
+            }
+
+            // 2. Kind filter
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Item type";
+                    color: Theme.ink-2;
+                    font-family: Theme.font-sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 9px;
+                        background: Theme.card-surface-subtle;
+                        border-width: 1px;
+                        border-color: #ffffff10;
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            SegChoice { label: "Any"; active: CaptureRulesState.draft-kind == ""; clicked => { CaptureRulesState.select-draft-kind(""); } }
+                            SegChoice { label: "Text"; active: CaptureRulesState.draft-kind == "text"; clicked => { CaptureRulesState.select-draft-kind("text"); } }
+                            SegChoice { label: "Links"; active: CaptureRulesState.draft-kind == "link"; clicked => { CaptureRulesState.select-draft-kind("link"); } }
+                            SegChoice { label: "Images"; active: CaptureRulesState.draft-kind == "image"; clicked => { CaptureRulesState.select-draft-kind("image"); } }
+                            SegChoice { label: "Files"; active: CaptureRulesState.draft-kind == "file"; clicked => { CaptureRulesState.select-draft-kind("file"); } }
+                            SegChoice { label: "Colors"; active: CaptureRulesState.draft-kind == "color"; clicked => { CaptureRulesState.select-draft-kind("color"); } }
+                            SegChoice { label: "Code"; active: CaptureRulesState.draft-kind == "code"; clicked => { CaptureRulesState.select-draft-kind("code"); } }
+                        }
+                    }
+                }
+            }
+
+            // 3. Target category picker
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Send to category";
+                    color: Theme.ink-2;
+                    font-family: Theme.font-sans;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                }
+                if CaptureRulesState.categories.length == 0: Text {
+                    text: "No categories yet. Create a category in Library or Shelf first.";
+                    wrap: word-wrap;
+                    color: Theme.ink-3;
+                    font-family: Theme.font-sans;
+                    font-size: 11.5px;
+                }
+                if CaptureRulesState.categories.length > 0: Flickable {
+                    height: 36px;
+                    content-width: cats-row.preferred-width;
+                    content-height: 36px;
+                    cats-row := HorizontalLayout {
+                        spacing: 6px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        alignment: start;
+                        for cat in CaptureRulesState.categories: SelectableChip {
+                            label: cat.name;
+                            active: CaptureRulesState.draft-category-id == cat.id;
+                            clicked => { CaptureRulesState.select-draft-category(cat.id); }
+                        }
+                    }
+                }
+            }
+
+            // 4. Keep in History switch + save button
+            Hairline { }
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    ToggleSwitch {
+                        checked <=> CaptureRulesState.draft-keep-in-history;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "Also keep in History";
+                            color: Theme.ink;
+                            font-family: Theme.font-sans;
+                            font-size: 12.5px;
+                            font-weight: 500;
+                        }
+                        Text {
+                            text: "Off by default so routed items stay out of History.";
+                            color: Theme.ink-3;
+                            font-family: Theme.font-sans;
+                            font-size: 11px;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    PillButton {
+                        label: "Cancel";
+                        btn-height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { CaptureRulesState.cancel-editor(); }
+                    }
+                    PillButton {
+                        label: CaptureRulesState.editing-index < 0 ? "Add rule" : "Save changes";
+                        variant: "primary";
+                        btn-height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        enabled: CaptureRulesState.draft-app-key != "" && CaptureRulesState.draft-category-id != "";
+                        clicked => { CaptureRulesState.save-editor(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule list card
+    SurfaceCard {
+        VerticalLayout {
+            HorizontalLayout {
+                padding-left: 15px;
+                padding-right: 15px;
+                padding-top: 12px;
+                padding-bottom: 11px;
+                Text {
+                    text: "Rules run in order on every clipboard capture; the first enabled match wins. Deleting a target category disables its rules and falls back to History.";
+                    wrap: word-wrap;
+                    color: Theme.ink-3;
+                    font-family: Theme.font-sans;
+                    font-size: 11.5px;
+                }
+            }
+
+            if CaptureRulesState.rules.length == 0: VerticalLayout {
+                Hairline { }
+                HorizontalLayout {
+                    padding: 15px;
+                    Text {
+                        text: "No routing rules yet. Add a rule to send dictation transcripts, browser links, or app screenshots straight into a category.";
+                        wrap: word-wrap;
+                        color: Theme.ink-2;
+                        font-family: Theme.font-sans;
+                        font-size: 12px;
+                    }
+                }
+            }
+
+            for rule[i] in CaptureRulesState.rules: VerticalLayout {
+                Hairline { }
+                HorizontalLayout {
+                    padding-left: 15px;
+                    padding-right: 15px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    // Left: priority, app icon & name, flow summary
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 6px;
+                        opacity: rule.enabled && !rule.category-missing ? 1.0 : 0.6;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: "#" + (i + 1);
+                                color: Theme.ink-3;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+
+                            AppIconBadge {
+                                size: 20px;
+                                has-icon: rule.has-icon;
+                                icon: rule.icon;
+                                unknown: rule.is-unknown-clipboard;
+                                label: "";
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Text {
+                                text: rule.app-name;
+                                color: Theme.ink;
+                                font-family: Theme.font-sans;
+                                font-size: 13px;
+                                font-weight: 500;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            if rule.is-unknown-clipboard: StatusPill {
+                                text: "Best-effort";
+                                tone: "orange";
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            StatusPill {
+                                text: rule.kind-label;
+                                tone: "neutral";
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Text {
+                                text: "→";
+                                color: Theme.ink-3;
+                                font-family: Theme.font-sans;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            if !rule.category-missing: StatusPill {
+                                text: rule.category-name;
+                                tone: "blue";
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            if rule.category-missing: StatusPill {
+                                text: "Category deleted";
+                                tone: "red";
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Text {
+                                text: rule.category-missing
+                                    ? "Disabled · falls back to History"
+                                    : rule.keep-in-history
+                                    ? "Also in History"
+                                    : "Category only";
+                                color: rule.category-missing ? Theme.red : Theme.ink-3;
+                                font-family: Theme.font-sans;
+                                font-size: 11.5px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Right: reorder, edit, delete, toggle
+                    HorizontalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 0;
+                        alignment: end;
+
+                        PillButton {
+                            label: "↑";
+                            hpad: 8px;
+                            btn-height: 26px;
+                            enabled: i > 0;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { CaptureRulesState.move-rule-up(i); }
+                        }
+                        PillButton {
+                            label: "↓";
+                            hpad: 8px;
+                            btn-height: 26px;
+                            enabled: i + 1 < CaptureRulesState.rules.length;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { CaptureRulesState.move-rule-down(i); }
+                        }
+                        PillButton {
+                            label: "Edit";
+                            hpad: 10px;
+                            btn-height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { CaptureRulesState.open-edit-editor(i); }
+                        }
+                        PillButton {
+                            label: "Remove";
+                            variant: "danger";
+                            hpad: 10px;
+                            btn-height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { CaptureRulesState.delete-rule(i); }
+                        }
+                        ToggleSwitch {
+                            checked: rule.enabled && !rule.category-missing;
+                            enabled: !rule.category-missing;
+                            y: (parent.height - self.height) / 2;
+                            toggled(v) => { CaptureRulesState.toggle-rule-enabled(i, v); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

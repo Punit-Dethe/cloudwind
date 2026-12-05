@@ -24,6 +24,7 @@ mod kind;
 mod library;
 mod model;
 mod retention;
+pub mod routing;
 mod store;
 
 #[cfg(any(test, feature = "fake"))]
@@ -59,6 +60,11 @@ pub use retention::{
     clipboard_survivors, is_exempt, items_to_expire, quick_send_expires_at, RetentionPolicy,
     DEFAULT_CLIPBOARD_MAX_AGE_SECS, DEFAULT_CLIPBOARD_MAX_ITEMS, DEFAULT_QUICK_SEND_TTL_SECS,
     MIN_CLIPBOARD_MAX_AGE_SECS, MIN_CLIPBOARD_MAX_ITEMS,
+};
+pub use routing::{
+    disable_rules_for_category, match_capture_rule, normalize_and_validate_rules,
+    normalize_app_key, CaptureRule, MAX_CAPTURE_RULES, UNKNOWN_CLIPBOARD_KEY,
+    UNKNOWN_CLIPBOARD_NAME,
 };
 pub use store::{Counts, ItemStore, Query, ShelfEvent};
 

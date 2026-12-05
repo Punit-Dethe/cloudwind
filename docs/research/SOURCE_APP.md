@@ -32,3 +32,67 @@ Cloudwind already checks all four formats while locked, skips self-write markers
 | Phone and ambiguous sources | Adopt | Use device labels for imports and Clipboard when the writer cannot be established. |
 | Foreground fallback, window titles, keyboard hooks | Skip | They can misattribute automation, disclose document titles or add always-on work. |
 | App chips, OCR, password features and app-directory watchers | Defer | Existing search and bounded on-demand artwork provide the needed lookup with less UI scope and memory. |
+
+---
+
+## Can we know WHO wrote to the clipboard? (Cross-OS analysis)
+
+Attribution reliability varies sharply across operating systems because desktop windowing systems were designed around clipboard *data transfer*, not writer *auditing*.
+
+### Windows
+
+Windows is the only mainstream desktop OS that exposes a kernel-backed clipboard owner handle to unprivileged applications, though even on Windows it has strict limits:
+
+- **`GetClipboardOwner()`**: returns the `HWND` associated with the last `EmptyClipboard()` call (i.e. the window passed to `OpenClipboard(hwnd)`). Passing that `HWND` to `GetWindowThreadProcessId` identifies the owning process PID even when the writer used OLE (`OleSetClipboard`), because `ole32.dll` creates its hidden `CLIPBRDWNDCLASS` window inside the calling process. However, `GetClipboardOwner()` returns **`NULL`** whenever:
+  1. the writer called `OpenClipboard(NULL)` followed by `EmptyClipboard()` (officially discouraged by MSDN for `SetClipboardData`, yet widely done in practice by scripts and cross-platform clipboard libraries such as `arboard` / `clipboard-win`), or
+  2. the owning window (or short-lived helper process, e.g. `clip.exe`) was destroyed after placing data on the clipboard.
+- **`GetOpenClipboardWindow()`**: returns whichever window currently holds the transient clipboard lock (`OpenClipboard`..`CloseClipboard`). By the time `WM_CLIPBOARDUPDATE` is delivered to listeners, the writer has already called `CloseClipboard()`, so `GetOpenClipboardWindow()` is either `NULL` or another *reader* (such as Windows Clipboard History or Cloudwind itself). It cannot identify the writer.
+- **Timing at `WM_CLIPBOARDUPDATE` and `GetClipboardSequenceNumber()`**: `WM_CLIPBOARDUPDATE` is posted asynchronously. A single user copy can advance `GetClipboardSequenceNumber()` multiple times:
+  - **Gecko browsers (Firefox, Zen, LibreWolf)** call `OleSetClipboard(dataObj)` and then immediately call `OleFlushClipboard()` on Windows 11 22H2+ for text/HTML copies (`widget/windows/nsClipboard.cpp`, Mozilla Bug 1774285 workaround for Windows Suggested Actions UIA hangs). `OleFlushClipboard()` re-opens the clipboard, renders all delayed formats, and increments the sequence number while keeping the same `CLIPBRDWNDCLASS` owner.
+  - **OLE delayed rendering (`WM_RENDERFORMAT`)**: if another clipboard listener opens the clipboard first and requests a delayed format, rendering that format also increments `GetClipboardSequenceNumber()`.
+  - Sampling `GetClipboardOwner()` both before and under the `OpenClipboard()` lock distinguishes a same-owner sequence advance (OLE flush / delayed render) from a genuinely different writer replacing the clipboard during retry.
+- **Can a `NULL`-owner writer be identified?** Not from an unprivileged user-mode process.
+  - `GetWindowThreadProcessId(NULL)` returns nothing.
+  - `GetClipboardSequenceNumber()` is a bare 32-bit counter with no PID or token metadata.
+  - **ETW / `Microsoft-Windows-Win32k`**: kernel-level ETW sessions (and EDR/auditing hooks) can observe Win32k syscall activity, but starting or subscribing to kernel/Win32k ETW traces requires administrator privileges (or `Performance Log Users` / `SeSystemProfilePrivilege`) and continuous event-stream overhead—out of bounds for Cloudwind's unprivileged, memory-first agent.
+- **Multi-process apps and helpers**: even with a valid owner window, a writer's clipboard PID can differ from `GetForegroundWindow()`'s PID in multi-process apps (same executable image or same packaged AUMID) or same-directory helper processes (e.g. `plugin-container.exe` under `zen.exe`). Matching by PID, `ApplicationFrameWindow` child hosting, normalized exe path, AUMID, or same-folder parent/child (excluding generic brokers and OS shells like `explorer.exe` / terminals) preserves accurate attribution without allowing unrelated background writers to borrow focus.
+
+### Speech-to-text (STT) tools
+
+Dictation tools insert transcripts into whatever editor currently has keyboard focus, using one of two mechanisms:
+
+1. **Direct input / accessibility injection (no clipboard traffic)**:
+   - **Windows Voice Typing (`Win+H`)** runs via Windows' built-in Text Input Host (`TextInputHost.exe`) and the Text Services Framework / input stack. It streams text straight into the focused control without touching the clipboard, so clipboard managers never see it.
+2. **Clipboard write + synthetic paste (`Ctrl+V` / `Cmd+V`), often with restore**:
+   - **Wispr Flow** (Windows/macOS) and similar native/Electron dictation helpers keep keyboard focus in the target editor (using a `WS_EX_NOACTIVATE` or background pill). When accessibility insertion is unavailable or for longer transcripts, they write the transcript to the clipboard from the background process and synthesize `Ctrl+V` (sometimes restoring the previous clipboard afterward).
+   - **Superwhisper** (macOS) similarly transcribes locally or via cloud and pastes through `NSPasteboard` + simulated `Cmd+V` (with optional pasteboard restoration).
+   - **Attribution consequences**:
+     - If a Windows STT tool uses `OpenClipboard(NULL)` (common in cross-platform clipboard libraries), `GetClipboardOwner()` is `NULL` -> Cloudwind records the neutral `"Clipboard"` source.
+     - If a Windows STT tool uses its own hidden window or `OleSetClipboard`, `GetClipboardOwner()` points to the STT PID while `GetForegroundWindow()` is the user's editor -> Cloudwind's owner-vs-foreground corroboration prevents misattributing the transcript to the editor and marks it `"Clipboard"`. (Trusting a non-foreground `GetClipboardOwner()` directly could identify such tools on Windows, at the cost of also attributing background sync/automation helpers; today Cloudwind keeps background writers neutral and lets users route `"Clipboard (unknown app)"` explicitly as best-effort.)
+     - On macOS, unless the STT tool attaches `org.nspasteboard.source` or `org.nspasteboard.TransientType`, frontmost-app polling misattributes the transcript to the target editor.
+
+### macOS
+
+- **No owner API**: `NSPasteboard` exposes no writer PID, window, or bundle identifier. Apps poll `NSPasteboard.general.changeCount` on an interval (typically 200–500 ms).
+- **Frontmost-app heuristic**: managers (Maccy, Raycast, Paste) read `NSWorkspace.shared.frontmostApplication` when `changeCount` changes. This is purely best-effort: fast focus switches between poll ticks or background writers (STT tools, scripts, Universal Clipboard) are misattributed to whatever app happens to be frontmost.
+- **`nspasteboard.org` voluntary markers**: cooperative apps attach marker UTI types to the pasteboard item:
+  - `org.nspasteboard.source` — UTF-8 bundle identifier of the originating app (the only reliable way for a background writer on macOS to identify itself).
+  - `org.nspasteboard.TransientType` — ephemeral data (e.g. text expanders, STT paste-and-restore) that clipboard managers should ignore.
+  - `org.nspasteboard.ConcealedType` — sensitive data (password managers) that must not be persisted.
+  - `org.nspasteboard.AutoGeneratedType` — programmatic writes not explicitly copied by the user.
+
+### Linux
+
+- **X11**: `XGetSelectionOwner(display, CLIPBOARD)` (driven by `XFixesSelectionNotifyEvent`) returns the `Window` owning the `CLIPBOARD` selection. Reading the EWMH `_NET_WM_PID` property on that window (or its client leader) yields the PID when the toolkit sets it. It is still best-effort: `_NET_WM_PID` is voluntary, remote X clients have non-local PIDs, and CLI tools (`xclip`, `xsel`) often fork or omit `_NET_WM_PID`.
+- **Wayland**: `zwlr_data_control_manager_v1` (`wlr-data-control`) and the standardized `ext-data-control-v1` protocol **deliberately omit the source PID and app ID** as part of Wayland's inter-client security isolation. Clients only receive a `data_offer` with MIME types and read bytes from an anonymous pipe. Identifying the clipboard writer natively on Wayland is impossible without a compositor-specific private extension (only legacy XWayland clients remain inspectable via X11).
+
+### Summary: what is portable, Windows-only, or best-effort
+
+| Capability | Classification | Notes |
+| --- | --- | --- |
+| Content kind detection, deduplication, sequence/change-count tracking | **Platform-agnostic** | Pure logic in `cloudwind-shelf-core`; no OS identity assumptions. |
+| Privacy & exclusion marker formats | **Platform-agnostic policy, OS-specific names** | Windows clipboard exclusion formats; macOS `org.nspasteboard.{Concealed,Transient,AutoGenerated}Type`. |
+| Per-app capture routing rules (app key + `"Clipboard (unknown app)"`) | **Platform-agnostic** | Keyed by an opaque normalized app identity (`exe:...`, `aumid:...`, future `bundle:...`) plus an explicit unknown-source fallback. |
+| Corroborated owner-PID attribution (`GetClipboardOwner` + `GetForegroundWindow`), multi-process exe/AUMID/helper matching, Shell icon & friendly name | **Windows-only (unprivileged)** | Strongest guarantee available without elevation; never misattributes background writers to the focused app. |
+| Identifying `OpenClipboard(NULL)` / exited writers on Windows, background STT tools, macOS frontmost-app polling, X11 `_NET_WM_PID`, Wayland native clients | **Best-effort / unobservable** | No unprivileged OS API identifies `NULL`-owner Windows writes or Wayland selection sources; macOS polling and X11 properties are heuristic/voluntary. |
+

@@ -120,7 +120,9 @@ fn render_window_to_png(window: &MainWindow, width: f32, height: f32, path: &Pat
 
 fn screenshots_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("CLOUDWIND_SHOTS_DIR") {
-        return PathBuf::from(dir);
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest
@@ -130,6 +132,28 @@ fn screenshots_dir() -> PathBuf {
         .join("docs")
         .join("screenshots")
         .join("desktop")
+}
+
+fn make_badge_icon(r: u8, g: u8, b: u8) -> Image {
+    let side = 24u32;
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(side, side);
+    let px = buf.make_mut_slice();
+    for y in 0..side {
+        for x in 0..side {
+            let dx = x as f32 - 11.5;
+            let dy = y as f32 - 11.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha = if dist <= 9.5 { 255 } else { 0 };
+            let inner = if dist <= 4.5 { 255u8 } else { 0u8 };
+            let idx = (y * side + x) as usize;
+            px[idx] = if inner > 0 {
+                Rgba8Pixel::new(255, 255, 255, alpha)
+            } else {
+                Rgba8Pixel::new(r, g, b, alpha)
+            };
+        }
+    }
+    Image::from_rgba8(buf)
 }
 
 fn populate_send_fake(w: &MainWindow) {
@@ -335,6 +359,106 @@ fn populate_settings_fake(w: &MainWindow) {
         ev("error", "LAN transfer: timed out waiting for phone acknowledgement", "31 min ago"),
         ev("info", "Paired a new phone", "1 h ago"),
     ])));
+
+    let zen_icon = make_badge_icon(242, 114, 72);
+    let figma_icon = make_badge_icon(162, 89, 255);
+    let vscode_icon = make_badge_icon(10, 132, 255);
+
+    let cr = w.global::<CaptureRulesState>();
+    cr.set_source_apps(ModelRc::new(VecModel::from(vec![
+        SourceAppOption {
+            key: r"exe:c:\program files\zen browser\zen.exe".into(),
+            name: "Zen".into(),
+            is_unknown_clipboard: false,
+            has_icon: true,
+            icon: zen_icon.clone(),
+        },
+        SourceAppOption {
+            key: r"exe:c:\users\punit\appdata\local\figma\figma.exe".into(),
+            name: "Figma".into(),
+            is_unknown_clipboard: false,
+            has_icon: true,
+            icon: figma_icon.clone(),
+        },
+        SourceAppOption {
+            key: r"exe:c:\users\punit\appdata\local\programs\microsoft vs code\code.exe".into(),
+            name: "Visual Studio Code".into(),
+            is_unknown_clipboard: false,
+            has_icon: true,
+            icon: vscode_icon.clone(),
+        },
+        SourceAppOption {
+            key: "clipboard:unknown".into(),
+            name: "Clipboard (unknown app)".into(),
+            is_unknown_clipboard: true,
+            has_icon: false,
+            icon: Image::default(),
+        },
+    ])));
+    cr.set_categories(ModelRc::new(VecModel::from(vec![
+        RuleCategoryOption { id: "cat-stt".into(), name: "STT".into() },
+        RuleCategoryOption { id: "cat-links".into(), name: "Research Links".into() },
+        RuleCategoryOption { id: "cat-brand".into(), name: "Brand Colors".into() },
+        RuleCategoryOption { id: "cat-snippets".into(), name: "Snippets".into() },
+    ])));
+    cr.set_rules(ModelRc::new(VecModel::from(vec![
+        CaptureRuleView {
+            app_key: "clipboard:unknown".into(),
+            app_name: "Clipboard (unknown app)".into(),
+            kind: "text".into(),
+            kind_label: "Text".into(),
+            category_id: "cat-stt".into(),
+            category_name: "STT".into(),
+            category_missing: false,
+            keep_in_history: false,
+            enabled: true,
+            is_unknown_clipboard: true,
+            has_icon: false,
+            icon: Image::default(),
+        },
+        CaptureRuleView {
+            app_key: r"exe:c:\program files\zen browser\zen.exe".into(),
+            app_name: "Zen".into(),
+            kind: "link".into(),
+            kind_label: "Links".into(),
+            category_id: "cat-links".into(),
+            category_name: "Research Links".into(),
+            category_missing: false,
+            keep_in_history: true,
+            enabled: true,
+            is_unknown_clipboard: false,
+            has_icon: true,
+            icon: zen_icon.clone(),
+        },
+        CaptureRuleView {
+            app_key: r"exe:c:\users\punit\appdata\local\figma\figma.exe".into(),
+            app_name: "Figma".into(),
+            kind: "color".into(),
+            kind_label: "Colors".into(),
+            category_id: "cat-brand".into(),
+            category_name: "Brand Colors".into(),
+            category_missing: false,
+            keep_in_history: false,
+            enabled: true,
+            is_unknown_clipboard: false,
+            has_icon: true,
+            icon: figma_icon,
+        },
+        CaptureRuleView {
+            app_key: r"exe:c:\users\punit\appdata\local\programs\microsoft vs code\code.exe".into(),
+            app_name: "Visual Studio Code".into(),
+            kind: "code".into(),
+            kind_label: "Code".into(),
+            category_id: "cat-old".into(),
+            category_name: "Old Scratch".into(),
+            category_missing: true,
+            keep_in_history: false,
+            enabled: false,
+            is_unknown_clipboard: false,
+            has_icon: true,
+            icon: vscode_icon,
+        },
+    ])));
 }
 
 fn main() -> anyhow::Result<()> {
@@ -367,9 +491,24 @@ fn main() -> anyhow::Result<()> {
     render_window_to_png(&window, 1100.0, 760.0, &out.join("03_send_empty.png"))?;
     populate_send_fake(&window);
 
-    // 4. Settings page — full capture (Devices with QR + Shelf & Clipboard + Folders + Startup + Activity)
+    // 4. Settings page — full capture (Shelf & Clipboard, Capture Routing Rules, Folders, Startup)
     window.set_page("settings".into());
-    render_window_to_png(&window, 1100.0, 2900.0, &out.join("04_settings_full.png"))?;
+    render_window_to_png(&window, 1100.0, 3400.0, &out.join("04_settings_full.png"))?;
+
+    // 4b. Settings page with the Capture Routing Rules editor open (for reviewing the new UI)
+    {
+        let cr = window.global::<CaptureRulesState>();
+        cr.set_editor_open(true);
+        cr.set_editing_index(-1);
+        cr.set_draft_app_key("clipboard:unknown".into());
+        cr.set_draft_app_name("Clipboard (unknown app)".into());
+        cr.set_draft_kind("text".into());
+        cr.set_draft_category_id("cat-stt".into());
+        cr.set_draft_keep_in_history(false);
+        cr.set_draft_enabled(true);
+        render_window_to_png(&window, 1100.0, 1780.0, &out.join("07_settings_capture_rules.png"))?;
+        cr.set_editor_open(false);
+    }
 
     // 5. Settings page at standard desktop viewport size (1100x760) showing Devices section & normal title bar
     render_window_to_png(&window, 1100.0, 820.0, &out.join("05_settings_viewport.png"))?;
@@ -381,7 +520,7 @@ fn main() -> anyhow::Result<()> {
     settings.set_config_path(format!(r"{long_root}\.config\cloudwind\config.json").into());
     settings.set_exe_path(r"C:\Users\someone\source\worktrees\cloudwind\a-long-worktree-name\target\release\cloudwind.exe".into());
     settings.set_cert_fingerprint("f03b369bf92fb5bf9f9bfbd4415c2c9c077a2a5f975316ba50334b91408bcfff".into());
-    render_window_to_png(&window, 820.0, 3000.0, &out.join("06_settings_min_width.png"))?;
+    render_window_to_png(&window, 820.0, 3600.0, &out.join("06_settings_min_width.png"))?;
 
     // 7. Maximized title bar state (Restore icon + sidebar wordmark + Send page)
     window.set_page("send".into());

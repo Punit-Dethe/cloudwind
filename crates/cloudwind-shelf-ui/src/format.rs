@@ -502,6 +502,7 @@ mod card_format_tests {
         assert_eq!(source_glyph(&Origin::pc(None)), "clipboard");
         let app = Origin::pc(Some(cloudwind_shelf_core::SourceApp {
             name: "Figma".into(),
+            key: None,
             icon_png: None,
         }));
         assert_eq!(source_glyph(&app), "");

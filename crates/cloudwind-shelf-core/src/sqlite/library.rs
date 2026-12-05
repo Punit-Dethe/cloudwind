@@ -58,7 +58,9 @@ impl SqliteStore {
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
         match &filter.tab {
-            LibraryTab::History => clauses.push("lane = 'clipboard'".into()),
+            LibraryTab::History => {
+                clauses.push("lane = 'clipboard' AND hidden_from_history = 0".into())
+            }
             LibraryTab::QuickSend => clauses.push("lane = 'quick_send'".into()),
             LibraryTab::Favorites => clauses.push("favorite = 1".into()),
             LibraryTab::All => {}

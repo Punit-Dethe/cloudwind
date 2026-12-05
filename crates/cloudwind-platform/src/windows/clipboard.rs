@@ -47,7 +47,9 @@ use windows::{
     },
 };
 
-use super::app_source::{foreground_hosts_pid, window_pid, SourceProcess};
+use super::app_source::{
+    foreground_hosts_pid, same_app_identity, window_pid, AppMatch, SourceProcess,
+};
 use super::ole::{ffi, os_error};
 use crate::{ClipboardSnapshot, Image, PlatformError, Result, SourceApp};
 
@@ -424,6 +426,7 @@ impl RawSnapshot {
                 .or_else(|| {
                     (!self.excluded).then(|| SourceApp {
                         name: "Clipboard".into(),
+                        key: None,
                         icon_png: None,
                     })
                 }),
@@ -437,17 +440,21 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
         return;
     }
     let notified_sequence = unsafe { GetClipboardSequenceNumber() };
-    let foreground = unsafe { GetForegroundWindow() };
-    let foreground_pid = window_pid(foreground);
+    let notified_owner_pid = window_pid(unsafe { GetClipboardOwner() }.unwrap_or_default());
+    let foreground_before = unsafe { GetForegroundWindow() };
+    let foreground_before_pid = window_pid(foreground_before);
     let Some(open_guard) = open_clipboard_with_retry(hwnd) else {
         state.queue.drop_capture("clipboard busy");
         return;
     };
 
-    // A writer can replace the live slot during OpenClipboard retry.
+    // A writer (or an OLE OleFlushClipboard / delayed-render call by the same writer) can
+    // advance the clipboard sequence number while we retry OpenClipboard.
     let sequence = unsafe { GetClipboardSequenceNumber() };
     let superseded = notified_sequence != 0 && sequence != notified_sequence;
     let owner_pid = window_pid(unsafe { GetClipboardOwner() }.unwrap_or_default());
+    let foreground_after = unsafe { GetForegroundWindow() };
+    let foreground_after_pid = window_pid(foreground_after);
     if sequence != 0 && state.last_sequence.get() == Some(sequence) {
         return;
     }
@@ -456,16 +463,22 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
     }
 
     let excluded = is_excluded_by_privacy(read_privacy_signals(&state.formats));
-    let coherent = notified_sequence != 0 && !superseded && !excluded;
-    let direct = attribution_pid(owner_pid, foreground_pid, !coherent);
-    let hosted = direct.is_none()
-        && coherent
-        && foreground == unsafe { GetForegroundWindow() }
-        && owner_pid.is_some_and(|pid| foreground_hosts_pid(foreground, pid));
-    let source = direct
-        .or_else(|| owner_pid.filter(|_| hosted))
-        .and_then(SourceProcess::open)
-        .map(|process| (process, hosted));
+    let sample = AttributionSample {
+        notified_sequence,
+        sequence,
+        notified_owner_pid,
+        owner_pid,
+        foreground_before_pid,
+        foreground_after_pid,
+        excluded,
+    };
+    let same_owner_across_open =
+        notified_owner_pid.is_some() && notified_owner_pid == owner_pid;
+    let source = resolve_clipboard_source(
+        sample,
+        foreground_before,
+        foreground_after,
+    );
     let mut job = RawSnapshot {
         sequence,
         source,
@@ -508,7 +521,7 @@ fn handle_clipboard_update(hwnd: HWND, state: &WatcherState) {
         .last_sequence
         .set((rendered_seq != 0).then_some(rendered_seq));
     drop(open_guard);
-    if superseded {
+    if superseded && !same_owner_across_open {
         state
             .queue
             .drop_capture("clipboard was replaced during open");
@@ -528,17 +541,190 @@ fn is_own_update(marker: bool, owner_pid: Option<u32>, current_pid: u32) -> bool
     marker || is_self_owned(owner_pid, current_pid)
 }
 
-fn attribution_pid(owner: Option<u32>, foreground: Option<u32>, uncertain: bool) -> Option<u32> {
-    owner.filter(|pid| !uncertain && Some(*pid) == foreground)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttributionSample {
+    notified_sequence: u32,
+    sequence: u32,
+    notified_owner_pid: Option<u32>,
+    owner_pid: Option<u32>,
+    foreground_before_pid: Option<u32>,
+    foreground_after_pid: Option<u32>,
+    excluded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorroborationTarget {
+    Neutral,
+    Before(u32),
+    After(u32),
+}
+
+/// Pure decision function: choose which foreground sample can corroborate the clipboard owner.
+///
+/// - When the sequence number is unchanged (`!superseded`), corroborate against the foreground
+///   window sampled at `WM_CLIPBOARDUPDATE` time.
+/// - When the sequence number advanced during `OpenClipboard` retry **while the owner stayed the
+///   same process** — as happens on Windows 11 22H2+ when Gecko (Firefox / Zen) calls
+///   `OleSetClipboard` followed immediately by `OleFlushClipboard`, or when another listener
+///   triggers OLE delayed rendering (`WM_RENDERFORMAT`) — the writer was not replaced, so
+///   corroborate against `foreground_before` (falling back to `foreground_after` only if
+///   `foreground_before` was absent).
+/// - When a *different* writer replaced the clipboard during retry (`superseded` and owner
+///   changed), corroborate only against `foreground_after` so a background replacement cannot
+///   borrow the previously focused app's identity.
+fn choose_corroboration(sample: AttributionSample) -> CorroborationTarget {
+    if sample.excluded || sample.owner_pid.is_none() || sample.sequence == 0 {
+        return CorroborationTarget::Neutral;
+    }
+    let superseded = sample.notified_sequence != 0 && sample.sequence != sample.notified_sequence;
+    let same_owner_across_open =
+        sample.notified_owner_pid.is_some() && sample.notified_owner_pid == sample.owner_pid;
+
+    if !superseded || same_owner_across_open {
+        if let Some(pid) = sample.foreground_before_pid {
+            CorroborationTarget::Before(pid)
+        } else if let Some(pid) = sample.foreground_after_pid {
+            CorroborationTarget::After(pid)
+        } else {
+            CorroborationTarget::Neutral
+        }
+    } else if let Some(pid) = sample.foreground_after_pid {
+        CorroborationTarget::After(pid)
+    } else {
+        CorroborationTarget::Neutral
+    }
+}
+
+fn resolve_clipboard_source(
+    sample: AttributionSample,
+    foreground_before: HWND,
+    foreground_after: HWND,
+) -> Option<(SourceProcess, bool)> {
+    let owner_pid = sample.owner_pid?;
+    let (fg_hwnd, fg_pid) = match choose_corroboration(sample) {
+        CorroborationTarget::Neutral => return None,
+        CorroborationTarget::Before(pid) => (foreground_before, pid),
+        CorroborationTarget::After(pid) => (foreground_after, pid),
+    };
+
+    if owner_pid == fg_pid {
+        return SourceProcess::open(owner_pid).map(|process| (process, false));
+    }
+
+    if fg_hwnd == unsafe { GetForegroundWindow() } && foreground_hosts_pid(fg_hwnd, owner_pid) {
+        return SourceProcess::open(owner_pid).map(|process| (process, true));
+    }
+
+    let owner_proc = SourceProcess::open(owner_pid)?;
+    let fg_proc = SourceProcess::open(fg_pid)?;
+    let owner_id = owner_proc.identity(owner_pid)?;
+    let fg_id = fg_proc.identity(fg_pid)?;
+    match same_app_identity(&owner_id, &fg_id) {
+        AppMatch::Owner => Some((owner_proc, false)),
+        AppMatch::Foreground => Some((fg_proc, false)),
+        AppMatch::None => None,
+    }
 }
 
 #[test]
-fn attribution_requires_a_matching_owner_and_coherent_sample() {
-    assert_eq!(attribution_pid(Some(10), Some(10), false), Some(10));
-    assert_eq!(attribution_pid(Some(10), Some(20), false), None);
-    assert_eq!(attribution_pid(None, Some(20), false), None);
-    assert_eq!(attribution_pid(Some(10), None, false), None);
-    assert_eq!(attribution_pid(Some(10), Some(10), true), None);
+fn attribution_handles_ole_flush_and_rejects_background_writers() {
+    // Normal foreground copy.
+    assert_eq!(
+        choose_corroboration(AttributionSample {
+            notified_sequence: 100,
+            sequence: 100,
+            notified_owner_pid: Some(10),
+            owner_pid: Some(10),
+            foreground_before_pid: Some(10),
+            foreground_after_pid: Some(10),
+            excluded: false,
+        }),
+        CorroborationTarget::Before(10)
+    );
+
+    // Gecko (Zen/Firefox) OleSetClipboard + immediate OleFlushClipboard on Win11 22H2+:
+    // sequence advances while OpenClipboard retries, but owner PID is unchanged.
+    assert_eq!(
+        choose_corroboration(AttributionSample {
+            notified_sequence: 642,
+            sequence: 644,
+            notified_owner_pid: Some(18892),
+            owner_pid: Some(18892),
+            foreground_before_pid: Some(18892),
+            foreground_after_pid: Some(18892),
+            excluded: false,
+        }),
+        CorroborationTarget::Before(18892)
+    );
+
+    // Same-owner flush followed by an immediate Alt+Tab away from Zen still attributes to Zen.
+    assert_eq!(
+        choose_corroboration(AttributionSample {
+            notified_sequence: 642,
+            sequence: 644,
+            notified_owner_pid: Some(18892),
+            owner_pid: Some(18892),
+            foreground_before_pid: Some(18892),
+            foreground_after_pid: Some(9999),
+            excluded: false,
+        }),
+        CorroborationTarget::Before(18892)
+    );
+
+    // Background writer replaced clipboard during retry: corroborates only against
+    // foreground_after (10), which does not match owner (30), so it stays Neutral ("Clipboard").
+    assert_eq!(
+        choose_corroboration(AttributionSample {
+            notified_sequence: 100,
+            sequence: 102,
+            notified_owner_pid: Some(10),
+            owner_pid: Some(30),
+            foreground_before_pid: Some(10),
+            foreground_after_pid: Some(10),
+            excluded: false,
+        }),
+        CorroborationTarget::After(10)
+    );
+
+    // User switched to app 20 and copied in app 20 during retry: corroborates against After(20).
+    assert_eq!(
+        choose_corroboration(AttributionSample {
+            notified_sequence: 100,
+            sequence: 102,
+            notified_owner_pid: Some(10),
+            owner_pid: Some(20),
+            foreground_before_pid: Some(10),
+            foreground_after_pid: Some(20),
+            excluded: false,
+        }),
+        CorroborationTarget::After(20)
+    );
+
+    // Ownerless writer (OpenClipboard(NULL)) and privacy-excluded snapshots stay Neutral.
+    assert_eq!(
+        choose_corroboration(AttributionSample {
+            notified_sequence: 100,
+            sequence: 100,
+            notified_owner_pid: None,
+            owner_pid: None,
+            foreground_before_pid: Some(10),
+            foreground_after_pid: Some(10),
+            excluded: false,
+        }),
+        CorroborationTarget::Neutral
+    );
+    assert_eq!(
+        choose_corroboration(AttributionSample {
+            notified_sequence: 100,
+            sequence: 100,
+            notified_owner_pid: Some(10),
+            owner_pid: Some(10),
+            foreground_before_pid: Some(10),
+            foreground_after_pid: Some(10),
+            excluded: true,
+        }),
+        CorroborationTarget::Neutral
+    );
 }
 
 struct ClipboardOpenGuard;

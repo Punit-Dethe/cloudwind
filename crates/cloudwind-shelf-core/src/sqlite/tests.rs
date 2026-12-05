@@ -281,6 +281,7 @@ fn parity_on_sample_data() {
             expires_at: it.expires_at,
             favorite: it.favorite,
             category: it.category.clone(),
+            hidden_from_history: it.hidden_from_history,
             thumb: it.thumb.clone(),
         };
         let a = fake.insert(n.clone()).unwrap();
@@ -522,9 +523,9 @@ fn migrates_v6_icons_and_deduplicates_new_writes() {
     drop(conn);
 
     let s = on_disk(d.path());
-    assert_eq!(schema::user_version(&s.lock()).unwrap(), 7);
+    assert_eq!(schema::user_version(&s.lock()).unwrap(), SCHEMA_VERSION);
     let mut clip = clip("https://example.org", 1002);
-    let source = SourceApp { name: "Notepad".into(), icon_png: Some(vec![1, 2, 3]) };
+    let source = SourceApp { name: "Notepad".into(), key: None, icon_png: Some(vec![1, 2, 3]) };
     clip.origin.app = Some(source.clone());
     let new = s.insert(clip).unwrap();
     let found = s.list(&Query::Search("NOTEPAD".into()), 10, 0);
@@ -545,7 +546,7 @@ fn migrates_v6_icons_and_deduplicates_new_writes() {
     ).unwrap(), 0);
 
     let mut recopy = self::clip("https://example.org", 1003);
-    recopy.origin.app = Some(SourceApp { name: "Clipboard".into(), icon_png: None });
+    recopy.origin.app = Some(SourceApp { name: "Clipboard".into(), key: None, icon_png: None });
     let (updated, inserted) = s.insert_with_status(recopy, true).unwrap();
     assert!(!inserted);
     assert_eq!(updated.id, new.id);
@@ -566,6 +567,7 @@ fn fts_search() {
     let mut app = clip("Summarise this \"quoted\" text", NOW);
     app.origin.app = Some(SourceApp {
         name: "Notepad".into(),
+        key: None,
         icon_png: Some(vec![1, 2, 3]),
     });
     s.insert(app).unwrap();
@@ -1711,4 +1713,73 @@ fn wal_maintenance_failure_is_recorded_in_health() {
         .contains("WAL checkpoint failed"));
     store.maintain_idle(u64::MAX).unwrap();
     assert!(store.health().wal_warning.is_none());
+}
+
+#[test]
+fn hidden_from_history_and_recent_source_apps_persist_and_recover_on_category_delete() {
+    use crate::{LibraryFilter, LibraryTab};
+
+    let d = tempfile::tempdir().unwrap();
+    let s = on_disk(d.path());
+    s.upsert_category(Category {
+        id: "cat-stt".into(),
+        name: "STT".into(),
+        position: 0,
+    })
+    .unwrap();
+
+    let mut routed = clip("dictated phrase", 100);
+    routed.origin.app = Some(SourceApp {
+        name: "Wispr Flow".into(),
+        key: Some(r"exe:c:\apps\wispr.exe".into()),
+        icon_png: Some(vec![0x89, 0x50, 0x4E, 0x47]),
+    });
+    let routed = s
+        .insert(routed.in_category(Some("cat-stt".into())).hidden_from_history(true))
+        .unwrap();
+
+    let mut normal = clip("copied from zen", 200);
+    normal.origin.app = Some(SourceApp {
+        name: "Zen".into(),
+        key: Some(r"exe:c:\program files\zen browser\zen.exe".into()),
+        icon_png: Some(vec![1, 2, 3, 4]),
+    });
+    s.insert(normal).unwrap();
+
+    // Neutral Clipboard items (key: None) must not appear in recent_source_apps.
+    let mut neutral = clip("neutral copy", 300);
+    neutral.origin.app = Some(SourceApp {
+        name: "Clipboard".into(),
+        key: None,
+        icon_png: None,
+    });
+    s.insert(neutral).unwrap();
+
+    assert_eq!(s.counts().clipboard, 2);
+    assert_eq!(s.counts().category(&"cat-stt".into()), 1);
+    assert_eq!(s.list(&Query::Lane(Lane::Clipboard), 10, 0).len(), 2);
+    assert_eq!(s.list(&Query::Category("cat-stt".into()), 10, 0), vec![routed.clone()]);
+    assert_eq!(
+        s.library_page(&LibraryFilter { tab: LibraryTab::History, ..Default::default() }, 10, 0)
+            .unwrap()
+            .total,
+        2
+    );
+
+    let apps = s.try_recent_source_apps(10).unwrap();
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[0].name, "Zen");
+    assert_eq!(apps[1].name, "Wispr Flow");
+    assert_eq!(
+        s.source_app_icon(r"EXE:C:\APPS\WISPR.EXE").unwrap(),
+        Some(vec![0x89, 0x50, 0x4E, 0x47])
+    );
+
+    // Deleting the category uncategorizes the item and makes it visible in History (no data loss).
+    assert!(s.delete_category(&"cat-stt".into()).unwrap());
+    let after = s.get(&routed.id).unwrap();
+    assert_eq!(after.category, None);
+    assert!(!after.hidden_from_history);
+    assert_eq!(s.counts().clipboard, 3);
+    assert_eq!(s.list(&Query::Lane(Lane::Clipboard), 10, 0).len(), 3);
 }
