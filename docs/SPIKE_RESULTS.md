@@ -474,3 +474,37 @@ Set `CLOUDWIND_SHELF_FRAME_TRACE` to a CSV path to capture submission timestamps
 from a disposable run. Set `CLOUDWIND_SHELF_DRAG_TRACE=1` to log native drag entries
 and offered format names to stderr. See [the Windows shelf checklist](TESTING.md#drag-out-drag-in-and-hot-zone-from-spike_results_dragmd)
 for the real OLE drag harness.
+
+## Shelf positions (top, bottom, left, right)
+
+`ShelfSettings::position` (default `top`; older configs load as top) mounts the shelf on any
+screen edge. It is set from **Settings → Shelf → Position** in the desktop app and applies live:
+the settings watcher re-reads it, rebuilds the drag strip on the new edge, moves the hover band
+and closes a shelf that is still open at the old edge. The next open mounts it on the new edge.
+The legacy `hot_zone_edge` field is kept and mirrored from `position`.
+
+Geometry (`cloudwind-platform/src/geometry.rs`, `hover.rs`, `drag.rs`):
+
+- Everything is placed against the monitor's **effective work area**: `rcWork` minus any
+  auto-hide app bar (from `ABM_GETAUTOHIDEBAREX`). The shelf never covers a taskbar on any edge
+  and never leaves the screen (`edge_rect` clamps to the work area).
+- The monitor choice is unchanged: hover opens on the hovered monitor, while the hotkey, tray,
+  drag and arrival paths open on the monitor under the cursor.
+- The canvas is flush with the shelf's edge of the work area and centered along it. Before
+  placing, the agent hands the UI the work area in logical px (`work-along` x `work-depth`), so
+  the canvas always fits: top/bottom bodies are at most `work − 72` px wide (920 max), and
+  left/right columns are `clamp(work − 72, 320, 1100)` px tall and 312 px wide.
+- Hover band: 300 x 3 logical px, centered on the shelf's edge, inside the work area (it never
+  sits over a taskbar's icons). It is 8 px deep where that edge is not the monitor's physical
+  edge. Exit, approach and keep-open bounds mirror the top logic per edge.
+- Drag strip: 16 physical px against the work-area edge, spanning its length minus 24 logical px
+  at each corner (Start, Show desktop and other corner targets still take drags).
+
+The notch shape, its flares, the content clip and the reveal spring are written once in
+edge-local coordinates (`ui/notch.slint`), so every edge slides out of its own edge. Left/right
+use a column inside the same window: search on top, the tab pills in a horizontally scrolling
+row (drop targets and auto-scroll are unchanged), full-width cards stacked one per row with
+vertical virtualization, and up/down arrows for navigation. In drag mode, the drop zone fills
+the column and the Quick Send box spans its width at the bottom.
+Tests: `geometry.rs`, `hover.rs` and `drag.rs` unit tests (taskbar on each edge, DPI, small
+screens, auto-hide) and `cloudwind-shelf-ui/tests/edge_layout.rs`.
