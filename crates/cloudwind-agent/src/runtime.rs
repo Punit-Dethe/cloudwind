@@ -101,6 +101,7 @@ pub struct ShelfSettingsPatch {
     retention: Option<ClipboardRetentionPatch>,
     link_preview_opt_in: Option<bool>,
     card_size: Option<CardSize>,
+    show_previews: Option<bool>,
     capture_rules: Option<Vec<CaptureRule>>,
 }
 
@@ -143,6 +144,7 @@ impl ShelfSettingsPatch {
         s.clipboard_capture = self.clipboard_capture.unwrap_or(s.clipboard_capture);
         s.link_preview_opt_in = self.link_preview_opt_in.unwrap_or(s.link_preview_opt_in);
         s.card_size = self.card_size.unwrap_or(s.card_size);
+        s.show_previews = self.show_previews.unwrap_or(s.show_previews);
         if let Some(mut rules) = self.capture_rules {
             normalize_and_validate_rules(&mut rules)?;
             s.capture_rules = rules;

@@ -1,0 +1,467 @@
+// The preview panel attached to the shelf (docs/SHELF_PREVIEW.md). It sits under a top
+// shelf, over a bottom one and beside a side column, as wide as the notch on top / bottom.
+// Rust (`src/preview_view.rs`) owns everything that moves: the reveal, the body cross-fade and
+// the height. This file only lays out one item's content.
+
+import { Theme } from "theme.slint";
+import { CopyIcon, FolderIcon, OpenIcon, CloseIcon, PlayIcon } from "icons.slint";
+
+export struct PreviewColorRow {
+    label: string,
+    value: string,
+}
+
+export struct PreviewData {
+    active: bool,
+    id: string,
+    // "image" | "video" | "svg" | "text" | "color" | "link"
+    kind: string,
+    type-label: string,
+    dims-text: string,
+    size-text: string,
+    // File name under the body ("" for copied text, SVG markup and colours).
+    title: string,
+    // Text body, or the SVG markup.
+    body-text: string,
+    // "Showing the first 20,000 of 81,204 characters", or "".
+    note: string,
+    has-image: bool,
+    image: image,
+    swatch: color,
+    color-rows: [PreviewColorRow],
+    duration-text: string,
+    can-copy: bool,
+    can-reveal: bool,
+    can-open: bool,
+    can-play: bool,
+    loading: bool,
+    error-text: string,
+    // Links: the URL, host, 0-2 lines of description, whether the image is a page preview
+    // (big) or a favicon (logo), and the initial tile used when there is no icon.
+    link-url: string,
+    link-host: string,
+    link-description: string,
+    link-desc-lines: int,
+    link-thumb: bool,
+    link-initial: string,
+    link-tint: color,
+}
+
+component HeaderChip inherits Rectangle {
+    in property <string> text;
+    height: 24px;
+    width: label.preferred-width + 18px;
+    border-radius: 12px;
+    background: Theme.chip-bg;
+    visible: root.text != "";
+
+    label := Text {
+        text: root.text;
+        color: Theme.ink-2;
+        font-size: 11px;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+component HeaderButton inherits Rectangle {
+    in property <string> label;
+    in property <string> text: "";
+    callback clicked();
+    height: 24px;
+    width: root.text == "" ? 24px : 37px + caption.preferred-width;
+    border-radius: 12px;
+    background: ta.pressed ? Theme.tab-hover : ta.has-hover ? Theme.chip-hover : Theme.chip-bg;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 9px;
+        padding-right: root.text == "" ? 0px : 10px;
+        spacing: 5px;
+        alignment: center;
+        Rectangle {
+            width: 13px;
+            @children
+        }
+        caption := Text {
+            visible: root.text != "";
+            text: root.text;
+            color: Theme.ink;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Title, up to two lines of description and the URL under a link's preview image.
+component LinkText inherits VerticalLayout {
+    in property <PreviewData> data;
+    spacing: 6px;
+    Text {
+        height: 20px;
+        text: root.data.title;
+        color: Theme.ink;
+        font-size: 14px;
+        font-weight: 600;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    if root.data.link-desc-lines > 0 : Text {
+        height: root.data.link-desc-lines * 17px;
+        text: root.data.link-description;
+        color: Theme.ink-2;
+        font-size: 12px;
+        wrap: word-wrap;
+        overflow: elide;
+        vertical-alignment: top;
+    }
+    Text {
+        height: 16px;
+        text: root.data.link-url;
+        color: Theme.ink-3;
+        font-family: Theme.font-mono;
+        font-size: 11px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}
+
+export component PreviewPanel inherits Rectangle {
+    in property <PreviewData> data;
+    // Body opacity during a content switch (fade out, swap, fade in).
+    in property <float> content: 1;
+    callback copy-clicked();
+    callback reveal-clicked();
+    callback open-clicked();
+    callback close-clicked();
+
+    background: Theme.panel-bg;
+    border-radius: 18px;
+    border-width: 1px;
+    border-color: Theme.panel-border;
+    clip: true;
+
+    // Swallow clicks on the panel background so they never reach the cards under it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        // Header: type, size and dimension chips; actions on the right.
+        HorizontalLayout {
+            height: 28px;
+            spacing: 6px;
+            alignment: stretch;
+
+            HorizontalLayout {
+                spacing: 6px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                HeaderChip { text: root.data.type-label; }
+                if root.data.dims-text != "" : HeaderChip { text: root.data.dims-text; }
+                if root.data.duration-text != "" : HeaderChip { text: root.data.duration-text; }
+                if root.data.size-text != "" : HeaderChip { text: root.data.size-text; }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            HorizontalLayout {
+                spacing: 6px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                if root.data.can-copy : HeaderButton {
+                    label: "Copy";
+                    text: "Copy";
+                    clicked => { root.copy-clicked(); }
+                    CopyIcon { y: 5.5px; width: 13px; height: 13px; icon-color: Theme.ink; }
+                }
+                if root.data.can-reveal : HeaderButton {
+                    label: "Show in folder";
+                    clicked => { root.reveal-clicked(); }
+                    FolderIcon { y: 5.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                if root.data.can-open : HeaderButton {
+                    label: root.data.kind == "link" ? "Open in browser" : "Open with default app";
+                    clicked => { root.open-clicked(); }
+                    OpenIcon { y: 5.5px; width: 13px; height: 13px; icon-color: Theme.ink-2; }
+                }
+                HeaderButton {
+                    label: "Close preview";
+                    clicked => { root.close-clicked(); }
+                    CloseIcon { x: 0.5px; y: 6px; width: 12px; height: 12px; icon-color: Theme.ink-2; }
+                }
+            }
+        }
+
+        // Body.
+        body := Rectangle {
+            vertical-stretch: 1;
+            opacity: root.content;
+
+            // Images and video posters, letterboxed on a dark plate.
+            if root.data.kind == "image" || root.data.kind == "video" : Rectangle {
+                border-radius: 10px;
+                clip: true;
+                background: Theme.card-surface-subtle;
+
+                if root.data.has-image : Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.data.image;
+                    image-fit: contain;
+                }
+
+                if root.data.kind == "video" && root.data.can-play : Rectangle {
+                    width: 52px;
+                    height: 52px;
+                    border-radius: 26px;
+                    background: play-ta.has-hover ? #000000c8 : #0000009c;
+                    border-width: 1px;
+                    border-color: #ffffff2e;
+                    accessible-role: button;
+                    accessible-label: "Play in the default player";
+                    PlayIcon { x: 18px; y: 15px; width: 22px; height: 22px; icon-color: #ffffff; }
+                    play-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-clicked(); }
+                    }
+                }
+
+                if !root.data.has-image : Text {
+                    text: root.data.error-text != "" ? root.data.error-text : root.data.loading ? "" : "No preview";
+                    color: Theme.ink-3;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Link with a page preview: the image at panel width, then title, description, URL.
+            if root.data.kind == "link" && root.data.link-thumb : VerticalLayout {
+                spacing: 10px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    clip: true;
+                    background: Theme.card-surface-subtle;
+                    if root.data.has-image : Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.data.image;
+                        image-fit: contain;
+                    }
+                    if !root.data.has-image && !root.data.loading : Text {
+                        text: "No preview";
+                        color: Theme.ink-3;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                LinkText { data: root.data; }
+            }
+
+            // Link without a page preview: a small logo (favicon, or the host's initial) beside
+            // the title and host, then the description and URL.
+            if root.data.kind == "link" && !root.data.link-thumb : VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                HorizontalLayout {
+                    height: 44px;
+                    spacing: 12px;
+                    Rectangle {
+                        width: 44px;
+                        border-radius: 10px;
+                        background: root.data.has-image ? Theme.chip-bg : root.data.link-tint;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+                        if root.data.has-image : Image {
+                            x: 8px;
+                            y: 8px;
+                            width: 28px;
+                            height: 28px;
+                            source: root.data.image;
+                            image-fit: contain;
+                        }
+                        if !root.data.has-image : Text {
+                            text: root.data.link-initial;
+                            color: #ffffff;
+                            font-size: 20px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            height: 20px;
+                            text: root.data.title;
+                            color: Theme.ink;
+                            font-size: 14px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            height: 16px;
+                            text: root.data.link-host;
+                            color: Theme.ink-2;
+                            font-size: 12px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                if root.data.link-desc-lines > 0 : Text {
+                    height: root.data.link-desc-lines * 17px;
+                    text: root.data.link-description;
+                    color: Theme.ink-2;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-alignment: top;
+                }
+                Text {
+                    height: 16px;
+                    text: root.data.link-url;
+                    color: Theme.ink-3;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Colour: swatch and the formats.
+            if root.data.kind == "color" : VerticalLayout {
+                spacing: 10px;
+                Rectangle {
+                    height: 96px;
+                    border-radius: 10px;
+                    background: root.data.swatch;
+                    border-width: 1px;
+                    border-color: #ffffff14;
+                }
+                VerticalLayout {
+                    spacing: 0px;
+                    for row in root.data.color-rows : HorizontalLayout {
+                        height: 20px;
+                        spacing: 12px;
+                        Text {
+                            width: 44px;
+                            text: row.label;
+                            color: Theme.ink-3;
+                            font-family: Theme.font-mono;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: row.value;
+                            color: Theme.ink;
+                            font-family: Theme.font-mono;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // SVG: the render on a light plate (icons draw in currentColor = black), then the
+            // markup, scrollable.
+            if root.data.kind == "svg" : VerticalLayout {
+                spacing: 6px;
+                Rectangle {
+                    height: 150px;
+                    border-radius: 10px;
+                    background: #f2f2f7;
+                    clip: true;
+                    if root.data.has-image : Image {
+                        x: 12px;
+                        y: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height - 24px;
+                        source: root.data.image;
+                        image-fit: contain;
+                    }
+                    if !root.data.has-image : Text {
+                        text: root.data.error-text != "" ? "Couldn't render this SVG" : "";
+                        color: #3c3c43;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    height: 14px;
+                    text: "SVG markup";
+                    color: Theme.ink-3;
+                    font-size: 10px;
+                    font-weight: 600;
+                }
+                markup := Flickable {
+                    vertical-stretch: 1;
+                    content-height: markup-text.height;
+                    markup-text := Text {
+                        y: 0px;
+                        width: markup.width;
+                        height: max(markup.height, self.preferred-height);
+                        text: root.data.body-text;
+                        color: Theme.ink-2;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        wrap: char-wrap;
+                        vertical-alignment: top;
+                    }
+                }
+            }
+
+            // Text: scrollable.
+            if root.data.kind == "text" : VerticalLayout {
+                spacing: 6px;
+                text-view := Flickable {
+                    vertical-stretch: 1;
+                    content-height: body-text.height;
+                    body-text := Text {
+                        y: 0px;
+                        width: text-view.width;
+                        height: max(text-view.height, self.preferred-height);
+                        text: root.data.body-text;
+                        color: Theme.ink;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: top;
+                    }
+                }
+                if root.data.note != "" : Text {
+                    height: 14px;
+                    text: root.data.note;
+                    color: Theme.ink-3;
+                    font-size: 10px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        if root.data.title != "" && root.data.kind != "link" : Text {
+            height: 18px;
+            text: root.data.title;
+            color: Theme.ink;
+            font-size: 13px;
+            font-weight: 600;
+            overflow: elide;
+            vertical-alignment: center;
+            opacity: root.content;
+        }
+    }
+}

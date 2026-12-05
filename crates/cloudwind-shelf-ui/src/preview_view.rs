@@ -1,0 +1,815 @@
+//! Drives the preview panel in a [`ShelfWindow`]: what a click does, loading the content off
+//! the UI thread, the frame timer for the motion, and freeing everything on close.
+//!
+//! Memory rules (docs/SHELF_PREVIEW.md):
+//! - at most one decoded preview is installed; a switch releases the old raster before the new
+//!   one is installed, and at most one decode runs at a time (newer requests replace queued ones);
+//! - rasters are decoded at the panel's physical size, never at the source resolution;
+//! - closing the panel, hiding the shelf or turning previews off frees the raster, the text and
+//!   the extra canvas; no thread, timer or decoder stays alive while the panel is closed.
+
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::{Rc, Weak},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
+
+use cloudwind_shelf_core::{Item, ItemId, Payload};
+use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
+
+use crate::{
+    format::{format_size, hash_tint, host_initial},
+    preview::{
+        classify, description_lines, estimate_lines, format_duration, image_dimensions,
+        link_facts, link_media_box, media_box, panel_size,
+        run_job, truncate_chars, BodySpec, ColorFormats, LoadJob, MediaFacts, PanelSize,
+        PreviewKind, PreviewMotion, ShelfLayout, Step, MAX_PREVIEW_CHARS, PANEL_PAD,
+        LINK_FAVICON, SVG_RENDER_H,
+    },
+    PreviewColorRow, PreviewData, ShelfWindow,
+};
+
+/// A finished load, converted to Slint's pixel buffer on the worker (which is `Send`).
+struct Loaded {
+    generation: u64,
+    buffer: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    media: Option<MediaFacts>,
+    markup: Option<String>,
+    error: Option<String>,
+}
+
+fn finish_job(job: &LoadJob) -> Loaded {
+    let result = run_job(job);
+    let buffer = result.pixels.map(|px| {
+        let (w, h) = (px.width(), px.height());
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(px.as_raw(), w, h);
+        drop(px);
+        buffer
+    });
+    Loaded {
+        generation: result.generation,
+        buffer,
+        media: result.media,
+        markup: result.markup,
+        error: result.error,
+    }
+}
+
+/// One decode at a time; the newest waiting request replaces older ones.
+#[derive(Default)]
+struct Loader {
+    in_flight: Option<Receiver<Loaded>>,
+    queued: Option<LoadJob>,
+}
+
+/// What the panel is showing (or heading to).
+#[derive(Clone)]
+struct Target {
+    id: ItemId,
+    spec: BodySpec,
+    footer: bool,
+}
+
+struct Inner {
+    enabled: bool,
+    reduced_motion: bool,
+    /// Load inline instead of on a worker (tests and screenshots).
+    sync_loading: bool,
+    motion: PreviewMotion,
+    generation: u64,
+    target: Option<Target>,
+    /// The next content, waiting for the old one to fade out (and for its raster).
+    pending: Option<PreviewData>,
+    pending_ready: bool,
+    /// What the window shows now.
+    shown: PreviewData,
+    loader: Loader,
+    last_tick: Option<Instant>,
+    last_click: Option<(ItemId, Instant)>,
+    double_click: Duration,
+    panel: PanelSize,
+    reserve: f32,
+}
+
+/// The preview controller attached to one shelf window.
+pub(crate) struct PreviewView {
+    window: slint::Weak<ShelfWindow>,
+    inner: RefCell<Inner>,
+    timer: Timer,
+    canvas_hook: RefCell<Option<Rc<dyn Fn()>>>,
+    this: Weak<PreviewView>,
+}
+
+impl PreviewView {
+    pub(crate) fn new(window: &ShelfWindow, sync_loading: bool) -> Rc<Self> {
+        Rc::new_cyclic(|this| Self {
+            window: window.as_weak(),
+            inner: RefCell::new(Inner {
+                enabled: true,
+                reduced_motion: false,
+                sync_loading,
+                motion: PreviewMotion::default(),
+                generation: 0,
+                target: None,
+                pending: None,
+                pending_ready: false,
+                shown: PreviewData::default(),
+                loader: Loader::default(),
+                last_tick: None,
+                last_click: None,
+                double_click: Duration::from_millis(500),
+                panel: PanelSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+                reserve: 0.0,
+            }),
+            timer: Timer::default(),
+            canvas_hook: RefCell::new(None),
+            this: this.clone(),
+        })
+    }
+
+    /// Run `hook` whenever the canvas the window needs changes (the host resizes the window).
+    pub(crate) fn on_canvas_changed(&self, hook: Rc<dyn Fn()>) {
+        self.canvas_hook.replace(Some(hook));
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        let was = std::mem::replace(&mut self.inner.borrow_mut().enabled, enabled);
+        if was && !enabled {
+            self.close_now();
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.inner.borrow().enabled
+    }
+
+    pub(crate) fn set_reduced_motion(&self, reduced: bool) {
+        self.inner.borrow_mut().reduced_motion = reduced;
+    }
+
+    pub(crate) fn set_double_click_interval(&self, interval: Duration) {
+        self.inner.borrow_mut().double_click = interval;
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.inner.borrow().motion.is_open()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.borrow().motion.is_closed()
+    }
+
+    pub(crate) fn target_id(&self) -> Option<ItemId> {
+        let inner = self.inner.borrow();
+        inner
+            .motion
+            .is_open()
+            .then(|| inner.target.as_ref().map(|t| t.id.clone()))
+            .flatten()
+    }
+
+    /// Bytes of decoded raster the preview holds (installed plus waiting).
+    pub(crate) fn held_bytes(&self) -> usize {
+        let inner = self.inner.borrow();
+        let bytes = |data: &PreviewData| {
+            if data.has_image {
+                let size = data.image.size();
+                size.width as usize * size.height as usize * 4
+            } else {
+                0
+            }
+        };
+        bytes(&inner.shown) + inner.pending.as_ref().map_or(0, bytes)
+    }
+
+    /// The extra canvas depth the panel needs right now (logical px).
+    pub(crate) fn reserve(&self) -> f32 {
+        self.inner.borrow().reserve
+    }
+
+    /// A card was clicked: show its preview, switch to it, or (clicking the previewed card
+    /// again) close. Cards without a preview close an open panel. The second click of a
+    /// double-click is ignored here; the double-click itself opens or copies.
+    pub(crate) fn click(&self, item: &Item) {
+        let now = Instant::now();
+        let (enabled, second_click, same) = {
+            let mut inner = self.inner.borrow_mut();
+            let second = inner
+                .last_click
+                .as_ref()
+                .is_some_and(|(id, at)| *id == item.id && now.duration_since(*at) < inner.double_click);
+            inner.last_click = Some((item.id.clone(), now));
+            let same = inner.motion.is_open()
+                && inner.target.as_ref().is_some_and(|t| t.id == item.id);
+            (inner.enabled, second, same)
+        };
+        if !enabled || second_click {
+            return;
+        }
+        if same || classify(item).is_none() {
+            self.close();
+        } else {
+            self.show(item);
+        }
+    }
+
+    /// Space: toggle the preview of the focused card.
+    pub(crate) fn toggle(&self, item: Option<&Item>) {
+        if !self.enabled() {
+            return;
+        }
+        if self.is_open() {
+            self.close();
+        } else if let Some(item) = item.filter(|it| classify(it).is_some()) {
+            self.show(item);
+        }
+    }
+
+    /// Keyboard focus moved while the panel is open: follow it.
+    pub(crate) fn follow(&self, item: Option<&Item>) {
+        if !self.is_open() {
+            return;
+        }
+        match item {
+            Some(item) if classify(item).is_some() => {
+                if self.target_id().as_ref() != Some(&item.id) {
+                    self.show(item);
+                }
+            }
+            _ => self.close(),
+        }
+    }
+
+    /// The shelf's items changed: close if the previewed item is gone (deleted, filtered out).
+    pub(crate) fn retain(&self, items: &[Item]) {
+        if let Some(id) = self.target_id() {
+            if !items.iter().any(|it| it.id == id) {
+                self.close();
+            }
+        }
+    }
+
+    /// Show `item` (open, or switch with a cross-fade).
+    pub(crate) fn show(&self, item: &Item) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let Some(kind) = classify(item) else {
+            self.close();
+            return;
+        };
+        let layout = read_layout(&window);
+        let scale = window.window().scale_factor();
+        let (info, spec, footer, job) = build_request(item, kind, &layout, scale);
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.enabled {
+                return;
+            }
+            inner.generation += 1;
+            let generation = inner.generation;
+            let size = panel_size(&layout, spec, footer);
+            inner.panel = size;
+            inner.target = Some(Target {
+                id: item.id.clone(),
+                spec,
+                footer,
+            });
+            inner.motion.request(size.height);
+            inner.pending = Some(info);
+            inner.pending_ready = false;
+            inner.reserve = inner.reserve.max(layout.reserve_for(size));
+            match job {
+                Some(mut job) => {
+                    job.generation = generation;
+                    if inner.sync_loading {
+                        let loaded = finish_job(&job);
+                        Self::accept_loaded(&mut inner, &window, &layout, loaded);
+                    } else if inner.loader.in_flight.is_some() {
+                        inner.loader.queued = Some(job);
+                    } else {
+                        inner.loader.in_flight = Some(spawn_load(job));
+                    }
+                }
+                None => {
+                    inner.pending_ready = true;
+                    inner.motion.content_ready();
+                }
+            }
+        }
+        self.after_change(&window);
+    }
+
+    /// Close with the slide-out; the content is freed when it has gone.
+    pub(crate) fn close(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.motion.is_open() {
+                return;
+            }
+            inner.motion.close();
+            inner.generation += 1;
+            inner.pending = None;
+            inner.loader.queued = None;
+            // Esc now goes to the shelf; the panel keeps its content while it slides away.
+            inner.shown.active = false;
+            window.set_preview(inner.shown.clone());
+        }
+        self.after_change(&window);
+    }
+
+    /// Close at once and free everything (the shelf hides, the mode or edge changes).
+    pub(crate) fn close_now(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let idle = inner.motion == PreviewMotion::default()
+                && inner.reserve == 0.0
+                && inner.target.is_none()
+                && !inner.shown.active;
+            inner.generation += 1;
+            inner.motion = PreviewMotion::default();
+            Self::handle_step(
+                &mut inner,
+                &window,
+                Step {
+                    closed: true,
+                    ..Step::default()
+                },
+            );
+            Self::apply(&inner, &window);
+            !idle
+        };
+        self.timer.stop();
+        if changed {
+            self.notify_canvas();
+        }
+    }
+
+    /// The shelf's size changed (card size): fit the open panel to it.
+    pub(crate) fn relayout(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            let Some(target) = inner.target.clone().filter(|_| inner.motion.is_open()) else {
+                return;
+            };
+            let layout = read_layout(&window);
+            let size = panel_size(&layout, target.spec, target.footer);
+            inner.panel = size;
+            inner.motion.resize(size.height);
+            inner.reserve = inner.reserve.max(layout.reserve_for(size));
+        }
+        self.after_change(&window);
+    }
+
+    /// Advance the motion by `dt` (tests and mid-animation screenshots). Stops the wall-clock
+    /// timer so stepping never races real time. Returns whether it is still animating.
+    pub(crate) fn step(&self, dt: Duration) -> bool {
+        self.timer.stop();
+        let Some(window) = self.window.upgrade() else {
+            return false;
+        };
+        let (running, canvas) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.last_tick = None;
+            self.tick_inner(&mut inner, &window, dt.as_secs_f32() * 1000.0)
+        };
+        if canvas {
+            self.notify_canvas();
+        }
+        running
+    }
+
+    fn after_change(&self, window: &ShelfWindow) {
+        let reduced = self.inner.borrow().reduced_motion;
+        let canvas_before = self.inner.borrow().reserve;
+        if reduced {
+            let canvas = {
+                let mut inner = self.inner.borrow_mut();
+                let (_, canvas) = self.tick_inner(&mut inner, window, 1.0e9);
+                let (_, canvas2) = self.tick_inner(&mut inner, window, 1.0e9);
+                canvas || canvas2
+            };
+            if canvas || self.inner.borrow().reserve != canvas_before {
+                self.notify_canvas();
+            }
+            self.ensure_timer();
+            return;
+        }
+        {
+            let inner = self.inner.borrow();
+            Self::apply(&inner, window);
+        }
+        self.notify_canvas();
+        self.ensure_timer();
+    }
+
+    fn ensure_timer(&self) {
+        let needs = {
+            let inner = self.inner.borrow();
+            let animating = !inner.reduced_motion
+                && (inner.motion.is_open() || !inner.motion.is_closed());
+            animating || inner.loader.in_flight.is_some()
+        };
+        if !needs {
+            self.timer.stop();
+            return;
+        }
+        if self.timer.running() {
+            return;
+        }
+        self.inner.borrow_mut().last_tick = Some(Instant::now());
+        let this = self.this.clone();
+        self.timer
+            .start(TimerMode::Repeated, Duration::from_millis(16), move || {
+                if let Some(view) = this.upgrade() {
+                    view.on_frame();
+                }
+            });
+    }
+
+    fn on_frame(&self) {
+        let Some(window) = self.window.upgrade() else {
+            self.timer.stop();
+            return;
+        };
+        let (keep, canvas) = {
+            let mut inner = self.inner.borrow_mut();
+            let now = Instant::now();
+            let dt = inner
+                .last_tick
+                .replace(now)
+                .map(|last| now.saturating_duration_since(last).as_secs_f32() * 1000.0)
+                .unwrap_or(16.0);
+            let dt = if inner.reduced_motion { 1.0e9 } else { dt };
+            let (running, canvas) = self.tick_inner(&mut inner, &window, dt);
+            (running || inner.loader.in_flight.is_some(), canvas)
+        };
+        if canvas {
+            self.notify_canvas();
+        }
+        if !keep {
+            self.timer.stop();
+        }
+    }
+
+    /// Poll the loader, advance the motion and push the state to the window. Returns
+    /// `(still animating, canvas size changed)`.
+    fn tick_inner(&self, inner: &mut Inner, window: &ShelfWindow, dt_ms: f32) -> (bool, bool) {
+        let reserve_before = inner.reserve;
+        // Poll the worker.
+        let polled = inner.loader.in_flight.as_ref().map(|rx| rx.try_recv());
+        match polled {
+            Some(Ok(loaded)) => {
+                inner.loader.in_flight = inner.loader.queued.take().map(spawn_load);
+                let layout = read_layout(window);
+                Self::accept_loaded(inner, window, &layout, loaded);
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                inner.loader.in_flight = inner.loader.queued.take().map(spawn_load);
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+        let step = inner.motion.advance(dt_ms);
+        Self::handle_step(inner, window, step);
+        if !step.running && inner.motion.is_open() {
+            // Settled: give back canvas the panel no longer uses.
+            let layout = read_layout(window);
+            inner.reserve = layout.reserve_for(inner.panel);
+        }
+        Self::apply(inner, window);
+        (step.running, inner.reserve != reserve_before)
+    }
+
+    fn handle_step(inner: &mut Inner, window: &ShelfWindow, step: Step) {
+        if step.install {
+            if let Some(mut next) = inner.pending.take() {
+                next.active = true;
+                inner.shown = next;
+                window.set_preview(inner.shown.clone());
+            }
+        }
+        if step.closed {
+            inner.target = None;
+            inner.pending = None;
+            inner.pending_ready = false;
+            inner.loader = Loader::default();
+            inner.shown = PreviewData::default();
+            inner.panel = PanelSize {
+                width: 0.0,
+                height: 0.0,
+            };
+            inner.reserve = 0.0;
+            window.set_preview(PreviewData::default());
+        }
+    }
+
+    fn accept_loaded(inner: &mut Inner, window: &ShelfWindow, layout: &ShelfLayout, loaded: Loaded) {
+        if loaded.generation != inner.generation {
+            return;
+        }
+        let Some(pending) = inner.pending.as_mut() else {
+            return;
+        };
+        // Release the outgoing raster before the incoming one is installed: never two at once.
+        if inner.shown.has_image {
+            inner.shown.has_image = false;
+            inner.shown.image = Image::default();
+            window.set_preview(inner.shown.clone());
+        }
+        pending.loading = false;
+        if let Some(buffer) = loaded.buffer {
+            pending.image = Image::from_rgba8(buffer);
+            pending.has_image = true;
+        }
+        if let Some(err) = loaded.error {
+            pending.error_text = match pending.kind.as_str() {
+                "video" | "image" => "No preview available".into(),
+                // A link whose image is gone falls back to the host's initial / "No preview".
+                "link" => Default::default(),
+                _ => err.into(),
+            };
+        }
+        if let Some(markup) = loaded.markup {
+            pending.body_text = markup.into();
+        }
+        if let Some(media) = loaded.media {
+            if media.width > 0 && media.height > 0 {
+                pending.dims_text = format!("{} × {}", media.width, media.height).into();
+            }
+            if media.duration_ms > 0 {
+                pending.duration_text = format_duration(media.duration_ms).into();
+            }
+            if let Some(target) = inner.target.as_mut() {
+                if media.width > 0 && media.height > 0 {
+                    target.spec = BodySpec::Media(Some((media.width, media.height)));
+                    let size = panel_size(layout, target.spec, target.footer);
+                    inner.panel = size;
+                    inner.motion.resize(size.height);
+                    inner.reserve = inner.reserve.max(layout.reserve_for(size));
+                }
+            }
+        }
+        inner.pending_ready = true;
+        inner.motion.content_ready();
+    }
+
+    fn apply(inner: &Inner, window: &ShelfWindow) {
+        window.set_preview_reveal(inner.motion.reveal());
+        window.set_preview_content(inner.motion.content());
+        window.set_preview_panel_width(inner.panel.width);
+        window.set_preview_panel_height(inner.motion.height());
+        window.set_preview_reserve(inner.reserve);
+    }
+
+    fn notify_canvas(&self) {
+        let hook = self.canvas_hook.borrow().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+fn spawn_load(job: LoadJob) -> Receiver<Loaded> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("shelf-preview".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let _ = tx.send(finish_job(&job));
+        });
+    if spawned.is_err() {
+        // The receiver reports Disconnected and the panel shows "No preview".
+    }
+    rx
+}
+
+/// The shelf's current layout, read from the window.
+pub(crate) fn read_layout(window: &ShelfWindow) -> ShelfLayout {
+    let shelf_depth = window.get_shelf_depth();
+    ShelfLayout {
+        vertical: window.get_vertical(),
+        shelf_along: window.get_shelf_along(),
+        shelf_depth,
+        canvas_depth: shelf_depth + 16.0,
+        work_depth: window.get_work_depth(),
+    }
+}
+
+fn file_path(item: &Item) -> Option<PathBuf> {
+    match &item.payload {
+        Payload::File { path, .. } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The header and body for `item`, how its height is decided, and the decode job if it needs
+/// one.
+fn build_request(
+    item: &Item,
+    kind: PreviewKind,
+    layout: &ShelfLayout,
+    scale: f32,
+) -> (PreviewData, BodySpec, bool, Option<LoadJob>) {
+    let mut data = PreviewData {
+        active: true,
+        id: item.id.as_str().into(),
+        kind: kind.as_str().into(),
+        type_label: kind.label().into(),
+        can_copy: true,
+        ..PreviewData::default()
+    };
+    let file_backed = item.kind.is_file_backed();
+    if let Payload::File { name, size, .. } = &item.payload {
+        data.title = name.as_str().into();
+        data.size_text = format_size(*size).into();
+        data.can_reveal = true;
+        data.can_open = true;
+    }
+    let width = layout.panel_width();
+    let content_w = (width - 2.0 * PANEL_PAD).max(1.0);
+    let path = file_path(item);
+    let job = |src_dims: Option<(u32, u32)>, size: PanelSize, footer: bool| {
+        let (box_w, box_h) = if kind == PreviewKind::Svg {
+            let w = ((content_w - 24.0).max(1.0) * scale).round() as u32;
+            let h = ((SVG_RENDER_H - 24.0) * scale).round() as u32;
+            (w, h)
+        } else {
+            media_box(size, footer, scale)
+        };
+        LoadJob {
+            generation: 0,
+            kind,
+            path: path.clone(),
+            svg_text: None,
+            box_w,
+            box_h,
+            src_dims,
+        }
+    };
+    match kind {
+        PreviewKind::Image => {
+            let dims = path.as_deref().and_then(image_dimensions);
+            if let Some((w, h)) = dims {
+                data.dims_text = format!("{w} × {h}").into();
+            }
+            data.loading = true;
+            let spec = BodySpec::Media(dims);
+            let size = panel_size(layout, spec, true);
+            let job = job(dims, size, true);
+            (data, spec, true, Some(job))
+        }
+        PreviewKind::Video => {
+            data.loading = true;
+            data.can_play = true;
+            let spec = BodySpec::Media(None);
+            let size = panel_size(layout, spec, true);
+            let job = job(None, size, true);
+            (data, spec, true, Some(job))
+        }
+        PreviewKind::Svg => {
+            data.loading = true;
+            data.type_label = "SVG".into();
+            let footer = file_backed;
+            let size = panel_size(layout, BodySpec::Svg, footer);
+            let mut job = job(None, size, footer);
+            if let Payload::Text(text) = &item.payload {
+                let (shown, _) = truncate_chars(text, MAX_PREVIEW_CHARS);
+                data.body_text = shown.into();
+                data.size_text = format_size(text.len() as u64).into();
+                job.svg_text = Some(text.clone());
+                job.path = None;
+            }
+            (data, BodySpec::Svg, footer, Some(job))
+        }
+        PreviewKind::Text => {
+            let text = match &item.payload {
+                Payload::Text(t) => t.as_str(),
+                _ => "",
+            };
+            let total = text.chars().count();
+            let (shown, cut) = truncate_chars(text, MAX_PREVIEW_CHARS);
+            data.body_text = shown.into();
+            data.size_text = format!(
+                "{} {}",
+                thousands(total),
+                if total == 1 { "character" } else { "characters" }
+            )
+            .into();
+            let lines = text.lines().count().max(1);
+            data.dims_text = format!(
+                "{} {}",
+                thousands(lines),
+                if lines == 1 { "line" } else { "lines" }
+            )
+            .into();
+            if cut {
+                data.note = format!(
+                    "Showing the first {} of {} characters. Copy takes all of it.",
+                    thousands(MAX_PREVIEW_CHARS),
+                    thousands(total)
+                )
+                .into();
+            }
+            let mut lines = estimate_lines(shown, content_w);
+            if cut {
+                lines += 2;
+            }
+            (data, BodySpec::Text(lines), false, None)
+        }
+        PreviewKind::Color => {
+            let hex = match &item.payload {
+                Payload::Hex(h) => h.as_str(),
+                _ => "",
+            };
+            if let Some(c) = ColorFormats::from_hex(hex) {
+                let (r, g, b) = c.rgb;
+                data.swatch = slint::Color::from_argb_u8(c.alpha, r, g, b);
+                data.dims_text = c.hex.clone().into();
+                let rows = [
+                    ("HEX", c.hex),
+                    ("RGB", c.rgb_text),
+                    ("CMYK", c.cmyk),
+                    ("HSL", c.hsl),
+                ]
+                .into_iter()
+                .map(|(label, value)| PreviewColorRow {
+                    label: label.into(),
+                    value: value.into(),
+                })
+                .collect::<Vec<_>>();
+                data.color_rows = ModelRc::new(VecModel::from(rows));
+            }
+            (data, BodySpec::Color, false, None)
+        }
+        PreviewKind::Link => {
+            let Some(facts) = link_facts(item) else {
+                return (data, BodySpec::LinkCompact(0), false, None);
+            };
+            data.can_open = true;
+            data.dims_text = facts.host.as_str().into();
+            data.title = facts.title.clone().unwrap_or_else(|| facts.host.clone()).into();
+            data.link_url = facts.url.as_str().into();
+            data.link_host = facts.host.as_str().into();
+            data.link_initial = host_initial(&facts.host).into();
+            let (r, g, b) = hash_tint(&facts.host);
+            data.link_tint = slint::Color::from_rgb_u8(r, g, b);
+            let desc_lines = description_lines(facts.description.as_deref(), content_w);
+            if let Some(desc) = &facts.description {
+                data.link_description = desc.as_str().into();
+                data.link_desc_lines = i32::from(desc_lines);
+            }
+            let image_job = |kind_box: (u32, u32), src_dims: Option<(u32, u32)>| LoadJob {
+                generation: 0,
+                kind,
+                path: facts.image.clone(),
+                svg_text: None,
+                box_w: kind_box.0,
+                box_h: kind_box.1,
+                src_dims,
+            };
+            if facts.has_thumbnail() {
+                // A page preview: bounded decode at the panel's width, like an image.
+                data.link_thumb = true;
+                data.loading = true;
+                let dims = facts.image.as_deref().and_then(image_dimensions);
+                let spec = BodySpec::LinkThumb(dims, desc_lines);
+                let size = panel_size(layout, spec, false);
+                let job = image_job(link_media_box(size, desc_lines, scale), dims);
+                (data, spec, false, Some(job))
+            } else {
+                // Only a favicon (or nothing): a small logo beside the title.
+                let job = facts.image.as_ref().map(|_| {
+                    let side = (LINK_FAVICON * scale).round() as u32;
+                    image_job((side, side), None)
+                });
+                (data, BodySpec::LinkCompact(desc_lines), false, job)
+            }
+        }
+    }
+}

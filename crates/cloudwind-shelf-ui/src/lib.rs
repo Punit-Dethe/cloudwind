@@ -24,6 +24,8 @@ pub mod format;
 mod notch_motion;
 pub mod tab_drop;
 pub mod placeholder;
+pub mod preview;
+mod preview_view;
 #[cfg(windows)]
 pub mod windows;
 
@@ -287,6 +289,8 @@ struct ControllerState {
     drag_item: Option<Item>,
     pulse_timer: Timer,
     theme: ThemeMode,
+    // The preview panel (src/preview_view.rs). It never borrows this state.
+    preview: Rc<preview_view::PreviewView>,
 }
 
 impl ControllerState {
@@ -572,6 +576,7 @@ impl ControllerState {
                 self.sync_filter_pills(window);
                 self.sync_devices(window);
                 self.sync_visible_cards(window);
+                self.preview.retain(&self.items);
             }
             Err(err) => {
                 // Never treat a storage read error as an empty shelf or kick the user off a tab.
@@ -950,6 +955,8 @@ impl ShelfController {
             drag_item: None,
             pulse_timer: Timer::default(),
             theme: ThemeMode::Dark,
+            // Tests and screenshots load previews inline; the agent decodes on a worker.
+            preview: preview_view::PreviewView::new(&window, !subscribe_live),
         }));
 
         Self::wire_callbacks(&window, &state);
@@ -1032,6 +1039,8 @@ impl ShelfController {
         state.pill_swap.apply(&self.window, 1 + state.categories.len(), 0);
         self.window.set_filter_pills(ModelRc::default());
         self.window.set_card_dragging(false);
+        // Free the preview's raster, text and canvas with the rest.
+        state.preview.close_now();
         state.suspended = true;
         state.refresh_timer = Timer::default();
         state.items = Vec::new();
@@ -1404,6 +1413,15 @@ impl ShelfController {
                         let items = s.items.clone();
                         s.selection.click(&items, index as usize, ctrl, shift);
                         s.sync_visible_cards(&w);
+                        // A plain click also shows, switches or hides the preview.
+                        if !ctrl && !shift {
+                            let item = items.get(index as usize).cloned();
+                            let preview = Rc::clone(&s.preview);
+                            drop(s);
+                            if let Some(item) = item {
+                                preview.click(&item);
+                            }
+                        }
                     }
                 }
             });
@@ -1691,17 +1709,20 @@ impl ShelfController {
             let weak = window.as_weak();
             window.on_key_navigate(move |delta| {
                 if let Some(w) = weak.upgrade() {
-                    let next_idx = {
+                    let (next_idx, item, preview) = {
                         let mut s = st.borrow_mut();
                         let items = s.items.clone();
                         let idx = s.selection.move_focus(&items, delta);
                         if idx.is_some() {
                             s.sync_visible_cards(&w);
                         }
-                        idx
+                        let item = idx.and_then(|i| items.get(i).cloned());
+                        (idx, item, Rc::clone(&s.preview))
                     };
                     if let Some(idx) = next_idx {
                         w.invoke_ensure_card_visible(idx as i32);
+                        // An open preview follows the keyboard focus.
+                        preview.follow(item.as_ref());
                     }
                 }
             });
@@ -1711,17 +1732,19 @@ impl ShelfController {
             let weak = window.as_weak();
             window.on_key_jump(move |to_end| {
                 if let Some(w) = weak.upgrade() {
-                    let next_idx = {
+                    let (next_idx, item, preview) = {
                         let mut s = st.borrow_mut();
                         let items = s.items.clone();
                         let idx = s.selection.jump_focus(&items, to_end);
                         if idx.is_some() {
                             s.sync_visible_cards(&w);
                         }
-                        idx
+                        let item = idx.and_then(|i| items.get(i).cloned());
+                        (idx, item, Rc::clone(&s.preview))
                     };
                     if let Some(idx) = next_idx {
                         w.invoke_ensure_card_visible(idx as i32);
+                        preview.follow(item.as_ref());
                     }
                 }
             });
@@ -1732,6 +1755,61 @@ impl ShelfController {
             window.on_key_enter(move || {
                 if let Some(w) = weak.upgrade() {
                     st.borrow().pick_focused(&w);
+                }
+            });
+        }
+        // Preview panel: Space toggles it for the focused card; its header reuses the card
+        // actions (Copy = the card's copy and paste-back path, Open = double-click).
+        {
+            let st = Rc::clone(state);
+            window.on_key_preview_toggle(move || {
+                let (item, preview) = {
+                    let s = st.borrow();
+                    (
+                        s.items.get(s.selection.focused_index).cloned(),
+                        Rc::clone(&s.preview),
+                    )
+                };
+                preview.toggle(item.as_ref());
+            });
+        }
+        {
+            let st = Rc::clone(state);
+            window.on_preview_close(move || {
+                let preview = Rc::clone(&st.borrow().preview);
+                preview.close();
+            });
+        }
+        {
+            let weak = window.as_weak();
+            window.on_preview_copy(move || {
+                if let Some(w) = weak.upgrade() {
+                    let id = w.get_preview().id;
+                    if !id.is_empty() {
+                        w.invoke_card_copy(id);
+                    }
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            window.on_preview_reveal_file(move || {
+                if let Some(w) = weak.upgrade() {
+                    let id = w.get_preview().id;
+                    if !id.is_empty() {
+                        w.invoke_card_reveal(id);
+                    }
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            window.on_preview_open(move || {
+                if let Some(w) = weak.upgrade() {
+                    let id = w.get_preview().id;
+                    if !id.is_empty() {
+                        w.invoke_card_double_clicked(id);
+                    }
                 }
             });
         }
@@ -1902,6 +1980,9 @@ impl ShelfController {
     /// Switch between Normal browse mode and Drag drop-target mode.
     pub fn set_mode(&self, mode: ShelfMode) {
         if mode == ShelfMode::Drag {
+            // The drop targets take the shelf; the preview would only be in the way.
+            let preview = Rc::clone(&self.state.borrow().preview);
+            preview.close_now();
             let mut st = self.state.borrow_mut();
             st.pill_timer.stop();
             let target = st.filter_mode;
@@ -1932,6 +2013,10 @@ impl ShelfController {
             ShelfEdge::Right => NotchEdge::Right,
         };
         let axis_changed = w.get_vertical() != edge.is_vertical();
+        if w.get_edge() != notch_edge {
+            let preview = Rc::clone(&self.state.borrow().preview);
+            preview.close_now();
+        }
         w.set_edge(notch_edge);
         if work_along.is_finite() && work_along > 0.0 {
             w.set_work_along(work_along);
@@ -1942,6 +2027,8 @@ impl ShelfController {
         if axis_changed {
             w.invoke_reset_scroll();
         }
+        let preview = Rc::clone(&self.state.borrow().preview);
+        preview.relayout();
     }
 
     /// Switch visual theme (`Dark`, `OledDark`, `Light`) and keep `AboutSlint`'s palette in sync.
@@ -1966,6 +2053,8 @@ impl ShelfController {
         self.window.invoke_reset_scroll();
         self.window.invoke_ensure_card_visible(focused as i32);
         self.state.borrow_mut().sync_visible_cards(&self.window);
+        let preview = Rc::clone(&self.state.borrow().preview);
+        preview.relayout();
     }
 
     pub fn card_size(&self) -> CardSize {
@@ -1979,7 +2068,83 @@ impl ShelfController {
     /// Enable or disable reduced motion (zeroes transition durations).
     pub fn set_reduced_motion(&self, reduced: bool) {
         self.state.borrow_mut().reduced_motion = reduced;
+        self.state.borrow().preview.set_reduced_motion(reduced);
         self.window.global::<Theme>().set_reduced_motion(reduced);
+    }
+
+    fn preview(&self) -> Rc<preview_view::PreviewView> {
+        Rc::clone(&self.state.borrow().preview)
+    }
+
+    /// Turn card previews on or off ("Show previews" in the shelf settings). Off closes and
+    /// frees an open preview, and a click only selects again.
+    pub fn set_previews_enabled(&self, enabled: bool) {
+        self.preview().set_enabled(enabled);
+    }
+
+    pub fn previews_enabled(&self) -> bool {
+        self.preview().enabled()
+    }
+
+    /// Run `hook` when the canvas size changes because the preview opened, closed or resized.
+    /// The host then resizes (and re-places) its window to `shelf-canvas-width/height`.
+    pub fn on_preview_canvas_changed(&self, hook: impl Fn() + 'static) {
+        self.preview().on_canvas_changed(Rc::new(hook));
+    }
+
+    /// Whether the preview panel is open (or opening).
+    pub fn preview_open(&self) -> bool {
+        self.preview().is_open()
+    }
+
+    /// Whether the panel is fully gone (not even sliding out).
+    pub fn preview_closed(&self) -> bool {
+        self.preview().is_closed()
+    }
+
+    /// The item the panel shows, if open.
+    pub fn preview_item(&self) -> Option<ItemId> {
+        self.preview().target_id()
+    }
+
+    /// Close the preview with its slide-out (Esc, the close button).
+    pub fn close_preview(&self) {
+        self.preview().close();
+    }
+
+    /// Extra canvas depth (logical px) the preview needs right now (0 when closed).
+    pub fn preview_reserve(&self) -> f32 {
+        self.preview().reserve()
+    }
+
+    /// Bytes of decoded preview raster held right now (0 when closed).
+    pub fn preview_held_bytes(&self) -> usize {
+        self.preview().held_bytes()
+    }
+
+    /// Click the card at `index` as the pointer does (selection plus preview).
+    pub fn click_card(&self, index: usize) {
+        let id = self
+            .state
+            .borrow()
+            .items
+            .get(index)
+            .map(|it| it.id.as_str().into())
+            .unwrap_or_default();
+        self.window
+            .invoke_card_clicked(id, index.min(i32::MAX as usize) as i32, false, false);
+    }
+
+    /// Test hook: how close two clicks on one card must be to count as a double-click.
+    #[doc(hidden)]
+    pub fn set_preview_double_click_interval(&self, interval: Duration) {
+        self.preview().set_double_click_interval(interval);
+    }
+
+    /// Advance the preview motion by `dt` (tests, mid-animation screenshots). Returns whether
+    /// it is still animating.
+    pub fn step_preview(&self, dt: Duration) -> bool {
+        self.preview().step(dt)
     }
 
     /// Open or close type-filter mode (same path as clicking the Grid pill / clear "×" / Esc).

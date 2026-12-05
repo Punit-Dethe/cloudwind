@@ -83,6 +83,10 @@ pub(crate) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
     Ok(cloudwind_shelf_core::thumbs::decode_thumbnail(path, max)?.into())
 }
 
+pub(crate) fn media_info(_path: &Path) -> Option<crate::MediaInfo> {
+    None
+}
+
 pub(crate) fn watch_clipboard(
     _cb: Box<dyn Fn(ClipboardSnapshot) + Send>,
 ) -> Result<ClipGuardInner> {

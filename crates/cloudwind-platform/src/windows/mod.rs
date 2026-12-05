@@ -62,3 +62,7 @@ fn last_error(op: &'static str) -> PlatformError {
 pub(crate) fn shell_thumbnail(path: &Path, max: u32) -> Result<Image> {
     thumbs::shell_thumbnail(path, max)
 }
+
+pub(crate) fn media_info(path: &Path) -> Option<crate::MediaInfo> {
+    thumbs::media_info(path)
+}

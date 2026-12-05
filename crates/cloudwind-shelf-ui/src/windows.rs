@@ -253,6 +253,15 @@ impl NotchSurface {
         }
     }
 
+    /// Move and resize the shelf canvas to `bounds` (physical screen px). While the shelf is
+    /// visible this happens with the next frame, in one `UpdateLayeredWindowIndirect`, so a
+    /// canvas growing away from a bottom or right edge (the preview panel) never flickers.
+    pub fn set_bounds(&self, bounds: Rect) {
+        if let Some(adapter) = self.adapter.upgrade() {
+            adapter.set_bounds(bounds);
+        }
+    }
+
     pub fn release_buffer(&self) {
         if let Some(adapter) = self.adapter.upgrade() {
             if let Some(surface) = adapter.surface.borrow_mut().as_mut() {
@@ -570,6 +579,9 @@ struct Win32WindowAdapter {
     pressed_modifiers: Cell<u8>,
     surface: RefCell<Option<LayeredSurface>>,
     on_error: RefCell<Option<ErrorHandler>>,
+    /// Screen bounds (physical) the next frame moves and resizes the window to, in the same
+    /// `UpdateLayeredWindowIndirect` call (see [`NotchSurface::set_bounds`]).
+    pending_bounds: Cell<Option<Rect>>,
 }
 
 impl Win32WindowAdapter {
@@ -621,6 +633,7 @@ impl Win32WindowAdapter {
             pressed_modifiers: Cell::new(0),
             surface: RefCell::new(None),
             on_error: RefCell::new(None),
+            pending_bounds: Cell::new(None),
         });
         adapter
             .window
@@ -686,7 +699,13 @@ impl Win32WindowAdapter {
     }
 
     fn present(&self) -> anyhow::Result<()> {
-        let phys = self.sync_client_geometry();
+        // A pending move/resize: Slint already has the new size; the window takes it, its new
+        // origin and the new frame in one UpdateLayeredWindowIndirect below.
+        let pending = self.pending_bounds.take();
+        let phys = match pending {
+            Some(bounds) => PhysicalSize::new(bounds.width, bounds.height),
+            None => self.sync_client_geometry(),
+        };
         if phys.width == 0 || phys.height == 0 {
             return Ok(());
         }
@@ -702,7 +721,12 @@ impl Win32WindowAdapter {
         };
         self.redraw_needed.set(false);
         let width = phys.width as usize;
-        surface.present_premultiplied_bgra_with(
+        let origin = pending.map(|bounds| cloudwind_platform::Point {
+            x: bounds.x,
+            y: bounds.y,
+        });
+        let presented = surface.present_premultiplied_bgra_at(
+            origin,
             Size {
                 width: phys.width,
                 height: phys.height,
@@ -727,8 +751,49 @@ impl Win32WindowAdapter {
                 let size = dirty.bounding_box_size();
                 Rect::new(origin.x, origin.y, size.width, size.height)
             },
-        )?;
+        );
+        if let (Err(_), Some(bounds)) = (&presented, pending) {
+            // Still land on the requested bounds; the next frame repaints in place.
+            self.move_to(bounds);
+        }
+        presented?;
         Ok(())
+    }
+
+    fn move_to(&self, bounds: Rect) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                ptr::null_mut(),
+                bounds.x,
+                bounds.y,
+                bounds.width as i32,
+                bounds.height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Move and resize to `bounds` (physical screen px). While visible the change is deferred to
+    /// the next frame, which applies it atomically with the new pixels.
+    fn set_bounds(&self, bounds: Rect) {
+        if bounds.width == 0 || bounds.height == 0 {
+            return;
+        }
+        let phys = PhysicalSize::new(bounds.width, bounds.height);
+        if self.is_visible() {
+            self.pending_bounds.set(Some(bounds));
+        } else {
+            self.pending_bounds.set(None);
+            self.move_to(bounds);
+        }
+        if phys != self.size.get() {
+            self.size.set(phys);
+            self.window.dispatch_event(WindowEvent::Resized {
+                size: phys.to_logical(self.scale.get()),
+            });
+        }
+        self.request_redraw();
     }
 
     fn logical_pos(&self, x: i32, y: i32) -> LogicalPosition {
