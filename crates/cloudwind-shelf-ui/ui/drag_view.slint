@@ -139,14 +139,14 @@ export component QuickSendBox inherits Rectangle {
                 width: 32px;
                 height: 32px;
                 border-radius: 16px;
-                background: root.has-sendable-device ? Theme.accent : Theme.chip-bg;
+                background: root.has-sendable-device ? Theme.tab-drop-bg : Theme.chip-bg;
 
                 SendIcon {
                     x: 8px;
                     y: 8.5px;
                     width: 16px;
                     height: 16px;
-                    icon-color: root.has-sendable-device ? #ffffff : Theme.ink-3;
+                    icon-color: root.has-sendable-device ? Theme.ink : Theme.ink-2;
                 }
             }
         }

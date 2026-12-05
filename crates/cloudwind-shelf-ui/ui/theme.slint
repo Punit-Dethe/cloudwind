@@ -26,7 +26,7 @@ export global Theme {
     // continuous corners at this size without looking bubbly.
     out property <length> radius-panel: 16px;
     out property <length> radius-card: 16px;
-    out property <length> radius-chip: 13px; // half of the 26px pill height
+    out property <length> radius-chip: 14px; // half of the 28px pill height
     out property <length> radius-input: 9px;
     out property <length> radius-menu: 12px;
 
@@ -38,7 +38,9 @@ export global Theme {
     out property <color> search-bg-focus: transparent;
     out property <color> search-underline: #6e6e73;
 
-    // Tab pills: one #1A1A1A fill; the active pill is told apart by white text and a faint outline
+    // Chip tokens: small grey controls in the shelf (search clear, About close, device dots)
+    // and the desktop app's tabs/segmented controls, which import this file. The shelf's own
+    // tab pill row uses the `tab-*` tokens below.
     out property <color> chip-active-border: #ffffff26;
     out property <color> chip-bg: #1a1a1a;
     out property <color> chip-hover: #242424;
@@ -46,9 +48,32 @@ export global Theme {
     out property <color> chip-active-bg: #1a1a1a;
     out property <color> chip-active-fg: #ffffff;
     out property <color> chip-active-count: #ffffff8c;
-    // A card dragged over a pill that accepts it: faint accent wash + accent hairline.
     out property <color> chip-drop-bg: #0a84ff24;
     out property <color> chip-drop-border: #0a84ffb3;
+
+    // Tab pill row: 28px full pills with one quiet grey fill; the active pill is solid white
+    // with black text; counts are a smaller muted number after the label; icon-only pills
+    // are 28px circles.
+    out property <length> tab-height: 28px;
+    out property <length> tab-pad-x: 12px;
+    out property <length> tab-gap: 5px;
+    out property <length> tab-font-size: 11px;
+    out property <int> tab-font-weight: 600;
+    out property <length> tab-count-size: 9.5px;
+    out property <color> tab-bg: #1f1f1f;
+    out property <color> tab-hover: #2b2b2b;
+    out property <color> tab-ink: #ffffffe0;
+    out property <color> tab-count: #ffffff6b;
+    out property <color> tab-active-bg: #ffffff;
+    out property <color> tab-active-fg: #000000;
+    out property <color> tab-active-count: #00000080;
+    // Something dragged over a pill that accepts it: a light inset ring and a faint lift.
+    // On the white active pill the ring turns dark so it stays visible.
+    out property <color> tab-drop-bg: #ffffff1f;
+    out property <color> tab-drop-border: #ffffffb3;
+    out property <color> tab-drop-border-on-active: #0000008c;
+    // Inline "new collection" name field in the pill row.
+    out property <color> tab-input-border: #ffffff59;
 
     out property <color> card-bg: #161618;
     out property <color> card-hover-bg: #1c1c1f;
