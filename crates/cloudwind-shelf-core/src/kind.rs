@@ -218,6 +218,14 @@ pub fn normalize_hex(s: &str) -> Option<String> {
     }
 }
 
+/// Normalise a category pill colour to `#RRGGBB` (uppercase). Accepts `#RGB` or `#RRGGBB`
+/// (ignoring surrounding whitespace) and rejects alpha channels or invalid input so stored
+/// values stay compatible with shared-category sync.
+pub fn normalize_category_color(s: &str) -> Option<String> {
+    let hex = normalize_hex(s)?;
+    (hex.len() == 7).then_some(hex)
+}
+
 pub(crate) fn normalize_color(s: &str) -> Option<String> {
     normalize_hex(s).or_else(|| {
         let [r, g, b] = parse_rgb(s.trim())?;

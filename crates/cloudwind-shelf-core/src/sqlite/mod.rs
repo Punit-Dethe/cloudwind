@@ -1529,19 +1529,36 @@ impl SqliteStore {
     pub fn try_categories_list(&self) -> Result<Vec<Category>> {
         let res = (|| -> rusqlite::Result<Vec<Category>> {
             let conn = self.lock();
-            let mut st =
-                conn.prepare("SELECT id, name, position FROM categories ORDER BY position, name")?;
+            let mut st = conn.prepare(
+                "SELECT id, name, position, color FROM categories ORDER BY position, name",
+            )?;
             let rows = st.query_map([], |r| {
                 Ok(Category {
                     id: CategoryId(r.get(0)?),
                     name: r.get(1)?,
                     position: r.get::<_, i64>(2)? as u32,
+                    color: r.get(3)?,
                 })
             })?;
             rows.collect()
         })()
         .db();
         self.observe(res, false)
+    }
+
+    /// Set or clear a category's pill background colour (`#RRGGBB` uppercase or `None`).
+    /// Emits `CountsChanged`.
+    pub fn set_category_color(&self, id: &CategoryId, color: Option<&str>) -> Result<()> {
+        let normalized = match color {
+            None => None,
+            Some(raw) => Some(crate::normalize_category_color(raw).ok_or_else(|| {
+                ShelfError::InvalidInput(format!("invalid category colour: {raw}"))
+            })?),
+        };
+        let res = self
+            .update_category(id, None, Some(normalized.as_deref()))
+            .map(|_| ());
+        self.observe(res, true)
     }
 
     pub fn try_sweep(&self, now: u64, policy: &RetentionPolicy) -> Result<usize> {
@@ -2195,11 +2212,17 @@ impl ItemStore for SqliteStore {
             if c.name.trim().is_empty() {
                 return Err(ShelfError::InvalidInput("category name is empty".into()));
             }
+            let color = match c.color.as_deref() {
+                None => None,
+                Some(raw) => Some(crate::normalize_category_color(raw).ok_or_else(|| {
+                    ShelfError::InvalidInput(format!("invalid category colour: {raw}"))
+                })?),
+            };
             let conn = self.lock();
             conn.execute(
-                "INSERT INTO categories (id, name, position) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, position = excluded.position",
-                params![c.id.0, c.name, i64::from(c.position)],
+                "INSERT INTO categories (id, name, position, color) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, position = excluded.position, color = excluded.color",
+                params![c.id.0, c.name, i64::from(c.position), color],
             )
             .db()?;
             self.emit([ShelfEvent::CountsChanged]);

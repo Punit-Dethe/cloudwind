@@ -257,11 +257,13 @@ mod tests {
                 id: "p".into(),
                 name: "Prompts".into(),
                 position: 0,
+                color: None,
             },
             Category {
                 id: "e".into(),
                 name: "Empty".into(),
                 position: 1,
+                color: None,
             },
         ];
         let mut a = item("a", Lane::Clipboard, "a");

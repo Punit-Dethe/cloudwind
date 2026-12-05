@@ -245,6 +245,7 @@ fn thumbnail_completion_preserves_concurrent_user_edits_and_drops_deleted_thumb(
             id: "assets".into(),
             name: "Assets".into(),
             position: 0,
+            color: None,
         })
         .unwrap();
 

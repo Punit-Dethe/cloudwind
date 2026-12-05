@@ -18,6 +18,7 @@ fn cat(id: &str, name: &str, pos: u32) -> Category {
         id: id.into(),
         name: name.into(),
         position: pos,
+        color: None,
     }
 }
 

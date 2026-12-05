@@ -60,6 +60,7 @@ fn cat(id: &str, name: &str, pos: u32) -> Category {
         id: id.into(),
         name: name.into(),
         position: pos,
+        color: None,
     }
 }
 
@@ -753,6 +754,7 @@ fn history_refresh_respects_lane_collection_origin_and_file_name() {
             id: category.clone(),
             name: "Notes".into(),
             position: 0,
+            color: None,
         })
         .unwrap();
     let quick = store
@@ -1879,6 +1881,7 @@ fn source_app_key_persists_and_legacy_hidden_rows_remain_visible() {
         id: "cat-notes".into(),
         name: "Notes".into(),
         position: 0,
+        color: None,
     })
     .unwrap();
 
@@ -1911,4 +1914,226 @@ fn source_app_key_persists_and_legacy_hidden_rows_remain_visible() {
             .total,
         1
     );
+}
+
+#[test]
+fn category_color_persists_normalizes_clears_and_validates() {
+    use std::collections::HashSet;
+    use crate::{CATEGORY_COLORS_MUTED, CATEGORY_COLORS_TONAL};
+
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("shelf.sqlite3");
+    let media = d.path().join("shelf");
+
+    // Verify the built-in 6x2 palette has 12 distinct valid #RRGGBB hex values.
+    let mut seen = HashSet::new();
+    for preset in CATEGORY_COLORS_MUTED.iter().chain(CATEGORY_COLORS_TONAL.iter()) {
+        assert_eq!(
+            crate::normalize_category_color(preset.hex).as_deref(),
+            Some(preset.hex),
+            "preset {} hex must already be canonical #RRGGBB",
+            preset.name
+        );
+        assert!(seen.insert(preset.hex), "duplicate preset hex {}", preset.hex);
+    }
+    assert_eq!(seen.len(), 12);
+
+    {
+        let s = SqliteStore::open(&db, &media).unwrap();
+        s.upsert_category(Category {
+            id: "cat-colors".into(),
+            name: "Colors".into(),
+            position: 0,
+            color: Some("#1a2b45".into()),
+        })
+        .unwrap();
+        s.upsert_category(Category {
+            id: "cat-plain".into(),
+            name: "Plain".into(),
+            position: 1,
+            color: None,
+        })
+        .unwrap();
+
+        // Short #RGB expands on set_category_color; invalid inputs are rejected.
+        assert!(s
+            .set_category_color(&"cat-plain".into(), Some("not-a-color"))
+            .is_err());
+        assert!(s
+            .set_category_color(&"cat-plain".into(), Some("#12345"))
+            .is_err());
+        assert!(s
+            .set_category_color(&"cat-plain".into(), Some("#11223344"))
+            .is_err());
+        assert!(s
+            .set_category_color(&"cat-missing".into(), Some("#1E56A0"))
+            .is_err());
+
+        // Round-trip every preset through set_category_color.
+        for preset in CATEGORY_COLORS_MUTED.iter().chain(CATEGORY_COLORS_TONAL.iter()) {
+            s.set_category_color(&"cat-plain".into(), Some(preset.hex))
+                .unwrap();
+            let got = s
+                .categories()
+                .into_iter()
+                .find(|c| c.id == CategoryId::from("cat-plain"))
+                .unwrap();
+            assert_eq!(got.color.as_deref(), Some(preset.hex));
+        }
+
+        // Update cat-plain to shorthand #abc -> #AABBCC, then clear to None.
+        s.set_category_color(&"cat-plain".into(), Some("#abc"))
+            .unwrap();
+        assert_eq!(
+            s.categories()
+                .into_iter()
+                .find(|c| c.id == CategoryId::from("cat-plain"))
+                .unwrap()
+                .color
+                .as_deref(),
+            Some("#AABBCC")
+        );
+        s.set_category_color(&"cat-plain".into(), None).unwrap();
+    }
+
+    // Reopen from disk and verify persisted values.
+    let s = SqliteStore::open(&db, &media).unwrap();
+    let cats = s.categories();
+    assert_eq!(cats.len(), 2);
+    assert_eq!(cats[0].id, CategoryId::from("cat-colors"));
+    assert_eq!(cats[0].color.as_deref(), Some("#1A2B45"));
+    assert_eq!(cats[1].id, CategoryId::from("cat-plain"));
+    assert_eq!(cats[1].color, None);
+}
+
+#[test]
+fn category_color_backward_compatibility_json_and_legacy_sqlite() {
+    // 1. Legacy JSON without `color` deserializes cleanly to `color: None`.
+    let legacy_json = r#"{"id":"cat-work","name":"Work","position":0}"#;
+    let parsed: Category = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.id, CategoryId::from("cat-work"));
+    assert_eq!(parsed.name, "Work");
+    assert_eq!(parsed.position, 0);
+    assert_eq!(parsed.color, None);
+
+    // Serializing `color: None` omits the field so older parsers stay compatible.
+    let reserialized = serde_json::to_string(&parsed).unwrap();
+    assert!(!reserialized.contains("color"));
+
+    // 2. Legacy SQLite schema v1 (categories table had no `color` or `shared` column)
+    // migrates cleanly and loads existing categories with `color: None`.
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("legacy.sqlite3");
+    let media = d.path().join("shelf");
+    {
+        let mut conn = Connection::open(&db).unwrap();
+        schema::migrate_to(&mut conn, 1).unwrap();
+        conn.execute(
+            "INSERT INTO categories(id, name, position) VALUES ('cat-old', 'Assets', 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let s = SqliteStore::open(&db, &media).unwrap();
+    let cats = s.categories();
+    assert_eq!(cats.len(), 1);
+    assert_eq!(cats[0].id, CategoryId::from("cat-old"));
+    assert_eq!(cats[0].name, "Assets");
+    assert_eq!(cats[0].color, None);
+
+    // Setting a colour on a migrated legacy category works and persists.
+    s.set_category_color(&"cat-old".into(), Some("#1B3526"))
+        .unwrap();
+    assert_eq!(s.categories()[0].color.as_deref(), Some("#1B3526"));
+}
+
+#[test]
+fn category_color_changes_propagate_to_sync_without_breaking() {
+    let d = tempfile::tempdir().unwrap();
+    let s = on_disk(d.path());
+    s.upsert_category(Category {
+        id: "cat-sync".into(),
+        name: "Email templates".into(),
+        position: 0,
+        color: None,
+    })
+    .unwrap();
+
+    // Initial full snapshot contains the category with no colour.
+    let p0 = s.sync_changes(None, 50).unwrap();
+    assert!(p0.full);
+    assert_eq!(p0.categories.len(), 1);
+    assert_eq!(p0.categories[0].color, None);
+
+    // Setting a colour emits an incremental sync update with normalized #RRGGBB.
+    s.set_category_color(&"cat-sync".into(), Some("#3e1d24"))
+        .unwrap();
+    let p1 = s.sync_changes(Some(&p0.cursor), 50).unwrap();
+    assert!(!p1.full);
+    assert_eq!(p1.categories.len(), 1);
+    assert_eq!(p1.categories[0].color.as_deref(), Some("#3E1D24"));
+
+    // Clearing the colour emits an incremental sync update with color = None.
+    s.set_category_color(&"cat-sync".into(), None).unwrap();
+    let p2 = s.sync_changes(Some(&p1.cursor), 50).unwrap();
+    assert!(!p2.full);
+    assert_eq!(p2.categories.len(), 1);
+    assert_eq!(p2.categories[0].color, None);
+}
+
+#[test]
+fn delete_category_preserves_items_as_uncategorized() {
+    use crate::fake::FakeStore;
+
+    // 1. SqliteStore
+    let d = tempfile::tempdir().unwrap();
+    let s = on_disk(d.path());
+    s.upsert_category(Category {
+        id: "cat-keep-items".into(),
+        name: "Temp".into(),
+        position: 0,
+        color: Some("#1A2B45".into()),
+    })
+    .unwrap();
+    let i1 = s
+        .insert(clip("first clip", 100).in_category(Some("cat-keep-items".into())))
+        .unwrap();
+    let i2 = s
+        .insert(
+            NewItem::from_text(Lane::QuickSend, "sent note", Origin::pc(None), 101)
+                .in_category(Some("cat-keep-items".into())),
+        )
+        .unwrap();
+    s.set_favorite(&i1.id, true).unwrap();
+
+    s.delete_category(&"cat-keep-items".into()).unwrap();
+
+    assert!(s.categories().is_empty());
+    let loaded1 = s.get(&i1.id).expect("clipboard item must survive category delete");
+    assert_eq!(loaded1.category, None);
+    assert!(loaded1.favorite);
+    let loaded2 = s.get(&i2.id).expect("quick-send item must survive category delete");
+    assert_eq!(loaded2.category, None);
+    assert_eq!(s.counts().clipboard, 1);
+    assert_eq!(s.counts().quick_send, 1);
+    assert_eq!(s.counts().favorites, 1);
+
+    // 2. FakeStore
+    let fake = FakeStore::new();
+    fake.upsert_category(Category {
+        id: "cat-fake".into(),
+        name: "Fake".into(),
+        position: 0,
+        color: Some("#1E6B42".into()),
+    })
+    .unwrap();
+    let f1 = fake
+        .insert(clip("fake item", 200).in_category(Some("cat-fake".into())))
+        .unwrap();
+    fake.delete_category(&"cat-fake".into()).unwrap();
+    assert!(fake.categories().is_empty());
+    let loaded_f1 = fake.get(&f1.id).expect("fake item must survive category delete");
+    assert_eq!(loaded_f1.category, None);
+    assert_eq!(fake.counts().clipboard, 1);
 }

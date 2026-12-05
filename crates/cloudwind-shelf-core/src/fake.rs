@@ -29,6 +29,8 @@ use crate::{
 struct State {
     items: Vec<Item>,
     categories: Vec<Category>,
+    /// Shared flag per category (`true` by default, matching SQLite).
+    category_shared: HashMap<CategoryId, bool>,
     subscribers: Vec<Sender<ShelfEvent>>,
     next_id: u64,
 }
@@ -86,6 +88,68 @@ impl FakeStore {
         st.find_mut(id)?.link_meta = meta;
         st.emit(ShelfEvent::Changed(id.clone()));
         Ok(())
+    }
+
+    /// Whether the category exists and is shared with the paired phone (defaults to `true`).
+    pub fn category_shared(&self, id: &CategoryId) -> Option<bool> {
+        let st = self.lock();
+        st.categories
+            .iter()
+            .any(|c| &c.id == id)
+            .then(|| st.category_shared.get(id).copied().unwrap_or(true))
+    }
+
+    /// Share a category with the paired phone (`true`) or mark it private (`false`).
+    pub fn set_category_shared(&self, id: &CategoryId, shared: bool) -> Result<()> {
+        let mut st = self.lock();
+        if !st.categories.iter().any(|c| &c.id == id) {
+            return Err(ShelfError::CategoryNotFound(id.0.clone()));
+        }
+        st.category_shared.insert(id.clone(), shared);
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
+    /// Set or clear a category's pill background colour (`#RRGGBB` uppercase or `None`).
+    pub fn set_category_color(&self, id: &CategoryId, color: Option<&str>) -> Result<()> {
+        let normalized = match color {
+            None => None,
+            Some(raw) => Some(crate::normalize_category_color(raw).ok_or_else(|| {
+                ShelfError::InvalidInput(format!("invalid category colour: {raw}"))
+            })?),
+        };
+        let mut st = self.lock();
+        let cat = st
+            .categories
+            .iter_mut()
+            .find(|c| &c.id == id)
+            .ok_or_else(|| ShelfError::CategoryNotFound(id.0.clone()))?;
+        cat.color = normalized;
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(())
+    }
+
+    /// Delete a category, keeping all its items as uncategorized (matching `SqliteStore`).
+    pub fn delete_category(&self, id: &CategoryId) -> Result<bool> {
+        let mut st = self.lock();
+        let before = st.categories.len();
+        st.categories.retain(|c| &c.id != id);
+        if st.categories.len() == before {
+            return Ok(false);
+        }
+        st.category_shared.remove(id);
+        let mut moved = Vec::new();
+        for item in &mut st.items {
+            if item.category.as_ref() == Some(id) {
+                item.category = None;
+                moved.push(item.id.clone());
+            }
+        }
+        for item_id in moved {
+            st.emit(ShelfEvent::Changed(item_id));
+        }
+        st.emit(ShelfEvent::CountsChanged);
+        Ok(true)
     }
 }
 
@@ -194,14 +258,23 @@ impl ItemStore for FakeStore {
         v
     }
 
-    fn upsert_category(&self, c: Category) -> Result<()> {
+    fn upsert_category(&self, mut c: Category) -> Result<()> {
         if c.name.trim().is_empty() {
             return Err(ShelfError::InvalidInput("category name is empty".into()));
         }
+        c.color = match c.color.as_deref() {
+            None => None,
+            Some(raw) => Some(crate::normalize_category_color(raw).ok_or_else(|| {
+                ShelfError::InvalidInput(format!("invalid category colour: {raw}"))
+            })?),
+        };
         let mut st = self.lock();
         match st.categories.iter_mut().find(|k| k.id == c.id) {
             Some(k) => *k = c,
-            None => st.categories.push(c),
+            None => {
+                st.category_shared.entry(c.id.clone()).or_insert(true);
+                st.categories.push(c);
+            }
         }
         st.emit(ShelfEvent::CountsChanged);
         Ok(())
@@ -482,6 +555,25 @@ impl ShelfApi for FakeShelfApi {
         self.store.delete(id)
     }
 
+    fn category_shared(&self, id: &CategoryId) -> Option<bool> {
+        self.store.category_shared(id)
+    }
+
+    fn set_category_shared(&self, id: &CategoryId, shared: bool) -> Result<()> {
+        self.store.set_category_shared(id, shared)
+    }
+
+    fn set_category_color(&self, id: &CategoryId, color: Option<String>) -> Result<()> {
+        self.store.set_category_color(id, color.as_deref())
+    }
+
+    fn delete_category(&self, id: &CategoryId) -> Result<()> {
+        match self.store.delete_category(id)? {
+            true => Ok(()),
+            false => Err(ShelfError::CategoryNotFound(id.0.clone())),
+        }
+    }
+
     fn settings(&self) -> ShelfSettings {
         lock(&self.settings).clone()
     }
@@ -558,6 +650,7 @@ pub fn seed(store: &FakeStore, now: u64) {
                 id: id.into(),
                 name: name.into(),
                 position: i as u32,
+                color: None,
             })
             .expect("seed category");
     }
@@ -936,6 +1029,7 @@ mod tests {
             id: "p".into(),
             name: "Prompts".into(),
             position: 0,
+            color: None,
         })
         .unwrap();
         let a = s
@@ -1041,7 +1135,8 @@ mod tests {
             s.upsert_category(Category {
                 id: "c".into(),
                 name: " ".into(),
-                position: 0
+                position: 0,
+                color: None,
             }),
             Err(ShelfError::InvalidInput(_))
         ));
@@ -1091,6 +1186,7 @@ mod tests {
             id: "p".into(),
             name: "P".into(),
             position: 0,
+            color: None,
         })
         .unwrap();
         let a = s
@@ -1234,6 +1330,7 @@ mod tests {
             id: "assets".into(),
             name: "Assets".into(),
             position: 0,
+            color: None,
         })
         .unwrap();
         let item = s

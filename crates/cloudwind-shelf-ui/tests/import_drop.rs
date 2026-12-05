@@ -99,6 +99,7 @@ fn drag_mode_targets_pills_zone_and_quick_send() {
                 id: CategoryId(format!("extra-{i}")),
                 name: format!("Collection number {i}"),
                 position: 100 + i,
+                color: None,
             })
             .expect("add category");
     }

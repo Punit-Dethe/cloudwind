@@ -814,6 +814,7 @@ impl DesktopWindow {
         let ui = self.ui();
         ui.set_show_about(false);
         ui.set_category_menu_open(false);
+        ui.set_pill_menu_open(false);
         ui.set_arriving_item(id.0.as_str().into());
         ui.set_arrival_pending(true);
         self.controller.select_tab("quick-send");
@@ -847,6 +848,7 @@ impl DesktopWindow {
         self.ui().set_arrival_pending(false);
         self.ui().set_arriving_item("".into());
         self.ui().set_category_menu_open(false);
+        self.ui().set_pill_menu_open(false);
         self.ui().set_adding_category(false);
         self.ui().set_new_category_name("".into());
         self.ui().set_show_about(false);
@@ -893,6 +895,7 @@ impl DesktopWindow {
         // closes and the "Sent to" notch reports the result.
         (ui.get_keyboard_active() && !HOVER_STATE.read().opened_by_hover)
             || ui.get_category_menu_open()
+            || ui.get_pill_menu_open()
             || ui.get_adding_category()
             || ui.get_show_about()
             || ui.get_mode() == UiShelfMode::Drag
@@ -1047,6 +1050,7 @@ impl DesktopWindow {
             self.arrival_idle.set(None);
             self.ui().set_show_about(false);
             self.ui().set_category_menu_open(false);
+            self.ui().set_pill_menu_open(false);
             self.set_mode(ShelfMode::Drag);
             HOVER_STATE.set_open(true, false);
             HOVER_STATE.set_engaged(true);

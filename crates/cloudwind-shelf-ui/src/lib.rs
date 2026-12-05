@@ -34,8 +34,9 @@ pub use notch_motion::NotchMotion;
 
 use adapter::{
     build_category_options, build_device_chips, build_filter_chips, build_send_status,
-    build_tab_chips, empty_send_status, empty_state_copy, item_to_card_data, send_status_lifetime,
-    virtualized_window, ActiveTab, SelectionState, SendStatusLifetime, SEND_SUCCESS_LINGER,
+    build_tab_chips, category_swatch_rows, empty_send_status, empty_state_copy, item_to_card_data,
+    send_status_lifetime, virtualized_window, ActiveTab, SelectionState, SendStatusLifetime,
+    SEND_SUCCESS_LINGER,
 };
 use format::{drag_payload_for_items, make_category_id};
 use placeholder::ThumbnailCache;
@@ -555,7 +556,12 @@ impl ControllerState {
                 self.items = items;
                 self.selection.sync_with_items(&self.items);
 
-                let tab_chips = build_tab_chips(&counts, &self.categories, &self.active_tab);
+                let tab_chips = build_tab_chips(
+                    &counts,
+                    &self.categories,
+                    &self.active_tab,
+                    |id| self.api.category_shared(id) == Some(false),
+                );
                 let cat_options = build_category_options(&counts, &self.categories);
                 let (empty_title, empty_subtitle) = if !health.is_ok() {
                     storage_error_copy(&health, None)
@@ -959,6 +965,9 @@ impl ShelfController {
         });
         window.global::<Theme>().set_variant(ShelfTheme::Dark);
         window.invoke_sync_palette();
+        let (muted_swatches, tonal_swatches) = category_swatch_rows();
+        window.set_color_swatches_muted(ModelRc::new(VecModel::from(muted_swatches)));
+        window.set_color_swatches_tonal(ModelRc::new(VecModel::from(tonal_swatches)));
 
         let state = Rc::new(RefCell::new(ControllerState {
             api: Arc::clone(&api),
@@ -1142,7 +1151,8 @@ impl ShelfController {
             origin_y: w.get_tab_row_y(),
             height: w.get_tab_row_height(),
             clip_left: w.get_tab_clip_x(),
-            clip_right: w.get_tab_clip_x() + w.get_tab_clip_width(),
+            clip_right: (w.get_tab_clip_x() + w.get_tab_clip_width() - w.get_tab_pinned_cover())
+                .max(w.get_tab_clip_x()),
         };
         let tabs = w.get_tabs();
         let mut pills = vec![tab_drop::PillRect {
@@ -1412,6 +1422,7 @@ impl ShelfController {
                             id: id.clone(),
                             name: name.clone(),
                             position: next_pos,
+                            color: None,
                         };
                         match s.api.store().upsert_category(cat) {
                             Ok(()) => {
@@ -1431,6 +1442,95 @@ impl ShelfController {
                     };
                     if added {
                         w.invoke_reset_scroll();
+                        w.invoke_scroll_tabs_to_end();
+                    }
+                }
+            });
+        }
+
+        // Category pill right-click menu: set/clear colour (S8)
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_category_set_color(move |cat_id, color_hex| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let cid = CategoryId(cat_id.to_string());
+                    let color = if color_hex.trim().is_empty() {
+                        None
+                    } else {
+                        Some(color_hex.to_string())
+                    };
+                    match s.api.set_category_color(&cid, color) {
+                        Ok(()) => {
+                            s.reload_all(&w);
+                            if w.get_pill_menu_open() && w.get_pill_menu_cat_id() == cat_id {
+                                let stored = s
+                                    .categories
+                                    .iter()
+                                    .find(|c| c.id == cid)
+                                    .and_then(|c| c.color.as_deref())
+                                    .unwrap_or("");
+                                w.set_pill_menu_color(stored.into());
+                            }
+                        }
+                        Err(err) => {
+                            s.show_error(&w, format!("Could not update category colour: {err}"));
+                        }
+                    }
+                }
+            });
+        }
+
+        // Category pill right-click menu: Private toggle (S7)
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_category_toggle_private(move |cat_id| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let cid = CategoryId(cat_id.to_string());
+                    let currently_shared = s.api.category_shared(&cid).unwrap_or(true);
+                    let next_shared = !currently_shared;
+                    match s.api.set_category_shared(&cid, next_shared) {
+                        Ok(()) => {
+                            s.reload_all(&w);
+                            if w.get_pill_menu_open() && w.get_pill_menu_cat_id() == cat_id {
+                                w.set_pill_menu_private(!next_shared);
+                            }
+                            s.show_toast(
+                                &w,
+                                if next_shared {
+                                    "Shared with your phone"
+                                } else {
+                                    "Private: stays on this PC"
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            s.show_error(&w, format!("Could not update privacy: {err}"));
+                        }
+                    }
+                }
+            });
+        }
+
+        // Category pill right-click menu: Delete category (S7; items stay uncategorized)
+        {
+            let st = Rc::clone(state);
+            let weak = window.as_weak();
+            window.on_category_delete(move |cat_id| {
+                if let Some(w) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    let cid = CategoryId(cat_id.to_string());
+                    match s.api.delete_category(&cid) {
+                        Ok(()) => {
+                            s.reload_all(&w);
+                            s.show_toast(&w, "Category deleted. Its items are uncategorized.");
+                        }
+                        Err(err) => {
+                            s.show_error(&w, format!("Could not delete category: {err}"));
+                        }
                     }
                 }
             });
@@ -2693,6 +2793,7 @@ mod tests {
             id: "cat-notes".into(),
             name: "Notes".into(),
             position: 0,
+            color: None,
         }];
         assert_eq!(
             make_category_id("Design Refs", &existing).as_str(),

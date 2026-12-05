@@ -291,7 +291,7 @@ fn phone_edits_round_trip_through_the_pc_store() {
     // Update: favorite + move; private targets are refused.
     let (s, up) = e.json("POST", &format!("/shelf/items/{iid}/update"), json!({"favorite": true}));
     assert_eq!((s, up["favorite"].clone()), (200, json!(true)));
-    store.upsert_category(cloudwind_shelf_core::Category { id: "priv".into(), name: "Private".into(), position: 9 }).unwrap();
+    store.upsert_category(cloudwind_shelf_core::Category { id: "priv".into(), name: "Private".into(), position: 9, color: None }).unwrap();
     store.set_category_shared(&"priv".into(), false).unwrap();
     assert_eq!(e.json("POST", &format!("/shelf/items/{iid}/update"), json!({"category": "priv"})).0, 403);
     assert_eq!(e.json("POST", "/shelf/items", json!({"client_id": "p", "category": "priv", "kind": "text", "text": "x"})).0, 403);
