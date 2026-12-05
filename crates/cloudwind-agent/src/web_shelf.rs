@@ -255,6 +255,7 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("webp") => "image/webp",
         Some("gif") => "image/gif",
         Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
         _ => "application/octet-stream",
     }
 }

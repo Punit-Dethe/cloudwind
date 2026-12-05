@@ -356,21 +356,42 @@ impl PreviewServer {
             rgba: vec![255; 16],
         })
         .unwrap();
+        // An ICO directory with one 2x2 PNG image at byte 22.
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&png);
         let thread = {
             let server = server.clone();
             let hits = hits.clone();
             thread::spawn(move || {
+                let mut retry_hits = 0;
                 for request in server.incoming_requests() {
                     hits.fetch_add(1, Ordering::SeqCst);
-                    let (body, kind) = if request.url().starts_with("/img.png") {
-                        (png.clone(), "image/png")
-                    } else {
-                        (
-                            b"<html><head><title>Loopback Page</title>\
-                              <meta property=\"og:image\" content=\"/img.png\"></head></html>"
-                                .to_vec(),
-                            "text/html; charset=utf-8",
-                        )
+                    if request.url() == "/retry" {
+                        retry_hits += 1;
+                        if retry_hits == 1 {
+                            let _ = request.respond(tiny_http::Response::empty(503));
+                            continue;
+                        }
+                    }
+                    let (body, kind) = match request.url() {
+                        "/img.png" => (png.clone(), "image/png"),
+                        "/favicon.ico" => (ico.clone(), "image/x-icon"),
+                        path => {
+                            let social_image = if path == "/icon-only" {
+                                ""
+                            } else {
+                                r#"<meta property="og:image" content="/img.png">"#
+                            };
+                            (
+                                format!(
+                                    r#"<html><head><meta property="og:title" content="Loopback Page">
+                                    {social_image}<link rel="shortcut icon" href="/favicon.ico"></head></html>"#
+                                ).into_bytes(),
+                                "text/html; charset=utf-8",
+                            )
+                        }
                     };
                     let header =
                         tiny_http::Header::from_bytes(&b"Content-Type"[..], kind.as_bytes())
@@ -453,6 +474,63 @@ fn link_previews_are_opt_in_and_stored() {
     assert_eq!(server.hits.load(Ordering::SeqCst), hits);
     assert!(meta_of(&off.id).is_none());
     drop(services);
+}
+
+#[test]
+fn captured_history_links_fetch_and_retry_previews() {
+    let server = PreviewServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    rt.load_shelf_settings(settings(|s| {
+        s.clipboard_capture = true;
+        s.link_preview_opt_in = true;
+    }));
+    let store = Arc::new(SqliteStore::open_in_state_dir(dir.path()).unwrap());
+    let services = ShelfServices::start_with(
+        rt,
+        store.clone(),
+        options(LinkPreviewConfig {
+            allow_non_public_targets: true,
+            ..LinkPreviewConfig::default()
+        }),
+    );
+    wait_for("preview worker", || services.shared.previewer().is_some());
+    let events = store.subscribe();
+    let copy = |path: &str| {
+        let input = capture_input(ClipboardSnapshot {
+            text: Some(format!("{}{path}", server.url)),
+            ..ClipboardSnapshot::default()
+        });
+        let Some(CaptureOutcome::Stored(mut items)) = services.capture(&input) else {
+            panic!("expected a captured link");
+        };
+        let captured = items.remove(0);
+        assert_eq!(captured.item.kind, Kind::Link);
+        assert_eq!(captured.item.lane, Lane::Clipboard);
+        captured
+    };
+    let assert_preview = |id: &ItemId, format: &str| {
+        wait_for("preview change event", || {
+            store.get(id).is_some_and(|item| item.link_meta.is_some())
+                && events.try_iter().any(|event| event == ShelfEvent::Changed(id.clone()))
+        });
+        let meta = store.get(id).unwrap().link_meta.unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Loopback Page"));
+        let image = meta.image.unwrap();
+        assert!(image.starts_with(store.thumbs_dir()));
+        assert_eq!(image.extension().and_then(|ext| ext.to_str()), Some(format));
+        assert!(cloudwind_shelf_core::thumbs::decode_thumbnail(&image, 16).is_ok());
+    };
+
+    let failed = copy("/retry");
+    // The preview worker is serial. Its next result confirms the first request has failed.
+    assert_preview(&copy("/social-image").item.id, "png");
+    assert!(store.get(&failed.item.id).unwrap().link_meta.is_none());
+    let retried = copy("/retry");
+    assert!(!retried.inserted);
+    assert_eq!(retried.item.id, failed.item.id);
+    assert_preview(&retried.item.id, "png");
+    assert_preview(&copy("/icon-only").item.id, "ico");
 }
 
 #[test]

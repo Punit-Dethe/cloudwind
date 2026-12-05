@@ -29,7 +29,7 @@ const QUEUE_CAPACITY: usize = 32;
 const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Decode a regular PNG, JPEG, WebP, GIF or BMP file, fitting it within `max` pixels per side.
+/// Decode a PNG, JPEG, WebP, GIF, BMP or ICO file, fitting it within `max` pixels per side.
 /// The fallback has file-size and decode limits. GIFs use the first frame.
 pub fn decode_thumbnail(path: &Path, max: u32) -> io::Result<Thumbnail> {
     if max == 0 {
@@ -62,6 +62,7 @@ pub fn decode_thumbnail(path: &Path, max: u32) -> io::Result<Thumbnail> {
                 | ImageFormat::WebP
                 | ImageFormat::Gif
                 | ImageFormat::Bmp
+                | ImageFormat::Ico
         )
     ) {
         return Err(io::Error::new(

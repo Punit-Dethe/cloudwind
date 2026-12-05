@@ -203,7 +203,7 @@ pub(crate) fn fetch_link(
     if !cfg.fetch_images {
         return Ok(out);
     }
-    let Some(img_ref) = meta.best_image() else {
+    let Some(img_ref) = meta.best_image().or(meta.icon.as_deref()) else {
         return Ok(out);
     };
     let base = meta

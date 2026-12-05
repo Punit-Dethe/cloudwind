@@ -21,6 +21,8 @@ pub struct HtmlMeta {
     pub og_image_secure_url: Option<String>,
     pub og_image_url: Option<String>,
     pub twitter_image: Option<String>,
+    /// A declared `<link rel="icon">` for pages without a social preview image.
+    pub icon: Option<String>,
     /// `<base href>`, for resolving relative URLs.
     pub base_href: Option<String>,
 }
@@ -93,6 +95,14 @@ pub fn extract(html: &[u8]) -> HtmlMeta {
                 i = raw_text(s, end, &name).1;
             }
             "meta" => apply_meta(&mut meta, &attrs),
+            "link" if meta.icon.is_none() => {
+                if attr(&attrs, "rel").is_some_and(|rel| {
+                    rel.split_ascii_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("icon"))
+                }) {
+                    meta.icon = attr(&attrs, "href").and_then(clean_url);
+                }
+            }
             "base" if meta.base_href.is_none() => {
                 meta.base_href = attr(&attrs, "href").and_then(clean_url);
             }
