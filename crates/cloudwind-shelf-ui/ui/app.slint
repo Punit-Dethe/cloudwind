@@ -157,6 +157,12 @@ component TextTabChip inherits Rectangle {
     in property <bool> drop-hover: false;
     in property <bool> pulse: false;
     in property <bool> menu-open: false;
+    in property <bool> reorderable: false;
+    private property <bool> reordered: false;
+    private property <length> press-x;
+    callback drag-start(length);
+    callback drag-move(length);
+    callback drag-end(bool);
     callback clicked(id: string);
     callback right-clicked(id: string, x: length, y: length);
 
@@ -189,8 +195,35 @@ component TextTabChip inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(tab.id); }
+        clicked => { if !root.reorderable { root.clicked(tab.id); } }
+        moved => {
+            if root.reorderable && self.pressed {
+                let x = self.absolute-position.x + self.mouse-x;
+                if !root.reordered && abs(x - root.press-x) >= 6px {
+                    root.reordered = true;
+                    root.drag-start(root.press-x);
+                }
+                if root.reordered { root.drag-move(x); }
+            }
+        }
         pointer-event(ev) => {
+            if root.reorderable && ev.button == PointerEventButton.left {
+                if ev.kind == PointerEventKind.down {
+                    root.press-x = self.absolute-position.x + self.mouse-x;
+                    root.reordered = false;
+                } else if ev.kind == PointerEventKind.up {
+                    if root.reordered {
+                        root.reordered = false;
+                        root.drag-end(true);
+                    } else if self.has-hover {
+                        root.clicked(tab.id);
+                    }
+                }
+            }
+            if ev.kind == PointerEventKind.cancel && root.reordered {
+                root.reordered = false;
+                root.drag-end(false);
+            }
             if tab.is-category && ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
                 root.right-clicked(
                     tab.id,
@@ -781,6 +814,37 @@ export component ShelfWindow inherits Window {
             return false;
         }
         return card-send-zone.target-at(x, y);
+    }
+
+    in-out property <int> reorder-source: -1;
+    in-out property <int> reorder-target: -1;
+    in-out property <length> reorder-width: 0px;
+    in-out property <length> reorder-left: 0px;
+    in-out property <length> reorder-pointer: 0px;
+    private property <length> reorder-grab: 0px;
+    callback tab-reorder-target(int, length) -> int;
+    callback category-reordered(string, string);
+
+    function update-reorder(x: length) {
+        root.reorder-pointer = x;
+        let local-left = x - root.reorder-grab - root.tab-row-x;
+        root.reorder-left = local-left;
+        root.reorder-target = root.tab-reorder-target(root.reorder-source, local-left + root.reorder-width / 2);
+    }
+
+    Timer {
+        interval: 16ms;
+        running: root.reorder-source >= 0;
+        triggered => {
+            let left = root.tab-clip-x;
+            let right = left + root.tab-clip-width - root.tab-pinned-cover;
+            if root.reorder-pointer < left + 32px {
+                root.tab-scroll-target = max(0px, root.tab-scroll-target - 8px);
+            } else if root.reorder-pointer >= right - 32px {
+                root.tab-scroll-target = min(root.tab-max-scroll, root.tab-scroll-target + 8px);
+            }
+            root.update-reorder(root.reorder-pointer);
+        }
     }
 
     // While a drag hovers near either end of an overflowing tab row, scroll it so every
@@ -1430,29 +1494,57 @@ export component ShelfWindow inherits Window {
                                     }
 
                                     // All (History lane) + user collection chips
-                                    for tab[i] in root.tabs : TextTabChip {
+                                    for tab[i] in root.tabs : Rectangle {
+                                        width: chip.preferred-width;
+                                        height: Theme.tab-height;
                                         private property <length> row-x: swappable-group.x + self.x;
-                                        tab: tab;
-                                        enabled: !root.show-filter-row
-                                            && (!root.pill-fading-out || root.mode == UiShelfMode.drag || root.card-dragging);
-                                        opacity: root.pill-stagger-opacity(i + 1);
-                                        menu-open: root.pill-menu-open && root.pill-menu-cat-id == tab.id;
-                                        drop-hover: (root.card-drop-tab != "" && root.card-drop-tab == tab.id)
-                                            || (root.drag-drop-tab != "" && root.drag-drop-tab == tab.id);
-                                        pulse: root.pulse-tab != "" && root.pulse-tab == tab.id;
-                                        clicked(id) => {
-                                            // The preview gallery simulates a drop by clicking a pill.
-                                            if root.mode == UiShelfMode.drag {
-                                                if root.native-host { return; }
-                                                if id == "history" { root.drop-on-history(); }
-                                                else { root.drop-on-category(id); }
-                                                return;
+                                        private property <bool> grabbed: i == root.reorder-source;
+                                        private property <length> gap-offset: root.reorder-source < 0 ? 0px :
+                                            i > root.reorder-source && i <= root.reorder-target ? -root.reorder-width - Theme.tab-gap :
+                                            i < root.reorder-source && i >= root.reorder-target ? root.reorder-width + Theme.tab-gap : 0px;
+                                        animate gap-offset { duration: Theme.anim-fast; easing: ease-out; }
+                                        z: self.grabbed ? 1 : 0;
+
+                                        chip := TextTabChip {
+                                            x: parent.grabbed ? root.reorder-left - parent.row-x : parent.gap-offset;
+                                            width: parent.width;
+                                            tab: tab;
+                                            reorderable: tab.is-category && root.mode == UiShelfMode.normal && !root.card-dragging;
+                                            enabled: !root.show-filter-row
+                                                && (!root.pill-fading-out || root.mode == UiShelfMode.drag || root.card-dragging);
+                                            opacity: root.pill-stagger-opacity(i + 1);
+                                            menu-open: root.pill-menu-open && root.pill-menu-cat-id == tab.id;
+                                            drop-hover: (root.card-drop-tab != "" && root.card-drop-tab == tab.id)
+                                                || (root.drag-drop-tab != "" && root.drag-drop-tab == tab.id);
+                                            pulse: root.pulse-tab != "" && root.pulse-tab == tab.id;
+                                            clicked(id) => {
+                                                // The preview gallery simulates a drop by clicking a pill.
+                                                if root.mode == UiShelfMode.drag {
+                                                    if root.native-host { return; }
+                                                    if id == "history" { root.drop-on-history(); }
+                                                    else { root.drop-on-category(id); }
+                                                    return;
+                                                }
+                                                root.cancel-add-category();
+                                                root.tab-selected(id);
                                             }
-                                            root.cancel-add-category();
-                                            root.tab-selected(id);
-                                        }
-                                        right-clicked(id, mx, my) => {
-                                            root.open-pill-menu(tab, mx, my);
+                                            right-clicked(id, mx, my) => { root.open-pill-menu(tab, mx, my); }
+                                            drag-start(x) => {
+                                                root.reorder-grab = x - self.absolute-position.x;
+                                                root.reorder-width = self.width;
+                                                root.reorder-left = parent.row-x;
+                                                root.reorder-target = i;
+                                                root.reorder-source = i;
+                                            }
+                                            drag-move(x) => { root.update-reorder(x); }
+                                            drag-end(commit) => {
+                                                let target = root.reorder-target;
+                                                root.reorder-source = -1;
+                                                root.reorder-target = -1;
+                                                if commit && target > 0 && target < root.tabs.length && target != i {
+                                                    root.category-reordered(tab.id, root.tabs[target].id);
+                                                }
+                                            }
                                         }
                                         init => { root.tab-pill-geometry(i, self.row-x, self.width); }
                                         changed row-x => { root.tab-pill-geometry(i, self.row-x, self.width); }

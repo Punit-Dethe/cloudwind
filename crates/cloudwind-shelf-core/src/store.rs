@@ -178,6 +178,8 @@ pub trait ItemStore: Send + Sync {
     fn categories(&self) -> Vec<Category>;
     /// Insert or replace (by id) a category.
     fn upsert_category(&self, c: Category) -> Result<()>;
+    /// Move a collection to the slot currently occupied by another collection.
+    fn reorder_category(&self, id: &CategoryId, anchor: &CategoryId) -> Result<()>;
     fn sweep(&self, now: u64, policy: &RetentionPolicy) -> usize;
     fn subscribe(&self) -> Receiver<ShelfEvent>;
 
@@ -236,6 +238,24 @@ pub trait ItemStore: Send + Sync {
             .filter(|tf| items.iter().any(|it| tf.matches(it)))
             .collect())
     }
+}
+
+/// Return collection IDs in their new order. Only stored category IDs can be moved.
+pub(crate) fn move_category(
+    mut ids: Vec<CategoryId>,
+    id: &CategoryId,
+    anchor: &CategoryId,
+) -> Result<Vec<CategoryId>> {
+    let find = |id: &CategoryId| {
+        ids.iter()
+            .position(|candidate| candidate == id)
+            .ok_or_else(|| crate::ShelfError::CategoryNotFound(id.0.clone()))
+    };
+    let from = find(id)?;
+    let to = find(anchor)?;
+    let moved = ids.remove(from);
+    ids.insert(to, moved);
+    Ok(ids)
 }
 
 #[cfg(test)]

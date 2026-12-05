@@ -271,6 +271,7 @@ fn main() -> anyhow::Result<()> {
     ctrl.set_mode(ShelfMode::Normal);
     ctrl.select_tab("history");
     render_window_to_png(&out_dir.join("01_history_dark.png"), false)?;
+    pill_reorder_shot(&ctrl, &*api, &out_dir)?;
 
     // 1b. Mid-scroll History tab (verifying both left & right edge fades)
     ctrl.window().invoke_ensure_card_visible(10);
@@ -583,6 +584,11 @@ fn main() -> anyhow::Result<()> {
     render_window_to_png(&out_dir.join("17f2_pill_sending_short.png"), false)?;
     ctrl.set_send_progress("Pixel 8", Some(&progress(SendState::Sending)));
     render_window_to_png(&out_dir.join("17f_pill_sending.png"), false)?;
+    let mut queued_send = ctrl.window().get_send_status();
+    queued_send.state_label = "Sending 1 of 3".into();
+    queued_send.full_text = queued_send.state_label.clone();
+    ctrl.window().set_send_status(queued_send);
+    render_window_to_png(&out_dir.join("17j_sending_queue.png"), false)?;
     ctrl.set_send_progress(long_name, Some(&progress(SendState::Done)));
     render_window_to_png(&out_dir.join("17g_pill_sent_long_name.png"), false)?;
     ctrl.set_send_progress(long_name, Some(&progress(long_error)));
@@ -1614,13 +1620,94 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn pill_reorder_shot(
+    ctrl: &ShelfController,
+    api: &dyn ShelfApi,
+    out_dir: &Path,
+) -> anyhow::Result<()> {
+    use slint::{
+        platform::{PointerEventButton, WindowEvent},
+        LogicalPosition,
+    };
+
+    let ui = ctrl.window();
+    let categories = api.store().categories();
+    ctrl.set_mode(ShelfMode::Drag);
+    let left = ui.get_tab_clip_x();
+    let width = ui.get_tab_clip_width();
+    let y = ui.get_tab_row_y() + ui.get_tab_row_height() / 2.0;
+    let center = |id: &str| {
+        let hits: Vec<_> = (0..width as i32)
+            .map(|i| left + i as f32)
+            .filter(|x| ctrl.drop_target_at(*x, y) == id)
+            .collect();
+        hits[hits.len() / 2]
+    };
+    let from = center(categories[0].id.as_str());
+    let to = center(categories[2].id.as_str()) + 12.0;
+    ctrl.set_mode(ShelfMode::Normal);
+    let win = ui.window();
+    win.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(from, y),
+    });
+    win.dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(from, y),
+        button: PointerEventButton::Left,
+    });
+    win.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(to, y),
+    });
+    assert_eq!(ui.get_reorder_source(), 1);
+    assert!(ui.get_reorder_target() >= 3);
+    slint::platform::update_timers_and_animations();
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    render_window_to_png(&out_dir.join("14b_collection_reorder.png"), false)?;
+    win.dispatch_event(WindowEvent::PointerExited);
+    ui.set_reorder_source(-1);
+    ui.set_reorder_target(-1);
+    Ok(())
+}
+
 /// The small status notch shown while the shelf is closed: "Received from" (D1) and "Sent to"
 /// (D2), settled with the tick drawn, on the top edge and on a right-hand shelf.
 fn status_notch_shots(out_dir: &Path) -> anyhow::Result<()> {
     let shots = [
-        ("60_notch_received.png", StatusNotice::Received, "Pixel 8", ShelfEdge::Top),
-        ("61_notch_sent.png", StatusNotice::Sent, "Pixel 8", ShelfEdge::Top),
-        ("62_notch_received_right.png", StatusNotice::Received, "Galaxy S25 Ultra", ShelfEdge::Right),
+        (
+            "60_notch_received.png",
+            StatusNotice::Received,
+            "Pixel 8",
+            ShelfEdge::Top,
+        ),
+        (
+            "61_notch_sent.png",
+            StatusNotice::Sent,
+            "Pixel 8",
+            ShelfEdge::Top,
+        ),
+        (
+            "62_notch_received_right.png",
+            StatusNotice::Received,
+            "Galaxy S25 Ultra",
+            ShelfEdge::Right,
+        ),
+        (
+            "63_notch_queued.png",
+            StatusNotice::Queued(2),
+            "",
+            ShelfEdge::Top,
+        ),
+        (
+            "64_notch_sent_batch.png",
+            StatusNotice::SentItems(3),
+            "Pixel 8",
+            ShelfEdge::Top,
+        ),
+        (
+            "65_notch_failed.png",
+            StatusNotice::Failed,
+            "Pixel 8",
+            ShelfEdge::Top,
+        ),
     ];
     for (name, notice, device, edge) in shots {
         // Each new window becomes the one `render_edge_to_png` captures.

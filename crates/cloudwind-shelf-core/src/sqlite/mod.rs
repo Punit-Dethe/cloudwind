@@ -2207,6 +2207,32 @@ impl ItemStore for SqliteStore {
         self.try_categories_list().unwrap_or_default()
     }
 
+    fn reorder_category(&self, id: &CategoryId, anchor: &CategoryId) -> Result<()> {
+        let res = (|| {
+            let mut conn = self.lock();
+            let tx = conn.transaction().db()?;
+            let ids = {
+                let mut stmt = tx
+                    .prepare("SELECT id FROM categories ORDER BY position, name")
+                    .db()?;
+                let rows = stmt.query_map([], |row| row.get(0).map(CategoryId)).db()?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().db()?
+            };
+            let order = crate::store::move_category(ids, id, anchor)?;
+            for (position, id) in order.iter().enumerate() {
+                tx.execute(
+                    "UPDATE categories SET position = ?1 WHERE id = ?2 AND position != ?1",
+                    params![position, id.0],
+                )
+                .db()?;
+            }
+            tx.commit().db()?;
+            self.emit([ShelfEvent::CountsChanged]);
+            Ok(())
+        })();
+        self.observe(res, true)
+    }
+
     fn upsert_category(&self, c: Category) -> Result<()> {
         let res = (|| {
             if c.name.trim().is_empty() {

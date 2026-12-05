@@ -122,6 +122,48 @@ fn full_snapshot_has_only_shared_categories_and_their_items() {
 }
 
 #[test]
+fn reordered_collection_positions_persist_and_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shelf.db");
+    let payloads = dir.path().join("payloads");
+    let store = SqliteStore::open(&db, &payloads).unwrap();
+    for (id, name, position) in [("a", "A", 2), ("b", "B", 2), ("c", "C", 9)] {
+        store.upsert_category(cat(id, name, position)).unwrap();
+    }
+    let cursor = store.sync_cursor();
+    assert!(store
+        .reorder_category(&"history".into(), &"a".into())
+        .is_err());
+    assert!(store
+        .reorder_category(&"c".into(), &"favorites".into())
+        .is_err());
+    assert_eq!(store.sync_cursor(), cursor);
+    store.reorder_category(&"c".into(), &"a".into()).unwrap();
+    let delta = store.sync_changes(Some(&cursor), 500).unwrap();
+    assert_eq!(delta.categories.len(), 2);
+    assert_eq!(
+        delta
+            .categories
+            .iter()
+            .find(|cat| cat.id.0 == "c")
+            .unwrap()
+            .position,
+        0
+    );
+    drop(store);
+    let store = SqliteStore::open(&db, &payloads).unwrap();
+    let order: Vec<_> = store
+        .categories()
+        .into_iter()
+        .map(|cat| (cat.id.0, cat.position))
+        .collect();
+    assert_eq!(
+        order,
+        vec![("c".into(), 0), ("a".into(), 1), ("b".into(), 2)]
+    );
+}
+
+#[test]
 fn deltas_report_adds_changes_moves_and_deletes() {
     let d = tempfile::tempdir().unwrap();
     let s = mem(d.path());
